@@ -20,7 +20,17 @@
  * episode's own version of the screen (episode_id set) is left alone; it
  * used to be soft-deleted with it. Episodes that placed the old image on
  * their timeline are moved to the new one, so the placement keeps working.
+ *
+ * S1a (Evoni, 2026-11-28): a picture an episode's edit or a saved version
+ * still draws is not retired at all — the replacement is refused (409
+ * OVERLAY_IN_USE) and nothing changes. The repoint below writes
+ * timeline_placements, which no migration in src/migrations creates (checked
+ * 2026-11-28, and the to_regclass guard makes it a no-op on every database
+ * that has run this tree); the authoritative placement is an edit's own
+ * overlay item, which is never repointed — see utils/overlayAssetLock.
  */
+
+const { lockOverlayAssets, refuseUsedOverlayAssets } = require('../utils/overlayAssetLock');
 
 const CARRIED_KEYS = Object.freeze(['screen_links', 'content_zones', 'image_fit', 'overlay_category']);
 
@@ -54,9 +64,18 @@ async function replaceOverlayAsset(sequelize, { showId, overlayId, variantLabel 
     const replacements = { showId, overlayId, variantLabel };
     const where = `asset_type = 'UI_OVERLAY' AND show_id = :showId AND metadata->>'overlay_type' = :overlayId
                    AND ${variantClause(variantLabel)} AND episode_id IS NULL AND deleted_at IS NULL`;
-    const previous = await sequelize.query(
-      `SELECT id, metadata FROM assets WHERE ${where} ORDER BY created_at DESC`,
-      { replacements, type: sequelize.QueryTypes.SELECT, transaction });
+    // S1a (Evoni, 2026-11-28): the rows this replacement retires, locked
+    // FOR UPDATE in ascending id with a bounded wait, then asked who still
+    // draws them. A live overlay item or a saved version refuses the
+    // replacement (409 OVERLAY_IN_USE) and nothing is retired, inserted or
+    // repointed — the old picture and its S3 object stay exactly as they
+    // were. Locking by the same predicate the UPDATE below uses means the
+    // rows asked about are the rows written. Ordered by id for the lock;
+    // `carried` still comes from the newest row by created_at, as before.
+    const locked = await lockOverlayAssets(sequelize, { where, replacements }, transaction);
+    const previous = [...locked].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+    await refuseUsedOverlayAssets(sequelize, previous.map((r) => r.id), transaction,
+      { what: name ? `"${name}"` : 'This picture' });
     const carried = previous[0] ? carriedFrom(previous[0].metadata) : {};
     await sequelize.query(`UPDATE assets SET deleted_at = NOW() WHERE ${where}`, { replacements, transaction });
     await sequelize.query(

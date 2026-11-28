@@ -363,6 +363,48 @@ async function rawClipUses(sequelize, { episodeId, clipId }, t) {
   return out;
 }
 
+/**
+ * What editing work uses one overlay picture (S1a, Evoni, 2026-11-28), for a
+ * retirement to ask before it soft-deletes the assets row. Unlike a take,
+ * which belongs to one episode, an overlay image is the show's and any
+ * episode may draw it, so this asks across every episode: the live edits'
+ * overlay items, by the edit's own live filter, and every saved version
+ * whose snapshot names it (a version can be restored, and Restore makes its
+ * rows live again — so an approved version holds the picture just as a live
+ * item does). Resolves
+ *   [{ kind: 'overlay_item', count, episodes: [episode_id] }
+ *    | { kind: 'edit_version', versions: [{ id, name, episode_id }] }],
+ * empty when nothing uses it. Reads only.
+ *
+ * Call it holding the asset row FOR UPDATE in a READ COMMITTED transaction
+ * (utils/overlayAssetLock.lockOverlayAssets), so the answer still stands
+ * when the caller writes.
+ */
+async function overlayAssetUses(sequelize, assetId, t) {
+  if (!UUID_RE.test(String(assetId || ''))) return [];
+  const out = [];
+  const replacements = { assetText: String(assetId) };
+  const live = await rows(sequelize, `SELECT r.id, r.episode_id FROM ${LIVE.items.table} r
+    WHERE r.kind = 'overlay' AND r.${LIVE.items.where} AND r."values"->>'asset_id' = :assetText
+    ORDER BY r.episode_id, r.created_at, r.id`, replacements, t);
+  if (live.length) {
+    out.push({
+      kind: 'overlay_item',
+      count: live.length,
+      episodes: [...new Set(live.map((r) => String(r.episode_id)))],
+    });
+  }
+  const versions = await rows(sequelize, `SELECT v.id, v.name, v.episode_id FROM edit_versions v
+    WHERE v.deleted_at IS NULL AND EXISTS (SELECT 1 FROM jsonb_array_elements(
+      CASE WHEN jsonb_typeof(v.snapshot->'items') = 'array' THEN v.snapshot->'items' ELSE '[]'::jsonb END) e
+      WHERE e->>'kind' = 'overlay' AND e->'values'->>'asset_id' = :assetText)
+    ORDER BY v.created_at DESC, v.id DESC`, replacements, t);
+  if (versions.length) {
+    out.push({ kind: 'edit_version', versions: versions.map((v) => ({ id: v.id, name: v.name, episode_id: v.episode_id })) });
+  }
+  return out;
+}
+
 /** Every live row, per table, ordered (the order rules apply in: created, then id). */
 async function liveRows(sequelize, episodeId, t) {
   const out = {};
@@ -1084,10 +1126,19 @@ async function c1bItem(sequelize, episodeId, kind, values, durationMs, t) {
     // Ownership, as R5.3 asks of every row: the picture belongs to this
     // episode's show, and is either this episode's or the show's to reuse
     // (a phone screen is a show asset; a title overlay is an episode's).
-    // Read without a lock: an asset's existence is not part of the edit's
-    // timing, so it does not join the edit's consistency unit.
+    // FOR SHARE (S1a, Evoni, 2026-11-28). The earlier reading here was that
+    // an asset's existence is not part of the edit's timing, so it need not
+    // join the edit's consistency unit. Retirement is exactly the case where
+    // it must: a replacement or a delete soft-deletes the picture, and
+    // overlayImages.imageRowsFor resolves only live assets, so a retirement
+    // between this check and the commit left the item drawing nothing. The
+    // retirement paths take the same row FOR UPDATE (utils/overlayAssetLock),
+    // which conflicts with this, so the two take turns. Same mode as a
+    // performer clip's take below, and the lock the edit already holds
+    // (episode_edit_state, withEdit) is taken before this one by every edit
+    // write, while no retirement path takes it at all — so no cycle.
     const a = await one(sequelize, `SELECT a.id, a.show_id, a.episode_id, a.deleted_at
-      FROM assets a WHERE a.id = :id`, { id: values.asset_id }, t);
+      FROM assets a WHERE a.id = :id FOR SHARE`, { id: values.asset_id }, t);
     const ep = await one(sequelize, 'SELECT show_id FROM episodes WHERE id = :id', { id: episodeId }, t);
     if (!a || a.deleted_at) fail(404, 'NOT_FOUND', 'Overlay image not found');
     if (!ep || !a.show_id || String(a.show_id) !== String(ep.show_id)) {
@@ -1642,7 +1693,7 @@ module.exports = {
   setPipSettings, addVisibilityRule, addItem, addAudioItem, removeRow,
   updateItem, updateAudioItem, updateVisibility, splitSceneClip, reorderSceneClip, batchOps, BATCH_STEPS,
   createVersion, listVersions, getVersion, restoreVersion,
-  lockEdit, rawClipUses, snapshotRawClipIds, liveOverlayAssetIds,
+  lockEdit, rawClipUses, snapshotRawClipIds, liveOverlayAssetIds, overlayAssetUses,
   reviewReadiness, layoutAtTime, mixPlanOf,
   // For the render manifest (Evoni, 2026-11-16), which reads a saved version as the edit is read.
   liveRows, editFrom, voiceTakesFor, versionRow,
