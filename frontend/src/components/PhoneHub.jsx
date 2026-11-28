@@ -22,7 +22,7 @@ import PhoneDevice from './phone/PhoneDevice';
 import { isMapScreen } from './phone/PhoneMapView';
 import { PHONE_SKINS, getScreenImageStyle } from './phone/phoneStyle';
 import PhoneHubSectionTabs from './PhoneHubSectionTabs';
-import { isIcon, isScreen, getScreenLinks, getIconUrls, resolveZoneIconKey } from '../lib/overlayUtils';
+import { isDisplayable, isIcon, isScreen, getScreenLinks, getIconUrls, resolveZoneIconKey } from '../lib/overlayUtils';
 import { screenCardStatus } from '../lib/phoneHubSummary';
 
 // Screen types are now fully dynamic — defined per-show in the database.
@@ -564,6 +564,7 @@ export default function PhoneHub({
               <ScreenCard key={s.id} type={{ key: s.id, label: s.name, icon: '📱', desc: s.description || '' }} screen={s} activeScreen={activeScreen} onSelectScreen={onSelectScreen} onEditScreen={onEditScreen} onDelete={onDelete} onHide={onHideScreen} isHidden={hiddenScreens.includes(s.id)} globalFit={globalFit} linkCount={screenReachById.get(s.id) || 0} isHome={s.id === firstScreen?.id}
                 status={screenCardStatus({
                   hasImage: !!(s.generated && s.url),
+                  displayable: isDisplayable(s),
                   diagnostics: screenDiagnostics?.get?.(s.id),
                   isHome: s.id === firstScreen?.id,
                   incoming: screenReachById.get(s.id) || 0,

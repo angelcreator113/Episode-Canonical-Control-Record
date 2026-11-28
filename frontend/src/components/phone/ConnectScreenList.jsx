@@ -15,8 +15,11 @@ import './ConnectScreenList.css';
 const NO_SCREENS = [];
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-export function groupConnectScreens({ screens = NO_SCREENS, diagnostics, homeId }) {
-  const reach = incomingById(screens);
+export function groupConnectScreens({ screens = NO_SCREENS, diagnostics, homeId, reach: reachIn = null }) {
+  // `reach` is passed in when the caller knows about screens this list does
+  // not show (A1): a zone on a screen with no picture still links here, so
+  // counting only the listed screens would call this one an orphan.
+  const reach = reachIn || incomingById(screens);
   const groups = { needs: [], ready: [] };
   screens.forEach((s) => {
     const d = diagnostics?.get?.(s.id);
@@ -34,8 +37,8 @@ const SECTIONS = [
   { key: 'ready', title: 'Ready', tone: 'plain' },
 ];
 
-export default function ConnectScreenList({ screens = NO_SCREENS, activeId, diagnostics, homeId, onSelect, onAdd }) {
-  const groups = groupConnectScreens({ screens, diagnostics, homeId });
+export default function ConnectScreenList({ screens = NO_SCREENS, activeId, diagnostics, homeId, onSelect, onAdd, reach = null }) {
+  const groups = groupConnectScreens({ screens, diagnostics, homeId, reach });
   return (
     <nav className="connect-screens" aria-label="Screens">
       <div className="connect-screens__head">

@@ -3,7 +3,7 @@
  * counted by the screen cards' Ready rule, icons apart from screens.
  */
 import { describe, test, expect } from 'vitest';
-import { phoneHubTiles, screenCaption, homeScreenOf, incomingById } from './phoneHubSummary';
+import { phoneHubTiles, screenCaption, homeScreenOf, incomingById, screenCardStatus } from './phoneHubSummary';
 
 const scr = (id, over = {}) => ({ id, name: id, category: 'phone', generated: true, url: `https://x/${id}.png`, screen_links: [], ...over });
 const HOME = scr('home', { is_home: true, screen_links: [{ id: 'z1', target: 'feed', icon_overlay_id: 'i1' }] });
@@ -73,4 +73,48 @@ test('incomingById: a screen linking to itself does not reach itself', () => {
   ]);
   expect(reach.get('a')).toBe(1);
   expect(reach.get('b')).toBe(1);
+});
+
+
+/**
+ * The four facts stay apart (A1; Evoni, 2026-11-28): a picture, what the
+ * phone can draw, what links here, and what the card therefore asks for.
+ */
+describe('a screen the phone can draw without a picture', () => {
+  const MAP = { id: 'map', name: 'Map', category: 'phone', generated: false, url: null, screen_links: [] };
+
+  test('the card says it draws the map and asks for nothing', () => {
+    const st = screenCardStatus({ hasImage: false, displayable: true, diagnostics: { counts: { tap: 0, icon: 0 } }, isHome: true });
+    expect(st.lines[0]).toEqual({ key: 'image', text: '✓ Draws the map', warn: false });
+    expect(st.next).toBeNull();
+    expect(st.ready).toBe(true);
+  });
+
+  test('a screen with no picture that the phone cannot draw still asks for one', () => {
+    const st = screenCardStatus({ hasImage: false, displayable: false, isHome: true });
+    expect(st.lines[0]).toEqual({ key: 'image', text: '⚠ No image', warn: true });
+    expect(st.next).toBe('image');
+  });
+
+  test('displayable defaults to hasImage, so every existing caller is unchanged', () => {
+    expect(screenCardStatus({ hasImage: false, isHome: true }).next).toBe('image');
+    expect(screenCardStatus({ hasImage: true, diagnostics: { counts: { tap: 1, icon: 0 } }, isHome: true }).ready).toBe(true);
+  });
+
+  test('it can be the home screen', () => {
+    expect(homeScreenOf([MAP, BLANK]).id).toBe('map');
+  });
+
+  test('and it counts as ready in the header tiles', () => {
+    const tiles = phoneHubTiles([MAP], new Map([['map', { counts: { tap: 0, icon: 0 }, missingTarget: 0, brokenTarget: 0 }]]));
+    expect(tiles[0]).toEqual({ key: 'ready', value: '1/1', label: 'screens ready' });
+  });
+});
+
+describe('incoming counts every screen that exists', () => {
+  test('a zone on a screen with no picture still links to its destination', () => {
+    const noPicture = { id: 'a', name: 'A', category: 'phone', generated: false, url: null, screen_links: [{ id: 'z', target: 'b' }] };
+    const b = { id: 'b', name: 'B', category: 'phone', generated: true, url: 'https://x/b.png', screen_links: [] };
+    expect(incomingById([noPicture, b]).get('b')).toBe(1);
+  });
 });

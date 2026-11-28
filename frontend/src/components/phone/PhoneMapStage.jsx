@@ -33,7 +33,7 @@ export default function PhoneMapStage({
   onOpenScreen,
 }) {
   const map = phoneFlowMap(overlays, icons);
-  const { home, taps, unreachable, openedTwice } = map;
+  const { home, taps, unreachable, blocked, openedTwice } = map;
 
   if (!home) {
     return (
@@ -44,7 +44,10 @@ export default function PhoneMapStage({
     );
   }
 
-  const allGood = taps.length > 0 && unreachable.length === 0 && openedTwice.length === 0;
+  // "Every screen can be reached" must not be said while a screen the phone
+  // cannot draw stands in the way (A1): the links are there, Lala is not.
+  const allGood = taps.length > 0 && unreachable.length === 0
+    && (blocked || []).length === 0 && openedTwice.length === 0;
 
   return (
     <section className="phone-map-stage" aria-label="Phone map">
@@ -113,6 +116,21 @@ export default function PhoneMapStage({
               </ul>
               <p>Lala can never open {unreachable.length === 1 ? 'this screen' : 'these screens'}.</p>
               <button type="button" className="phone-map-stage__link" onClick={() => onOpenScreen?.(home)}>Link {unreachable.length === 1 ? 'it' : 'them'} from {home.name}</button>
+            </div>
+          )}
+
+          {(blocked || []).length > 0 && (
+            <div className="phone-map-stage__note is-danger" data-testid="phone-map-blocked">
+              <div className="phone-map-stage__note-title">Linked, but Lala can&apos;t get there</div>
+              {blocked.map((b) => (
+                <p key={b.screen.id}>
+                  <strong>{b.screen.name}</strong> has no picture yet, so a tap that opens it shows nothing
+                  {b.behind.length > 0 && (
+                    <> — and nothing else&apos;s destination leads to {b.behind.map((x) => x.name).join(', ')}</>
+                  )}.{' '}
+                  <button type="button" className="phone-map-stage__link" onClick={() => onOpenScreen?.(b.screen)}>Give it a picture</button>
+                </p>
+              ))}
             </div>
           )}
 

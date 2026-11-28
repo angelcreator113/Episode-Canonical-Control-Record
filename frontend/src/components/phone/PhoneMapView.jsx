@@ -353,7 +353,8 @@ export default function PhoneMapView({
 // True when this screen should auto-render the live world map instead of
 // its uploaded image. Strict name match against a small set of conventions
 // so it doesn't accidentally swallow screens like "Mind Map" or "Sitemap".
-export function isMapScreen(screen) {
-  const name = (screen?.name || '').toLowerCase().trim();
-  return name === 'map' || name === 'world map' || name === 'world-map' || name === 'the map';
-}
+//
+// The rule now lives in lib/overlayUtils (A1), beside the status predicates
+// that have to ask it, and is re-exported here unchanged so this module's
+// importers -- ScreenContentRenderer, PhoneHub, PhoneDevice -- are untouched.
+export { isMapScreen } from '../../lib/overlayUtils';
