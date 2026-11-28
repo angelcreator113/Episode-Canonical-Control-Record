@@ -11,7 +11,7 @@
  */
 import React from 'react';
 import { vi, describe, beforeEach, afterEach, test, expect } from 'vitest';
-import { render, screen, fireEvent, within, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, within, waitFor, cleanup } from '@testing-library/react';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 
 // An admin is signed in unless a test says otherwise (editing is an admin's).
@@ -81,7 +81,12 @@ describe('EpisodeEditor: reading the edit (P1) and the working preview (P2)', ()
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
   });
-  afterEach(() => vi.restoreAllMocks());
+  // cleanup() runs BEFORE restoreAllMocks(): a describe's afterEach runs before
+  // Testing Library's own auto-cleanup, so unmounting here flushes a still
+  // pending read -- graphics waits on show_id and so is queued a commit later --
+  // while api.get still answers. Restoring first leaves api.get returning
+  // undefined, and the unmount's effect flush then throws on `undefined.then`.
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
   test('with the episode edit switched off it says so, links back to the episode, and writes nothing', async () => {
     answer({ [`/api/v1/episodes/${EP}/edit`]: () => fail(404, { success: false, code: 'EPISODE_EDIT_OFF' }) });
