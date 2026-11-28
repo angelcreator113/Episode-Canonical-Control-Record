@@ -8,7 +8,7 @@
  */
 import React from 'react';
 import { vi, describe, beforeEach, afterEach, test, expect } from 'vitest';
-import { render, screen, fireEvent, within, waitFor, act } from '@testing-library/react';
+import { render, screen, fireEvent, within, waitFor, act, cleanup } from '@testing-library/react';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
 
 // An admin is signed in unless a test says otherwise (editing is an admin's).
@@ -105,7 +105,12 @@ describe('EpisodeEditor: editing (P3)', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
   });
-  afterEach(() => vi.restoreAllMocks());
+  // cleanup() runs BEFORE restoreAllMocks(): a describe's afterEach runs before
+  // Testing Library's own auto-cleanup, so unmounting here flushes a still
+  // pending read -- graphics waits on show_id and so is queued a commit later --
+  // while api.get still answers. Restoring first leaves api.get returning
+  // undefined, and the unmount's effect flush then throws on `undefined.then`.
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
   test("placing Prime's take at the playhead sends one segment, with the page's revision; undo deletes exactly it; redo places it again", async () => {
     setupServer();
@@ -327,7 +332,7 @@ describe('EpisodeEditor: reliability (audit 2026-11-03)', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
   });
-  afterEach(() => { auth.user = { id: 'u1', groups: ['admin'] }; vi.restoreAllMocks(); });
+  afterEach(() => { cleanup(); auth.user = { id: 'u1', groups: ['admin'] }; vi.restoreAllMocks(); });
 
   test('A4: while a field saves, the inspector keeps its fields (read only), so the next field keeps focus', async () => {
     setupServer();
@@ -466,7 +471,7 @@ describe('EpisodeEditor: Existing work (B1)', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
   });
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
   test('the media panel points to the scene plan; the tab lists each beat with its plan, its footage and why something cannot be placed', async () => {
     setupServer({ sources: SOURCES, clips: [PRIME_CLIP, WHOLE, LOOSE, STARRED] });
@@ -560,6 +565,7 @@ describe('EpisodeEditor: on a phone', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
   });
   afterEach(() => {
+    cleanup();
     window.matchMedia = savedMatch;
     if (savedScreen) Object.defineProperty(window, 'screen', savedScreen);
     vi.restoreAllMocks();
@@ -668,7 +674,7 @@ describe('EpisodeEditor: Gate 2a (D3, D4, D5)', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
   });
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
   test('the Text tab adds a title at the playhead for 3 seconds; undo deletes it', async () => {
     setupServer();
