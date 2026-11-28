@@ -191,18 +191,18 @@ describe('the Preview start screen', () => {
     expect(phone().textContent).not.toMatch(/Not generated/);
   });
 
-  test('no eligible screen at all: nothing is offered, and nothing is drawn', async () => {
+  // A1b replaced this case's old answer. It used to assert an empty Start-on
+  // select and a phone mounted on a screen it could not draw, because
+  // PhonePreviewMode fell back to a row of its own. Preview now says there is
+  // nothing to play through instead, and draws no phone at all.
+  test('no eligible screen at all: Preview says so and draws no phone', async () => {
     answer([ALERTS]);                        // exists, no picture, not the Map
     draw();
     await openStage('Preview');
-    expect(options(await startSelect())).toEqual([]);
-    // previewStart is null. PhonePreviewMode then falls back to a screen of
-    // its own (its line 45: initialScreen || screens.find(isScreen)), so the
-    // phone still mounts — on a screen it cannot draw, and it says so. That
-    // internal fallback is Preview's own, untouched here; what this pins is
-    // that nothing drawable is claimed.
-    await waitFor(() => expect(phone().textContent).toMatch(/Not generated yet/));
-    expect(phone().querySelector('img')).toBeNull();
+    const empty = await screen.findByTestId('phone-preview-empty');
+    expect(empty.textContent).toContain('There is nothing to play through yet');
+    expect(screen.queryByText(/Start on/i)).toBeNull();
+    expect(phone()).toBeNull();
   });
 
   test('picking an eligible screen starts there, and picking it again restarts it', async () => {

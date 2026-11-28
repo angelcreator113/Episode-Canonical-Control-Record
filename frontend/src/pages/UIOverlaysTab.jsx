@@ -1350,9 +1350,12 @@ export default function UIOverlaysTab({ showId: propShowId }) {
   // PREVIEWABLE — what the phone can draw and Start-on may offer. It does
   // NOT ask whether anything links here: a screen nothing leads to can still
   // be opened deliberately and inspected (Evoni, 2026-11-28).
-  const previewScreens = overlays
+  // Memoised because its identity is now a prop: PhonePreviewMode's
+  // screen effect lists `screens` in its dependencies (its line 174), so a
+  // fresh array each render would reset the phone on every render (A1b).
+  const previewScreens = useMemo(() => overlays
     .filter(o => isDisplayable(o) && !hiddenScreens.includes(o.id))
-    .sort((a, b) => Number(!!b.is_home) - Number(!!a.is_home));
+    .sort((a, b) => Number(!!b.is_home) - Number(!!a.is_home)), [overlays, hiddenScreens]);
   // Where the Preview starts: the screen being worked on when Start-on
   // offers it, else the first it offers. One rule, read from the SAME
   // eligible list (A1, Evoni's review of #3957). The old fallback searched
@@ -1614,6 +1617,21 @@ export default function UIOverlaysTab({ showId: propShowId }) {
   const iconOverlaysForEditor = useMemo(
     () => overlays.filter(o => isIcon(o) && o.url),
     [overlays]
+  );
+  /**
+   * The rows the Preview phone is given (A1b; Evoni, 2026-11-28). Only
+   * ELIGIBLE screens, so Preview cannot open or navigate into one hidden
+   * from it -- plus the show's icons, because PhonePreviewMode reads the
+   * icons a tap zone draws out of this same prop (its `screens.filter(isIcon)`).
+   * Passing the screens alone would leave every zone without its picture.
+   *
+   * Hiding is a producer's own view preference, kept in this browser
+   * (`phone_hub_hidden:<showId>`); it has never had any gameplay meaning, so
+   * narrowing this list changes the producer's preview and nothing else.
+   */
+  const previewPhoneRows = useMemo(
+    () => [...previewScreens, ...iconOverlaysForEditor],
+    [previewScreens, iconOverlaysForEditor]
   );
   // The same for the editor's links (Task #2044). A screen that has never had
   // zones has no screen_links, so getScreenLinks returns a new [] on every
@@ -1969,6 +1987,70 @@ export default function UIOverlaysTab({ showId: propShowId }) {
               it. Nothing here is saved. */}
           {previewing && (
             <section className="phone-preview-stage" aria-label="Preview">
+              {previewScreens.length === 0 ? (
+                /* Nothing the phone can draw and show (A1b): say which of the
+                   two reasons it is, and offer the way out of each. Without
+                   this the phone drew whatever row came first, hidden ones
+                   included. */
+                (() => {
+                  // Which of the reasons it is, counted off the collections
+                  // the page already keeps: screenOverlays is every screen
+                  // that EXISTS and visibleScreens is those not removed, so
+                  // the difference counts only removed ids that match a real
+                  // screen -- a stale id left behind by a deleted screen
+                  // cannot inflate it (Evoni's review of #3958).
+                  const removedReal = screenOverlays.length - visibleScreens.length;
+                  const undrawable = visibleScreens.length;   // visible, and none can be drawn
+                  const plural = (n) => (n === 1 ? 'screen is' : 'screens are');
+                  return (
+                    <div className="phone-preview-stage__empty" role="status" data-testid="phone-preview-empty">
+                      <p className="phone-preview-stage__empty-title">There is nothing to play through yet.</p>
+                      {screenOverlays.length === 0 ? (
+                        <>
+                          <p>This phone has no screens yet. Add one in Build and give it a picture.</p>
+                          <button type="button" className="ph-btn" onClick={() => setActiveTab('screens')}>Go to Build</button>
+                        </>
+                      ) : undrawable === 0 ? (
+                        <>
+                          {/* Every screen that exists is removed. */}
+                          <p>
+                            {removedReal === 1 ? 'The only screen is' : `All ${removedReal} screens are`}
+                            {' '}removed from this phone, so the Preview has nothing to open.
+                          </p>
+                          <button type="button" className="ph-btn" onClick={() => { setShowHidden(true); setActiveTab('screens'); }}>
+                            Show removed screens in Build
+                          </button>
+                        </>
+                      ) : removedReal === 0 ? (
+                        <>
+                          {/* Screens are here; none of them can be drawn. */}
+                          <p>
+                            {undrawable === 1 ? 'The one screen here needs' : `${undrawable} screens here need`}
+                            {' '}a picture before the Preview can open {undrawable === 1 ? 'it' : 'them'}. The Map draws itself and needs none.
+                          </p>
+                          <button type="button" className="ph-btn" onClick={() => setActiveTab('screens')}>Go to Build</button>
+                        </>
+                      ) : (
+                        <>
+                          {/* Both at once: say both, and claim neither of the whole. */}
+                          <p>
+                            {removedReal} {plural(removedReal)} removed from this phone, and the
+                            {' '}{undrawable === 1 ? 'one that is left needs' : `${undrawable} that are left need`}
+                            {' '}a picture. The Map draws itself and needs none.
+                          </p>
+                          <div className="phone-preview-stage__empty-actions">
+                            <button type="button" className="ph-btn" onClick={() => { setShowHidden(true); setActiveTab('screens'); }}>
+                              Show removed screens in Build
+                            </button>
+                            <button type="button" className="ph-btn" onClick={() => setActiveTab('screens')}>Go to Build</button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })()
+              ) : (
+              <>
               <label className="phone-preview-stage__start">
                 Start on
                 <select
@@ -1986,11 +2068,17 @@ export default function UIOverlaysTab({ showId: propShowId }) {
               </label>
               <div className="phone-preview-stage__phone">
                 {/* Keyed on the starting screen and each pick: a pick
-                    restarts the phone there. */}
+                    restarts the phone there.
+                    `screens` is the ELIGIBLE rows, not every overlay (A1b):
+                    the phone's own fallback, its home screen and its
+                    target lookup all read this prop, so a screen hidden
+                    from the Preview can no longer be opened or tapped into.
+                    The show's icons are included because the zones' icon
+                    images come from the same prop. */}
                 <PhonePreviewMode
                   key={`${previewStart?.id || 'none'}:${previewRun}`}
                   embedded
-                  screens={overlays}
+                  screens={previewPhoneRows}
                   initialScreen={previewStart}
                   globalFit={globalFit}
                   phoneSkin={phoneSkin}
@@ -2001,6 +2089,8 @@ export default function UIOverlaysTab({ showId: propShowId }) {
                 />
               </div>
               <p className="phone-hub-preview-hint">Tap the icons on the phone to try it. Nothing here is saved.</p>
+              </>
+              )}
             </section>
           )}
           {activeTab !== 'map' && !previewing && !((editingLinks || editingContent) && activeScreen?.url && isScreen(activeScreen)) && <div className="phone-hub-main">
