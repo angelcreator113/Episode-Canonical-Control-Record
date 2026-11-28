@@ -1060,6 +1060,30 @@
   width: min(380px, calc(100vw - 48px));
 }
 
+/* Nothing eligible to play through (A1b): the same card idiom the load
+   states use, with the one action that fixes each reason. */
+.phone-preview-stage__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: 420px;
+  margin: 24px auto;
+  padding: 20px 24px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--lala-ink-muted);
+  background: var(--surface-card, #fff);
+  border: 1px solid var(--lala-lavender-line);
+  border-radius: 12px;
+}
+.phone-preview-stage__empty p { margin: 0; }
+.phone-preview-stage__empty-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--lala-ink);
+}
+
 .phone-hub-preview-hint {
   margin: 0;
   font-size: 11px;

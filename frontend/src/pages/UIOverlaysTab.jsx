@@ -1350,9 +1350,12 @@ export default function UIOverlaysTab({ showId: propShowId }) {
   // PREVIEWABLE — what the phone can draw and Start-on may offer. It does
   // NOT ask whether anything links here: a screen nothing leads to can still
   // be opened deliberately and inspected (Evoni, 2026-11-28).
-  const previewScreens = overlays
+  // Memoised because its identity is now a prop: PhonePreviewMode's
+  // screen effect lists `screens` in its dependencies (its line 174), so a
+  // fresh array each render would reset the phone on every render (A1b).
+  const previewScreens = useMemo(() => overlays
     .filter(o => isDisplayable(o) && !hiddenScreens.includes(o.id))
-    .sort((a, b) => Number(!!b.is_home) - Number(!!a.is_home));
+    .sort((a, b) => Number(!!b.is_home) - Number(!!a.is_home)), [overlays, hiddenScreens]);
   // Where the Preview starts: the screen being worked on when Start-on
   // offers it, else the first it offers. One rule, read from the SAME
   // eligible list (A1, Evoni's review of #3957). The old fallback searched
@@ -1614,6 +1617,21 @@ export default function UIOverlaysTab({ showId: propShowId }) {
   const iconOverlaysForEditor = useMemo(
     () => overlays.filter(o => isIcon(o) && o.url),
     [overlays]
+  );
+  /**
+   * The rows the Preview phone is given (A1b; Evoni, 2026-11-28). Only
+   * ELIGIBLE screens, so Preview cannot open or navigate into one hidden
+   * from it -- plus the show's icons, because PhonePreviewMode reads the
+   * icons a tap zone draws out of this same prop (its `screens.filter(isIcon)`).
+   * Passing the screens alone would leave every zone without its picture.
+   *
+   * Hiding is a producer's own view preference, kept in this browser
+   * (`phone_hub_hidden:<showId>`); it has never had any gameplay meaning, so
+   * narrowing this list changes the producer's preview and nothing else.
+   */
+  const previewPhoneRows = useMemo(
+    () => [...previewScreens, ...iconOverlaysForEditor],
+    [previewScreens, iconOverlaysForEditor]
   );
   // The same for the editor's links (Task #2044). A screen that has never had
   // zones has no screen_links, so getScreenLinks returns a new [] on every
@@ -1969,6 +1987,32 @@ export default function UIOverlaysTab({ showId: propShowId }) {
               it. Nothing here is saved. */}
           {previewing && (
             <section className="phone-preview-stage" aria-label="Preview">
+              {previewScreens.length === 0 ? (
+                /* Nothing the phone can draw and show (A1b): say which of the
+                   two reasons it is, and offer the way out of each. Without
+                   this the phone drew whatever row came first, hidden ones
+                   included. */
+                <div className="phone-preview-stage__empty" role="status" data-testid="phone-preview-empty">
+                  <p className="phone-preview-stage__empty-title">There is nothing to play through yet.</p>
+                  {hiddenScreens.length > 0 ? (
+                    <>
+                      <p>
+                        {hiddenScreens.length === 1 ? 'One screen is' : `All ${hiddenScreens.length} screens are`}
+                        {' '}removed from this phone, so the Preview has nothing to open.
+                      </p>
+                      <button type="button" className="ph-btn" onClick={() => { setShowHidden(true); setActiveTab('screens'); }}>
+                        Show removed screens in Build
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <p>Give a screen a picture in Build and it will play through here. The Map draws itself and needs no picture.</p>
+                      <button type="button" className="ph-btn" onClick={() => setActiveTab('screens')}>Go to Build</button>
+                    </>
+                  )}
+                </div>
+              ) : (
+              <>
               <label className="phone-preview-stage__start">
                 Start on
                 <select
@@ -1986,11 +2030,17 @@ export default function UIOverlaysTab({ showId: propShowId }) {
               </label>
               <div className="phone-preview-stage__phone">
                 {/* Keyed on the starting screen and each pick: a pick
-                    restarts the phone there. */}
+                    restarts the phone there.
+                    `screens` is the ELIGIBLE rows, not every overlay (A1b):
+                    the phone's own fallback, its home screen and its
+                    target lookup all read this prop, so a screen hidden
+                    from the Preview can no longer be opened or tapped into.
+                    The show's icons are included because the zones' icon
+                    images come from the same prop. */}
                 <PhonePreviewMode
                   key={`${previewStart?.id || 'none'}:${previewRun}`}
                   embedded
-                  screens={overlays}
+                  screens={previewPhoneRows}
                   initialScreen={previewStart}
                   globalFit={globalFit}
                   phoneSkin={phoneSkin}
@@ -2001,6 +2051,8 @@ export default function UIOverlaysTab({ showId: propShowId }) {
                 />
               </div>
               <p className="phone-hub-preview-hint">Tap the icons on the phone to try it. Nothing here is saved.</p>
+              </>
+              )}
             </section>
           )}
           {activeTab !== 'map' && !previewing && !((editingLinks || editingContent) && activeScreen?.url && isScreen(activeScreen)) && <div className="phone-hub-main">
