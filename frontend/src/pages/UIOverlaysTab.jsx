@@ -13,10 +13,10 @@ import { createPortal } from 'react-dom';
 import { Link, useInRouterContext } from 'react-router-dom';
 import PhoneHub from '../components/PhoneHub';
 import PhoneHubSectionTabs from '../components/PhoneHubSectionTabs';
-import { phoneHubTiles, screenCaption, screenCardStatus, homeScreenOf, incomingById, phoneFlowMap } from '../lib/phoneHubSummary';
+import { phoneHubTiles, screenCaption, screenCardStatus, homeScreenOf, incomingById, phoneFlowMap, configuredReach, walkableReach } from '../lib/phoneHubSummary';
 import { backTargetOf } from '../lib/phoneBack';
 import ScreenLinkEditor from '../components/ScreenLinkEditor';
-import { isIcon, isScreen, isGeneratedScreen, deriveTypeKey, getScreenLinks, resolveZoneIconKey, withResolvedIconKey, pickZoneLibraryIcon, isZoneOutOfBounds, moveZoneInside } from '../lib/overlayUtils';
+import { isIcon, isScreen, isGeneratedScreen, isDisplayable, deriveTypeKey, getScreenLinks, resolveZoneIconKey, withResolvedIconKey, pickZoneLibraryIcon, isZoneOutOfBounds, moveZoneInside } from '../lib/overlayUtils';
 
 // A stable empty list for a screen with no content areas (Lala's Phone step 1).
 const NO_ZONES = Object.freeze([]);
@@ -129,20 +129,19 @@ function auditPhoneFlow(editableScreens, startId) {
     graph.set(screen.id, targets);
   });
 
-  const visited = new Set();
-  const stack = [startId];
-  while (stack.length) {
-    const current = stack.pop();
-    if (!current || visited.has(current)) continue;
-    visited.add(current);
-    (graph.get(current) || []).forEach(next => {
-      if (!visited.has(next)) stack.push(next);
-    });
-  }
+  // CONFIGURED reachability, through every screen that exists, and then
+  // where the runtime would actually stop — the same two walks the Map
+  // stage uses, from lib/phoneHubSummary (A1). No second graph engine.
+  const targetsOf = (screen) => graph.get(screen?.id) || [];
+  const visited = configuredReach(byId, targetsOf, startId);
 
   const unreachable = editableScreens
     .filter(screen => !visited.has(screen.id))
     .map(screen => ({ id: screen.id, name: screen.name }));
+
+  // Wired up, but Lala cannot get there: the screen the phone cannot draw,
+  // and whatever only it leads to.
+  const { walkable, blocked } = walkableReach(byId, targetsOf, startId);
 
   const cycles = [];
   const cycleKeys = new Set();
@@ -176,9 +175,11 @@ function auditPhoneFlow(editableScreens, startId) {
   return {
     deadLinks,
     unreachable,
+    blocked,
     cycles,
     scanned: editableScreens.length,
     reached: visited.size,
+    walkable: walkable.size,
     ranAt: new Date().toLocaleTimeString(),
   };
 }
@@ -621,8 +622,13 @@ export default function UIOverlaysTab({ showId: propShowId }) {
   // already fixed, or missed new ones, until Save).
   const draftScreenId = editingLinks && tapZonesDirty ? activeScreen?.id : null;
   const screenDiagnostics = useMemo(() => {
-    const screens = overlays.filter(o => o.generated && o.url && isScreen(o));
-    const generatedKeys = new Set(screens.map(s => s.id));
+    // EXISTS and CAN BE DRAWN are two different questions (A1). A zone may
+    // point at a screen that is really there but has no picture yet: that is
+    // not a missing screen, and it asks for a different thing.
+    const allScreenRows = overlays.filter(isScreen);
+    const existingKeys = new Set(allScreenRows.map(s => s.id));
+    const generatedKeys = new Set(allScreenRows.filter(isDisplayable).map(s => s.id));
+    const screens = allScreenRows.filter(isDisplayable);
     const diagnostics = new Map();
 
     screens.forEach((screen) => {
@@ -638,23 +644,41 @@ export default function UIOverlaysTab({ showId: propShowId }) {
       const invalidBoundsZones = links.filter(isZoneOutOfBounds);
 
       const missingTargetZones = links.filter(link => !link?.target);
-      const brokenTargetZones = links.filter(link => link?.target && !generatedKeys.has(link.target));
+      // Not on the phone at all: the screen has to be made.
+      const brokenTargetZones = links.filter(link => link?.target && !existingKeys.has(link.target));
+      // On the phone, but the phone cannot draw it yet: it needs a picture.
+      const unpaintedTargetZones = links.filter(link => link?.target
+        && existingKeys.has(link.target) && !generatedKeys.has(link.target));
       // A "Go to" action wins over the target on the phone, so one to a
       // missing screen is a dead link too (phone round step 1, D1).
-      const deadActionZones = deadNavigateZones(links, generatedKeys);
+      const deadActionZones = deadNavigateZones(links, existingKeys);
       const untypedContentZones = contentZones.filter(zone => !zone?.content_type);
       const overlapPairs = findZoneOverlapPairs(links);
 
       const invalidBounds = invalidBoundsZones.length;
       const missingTarget = missingTargetZones.length;
       const brokenTarget = new Set([...brokenTargetZones, ...deadActionZones]).size;
+      const unpaintedTarget = unpaintedTargetZones.length;
       const deadAction = deadActionZones.length;
       const untypedContent = untypedContentZones.length;
       const overlapCount = overlapPairs.length;
 
       const issues = [];
       const issueItems = [];
-      if (brokenTarget > 0) issues.push(`${brokenTarget} zone${brokenTarget > 1 ? 's have' : ' has'} a missing destination screen`);
+      if (brokenTarget > 0) issues.push(`${brokenTarget} zone${brokenTarget > 1 ? 's have' : ' has'} a destination that isn't on the phone`);
+      if (unpaintedTarget > 0) {
+        issues.push(`${unpaintedTarget} zone${unpaintedTarget > 1 ? 's open screens' : ' opens a screen'} with no picture yet`);
+        const names = [...new Set(unpaintedTargetZones.map(z => (allScreenRows.find(x => x.id === z.target)?.name) || z.target))];
+        issueItems.push({
+          id: `${screen.id}-unpainted-target`,
+          text: names.length === 1
+            ? `"${names[0]}" is on the phone but has no picture yet, so this tap goes nowhere Lala can see`
+            : `${names.length} screens these zones open have no picture yet: ${names.slice(0, 3).join(', ')}${names.length > 3 ? ` +${names.length - 3}` : ''}`,
+          mode: 'zones',
+          screenId: screen.id,
+          zoneId: unpaintedTargetZones[0]?.id,
+        });
+      }
       if (deadAction > 0) {
         const name = (z) => `"${z.label || z.target || `Zone ${links.indexOf(z) + 1}`}"`;
         issueItems.push({
@@ -1323,12 +1347,15 @@ export default function UIOverlaysTab({ showId: propShowId }) {
   // Bumped on every screen-card pick in Preview, so picking the screen
   // already selected still restarts the phone there.
   const [previewRun, setPreviewRun] = useState(0);
-  const previewStart = (activeScreen && isScreen(activeScreen) && activeScreen.generated && activeScreen.url)
+  const previewStart = (activeScreen && isDisplayable(activeScreen))
     ? activeScreen
     : (overlays.find(o => o.is_home && o.generated && isScreen(o)) || overlays.find(o => o.generated && isScreen(o)) || null);
   // The screens the Preview can start on: shown ones with an image, home first.
+  // PREVIEWABLE — what the phone can draw and Start-on may offer. It does
+  // NOT ask whether anything links here: a screen nothing leads to can still
+  // be opened deliberately and inspected (Evoni, 2026-11-28).
   const previewScreens = overlays
-    .filter(o => isScreen(o) && o.generated && o.url && !hiddenScreens.includes(o.id))
+    .filter(o => isDisplayable(o) && !hiddenScreens.includes(o.id))
     .sort((a, b) => Number(!!b.is_home) - Number(!!a.is_home));
 
   // Zone-level AI — called from ContentZoneEditor via prop. Returns the proposal;
@@ -1553,6 +1580,7 @@ export default function UIOverlaysTab({ showId: propShowId }) {
     const home = homeScreenOf(overlays);
     const st = screenCardStatus({
       hasImage: !!(activeScreen.generated && activeScreen.url),
+      displayable: isDisplayable(activeScreen),
       diagnostics: screenDiagnostics.get(activeScreen.id),
       isHome: activeScreen.id === home?.id,
       incoming: incomingById(overlays.filter(o => isScreen(o))).get(activeScreen.id) || 0,
@@ -1615,7 +1643,9 @@ export default function UIOverlaysTab({ showId: propShowId }) {
   // the screens and icons that aren't hidden.
   const visibleScreens = screenOverlays.filter(o => !hiddenScreens.includes(o.id));
   const visibleIcons = iconOverlays.filter(o => !hiddenScreens.includes(o.id));
-  const flowTestScreens = visibleScreens.filter(o => o.generated && o.url);
+  // The Flow Test walks the configured graph, so it crosses every screen
+  // that exists; it reports separately where the runtime cannot follow.
+  const flowTestScreens = visibleScreens;
   const setupProgress = phoneSetupProgress({
     screens: visibleScreens,
     icons: visibleIcons,
@@ -2093,6 +2123,10 @@ export default function UIOverlaysTab({ showId: propShowId }) {
                     activeId={activeScreen.id}
                     diagnostics={screenDiagnostics}
                     homeId={homeForConnect?.id}
+                    /* Counted over EVERY screen, not only the drawable ones
+                       this list shows: a zone on a screen with no picture
+                       still links here (A1). */
+                    reach={incomingById(overlays.filter(o => isScreen(o) && !hiddenScreens.includes(o.id)))}
                     onSelect={switchToScreen}
                     onAdd={() => { setCreateMode('phone'); setShowCreateModal(true); }}
                   />

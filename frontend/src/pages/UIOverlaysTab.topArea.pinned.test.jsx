@@ -80,7 +80,10 @@ describe('UIOverlaysTab top area — pinned before the setup guide (Task #2053)'
     const header = document.querySelector('.overlays-header');
     expect(within(header).getByRole('heading', { name: "Lala's Phone" })).toBeTruthy();
     const chips = Array.from(header.querySelectorAll('[data-testid="phone-hub-chips"] li')).map(li => li.textContent);
-    expect(chips).toEqual(['1/4 screens ready', '1 icon', '1 screen not reachable']);
+    // A1: `dm thread` has no picture, and nothing links to it either. It used
+    // to be left out of this count because it had no picture, which hid a real
+    // orphan; both it and `mail inbox` are now reported.
+    expect(chips).toEqual(['1/4 screens ready', '1 icon', '2 screens not reachable']);
   });
 
   test('a chip opens the stage that fixes it: not reachable opens the Map', async () => {

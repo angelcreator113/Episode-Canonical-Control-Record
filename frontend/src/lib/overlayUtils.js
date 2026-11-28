@@ -27,6 +27,35 @@ export const isScreen = (o) => !!o && !isIcon(o) && !isProduction(o);
 /** True when a phone screen has an image ready to render in the editor / target dropdowns. */
 export const isGeneratedScreen = (o) => isScreen(o) && !!o?.generated && !!o?.url;
 
+/**
+ * True when the phone draws this screen as the Map: recognised by its name,
+ * which is the rule the runtime itself uses.
+ *
+ * Moved here from components/phone/PhoneMapView (A1) so the status rules can
+ * ask the question without importing a component into lib/. PhoneMapView
+ * re-exports it, so its own importers are unchanged.
+ */
+export const isMapScreen = (o) => {
+  const name = (o?.name || '').toLowerCase().trim();
+  return name === 'map' || name === 'world map' || name === 'world-map' || name === 'the map';
+};
+
+/**
+ * DISPLAYABLE — can the phone runtime draw this screen?
+ *
+ * The Map draws the World Foundation map and needs no upload of its own
+ * (PhoneMapView takes the upload as a fallback only), so a screen named
+ * "Map" is displayable without a picture. Every other screen needs its
+ * picture, by exactly the rule the hub already used: isGeneratedScreen.
+ * A1 therefore widens nothing except the Map exception.
+ *
+ * This is NOT "exists". An existing screen with no picture is still a real
+ * screen, still holds its tap zones and still carries its connections —
+ * see isScreen for existence, and phoneHubSummary for the two reachability
+ * questions that follow from the difference.
+ */
+export const isDisplayable = (o) => isScreen(o) && (isMapScreen(o) || isGeneratedScreen(o));
+
 // ── Slug derivation ────────────────────────────────────────────────────────
 
 /**

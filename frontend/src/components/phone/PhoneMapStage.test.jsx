@@ -44,3 +44,37 @@ test('all good says so, a screen with no taps onward included; no home asks for 
   render(<PhoneMapStage overlays={[]} />);
   expect(screen.getByText('Give a screen an image in Build to start the map.')).toBeTruthy();
 });
+
+
+/**
+ * Linked but not walkable (A1; Evoni, 2026-11-28): the Map must not say
+ * every screen can be reached while a screen the phone cannot draw stands
+ * in the way.
+ */
+test('a screen with no picture on the path is named, with what is stranded behind it', () => {
+  const A = { ...S('a', 'Alerts', [Z('z2', 'b', 'on')]), generated: false, url: null };
+  render(<PhoneMapStage overlays={[
+    S('home', 'Homepage', [Z('z1', 'a', 'alerts')], { is_home: true }),
+    A,
+    S('b', 'Basket'),
+  ]} onOpenScreen={() => {}} />);
+  const note = screen.getByTestId('phone-map-blocked');
+  expect(note.textContent).toContain("Linked, but Lala can't get there");
+  expect(note.textContent).toContain('Alerts');
+  expect(note.textContent).toContain('Basket');
+  // Neither is an orphan: the links are there.
+  expect(screen.queryByTestId('phone-map-unreachable')).toBeNull();
+  // And nothing claims the journey works.
+  expect(screen.queryByTestId('phone-map-all-good')).toBeNull();
+});
+
+test('a Map screen with no picture blocks nothing: it draws itself', () => {
+  const MAP = { ...S('m', 'Map', [Z('z2', 'b', 'on')]), generated: false, url: null };
+  render(<PhoneMapStage overlays={[
+    S('home', 'Homepage', [Z('z1', 'm', 'map')], { is_home: true }),
+    MAP,
+    S('b', 'Basket'),
+  ]} onOpenScreen={() => {}} />);
+  expect(screen.queryByTestId('phone-map-blocked')).toBeNull();
+  expect(screen.getByTestId('phone-map-all-good')).toBeTruthy();
+});
