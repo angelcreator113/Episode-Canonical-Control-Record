@@ -1992,25 +1992,63 @@ export default function UIOverlaysTab({ showId: propShowId }) {
                    two reasons it is, and offer the way out of each. Without
                    this the phone drew whatever row came first, hidden ones
                    included. */
-                <div className="phone-preview-stage__empty" role="status" data-testid="phone-preview-empty">
-                  <p className="phone-preview-stage__empty-title">There is nothing to play through yet.</p>
-                  {hiddenScreens.length > 0 ? (
-                    <>
-                      <p>
-                        {hiddenScreens.length === 1 ? 'One screen is' : `All ${hiddenScreens.length} screens are`}
-                        {' '}removed from this phone, so the Preview has nothing to open.
-                      </p>
-                      <button type="button" className="ph-btn" onClick={() => { setShowHidden(true); setActiveTab('screens'); }}>
-                        Show removed screens in Build
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <p>Give a screen a picture in Build and it will play through here. The Map draws itself and needs no picture.</p>
-                      <button type="button" className="ph-btn" onClick={() => setActiveTab('screens')}>Go to Build</button>
-                    </>
-                  )}
-                </div>
+                (() => {
+                  // Which of the reasons it is, counted off the collections
+                  // the page already keeps: screenOverlays is every screen
+                  // that EXISTS and visibleScreens is those not removed, so
+                  // the difference counts only removed ids that match a real
+                  // screen -- a stale id left behind by a deleted screen
+                  // cannot inflate it (Evoni's review of #3958).
+                  const removedReal = screenOverlays.length - visibleScreens.length;
+                  const undrawable = visibleScreens.length;   // visible, and none can be drawn
+                  const plural = (n) => (n === 1 ? 'screen is' : 'screens are');
+                  return (
+                    <div className="phone-preview-stage__empty" role="status" data-testid="phone-preview-empty">
+                      <p className="phone-preview-stage__empty-title">There is nothing to play through yet.</p>
+                      {screenOverlays.length === 0 ? (
+                        <>
+                          <p>This phone has no screens yet. Add one in Build and give it a picture.</p>
+                          <button type="button" className="ph-btn" onClick={() => setActiveTab('screens')}>Go to Build</button>
+                        </>
+                      ) : undrawable === 0 ? (
+                        <>
+                          {/* Every screen that exists is removed. */}
+                          <p>
+                            {removedReal === 1 ? 'The only screen is' : `All ${removedReal} screens are`}
+                            {' '}removed from this phone, so the Preview has nothing to open.
+                          </p>
+                          <button type="button" className="ph-btn" onClick={() => { setShowHidden(true); setActiveTab('screens'); }}>
+                            Show removed screens in Build
+                          </button>
+                        </>
+                      ) : removedReal === 0 ? (
+                        <>
+                          {/* Screens are here; none of them can be drawn. */}
+                          <p>
+                            {undrawable === 1 ? 'The one screen here needs' : `${undrawable} screens here need`}
+                            {' '}a picture before the Preview can open {undrawable === 1 ? 'it' : 'them'}. The Map draws itself and needs none.
+                          </p>
+                          <button type="button" className="ph-btn" onClick={() => setActiveTab('screens')}>Go to Build</button>
+                        </>
+                      ) : (
+                        <>
+                          {/* Both at once: say both, and claim neither of the whole. */}
+                          <p>
+                            {removedReal} {plural(removedReal)} removed from this phone, and the
+                            {' '}{undrawable === 1 ? 'one that is left needs' : `${undrawable} that are left need`}
+                            {' '}a picture. The Map draws itself and needs none.
+                          </p>
+                          <div className="phone-preview-stage__empty-actions">
+                            <button type="button" className="ph-btn" onClick={() => { setShowHidden(true); setActiveTab('screens'); }}>
+                              Show removed screens in Build
+                            </button>
+                            <button type="button" className="ph-btn" onClick={() => setActiveTab('screens')}>Go to Build</button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })()
               ) : (
               <>
               <label className="phone-preview-stage__start">

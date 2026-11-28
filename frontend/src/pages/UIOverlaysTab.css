@@ -1078,6 +1078,12 @@
   border-radius: 12px;
 }
 .phone-preview-stage__empty p { margin: 0; }
+.phone-preview-stage__empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+}
 .phone-preview-stage__empty-title {
   font-size: 13px;
   font-weight: 700;

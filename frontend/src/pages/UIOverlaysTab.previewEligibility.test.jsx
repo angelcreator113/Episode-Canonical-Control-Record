@@ -92,14 +92,84 @@ describe('every eligible screen hidden', () => {
     expect(phone()).toBeNull();
   });
 
-  test('no hidden screen, just nothing drawable: it says that instead', async () => {
+  test('nothing removed, just nothing drawable: it asks for a picture instead', async () => {
     answer([scr({ id: 'a', name: 'Alerts', generated: false, url: null })]);
     draw();
     await openPreview();
     const empty = await screen.findByTestId('phone-preview-empty');
-    expect(empty.textContent).toMatch(/Give a screen a picture in Build/);
+    expect(empty.textContent).toMatch(/The one screen here needs a picture/);
+    expect(empty.textContent).toMatch(/The Map draws itself/);
     expect(empty.textContent).not.toMatch(/removed from this phone/);
     expect(within(empty).getByRole('button', { name: 'Go to Build' })).toBeTruthy();
+    expect(within(empty).queryByRole('button', { name: 'Show removed screens in Build' })).toBeNull();
+  });
+
+  test('no screens at all: it says that, and does not talk about pictures it cannot ask for', async () => {
+    answer([ICON]);                       // an icon is not a screen
+    draw();
+    await openPreview();
+    const empty = await screen.findByTestId('phone-preview-empty');
+    expect(empty.textContent).toMatch(/This phone has no screens yet/);
+    expect(empty.textContent).not.toMatch(/removed from this phone/);
+  });
+});
+
+describe('mixed: some screens removed, the rest without a picture', () => {
+  // The old copy branched on hiddenScreens.length alone, so this read as
+  // "All 1 screens are removed" while a visible screen sat there needing a
+  // picture (Evoni's review of #3958).
+  test('it states both, and claims neither of the whole', async () => {
+    hide('home');
+    answer([HOME, scr({ id: 'a', name: 'Alerts', generated: false, url: null }), ICON]);
+    draw();
+    await openPreview();
+    const empty = await screen.findByTestId('phone-preview-empty');
+    expect(empty.textContent).toMatch(/1 screen is removed from this phone/);
+    expect(empty.textContent).toMatch(/the one that is left needs a picture/);
+    // It must NOT say every screen is removed, nor that nothing is removed.
+    expect(empty.textContent).not.toMatch(/All 1 screens|The only screen is removed/);
+    // Both ways out are offered, because either would help.
+    expect(within(empty).getByRole('button', { name: 'Show removed screens in Build' })).toBeTruthy();
+    expect(within(empty).getByRole('button', { name: 'Go to Build' })).toBeTruthy();
+  });
+
+  test('plural on both sides reads correctly', async () => {
+    hide('home', 'basket');
+    answer([HOME, BASKET,
+      scr({ id: 'a', name: 'Alerts', generated: false, url: null }),
+      scr({ id: 'b', name: 'Bills', generated: false, url: null })]);
+    draw();
+    await openPreview();
+    const empty = await screen.findByTestId('phone-preview-empty');
+    expect(empty.textContent).toMatch(/2 screens are removed from this phone/);
+    expect(empty.textContent).toMatch(/the 2 that are left need a picture/);
+  });
+});
+
+describe('a stale removed id', () => {
+  // Removing a screen leaves its id in this browser's list; deleting the
+  // screen later leaves the id behind. A stale id is not a screen and must
+  // not be counted as one.
+  test('an id for a screen that no longer exists is not counted as removed', async () => {
+    hide('gone-long-ago');
+    answer([scr({ id: 'a', name: 'Alerts', generated: false, url: null })]);
+    draw();
+    await openPreview();
+    const empty = await screen.findByTestId('phone-preview-empty');
+    // One visible screen needing a picture — nothing removed.
+    expect(empty.textContent).toMatch(/The one screen here needs a picture/);
+    expect(empty.textContent).not.toMatch(/removed from this phone/);
+    expect(within(empty).queryByRole('button', { name: 'Show removed screens in Build' })).toBeNull();
+  });
+
+  test('a stale id alongside a real removal counts only the real one', async () => {
+    hide('home', 'gone-long-ago');
+    answer([HOME, scr({ id: 'a', name: 'Alerts', generated: false, url: null })]);
+    draw();
+    await openPreview();
+    const empty = await screen.findByTestId('phone-preview-empty');
+    expect(empty.textContent).toMatch(/1 screen is removed from this phone/);
+    expect(empty.textContent).not.toMatch(/2 screens are removed/);
   });
 });
 
