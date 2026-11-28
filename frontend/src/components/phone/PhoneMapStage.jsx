@@ -126,7 +126,7 @@ export default function PhoneMapStage({
                 <p key={b.screen.id}>
                   <strong>{b.screen.name}</strong> has no picture yet, so a tap that opens it shows nothing
                   {b.behind.length > 0 && (
-                    <> — and {b.behind.map((x) => x.name).join(', ')} {b.behind.length === 1 ? 'is' : 'are'} only reached through it</>
+                    <> — and nothing else&apos;s destination leads to {b.behind.map((x) => x.name).join(', ')}</>
                   )}.{' '}
                   <button type="button" className="phone-map-stage__link" onClick={() => onOpenScreen?.(b.screen)}>Give it a picture</button>
                 </p>

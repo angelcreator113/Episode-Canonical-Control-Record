@@ -143,6 +143,85 @@ describe('Start-on offers what the phone can draw', () => {
   });
 });
 
+/**
+ * Where the Preview starts (Evoni's review of #3957): one rule over the same
+ * eligible list Start-on offers, so the phone never starts on a screen the
+ * list does not contain — nor on nothing while the list has one.
+ *
+ * These read the PHONE, not the <select>: a select whose value matches no
+ * option falls back to the first option in the DOM, so its value cannot tell
+ * previewStart apart from null.
+ */
+describe('the Preview start screen', () => {
+  const phone = () => document.querySelector('.phone-preview-stage__phone');
+  const startSelect = async () => {
+    const label = await screen.findByText(/Start on/i);
+    return within(label.closest('label')).getByRole('combobox');
+  };
+  const options = (sel) => Array.from(sel.querySelectorAll('option')).map(o => o.textContent);
+
+  test('a Map screen with no artwork, the only eligible screen, is where it starts', async () => {
+    answer([MAP]);
+    draw();
+    await openStage('Preview');
+    expect(options(await startSelect())).toEqual(['Map']);
+    // The Map draws (PhoneMapView is stubbed to null here), so the phone
+    // asks for neither a screen nor a picture.
+    expect(phone().textContent).not.toMatch(/Select a screen|Not generated/);
+  });
+
+  test('a hidden Home is not the start, even while it is the selected screen', async () => {
+    // The hub seeds activeScreen from the home screen without consulting the
+    // hidden list, so this is the case where the two could disagree.
+    localStorage.setItem(`phone_hub_hidden:${SHOW}`, JSON.stringify(['home']));
+    answer([HOME, BASKET]);
+    draw();
+    await openStage('Preview');
+    expect(options(await startSelect())).toEqual(['Basket']);
+    await waitFor(() => expect(phone().querySelector('img')?.getAttribute('alt')).toBe('Basket'));
+  });
+
+  test('a screen marked generated with no URL is never the start', async () => {
+    const HALF = scr({ id: 'half', name: 'Half', generated: true, url: null, asset_id: 'a-half' });
+    answer([HALF, MAP]);
+    draw();
+    await openStage('Preview');
+    expect(options(await startSelect())).toEqual(['Map']);
+    // Starting on Half would draw nothing and say so.
+    expect(phone().textContent).not.toMatch(/Not generated/);
+  });
+
+  test('no eligible screen at all: nothing is offered, and nothing is drawn', async () => {
+    answer([ALERTS]);                        // exists, no picture, not the Map
+    draw();
+    await openStage('Preview');
+    expect(options(await startSelect())).toEqual([]);
+    // previewStart is null. PhonePreviewMode then falls back to a screen of
+    // its own (its line 45: initialScreen || screens.find(isScreen)), so the
+    // phone still mounts — on a screen it cannot draw, and it says so. That
+    // internal fallback is Preview's own, untouched here; what this pins is
+    // that nothing drawable is claimed.
+    await waitFor(() => expect(phone().textContent).toMatch(/Not generated yet/));
+    expect(phone().querySelector('img')).toBeNull();
+  });
+
+  test('picking an eligible screen starts there, and picking it again restarts it', async () => {
+    answer([HOME, BASKET]);
+    draw();
+    await openStage('Preview');
+    const sel = await startSelect();
+    expect(options(sel)).toEqual(['Homepage', 'Basket']);   // home sorts first
+    await waitFor(() => expect(phone().querySelector('img')?.getAttribute('alt')).toBe('Homepage'));
+    fireEvent.change(sel, { target: { value: 'basket' } });
+    await waitFor(() => expect(phone().querySelector('img')?.getAttribute('alt')).toBe('Basket'));
+    // The existing restart behaviour: the phone is keyed on the pick, so the
+    // same pick again remounts it rather than doing nothing.
+    const before = phone().firstElementChild;
+    fireEvent.change(sel, { target: { value: 'basket' } });
+    await waitFor(() => expect(phone().firstElementChild).not.toBe(before));
+  });
+});
+
 describe('the Build grid', () => {
   test('shows a screen with no picture, and says it needs one', async () => {
     answer([HOME, ALERTS, BASKET]);

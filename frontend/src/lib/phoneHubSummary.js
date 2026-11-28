@@ -128,17 +128,36 @@ export function configuredReach(byId, targetsOf, startId) {
  * WALKABLE reachability (A1), and where it stops. The same walk, except it
  * may only step THROUGH a screen the runtime can draw. A screen it reaches
  * but cannot draw ends that branch: that screen is reported, with whatever
- * only it leads to. Nothing here changes the runtime — it describes what the
- * runtime would do.
+ * nothing else's destination leads to. Nothing here changes the runtime.
+ *
+ * The start is not assumed drawable (Evoni's review of #3957): a Home that
+ * exists without a picture is itself a stop, and nothing is walkable from
+ * it. Its configured connections are untouched — see configuredReach.
+ *
+ * WHAT THIS CANNOT ESTABLISH. It reads `targetsOf`, which is a zone's
+ * `target`. It is therefore a NECESSARY condition for traversal, never a
+ * sufficient one, and must not be presented as guaranteed:
+ *   - a zone's `conditions` gate it at runtime (phoneRuntime
+ *     evaluatePhoneConditions), so an edge here may not exist in a given
+ *     playthrough;
+ *   - a zone's own "Go to" action WINS over its target on the phone
+ *     (phoneRuntime actionsForZone), so an edge here can be overridden, and
+ *     a zone that navigates only by action contributes no edge at all;
+ *   - a Back zone counts as an ordinary edge, though it leads back rather
+ *     than onward (only phoneFlowMap's `onward` excludes it).
+ * So `blocked` says "this is in the way of the links we can see", not "Lala
+ * can otherwise certainly get there".
  *
  * Returns { walkable, blocked } where blocked is
  * [{ screen, behind, needs }] — `needs` is 'image', the one thing that
  * would let the walk continue.
  */
 export function walkableReach(byId, targetsOf, startId) {
-  const walkable = new Set([startId]);
+  const walkable = new Set();
   const stops = new Set();
-  const queue = [startId];
+  const queue = [];
+  if (isDisplayable(byId.get(startId))) { walkable.add(startId); queue.push(startId); }
+  else stops.add(startId);
   while (queue.length) {
     const id = queue.shift();
     targetsOf(byId.get(id)).forEach((t) => {

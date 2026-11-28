@@ -1347,16 +1347,19 @@ export default function UIOverlaysTab({ showId: propShowId }) {
   // Bumped on every screen-card pick in Preview, so picking the screen
   // already selected still restarts the phone there.
   const [previewRun, setPreviewRun] = useState(0);
-  const previewStart = (activeScreen && isDisplayable(activeScreen))
-    ? activeScreen
-    : (overlays.find(o => o.is_home && o.generated && isScreen(o)) || overlays.find(o => o.generated && isScreen(o)) || null);
-  // The screens the Preview can start on: shown ones with an image, home first.
   // PREVIEWABLE — what the phone can draw and Start-on may offer. It does
   // NOT ask whether anything links here: a screen nothing leads to can still
   // be opened deliberately and inspected (Evoni, 2026-11-28).
   const previewScreens = overlays
     .filter(o => isDisplayable(o) && !hiddenScreens.includes(o.id))
     .sort((a, b) => Number(!!b.is_home) - Number(!!a.is_home));
+  // Where the Preview starts: the screen being worked on when Start-on
+  // offers it, else the first it offers. One rule, read from the SAME
+  // eligible list (A1, Evoni's review of #3957). The old fallback searched
+  // for `generated` on its own, so it could pick a screen with no URL, pick
+  // a hidden one the list does not offer, and never picked the Map, which
+  // needs no upload at all.
+  const previewStart = previewScreens.find(o => o.id === activeScreen?.id) || previewScreens[0] || null;
 
   // Zone-level AI — called from ContentZoneEditor via prop. Returns the proposal;
   // the editor renders an inline Apply/Discard surface and applies on approve.
