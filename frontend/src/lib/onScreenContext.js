@@ -22,15 +22,28 @@
  *
  * A failed read is logged and answered with an empty list for that part, as
  * it was on the Script tab: a page that cannot read the screens still shows
- * the script.
+ * the script. But an empty list and a failed read are NOT the same fact
+ * (Evoni, 2026-11-29), so `failed` says which parts did not answer:
+ *
+ *   failed  { screens, overlays, frame } -- true for each part whose request
+ *           failed. A surface that would otherwise call a cue "Missing"
+ *           because nothing matched must say "Unable to verify" instead when
+ *           the part that would have matched it never answered. Parts that
+ *           did answer keep their own, verified result.
  */
 
 import { isScreen, isIcon, isProduction } from './overlayUtils';
 import { phoneIcons } from './scriptMoments';
 
+export const NO_FAILURES = Object.freeze({ screens: false, overlays: false, frame: false });
+
 export const EMPTY_ON_SCREEN = Object.freeze({
   screens: [], icons: [], overlays: [], look: [], production: [], phoneFrame: null,
+  failed: NO_FAILURES,
 });
+
+/** True when any part of the context failed to load. */
+export const anyFailed = (on) => Boolean(on?.failed && Object.values(on.failed).some(Boolean));
 
 /**
  * @param {object} api             services/api (injected, so this stays testable and pure of imports)
@@ -41,6 +54,7 @@ export const EMPTY_ON_SCREEN = Object.freeze({
  */
 export async function loadOnScreen(api, { showId, episodeId, logTag = 'onScreen' }) {
   if (!episodeId) return { ...EMPTY_ON_SCREEN };
+  const failed = { screens: false, overlays: false, frame: false };
 
   // The show's overlays: its phone screens, and its production overlays
   // (Show Title, Lower Third…), each an overlay the script can show (Task #2793).
@@ -56,7 +70,11 @@ export async function loadOnScreen(api, { showId, episodeId, logTag = 'onScreen'
           production: all.filter(isProduction).map((o) => ({ key: o.id, label: o.name || o.id, image_url: o.url || null })),
         };
       })
-      .catch((err) => { console.error(`[${logTag}] show overlays load failed:`, err); return { phone: [], icons: [], production: [] }; })
+      .catch((err) => {
+        console.error(`[${logTag}] show overlays load failed:`, err);
+        failed.screens = true;
+        return { phone: [], icons: [], production: [] };
+      })
     : Promise.resolve({ phone: [], icons: [], production: [] });
 
   // The episode's overlays, and its look's approved wardrobe pieces, each an overlay too (Task #2791).
@@ -65,13 +83,21 @@ export async function loadOnScreen(api, { showId, episodeId, logTag = 'onScreen'
       const list = (v) => (Array.isArray(v) ? v : []).filter((o) => o && o.key);
       return { pieces: list(res.data?.data?.pieces), look: list(res.data?.data?.wardrobe) };
     })
-    .catch((err) => { console.error(`[${logTag}] overlays load failed:`, err); return { pieces: [], look: [] }; });
+    .catch((err) => {
+      console.error(`[${logTag}] overlays load failed:`, err);
+      failed.overlays = true;
+      return { pieces: [], look: [] };
+    });
 
   // The phone itself: its frame from the Phone Hub (Task #2797).
   const frame = showId
     ? api.get(`/api/v1/ui-overlays/${showId}/frame`)
       .then((res) => (typeof res.data?.frame_url === 'string' ? res.data.frame_url : null))
-      .catch((err) => { console.error(`[${logTag}] phone frame load failed:`, err); return null; })
+      .catch((err) => {
+        console.error(`[${logTag}] phone frame load failed:`, err);
+        failed.frame = true;
+        return null;
+      })
     : Promise.resolve(null);
 
   const [s, o, f] = await Promise.all([screens, overlays, frame]);
@@ -82,5 +108,6 @@ export async function loadOnScreen(api, { showId, episodeId, logTag = 'onScreen'
     look: o.look,
     production: s.production,
     phoneFrame: f,
+    failed: { ...failed },
   };
 }

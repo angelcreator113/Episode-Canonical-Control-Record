@@ -8,7 +8,7 @@
  */
 import React from 'react';
 import { vi, describe, beforeEach, test, expect } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { render, screen, waitFor, within, fireEvent } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 
 vi.mock('../../services/api', () => ({ default: { get: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn() } }));
@@ -31,7 +31,7 @@ const beat = (n, ...lines) => `## BEAT: ${n}\n${lines.join('\n')}`;
  * regression guard: a board that answers before it has read anything fails
  * here (Evoni, 2026-11-29).
  */
-const later = (value) => new Promise((resolve) => setTimeout(() => resolve(value), 0));
+const later = (value, ms = 0) => new Promise((resolve) => setTimeout(() => resolve(value), ms));
 
 /** Every endpoint the board reads; anything unnamed answers empty. */
 function wire({ screens = [], pieces = [], sources = {} } = {}) {
@@ -80,19 +80,26 @@ describe('it never answers before it has read (the CI failure of 2026-11-29)', (
     expect(seen).not.toContain('Missing');
   });
 
-  test('placement is never claimed before the editor has answered', async () => {
+  test('placement reads "checking" until the editor answers, never "Not placed"', async () => {
+    // The editor's read lands well after the context, so the checking state is
+    // observable rather than sampled: a deferred promise, not a race.
     const pieces = [{ key: 'title_overlay', label: 'Title overlay', status: 'approved', asset_id: 'a-1', image_url: 'u' }];
-    wire({ pieces, sources: { images: [{ id: 'a-1' }] } });
+    api.get.mockImplementation((url) => {
+      if (url.startsWith(`/api/v1/ui-overlays/${SHOW}?episode_id=`)) return later({ data: { success: true, data: [] } });
+      if (url === `/api/v1/ui-overlays/${SHOW}/frame`) return later({ data: { frame_url: null } });
+      if (url === `/api/v1/episodes/${EP}/overlays`) return later({ data: { success: true, data: { pieces, wardrobe: [] } } });
+      if (url === `/api/v1/episodes/${EP}/edit/sources`) return later({ data: { success: true, data: { images: [{ id: 'a-1' }], images_unresolved: [], can_place: { overlay: true, phone_screen: false, gameplay_action: false } } } }, 150);
+      return later({ data: { success: true, data: [] } });
+    });
     board({ id: EP, script_content: beat(3, '[UI:DISPLAY title_overlay]'), script_locked_beats: [3] });
 
-    const seen = [];
-    await waitFor(() => {
-      const chip = screen.queryByTestId('eor-usage-3-0');
-      if (chip) seen.push(chip.textContent);
-      expect(chip?.textContent).toBe('Used in Editor');
-    });
-    // It may say it does not know; it may not say "Not placed" and be wrong.
-    expect(seen).not.toContain('Not placed');
+    // The row is there, readiness answered, and placement explicitly checking.
+    const chip = await screen.findByTestId('eor-usage-3-0');
+    expect(chip.textContent).toBe('Editor usage: checking');
+    expect(screen.getByTestId('eor-readiness-3-0').textContent).toBe('Ready');
+
+    // Then the verified answer.
+    await waitFor(() => expect(screen.getByTestId('eor-usage-3-0').textContent).toBe('Used in Editor'));
   });
 });
 
@@ -113,6 +120,130 @@ describe('asset ids line up from the cue to the editor', () => {
     board({ id: EP, script_content: beat(2, '[UI:OPEN home]'), script_locked_beats: [2] });
 
     await waitFor(() => expect(screen.getByTestId('eor-usage-2-0').textContent).toBe('Not placed'));
+  });
+});
+
+describe('a failed read is not an empty library (Evoni, 2026-11-29)', () => {
+  /** Only the screens read fails; everything else answers. */
+  function wireScreensFailing({ pieces = [], sources = {} } = {}) {
+    api.get.mockImplementation((url) => {
+      if (url.startsWith(`/api/v1/ui-overlays/${SHOW}?episode_id=`)) return Promise.reject(new Error('overlays down'));
+      if (url === `/api/v1/ui-overlays/${SHOW}/frame`) return later({ data: { frame_url: null } });
+      if (url === `/api/v1/episodes/${EP}/overlays`) return later({ data: { success: true, data: { pieces, wardrobe: [] } } });
+      if (url === `/api/v1/episodes/${EP}/edit/sources`) return later({ data: { success: true, data: { images: [], images_unresolved: [], can_place: { overlay: true, phone_screen: false, gameplay_action: false }, ...sources } } });
+      return later({ data: { success: true, data: [] } });
+    });
+  }
+
+  test('a cue is never Missing just because its source request failed', async () => {
+    wireScreensFailing();
+    board({ id: EP, script_content: beat(2, '[UI:OPEN home]'), script_locked_beats: [2] });
+
+    const chip = await screen.findByTestId('eor-readiness-2-0');
+    expect(chip.textContent).toBe('Unable to verify');
+    expect(chip.textContent).not.toBe('Missing');
+    expect(screen.getByTestId('eor-context-failed').textContent).toMatch(/could not be read/);
+  });
+
+  test('partial success keeps the readiness that WAS verified', async () => {
+    // The screens read fails; the episode's overlays read succeeds.
+    wireScreensFailing({ pieces: [{ key: 'invitation', label: 'Invitation', status: 'approved', asset_id: 'a-1', image_url: 'u' }] });
+    board({
+      id: EP,
+      script_content: `${beat(5, '[UI:DISPLAY invitation]')}\n${beat(8, '[UI:OPEN closet]')}`,
+      script_locked_beats: [5, 8],
+    });
+
+    await screen.findByTestId('eor-readiness-5-0');
+    expect(screen.getByTestId('eor-readiness-5-0').textContent).toBe('Ready');
+    expect(screen.getByTestId('eor-readiness-8-0').textContent).toBe('Unable to verify');
+  });
+
+  test('loading, failure, genuine Missing and Ready read differently', async () => {
+    // Genuine Missing: every read succeeds and nothing matches.
+    wire({ screens: [] });
+    const { unmount } = board({ id: EP, script_content: beat(8, '[UI:OPEN closet]'), script_locked_beats: [8] });
+    expect(screen.getByTestId('eor-loading').textContent).toMatch(/Checking/);      // loading
+    await waitFor(() => expect(screen.getByTestId('eor-readiness-8-0').textContent).toBe('Missing'));
+    unmount();
+
+    // Failure: the same cue, with the read down.
+    wireScreensFailing();
+    board({ id: EP, script_content: beat(8, '[UI:OPEN closet]'), script_locked_beats: [8] });
+    await waitFor(() => expect(screen.getByTestId('eor-readiness-8-0').textContent).toBe('Unable to verify'));
+
+    // All four are different words.
+    expect(new Set(['Checking what the script asks for…', 'Unable to verify', 'Missing', 'Ready']).size).toBe(4);
+  });
+});
+
+describe('retry', () => {
+  test('it goes failure → loading → the real answer, and issues no writes', async () => {
+    let attempt = 0;
+    api.get.mockImplementation((url) => {
+      if (url.startsWith(`/api/v1/ui-overlays/${SHOW}?episode_id=`)) {
+        attempt += 1;
+        // The first read fails; the retry succeeds.
+        if (attempt === 1) return Promise.reject(new Error('overlays down'));
+        return later({ data: { success: true, data: [screenRow('home', { is_home: true })] } });
+      }
+      if (url === `/api/v1/ui-overlays/${SHOW}/frame`) return later({ data: { frame_url: null } });
+      if (url === `/api/v1/episodes/${EP}/overlays`) return later({ data: { success: true, data: { pieces: [], wardrobe: [] } } });
+      if (url === `/api/v1/episodes/${EP}/edit/sources`) return later({ data: { success: true, data: { images: [], images_unresolved: [], can_place: { overlay: true, phone_screen: false, gameplay_action: false } } } });
+      return later({ data: { success: true, data: [] } });
+    });
+    board({ id: EP, script_content: beat(2, '[UI:OPEN home]'), script_locked_beats: [2] });
+
+    // Failure.
+    await waitFor(() => expect(screen.getByTestId('eor-readiness-2-0').textContent).toBe('Unable to verify'));
+    const button = screen.getByTestId('eor-retry-context');
+
+    fireEvent.click(button);
+    // Through loading, to the verified answer.
+    await waitFor(() => expect(screen.getByTestId('eor-readiness-2-0').textContent).toBe('Ready'));
+    expect(screen.queryByTestId('eor-context-failed')).toBeNull();
+    expect(attempt).toBe(2);
+
+    // Retry reads; it never writes.
+    expect(api.post).not.toHaveBeenCalled();
+    expect(api.put).not.toHaveBeenCalled();
+    expect(api.delete).not.toHaveBeenCalled();
+  });
+
+  test('a retry does not blank an answer that already loaded', async () => {
+    let sourcesAttempt = 0;
+    let contextAttempt = 0;
+    api.get.mockImplementation((url) => {
+      if (url.startsWith(`/api/v1/ui-overlays/${SHOW}?episode_id=`)) {
+        contextAttempt += 1;
+        // The re-read is slow, so a board that blanked its context would be
+        // observably blank for 300ms rather than for one render.
+        return later({ data: { success: true, data: [screenRow('home', { is_home: true, asset_id: 'a-home' })] } }, contextAttempt === 1 ? 0 : 300);
+      }
+      if (url === `/api/v1/ui-overlays/${SHOW}/frame`) return later({ data: { frame_url: null } });
+      if (url === `/api/v1/episodes/${EP}/overlays`) return later({ data: { success: true, data: { pieces: [], wardrobe: [] } } });
+      if (url === `/api/v1/episodes/${EP}/edit/sources`) {
+        sourcesAttempt += 1;
+        if (sourcesAttempt === 1) return Promise.reject(new Error('sources down'));
+        return later({ data: { success: true, data: { images: [{ id: 'a-home' }], images_unresolved: [], can_place: { overlay: true, phone_screen: false, gameplay_action: false } } } });
+      }
+      return later({ data: { success: true, data: [] } });
+    });
+    board({ id: EP, script_content: beat(2, '[UI:OPEN home]'), script_locked_beats: [2] });
+
+    await waitFor(() => expect(screen.getByTestId('eor-usage-2-0').textContent).toBe('Editor usage unavailable'));
+    // Readiness loaded fine and must stay on screen across the retry.
+    expect(screen.getByTestId('eor-readiness-2-0').textContent).toBe('Ready');
+
+    fireEvent.click(screen.getByTestId('eor-retry-sources'));
+    // Synchronously after the click, not eventually: the verified readiness is
+    // still there and the board has not fallen back to its loading line.
+    expect(screen.getByTestId('eor-readiness-2-0').textContent).toBe('Ready');
+    expect(screen.queryByTestId('eor-loading')).toBeNull();
+
+    await waitFor(() => expect(screen.getByTestId('eor-usage-2-0').textContent).toBe('Used in Editor'));
+    expect(screen.getByTestId('eor-readiness-2-0').textContent).toBe('Ready');
+    expect(screen.queryByTestId('eor-loading')).toBeNull();
   });
 });
 
@@ -164,7 +295,7 @@ describe('the readiness board', () => {
     board({ id: EP, script_content: beat(3, '[UI:DISPLAY title_overlay]', '[UI:DISPLAY framed_card]'), script_locked_beats: [3] });
 
     await waitFor(() => expect(screen.getByTestId('eor-usage-3-0').textContent).toBe('Used in Editor'));
-    expect(screen.getByTestId('eor-usage-3-1').textContent).toBe('Placed, unresolvable');
+    expect(screen.getByTestId('eor-usage-3-1').textContent).toBe('Placed but unresolvable');
   });
 
   test('broken placements show even when no cue names them', async () => {
@@ -218,8 +349,8 @@ describe('the readiness board', () => {
     // Readiness does not depend on the editor's sources, so it still answers.
     await waitFor(() => expect(within(row).getByTestId('eor-readiness-2-0').textContent).toBe('Ready'));
     // And placement is UNKNOWN, never the false "Not placed" it used to show.
-    expect(within(row).getByTestId('eor-usage-2-0').textContent).toBe('Editor usage unknown');
-    expect(screen.getByTestId('eor-usage-unknown').textContent).toMatch(/could not be read/);
+    expect(within(row).getByTestId('eor-usage-2-0').textContent).toBe('Editor usage unavailable');
+    expect(screen.getByTestId('eor-usage-unavailable').textContent).toMatch(/could not be read/);
     expect(screen.queryByTestId('eor-broken')).toBeNull();
   });
 });

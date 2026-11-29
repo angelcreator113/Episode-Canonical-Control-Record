@@ -465,3 +465,16 @@
   .eor-chips { justify-content: flex-start; }
   .eor-why { grid-column: 1; }
 }
+
+/* E3: a read that failed, and its retry. Tokens only. */
+.eor-failed { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; }
+.eor-retry {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border: 1px solid var(--lala-gold); border-radius: 999px;
+  background: transparent; color: var(--lala-ink);
+  font-family: var(--font-ui); font-size: 11px; cursor: pointer;
+}
+.eor-retry:hover { background: var(--surface-card); }
+.eor-chip.is-unverifiable,
+.eor-chip.is-usage-checking,
+.eor-chip.is-usage-unavailable { border-style: dashed; }

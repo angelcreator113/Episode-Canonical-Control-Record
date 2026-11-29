@@ -55,16 +55,31 @@ describe('the three dimensions stay independent', () => {
   });
 });
 
-describe('unknown placement is not "not placed"', () => {
+describe('unverified placement is not "not placed"', () => {
   const on = { screens: [screen('closet', { is_home: true })], overlays: [] };
   const diagnostics = new Map([['closet', { counts: { tap: 0, icon: 0, content: 0 }, issues: [], missingTarget: 0, brokenTarget: 0 }]]);
   const text = script({ n: 8, lines: ['[UI:OPEN closet]'] });
 
-  test('with the editor unread, usage is UNKNOWN and readiness still answers', () => {
-    // null, not an empty Set: the sources were never read.
+  test('while the editor is being read, usage is CHECKING and readiness still answers', () => {
+    // null, not an empty Set: the sources have not been read.
     const rows = rowsFor(text, { on, diagnostics, lockedBeats: [8] });
-    expect(rows[0].usage).toBe(USAGE.UNKNOWN);
+    expect(rows[0].usage).toBe(USAGE.CHECKING);
     expect(rows[0].readiness).toBe(READINESS.READY);   // readiness does not depend on the editor
+  });
+
+  test('a FAILED editor read is UNAVAILABLE, and distinct from checking', () => {
+    const rows = rowsFor(text, { on, diagnostics, usageState: 'failed', lockedBeats: [8] });
+    expect(rows[0].usage).toBe(USAGE.UNAVAILABLE);
+    expect(USAGE.UNAVAILABLE).not.toBe(USAGE.CHECKING);
+    expect(rows[0].readiness).toBe(READINESS.READY);
+  });
+
+  test('a failed editor read is never NOT_PLACED, even with both sets present', () => {
+    const rows = rowsFor(text, {
+      on, diagnostics, usageState: 'failed',
+      placedIds: new Set(), unresolvedIds: new Set(), lockedBeats: [8],
+    });
+    expect(rows[0].usage).toBe(USAGE.UNAVAILABLE);
   });
 
   test('with the editor read and nothing placed, usage is NOT_PLACED', () => {
@@ -73,8 +88,8 @@ describe('unknown placement is not "not placed"', () => {
   });
 
   test('one set without the other is still unread, not half-known', () => {
-    expect(rowsFor(text, { on, diagnostics, placedIds: new Set(), lockedBeats: [8] })[0].usage).toBe(USAGE.UNKNOWN);
-    expect(rowsFor(text, { on, diagnostics, unresolvedIds: new Set(), lockedBeats: [8] })[0].usage).toBe(USAGE.UNKNOWN);
+    expect(rowsFor(text, { on, diagnostics, placedIds: new Set(), lockedBeats: [8] })[0].usage).toBe(USAGE.CHECKING);
+    expect(rowsFor(text, { on, diagnostics, unresolvedIds: new Set(), lockedBeats: [8] })[0].usage).toBe(USAGE.CHECKING);
   });
 
   test('a cue that names no asset at all is NOT_PLACED, not unknown', () => {
@@ -86,9 +101,49 @@ describe('unknown placement is not "not placed"', () => {
     expect(rows[0].usage).toBe(USAGE.NOT_PLACED);
   });
 
-  test('the totals count how many placements are unknown', () => {
+  test('the totals count how many placements are unverified', () => {
     const rows = rowsFor(text, { on, diagnostics, lockedBeats: [8] });
-    expect(readinessTotals(rows).approved.usage_unknown).toBe(1);
+    expect(readinessTotals(rows).approved.usage_unverified).toBe(1);
+  });
+});
+
+describe('a failed artwork read is never a Missing result', () => {
+  const text = script({ n: 8, lines: ['[UI:OPEN closet]'] });
+  const FAILED = { screens: true, overlays: false, frame: false };
+
+  test('nothing matched because the read failed: Unable to verify, not Missing', () => {
+    const rows = rowsFor(text, { on: { screens: [], overlays: [] }, failedSources: FAILED, lockedBeats: [8] });
+    expect(rows[0].readiness).toBe(READINESS.UNVERIFIABLE);
+    expect(rows[0].readiness).not.toBe(READINESS.MISSING);
+    expect(rows[0].readiness_reason).toMatch(/could not be read/);
+  });
+
+  test('nothing matched and every read succeeded: genuinely Missing', () => {
+    const rows = rowsFor(text, { on: { screens: [], overlays: [] }, failedSources: { screens: false, overlays: false, frame: false }, lockedBeats: [8] });
+    expect(rows[0].readiness).toBe(READINESS.MISSING);
+  });
+
+  test('partial success keeps what WAS read: the piece that loaded is still verified', () => {
+    // The screens read failed; the episode's overlays read succeeded.
+    const on = { screens: [], overlays: [{ key: 'invitation', label: 'Invitation', status: 'approved', asset_id: 'a-1', image_url: 'u' }] };
+    const both = script({ n: 5, lines: ['[UI:DISPLAY invitation]'] }, { n: 8, lines: ['[UI:OPEN closet]'] });
+    const rows = rowsFor(both, { on, failedSources: FAILED, lockedBeats: [5, 8] });
+    expect(rows[0].readiness).toBe(READINESS.READY);          // read, and verified
+    expect(rows[1].readiness).toBe(READINESS.UNVERIFIABLE);   // its source never answered
+  });
+
+  test('a cue that resolved keeps its readiness even though another source failed', () => {
+    const on = { screens: [screen('closet', { is_home: true })], overlays: [] };
+    const diagnostics = new Map([['closet', { counts: { tap: 0, icon: 0, content: 0 }, issues: [], missingTarget: 0, brokenTarget: 0 }]]);
+    const rows = rowsFor(text, { on, diagnostics, failedSources: { screens: false, overlays: true, frame: false }, lockedBeats: [8] });
+    expect(rows[0].readiness).toBe(READINESS.READY);
+  });
+
+  test('the totals count the unverifiable rows apart from the missing ones', () => {
+    const rows = rowsFor(text, { on: { screens: [], overlays: [] }, failedSources: FAILED, lockedBeats: [8] });
+    const t = readinessTotals(rows).approved;
+    expect(t.unverifiable).toBe(1);
+    expect(t.missing).toBe(0);
   });
 });
 

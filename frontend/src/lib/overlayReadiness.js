@@ -30,12 +30,21 @@ import { parseMoment, resolveMoment, messageOf, phoneUpAtBeat } from './scriptMo
 import { isCutsceneBeat } from './scriptShowRules';
 import { screenCardStatus } from './phoneHubSummary';
 
-/** Is the artwork this cue needs there, and current? */
+/**
+ * Is the artwork this cue needs there, and current?
+ *
+ * UNVERIFIABLE is the honest answer when the source that would have supplied
+ * the match never answered (Evoni, 2026-11-29): nothing matched, but that is
+ * because the read failed, not because the artwork is absent. A cue that DID
+ * resolve keeps its own verified readiness even when another source failed,
+ * so a partial outage never discards what was actually read.
+ */
 export const READINESS = Object.freeze({
   READY: 'ready',
   MISSING: 'missing',
   OUTDATED: 'outdated',
   NEEDS_REVIEW: 'needs_review',
+  UNVERIFIABLE: 'unverifiable',
 });
 
 /**
@@ -50,8 +59,9 @@ export const READINESS = Object.freeze({
 export const USAGE = Object.freeze({
   USED: 'used',
   UNRESOLVED: 'unresolved',     // placed, and resolves to nothing: the render draws nothing
-  NOT_PLACED: 'not_placed',
-  UNKNOWN: 'unknown',           // the editor's sources could not be read
+  NOT_PLACED: 'not_placed',     // read, and genuinely not on the timeline
+  CHECKING: 'checking',         // the editor's sources are still being read
+  UNAVAILABLE: 'unavailable',   // the editor's sources could not be read
 });
 
 /** Can the edit hold an item of this kind at all? */
@@ -122,10 +132,15 @@ export function messageRuntime(kind, screens = []) {
  *                                   episodeOverlaysService, and `screens` carry `asset_id`.
  * @param {Map}    [ctx.diagnostics] from lib/phoneScreenDiagnostics
  * @param {Set|null} [ctx.placedIds]   asset ids the live edit resolves (from /edit/sources
- *                                    images); null means the editor's sources were not read,
- *                                    and every row's usage is UNKNOWN
+ *                                    images); null means the editor's sources were not read
  * @param {Set|null} [ctx.unresolvedIds] asset ids the live edit names that resolve to nothing;
  *                                    null means the same
+ * @param {string}  [ctx.usageState] 'loading' | 'ready' | 'failed' — what the editor's own read
+ *                                    is doing. 'loading' gives CHECKING, 'failed' gives
+ *                                    UNAVAILABLE, and only 'ready' (with both sets) gives a
+ *                                    verified USED / UNRESOLVED / NOT_PLACED
+ * @param {object}  [ctx.failedSources] from lib/onScreenContext's `failed`: which parts of the
+ *                                    artwork context did not answer
  * @param {object} [ctx.canPlace]    { overlay, phone_screen, gameplay_action } from /edit/sources
  * @param {number[]} [ctx.lockedBeats] episodes.script_locked_beats
  */
@@ -134,10 +149,16 @@ export function requirementRows(scriptText, {
   diagnostics = new Map(),
   placedIds = null,
   unresolvedIds = null,
+  usageState = null,
+  failedSources = null,
   canPlace = {},
   lockedBeats = [],
 } = {}) {
-  const usageKnown = placedIds instanceof Set && unresolvedIds instanceof Set;
+  // A verified placement answer needs the read to have finished AND both id
+  // sets to be there. Anything else is checking, or unavailable.
+  const setsKnown = placedIds instanceof Set && unresolvedIds instanceof Set;
+  const usageKnown = setsKnown && (usageState === null || usageState === 'ready');
+  const contextFailed = Boolean(failedSources && Object.values(failedSources).some(Boolean));
   const locked = new Set((lockedBeats || []).map(Number));
   const screens = on.screens || [];
   const incoming = new Map();
@@ -189,7 +210,11 @@ export function requirementRows(scriptText, {
       }
 
       // ── readiness ───────────────────────────────────────────────────────
-      if (!shown) {
+      if (!shown && contextFailed) {
+        // Nothing matched, but a source never answered: that is not Missing.
+        row.readiness = READINESS.UNVERIFIABLE;
+        row.readiness_reason = "This episode's artwork could not be read, so whether it has this cannot be checked yet.";
+      } else if (!shown) {
         row.readiness = READINESS.MISSING;
         row.readiness_reason = `Nothing on the phone or in this episode's overlays is called "${moment.target}".`;
       } else if (shown.ambiguous) {
@@ -238,7 +263,8 @@ export function requirementRows(scriptText, {
       // placed. A cue that names no asset at all is a different thing — there
       // is nothing to place — and reads NOT_PLACED.
       const assetId = shown?.asset_id ? String(shown.asset_id) : null;
-      if (!usageKnown) row.usage = USAGE.UNKNOWN;
+      if (usageState === 'failed') row.usage = USAGE.UNAVAILABLE;
+      else if (!usageKnown) row.usage = USAGE.CHECKING;
       else if (assetId && unresolvedIds.has(assetId)) row.usage = USAGE.UNRESOLVED;
       else if (assetId && placedIds.has(assetId)) row.usage = USAGE.USED;
       else row.usage = USAGE.NOT_PLACED;
@@ -279,7 +305,8 @@ export function readinessTotals(rows = []) {
       outdated: count(approved, READINESS.OUTDATED),
       needs_review: count(approved, READINESS.NEEDS_REVIEW),
       not_yet_available: approved.filter((r) => r.capability === CAPABILITY.NOT_YET).length,
-      usage_unknown: approved.filter((r) => r.usage === USAGE.UNKNOWN).length,
+      unverifiable: count(approved, READINESS.UNVERIFIABLE),
+      usage_unverified: approved.filter((r) => r.usage === USAGE.CHECKING || r.usage === USAGE.UNAVAILABLE).length,
     },
     draft: { total: rows.length - approved.length },
   };
