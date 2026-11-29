@@ -22,6 +22,11 @@ const ROOT = path.resolve(__dirname, '../../..');
 const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8');
 const RULE = /refuseUsedOverlayAssets\s*\(/;
 const LOCK = /lockOverlayAssets\s*\(/;
+/** The generic paths' rule: they do not retire an overlay picture at all (G1). */
+const REFUSES_OVERLAYS = /refuseManagedOverlays\s*\(|protectUiOverlayAssets\s*\(/;
+
+/** Code with comments removed, so a file that only *describes* a pattern is not read as using it. */
+const strip = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
 
 /** The files that retire an overlay picture; every one takes the rule. */
 const PROTECTED = [
@@ -29,6 +34,23 @@ const PROTECTED = [
   'src/services/uiOverlayService.js',        // a per-episode regeneration
   'src/routes/uiOverlayRoutes.js',           // deleting the type, deleting one asset
 ];
+
+/**
+ * The generic asset API deletes an assets row by id through the Sequelize
+ * model — `Asset.destroy()`, and `src/models/Asset.js` is `paranoid: true`
+ * with `deletedAt: 'deleted_at'`, so that retires the row exactly as the SQL
+ * paths do. It went around S1a entirely (G1, Evoni 2026-11-29), and the SQL
+ * detector below could not see it. These files must refuse an overlay picture
+ * rather than take the coordination rule: the generic API is not a place an
+ * overlay picture is removed from at all.
+ */
+const OVERLAY_REFUSED = [
+  'src/services/AssetService.js',   // bulkDeleteAssets, before its first destroy
+  'src/routes/assets.js',           // DELETE /:id and POST /bulk/delete
+];
+
+/** Retirement through the ORM, which `RETIRES` (SQL) cannot see. */
+const ORM_RETIRES = /\bAsset\.destroy\s*\(|\bAsset\.update\s*\([^)]*deleted_at/;
 
 /**
  * Files that retire an assets row of some OTHER kind. They are not S1a's
@@ -75,9 +97,12 @@ describe('S1a: every overlay retirement takes the coordination rule', () => {
   });
 
   test('a retirement path never takes the edit lock, so the pair has no cycle', () => {
-    const strip = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-    for (const f of ['src/utils/overlayAssetLock.js', 'src/services/uiOverlayAssetReplace.js']) {
-      expect(strip(read(f))).not.toMatch(/lockEdit\s*\(/);
+    // Every protected service and route, not only the utilities (G2): adding
+    // lockEdit to any of them is the one shape that deadlocks against the
+    // editor, which holds that lock and then wants the asset row.
+    for (const f of ['src/utils/overlayAssetLock.js', 'src/utils/uiOverlayAssetProtection.js',
+      ...PROTECTED, ...OVERLAY_REFUSED]) {
+      expect({ file: f, takesEditLock: /lockEdit\s*\(/.test(strip(read(f))) }).toEqual({ file: f, takesEditLock: false });
     }
   });
 
@@ -86,13 +111,64 @@ describe('S1a: every overlay retirement takes the coordination rule', () => {
   });
 
   test('no file retires an assets row without either taking the rule or being listed as out of scope', () => {
-    const retiring = files('src').filter((f) => RETIRES.test(read(f))).sort();
-    const unaccounted = retiring.filter((f) => !PROTECTED.includes(f) && !OUT_OF_SCOPE[f]);
+    // SQL and ORM retirement both count (G2). Comments are stripped, so a file
+    // that only describes the pattern is not mistaken for one that uses it.
+    const retires = (f) => { const c = strip(read(f)); return RETIRES.test(c) || ORM_RETIRES.test(c); };
+    const retiring = files('src').filter(retires).sort();
+    const unaccounted = retiring.filter((f) => !PROTECTED.includes(f) && !OVERLAY_REFUSED.includes(f) && !OUT_OF_SCOPE[f]);
     expect(unaccounted).toEqual([]);
     // And every file that claims protection really has it.
-    for (const f of retiring.filter((f) => PROTECTED.includes(f))) {
+    for (const f of retiring.filter((x) => PROTECTED.includes(x))) {
       expect(read(f)).toMatch(RULE);
     }
+    // The ORM paths must be in the list, so removing the detector shows up here.
+    expect(retiring).toEqual(expect.arrayContaining(['src/services/AssetService.js']));
+  });
+
+  test.each(OVERLAY_REFUSED)('%s refuses an overlay picture rather than retiring one', (f) => {
+    expect(strip(read(f))).toMatch(REFUSES_OVERLAYS);
+  });
+
+  test('the generic delete routes both carry the overlay refusal, so no authenticated route bypasses S1a', () => {
+    const code = read('src/routes/assets.js');
+    // The two routes that reach AssetService.bulkDeleteAssets.
+    const lines = code.split('\n').filter((l) => /router\.(delete\('\/:id'|post\('\/bulk\/delete')/.test(l));
+    expect(lines).toHaveLength(2);
+    for (const line of lines) expect(line).toMatch(/overlayById|overlayAmongIds/);
+  });
+
+  test('the service refuses before its first delete, so a mixed list deletes nothing', () => {
+    const code = strip(read('src/services/AssetService.js'));
+    const guard = code.indexOf('refuseManagedOverlays');
+    const destroy = code.indexOf('Asset.destroy');
+    expect(guard).toBeGreaterThan(-1);
+    expect(destroy).toBeGreaterThan(-1);
+    expect(guard).toBeLessThan(destroy);
+  });
+
+  test('the overlay classification is read from the row, never from the request', () => {
+    const code = strip(read('src/utils/uiOverlayAssetProtection.js'));
+    // It selects the type and role from the assets table...
+    expect(code).toMatch(/FROM assets\s+WHERE id IN \(:ids\)/);
+    // ...and never trusts a request field naming either.
+    expect(code).not.toMatch(/req\.(body|query|params)\s*[.[]\s*['"]?(asset_type|asset_role|assetType|assetRole)/);
+    // and it is unconditional, like the rest of S1a.
+    expect(code).not.toMatch(/process\.env/);
+    expect(code).not.toMatch(/\bforce\b|\bskip\w*\b|\banyway\b|\boverride\b/i);
+  });
+
+  test('the maintenance script cannot retire an overlay picture (G3)', () => {
+    const code = strip(read('scripts/cleanup-mock-assets.js'));
+    expect(code).toMatch(/PROTECTED_OVERLAY_SQL/);
+    // Every statement that writes excludes them.
+    for (const stmt of code.match(/UPDATE assets SET[^`]*/g) || []) {
+      expect(stmt).toMatch(/NOT \$\{PROTECTED_OVERLAY_SQL\}/);
+    }
+    // And it does not write unless asked: the gate is read from the command
+    // line, not pinned on. (Matching the bare string "--apply" is not enough —
+    // a mutation that pins APPLY true can leave the string in a comment.)
+    expect(code).toMatch(/const APPLY = process\.argv\.includes\('--apply'\)/);
+    expect(code).toMatch(/if \(!APPLY\)/);
   });
 
   test('the out-of-scope list stays honest: each entry really retires an assets row', () => {
