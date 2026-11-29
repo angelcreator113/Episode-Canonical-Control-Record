@@ -29,7 +29,8 @@ import api from '../../services/api';
 import { loadOnScreen, anyFailed } from '../../lib/onScreenContext';
 import { phoneScreenDiagnostics } from '../../lib/phoneScreenDiagnostics';
 import {
-  requirementRows, brokenPlacements, readinessTotals, READINESS, USAGE, CAPABILITY,
+  requirementRows, brokenPlacements, readinessTotals, nextActionableRow,
+  READINESS, USAGE, CAPABILITY,
 } from '../../lib/overlayReadiness';
 
 const READINESS_LABEL = {
@@ -53,7 +54,7 @@ const BROKEN_REASON = {
   not_found: 'the picture no longer exists',
 };
 
-export default function EpisodeOverlayReadiness({ episode, showId }) {
+export default function EpisodeOverlayReadiness({ episode, showId, onSummary = null }) {
   const episodeId = episode?.id;
   // Readiness cannot be answered before the episode's screens and overlays are
   // read: with nothing to resolve against, every cue would look Missing. So the
@@ -125,10 +126,70 @@ export default function EpisodeOverlayReadiness({ episode, showId }) {
 
   const totals = useMemo(() => readinessTotals(rows), [rows]);
   const broken = useMemo(() => brokenPlacements(sources.data || {}), [sources]);
+  const next = useMemo(() => nextActionableRow(rows), [rows]);
+
+  // E4: the page's head says the same thing this section's own head says, so
+  // the producer reads it without scrolling. readinessTotals and
+  // nextActionableRow stay the only owners -- this hands the parent what they
+  // already returned and computes nothing of its own.
+  //
+  // Three things this must not do, each one a real failure mode:
+  //
+  //   1. loop. The parent's handler is a new function on every one of its
+  //      renders, and calling it sets the parent's state, which renders this
+  //      child again. So the effect depends on a *string* of the summary, not
+  //      on the object or on the handler, and reaches the handler through a
+  //      ref. An unchanged summary therefore fires nothing.
+  //   2. leave a stale answer up. The parent is told null the moment this
+  //      unmounts or the episode changes, so a previous episode's numbers can
+  //      never be read as this one's.
+  //   3. speak before it has read. summary is null until onScreen has
+  //      answered, and `partial` says so whenever any read failed or
+  //      placement is not yet known -- the parent must not print a total as
+  //      settled while this section is still saying "checking".
+  const summary = useMemo(() => {
+    if (!episodeId || onScreen === null) return null;
+    return {
+      episode_id: String(episodeId),
+      cues: rows.length,
+      approved_ready: totals.approved.ready,
+      approved_total: totals.approved.total,
+      draft_total: totals.draft.total,
+      not_placed: totals.approved.not_placed,
+      not_yet_available: totals.approved.not_yet_available,
+      unverifiable: totals.approved.unverifiable,
+      usage_unverified: totals.approved.usage_unverified,
+      partial: contextFailed || sources.state !== 'ready',
+      next: next ? {
+        action: next.action,
+        beat: next.row.beat,
+        name: next.row.resolved?.name || next.row.target,
+        kind: next.row.resolved?.kind || null,
+        key: next.row.resolved?.key || null,
+      } : null,
+    };
+  }, [episodeId, onScreen, rows.length, totals, next, contextFailed, sources.state]);
+
+  const onSummaryRef = useRef(onSummary);
+  useEffect(() => { onSummaryRef.current = onSummary; }, [onSummary]);
+  const summaryKey = summary ? JSON.stringify(summary) : '';
+  useEffect(() => {
+    onSummaryRef.current?.(summaryKey ? JSON.parse(summaryKey) : null);
+    // Told null on unmount and whenever the episode changes, so the page can
+    // never show one episode's numbers against another's.
+    return () => onSummaryRef.current?.(null);
+  }, [summaryKey]);
 
   if (!episodeId) return null;
 
-  const scriptHref = `?tab=production.script`;
+  // `?tab=scripts` is the Script tab's own key. An earlier
+  // `?tab=production.script` did not resolve at all: utils/episodeTabs
+  // findEpisodeTab matches a main tab key or a sub-tab key, never a dotted
+  // pair, so it fell through to the default and landed on Overview.
+  const scriptHref = `?tab=scripts`;
+  // The Video Editor, where a placement is made or removed. `edit` is a
+  // sub-tab key, which does resolve (to production.edit).
+  const editorHref = `?tab=edit`;
 
   return (
     <section className="eor" aria-labelledby="eor-title" data-testid="eot-readiness">
@@ -185,6 +246,13 @@ export default function EpisodeOverlayReadiness({ episode, showId }) {
                   )}
                 </p>
               )}
+              {/* E4: a cue that is ready and simply not on the timeline had no
+                  way out of this page. The Editor is where placing happens. */}
+              {r.readiness === READINESS.READY && r.usage === USAGE.NOT_PLACED && r.capability === CAPABILITY.PLACEABLE && (
+                <p className="eor-why" data-testid={`eor-place-${r.beat}-${r.line_index}`}>
+                  <Link to={editorHref}>Place it in the Video Editor</Link>.
+                </p>
+              )}
               {r.readiness === READINESS.OUTDATED && r.readiness_reason && (
                 <p className="eor-why">{r.readiness_reason}</p>
               )}
@@ -225,8 +293,8 @@ export default function EpisodeOverlayReadiness({ episode, showId }) {
           </h3>
           <p className="eot-note">
             These are on the episode&apos;s timeline and resolve to nothing, so the render draws
-            nothing for them — whether or not the script still asks for them. Swap or remove them
-            in the Video Editor.
+            nothing for them — whether or not the script still asks for them.
+            {' '}<Link to={editorHref}>Swap or remove them in the Video Editor</Link>.
           </p>
           <ul className="eor-broken-list">
             {broken.map((b) => (
