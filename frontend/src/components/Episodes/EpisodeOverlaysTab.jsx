@@ -163,7 +163,7 @@ const scrollToId = (id) => {
  * work -- and because the selector refuses unknowns, it never names a cue
  * whose artwork or placement has not actually been read.
  */
-function NextTask({ next, partial, feedPath, phoneHubPath }) {
+function NextTask({ next, partial, phoneHubPath }) {
   if (!next) return null;
   const { action, beat, name, kind, key } = next;
 
@@ -189,9 +189,15 @@ function NextTask({ next, partial, feedPath, phoneHubPath }) {
     );
   } else if (kind === 'phone' || kind === 'icon' || kind === 'device') {
     where = <Link className="eot-next-go" to={phoneHubPath}>Make it in the Phone Hub</Link>;
-  } else if (feedPath) {
-    where = <Link className="eot-next-go" to={feedPath}>Make it in the Feed</Link>;
   }
+
+  // Fail closed: a task with nowhere to go is not worth showing, because the
+  // producer cannot act on it (Evoni, 2026-11-29). No reachable input lands
+  // here today -- a cue becomes a task only when it is PLACEABLE, and
+  // placementKind returns a kind only for an overlay or a phone screen, both
+  // covered above. So this guards a kind the edit might gain later rather
+  // than a case that exists now, and no test exercises it.
+  if (!where) return null;
 
   return (
     <p className="eot-next" data-testid="eot-next-task">
@@ -199,7 +205,7 @@ function NextTask({ next, partial, feedPath, phoneHubPath }) {
       <span className="eot-next-what" data-testid="eot-next-what">
         {NEXT_WORDS[action]} <strong>{name}</strong> (beat {beat})
       </span>
-      {where && <> — {where}</>}
+      {' '}— {where}
       {partial && (
         <span className="eot-next-partial" data-testid="eot-next-partial">
           {' '}Some reads did not finish, so there may be more.
@@ -342,7 +348,6 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
           <NextTask
             next={readiness?.next || null}
             partial={Boolean(readiness?.partial)}
-            feedPath={feedPath}
             phoneHubPath={phoneHubPath}
           />
 

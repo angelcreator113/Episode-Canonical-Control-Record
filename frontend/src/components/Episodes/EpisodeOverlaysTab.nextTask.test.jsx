@@ -220,3 +220,62 @@ describe('E4: the board withdraws its summary when it goes away', () => {
     await waitFor(() => expect(screen.getByTestId('harness').textContent).toBe('null'));
   });
 });
+
+/**
+ * A late answer from the episode the producer has already left. E3 guards both
+ * of its reads with a cancelled flag; this proves the guard holds all the way
+ * up to the page's head and next task, where a stale answer would now be read
+ * at the top of the page rather than buried in a section.
+ *
+ * For the guard to be load-bearing the two episodes must disagree: ep-1 has
+ * nothing placed, ep-2 has the same overlay placed. If ep-1's late read were
+ * accepted, ep-2's settled "1 of 1 ready" would flip to "not placed".
+ */
+describe('E4: a previous episode\'s late response cannot overwrite the current one', () => {
+  test('ep-1\'s sources resolve after the page has moved to ep-2', async () => {
+    let releaseOne = null;
+    const pending = new Promise((resolve) => { releaseOne = resolve; });
+    const cue = { script_content: beat(3, '[UI:DISPLAY title_overlay]'), script_locked_beats: [3] };
+
+    api.get.mockImplementation((url) => {
+      if (url === '/api/v1/episodes/ep-1/overlays' || url === '/api/v1/episodes/ep-2/overlays') {
+        return ok({ show_id: 'sh-1', pieces: ALL_APPROVED, wardrobe: [], event: null });
+      }
+      // ep-1: nothing placed, and it answers late.
+      if (url === '/api/v1/episodes/ep-1/edit/sources') {
+        return pending.then(() => ({ data: { success: true, data: { images: [], images_unresolved: [], can_place: CAN_PLACE } } }));
+      }
+      // ep-2: the same overlay IS placed, and it answers at once.
+      if (url === '/api/v1/episodes/ep-2/edit/sources') {
+        return ok({ images: [{ id: 'a-title' }], images_unresolved: [], can_place: CAN_PLACE });
+      }
+      if (url.endsWith('/title-card')) {
+        return ok({ title: 'Gala Night', approved: true, card: null, overlay: null, offer: { offered: false }, overlay_offer: { offered: false } });
+      }
+      if (url === '/api/v1/ui-overlays/sh-1/frame') return Promise.resolve({ data: { frame_url: null } });
+      if (url.startsWith('/api/v1/ui-overlays/sh-1')) return ok([]);
+      return ok([]);
+    });
+
+    const Page = ({ episode }) => (
+      <MemoryRouter><EpisodeOverlaysTab episode={episode} showId="sh-1" /></MemoryRouter>
+    );
+    const { rerender } = render(<Page episode={{ id: 'ep-1', title: 'Gala Night', ...cue }} />);
+    await screen.findByTestId('eot-still-needed');
+
+    // The producer moves on before ep-1's read lands. ep-2 settles: placed.
+    rerender(<Page episode={{ id: 'ep-2', title: 'Gala Night', ...cue }} />);
+    await waitFor(() => expect(screen.getByTestId('eot-cue-total').textContent).toMatch(/1 of 1 ready/));
+    expect(screen.getByTestId('eot-cue-total').textContent).not.toMatch(/not placed/);
+
+    // Now ep-1 finally answers, with its own, different placement.
+    releaseOne();
+    await pending;
+    await new Promise((r) => setTimeout(r, 50));
+
+    // ep-2's answer stands, and no task appeared from ep-1's data.
+    expect(screen.getByTestId('eot-cue-total').textContent).toMatch(/1 of 1 ready/);
+    expect(screen.getByTestId('eot-cue-total').textContent).not.toMatch(/not placed/);
+    expect(screen.queryByTestId('eot-next-task')).toBeNull();
+  });
+});
