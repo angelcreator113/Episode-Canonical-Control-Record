@@ -334,6 +334,13 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
                 {readiness.not_placed > 0 ? `, ${readiness.not_placed} not placed` : ''}
                 {readiness.not_yet_available > 0 ? `, ${readiness.not_yet_available} not yet available` : ''}
                 {readiness.unverifiable > 0 ? `, ${readiness.unverifiable} unable to verify` : ''}
+                {/* Placement that has not been read is not placement that is
+                    absent. Without this the head read "1 of 1 ready in
+                    approved beats" while the Editor's own read was still
+                    outstanding or had failed, which is the head overstating
+                    readiness -- the very thing this section exists to stop
+                    (found in the E4 visual review, 2026-11-29). */}
+                {readiness.usage_unverified > 0 ? `, placement unknown for ${readiness.usage_unverified}` : ''}
               </span>
             )}
             {!readiness && (

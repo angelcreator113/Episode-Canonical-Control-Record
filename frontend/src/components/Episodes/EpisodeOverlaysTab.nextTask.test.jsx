@@ -114,6 +114,28 @@ describe('E4: the contradiction the two counts used to hide', () => {
     expect(screen.queryByTestId('eot-next-task')).toBeNull();
   });
 
+  test('placement that has not been read is never reported as ready-and-done', async () => {
+    // The Editor's own read never answers. Readiness is still answerable, but
+    // the head must not let "1 of 1 ready in approved beats" stand alone, or
+    // it reads as complete while nothing is known about the timeline.
+    api.get.mockImplementation((url) => {
+      if (url === '/api/v1/episodes/ep-1/overlays') {
+        return ok({ episode_id: 'ep-1', show_id: 'sh-1', pieces: ALL_APPROVED, wardrobe: [], event: null });
+      }
+      if (url === '/api/v1/episodes/ep-1/edit/sources') return new Promise(() => {});
+      if (url.endsWith('/title-card')) {
+        return ok({ title: 'Gala Night', approved: true, card: null, overlay: null, offer: { offered: false }, overlay_offer: { offered: false } });
+      }
+      if (url === '/api/v1/ui-overlays/sh-1/frame') return Promise.resolve({ data: { frame_url: null } });
+      if (url.startsWith('/api/v1/ui-overlays/sh-1')) return ok([]);
+      return ok([]);
+    });
+    renderTab();
+    const cues = await screen.findByTestId('eot-cue-total');
+    expect(cues.textContent).toMatch(/placement unknown for 1/);
+    expect(screen.queryByTestId('eot-next-task')).toBeNull();
+  });
+
   test('a cue the edit cannot hold is reported but never offered as a task', async () => {
     // A phone cue: can_place.phone_screen is false, so capability is "not yet
     // available". It is counted and shown, and it is not work to chase.
