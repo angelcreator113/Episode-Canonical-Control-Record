@@ -33,11 +33,76 @@
  * One entry per picture that may be drawn: { id, url, width, height, name }.
  * A placed id that is absent from this list is a missing graphic; the field
  * is always present, so "nothing placed" is [] and never a failed read.
+ *
+ * `images_unresolved` (E3; Evoni, 2026-11-29) names those missing graphics
+ * instead of leaving them to be inferred: the placed ids that resolved to
+ * nothing, each with why — retired, wrong_show, wrong_episode or not_found.
+ * Without it a surface comparing a placement against `images` reports a
+ * BROKEN placement as "not placed", which is the opposite of the truth. A
+ * name is given only for an asset of this episode's show; another show's
+ * asset is reported by id and reason alone, never by name or url.
+ *
+ * `can_place` (E3) says whether the edit can hold an item of each kind the
+ * readiness board asks about, so no surface offers a cue as ready to place
+ * when addItem would refuse it. Derived from the edit service's own rules,
+ * not restated here.
  */
 'use strict';
 
-const { imageRowsFor, forPreview } = require('./overlayImages');
-const { liveOverlayAssetIds } = require('./episodeEditService');
+const { imageRowsFor, forPreview, uuids } = require('./overlayImages');
+const { liveOverlayAssetIds, c1bReady, C1B_ITEM_KINDS } = require('./episodeEditService');
+
+/** The kinds the readiness board asks about (E3). */
+const CAPABILITY_KINDS = Object.freeze(['overlay', 'phone_screen', 'gameplay_action']);
+
+/**
+ * Whether the edit can hold an item of each kind (E3, Evoni, 2026-11-29),
+ * so a surface never shows a cue as ready to place when addItem would refuse
+ * it. Derived from the service's own rules rather than restated: a kind the
+ * edit has built is in C1B_ITEM_KINDS, and the C1b columns have to be there
+ * (addItem's requireC1b). `phone_screen` and `gameplay_action` are not built
+ * (Gate 2b), so they read false until they are, and then this follows.
+ */
+async function placeableKinds(sequelize) {
+  const c1b = await c1bReady(sequelize);
+  return Object.fromEntries(CAPABILITY_KINDS.map((k) => [k, c1b && C1B_ITEM_KINDS.includes(k)]));
+}
+
+/**
+ * The pictures this edit names that resolve to nothing (E3).
+ *
+ * `images` holds what the render will draw; overlayImages.imageRowsFor drops
+ * a row that is soft-deleted, belongs to another show, or belongs to another
+ * episode. A placed id that is dropped is a broken placement: the render
+ * will draw nothing there. It has to be visible on its own, and not as "not
+ * placed" — which is what comparing against `images` alone would say.
+ *
+ * Says why, so the producer can act: retired, wrong_show, wrong_episode or
+ * not_found. A name is given only for an asset of THIS episode's show: an
+ * asset of another show is named by id and reason alone, and never by its
+ * name or its url (Evoni, 2026-11-29).
+ */
+async function unresolvedPlacements(sequelize, { episodeId, placedIds, resolvedIds }) {
+  const unresolved = uuids(placedIds).filter((id) => !resolvedIds.has(String(id)));
+  if (!unresolved.length) return [];
+  const [rows] = await sequelize.query(
+    `SELECT a.id, a.name, a.deleted_at, a.show_id, a.episode_id, e.show_id AS episode_show_id
+       FROM episodes e
+       LEFT JOIN assets a ON a.id IN (:unresolved)
+      WHERE e.id = :episodeId`,
+    { replacements: { unresolved, episodeId } },
+  );
+  const byId = new Map((rows || []).filter((r) => r.id).map((r) => [String(r.id), r]));
+  return unresolved.map((id) => {
+    const r = byId.get(String(id));
+    if (!r) return { id, reason: 'not_found', name: null };
+    // Another show's asset: the id and the reason, nothing of its own.
+    if (String(r.show_id) !== String(r.episode_show_id)) return { id, reason: 'wrong_show', name: null };
+    if (r.deleted_at) return { id, reason: 'retired', name: r.name || null };
+    if (r.episode_id && String(r.episode_id) !== String(episodeId)) return { id, reason: 'wrong_episode', name: r.name || null };
+    return { id, reason: 'not_found', name: r.name || null };
+  });
+}
 
 const STATUS_TEXT = {
   ready: 'Ready to place',
@@ -134,13 +199,21 @@ async function existingWork(sequelize, { episodeId }) {
   // manifest's rule so the editor shows a picture exactly when the render
   // resolves one. The ids come from episodeEditService, which is the only
   // place allowed to name an edit table (R5.6 checklist 6).
-  const imageRows = await imageRowsFor(sequelize, { episodeId, ids: await liveOverlayAssetIds(sequelize, episodeId) });
+  const placedIds = await liveOverlayAssetIds(sequelize, episodeId);
+  const imageRows = await imageRowsFor(sequelize, { episodeId, ids: placedIds });
   const images = imageRows.map(forPreview);
+  // E3: the placed ids that resolved to nothing, and what the edit can hold.
+  const images_unresolved = await unresolvedPlacements(sequelize, {
+    episodeId, placedIds, resolvedIds: new Set(imageRows.map((r) => String(r.id))),
+  });
+  const can_place = await placeableKinds(sequelize);
 
   const count = (s) => plan.filter((p) => p.status === s).length;
   return {
     plan,
     images,
+    images_unresolved,
+    can_place,
     summary: {
       plan_rows: plan.length,
       beats_planned: new Set(plan.map((p) => p.beat_number)).size,
@@ -155,4 +228,4 @@ async function existingWork(sequelize, { episodeId }) {
   };
 }
 
-module.exports = { existingWork, STATUS_TEXT };
+module.exports = { existingWork, STATUS_TEXT, unresolvedPlacements, placeableKinds, CAPABILITY_KINDS };
