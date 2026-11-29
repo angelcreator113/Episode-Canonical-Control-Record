@@ -15,6 +15,7 @@ import ScriptSelfTalk from './ScriptSelfTalk';
 import { beat14Outcome } from '../../lib/beat14Invitation';
 import { beatState } from '../../lib/beatState';
 import { moveBeat, moveLine, dropIndex, replaceBeat, appendLine, insertLine } from '../../lib/scriptBeatOrder';
+import { loadOnScreen } from '../../lib/onScreenContext';
 import { wearOf, parseMoment, resolveMoment, momentLine, verbLabel, beatOnScreen, phoneUpAtBeat, deviceLabel, phoneIcons, PHONE_KEY, PHONE_NAME, PHONE_VERBS, OVERLAY_VERBS, DEVICE_VERBS, EXPECTED_ON_SCREEN, hasPhoneMoment, beatSpeakers, phoneCheck, phoneStartScreens, messageLine, closetBeat, wearFlags, uncuedPieces, lastGettingReadyIndex, todoModeAt, deliveredAt, dealCueFlags, TODO_MODE_LABELS } from '../../lib/scriptMoments';
 import { isScreen, isIcon, isProduction } from '../../lib/overlayUtils';
 import { draftLine, lalaLine, lalaLineSlots } from '../../lib/lalaLineDraft';
@@ -1885,41 +1886,14 @@ export default function EpisodeScriptTab({ episode, show, onSaved, onDirtyChange
       .catch((err) => { console.error('[EpisodeScript] balance load failed:', err); if (!cancelled) setBalance(null); });
     return () => { cancelled = true; };
   }, [showId, episodeId]);
+  // E3: the same context the Episode Overlays readiness board resolves
+  // against (lib/onScreenContext), so the two surfaces never disagree about
+  // what a cue names.
   useEffect(() => {
     if (!episodeId) return undefined;
     let cancelled = false;
-    // The show's overlays: its phone screens, and its production overlays
-    // (Show Title, Lower Third…), each an overlay the script can show (Task #2793).
-    const screens = showId
-      ? api.get(`/api/v1/ui-overlays/${showId}?episode_id=${encodeURIComponent(episodeId)}`)
-        .then((res) => {
-          const all = (Array.isArray(res.data?.data) ? res.data.data : []).filter((o) => o && o.id);
-          const phone = all.filter(isScreen);
-          return {
-            phone,
-            // The icons on the phone, and the taps that reach each one (Task #2801).
-            icons: phoneIcons(phone, all.filter(isIcon)),
-            production: all.filter(isProduction).map((o) => ({ key: o.id, label: o.name || o.id, image_url: o.url || null })),
-          };
-        })
-        .catch((err) => { console.error('[EpisodeScript] show overlays load failed:', err); return { phone: [], icons: [], production: [] }; })
-      : Promise.resolve({ phone: [], icons: [], production: [] });
-    // The episode's overlays, and its look's approved wardrobe pieces, each an overlay too (Task #2791).
-    const overlays = api.get(`/api/v1/episodes/${episodeId}/overlays`)
-      .then((res) => {
-        const list = (v) => (Array.isArray(v) ? v : []).filter((o) => o && o.key);
-        return { pieces: list(res.data?.data?.pieces), look: list(res.data?.data?.wardrobe) };
-      })
-      .catch((err) => { console.error('[EpisodeScript] overlays load failed:', err); return { pieces: [], look: [] }; });
-    // The phone itself: its frame from the Phone Hub (Task #2797).
-    const frame = showId
-      ? api.get(`/api/v1/ui-overlays/${showId}/frame`)
-        .then((res) => (typeof res.data?.frame_url === 'string' ? res.data.frame_url : null))
-        .catch((err) => { console.error('[EpisodeScript] phone frame load failed:', err); return null; })
-      : Promise.resolve(null);
-    Promise.all([screens, overlays, frame]).then(([s, o, f]) => {
-      if (!cancelled) setOnScreen({ screens: s.phone, icons: s.icons, overlays: [...o.pieces, ...o.look, ...s.production], look: o.look, production: s.production, phoneFrame: f });
-    });
+    loadOnScreen(api, { showId, episodeId, logTag: 'EpisodeScript' })
+      .then((next) => { if (!cancelled) setOnScreen(next); });
     return () => { cancelled = true; };
   }, [episodeId, showId]);
 

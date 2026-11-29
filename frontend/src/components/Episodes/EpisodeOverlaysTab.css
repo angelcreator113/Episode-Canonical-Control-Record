@@ -410,3 +410,58 @@
 .eot-look-name { font-size: 12px; font-weight: 600; color: var(--text-primary); overflow-wrap: anywhere; }
 .eot-look-cat { font-size: 11px; color: var(--text-secondary); text-transform: capitalize; }
 .eot-look-hint { margin: 8px 0 0; font-size: 12px; color: var(--text-secondary); }
+
+/* ── E3: what the script asks for ──────────────────────────────────────────
+   Three chips a row, nothing else by default; the detail lines appear only on
+   the rows that need them (Evoni, 2026-11-29, decision 5). */
+.eor { margin-top: 24px; }
+.eor-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.eor-totals { font-family: var(--font-ui); font-size: 12px; color: var(--lala-ink-muted); }
+.eor-list { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.eor-row {
+  display: grid;
+  grid-template-columns: minmax(0, 76px) minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 4px 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--lala-lavender-line);
+  border-radius: 10px;
+  background: var(--surface-card);
+}
+.eor-row.is-draft { border-style: dashed; }
+.eor-beat { font-family: var(--font-ui); font-size: 11px; color: var(--lala-ink-muted); }
+.eor-what { min-width: 0; overflow-wrap: anywhere; font-family: var(--font-prose); font-size: 14px; color: var(--lala-ink); }
+.eor-verb { color: var(--lala-ink-muted); }
+.eor-target { font-weight: 600; }
+.eor-draft { margin-left: 6px; font-family: var(--font-ui); font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--lala-ink-muted); }
+.eor-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.eor-chip {
+  font-family: var(--font-ui);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--lala-lavender-line);
+  color: var(--lala-ink-muted);
+  white-space: nowrap;
+}
+.eor-chip.is-ready { border-color: var(--lala-gold-line); color: var(--lala-ink); }
+.eor-chip.is-missing,
+.eor-chip.is-usage-unresolved { border-color: var(--lala-gold); color: var(--lala-ink); font-weight: 600; }
+.eor-chip.is-outdated,
+.eor-chip.is-needs_review { border-color: var(--lala-gold); color: var(--lala-ink); }
+.eor-chip.is-not-yet { border-style: dashed; }
+.eor-why { grid-column: 2 / -1; margin: 2px 0 0; font-size: 12px; line-height: 1.45; color: var(--lala-ink-muted); overflow-wrap: anywhere; }
+.eor-why.is-quiet { font-size: 11px; }
+
+.eor-broken { margin-top: 18px; padding: 12px; border: 1px solid var(--lala-gold); border-radius: 12px; background: var(--surface-bg); }
+.eor-broken-title { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; font-family: var(--font-prose); font-size: 15px; font-weight: 600; color: var(--lala-ink); }
+.eor-broken-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.eor-broken-list li { display: flex; align-items: baseline; gap: 6px; font-size: 13px; color: var(--lala-ink); overflow-wrap: anywhere; }
+.eor-broken-name { font-weight: 600; }
+.eor-broken-why { color: var(--lala-ink-muted); }
+
+@media (max-width: 640px) {
+  .eor-row { grid-template-columns: minmax(0, 1fr); }
+  .eor-chips { justify-content: flex-start; }
+  .eor-why { grid-column: 1; }
+}

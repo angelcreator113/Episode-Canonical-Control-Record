@@ -42,6 +42,7 @@ import { ImageOff, Plus } from 'lucide-react';
 import { getEpisodeOverlaysApi, STATUS_LABELS } from './EpisodeTitleChip';
 import EpisodeTitleCard, { formatEstimate } from './EpisodeTitleCard';
 import EpisodeLibraryOverlays from './EpisodeLibraryOverlays';
+import EpisodeOverlayReadiness from './EpisodeOverlayReadiness';
 import EpisodeStatsPanel from '../StatsPanel/EpisodeStatsPanel';
 import EventDocuments from '../EventPackage/EventDocuments';
 import { overlayRows } from '../../lib/episodeOverlays';
@@ -287,6 +288,9 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
 
           {/* The audience's stats panel (Task #3164): Lala's numbers before → after, as a PNG. */}
           <EpisodeStatsPanel showId={data.show_id || showId} episode={episode} />
+
+          {/* E3: what the script asks for, and whether it is ready. Read-only. */}
+          <EpisodeOverlayReadiness episode={episode} showId={data.show_id || showId} />
         </section>
       )}
 

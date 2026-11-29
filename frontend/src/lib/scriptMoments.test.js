@@ -24,9 +24,10 @@ describe('scriptMoments', () => {
 
   test('a moment finds its phone screen or overlay by key or name, loosely when it must', () => {
     const on = { screens: SCREENS, overlays: OVERLAYS };
-    expect(resolveMoment(parseMoment('[UI:OPEN closet]'), on)).toEqual({ kind: 'phone', name: 'Closet', url: 'https://x/closet.png' });
+    // E3 adds `match` to every hit: this cue names the screen's own stable key.
+    expect(resolveMoment(parseMoment('[UI:OPEN closet]'), on)).toEqual({ kind: 'phone', name: 'Closet', url: 'https://x/closet.png', key: 'closet', asset_id: null, match: 'exact' });
     expect(resolveMoment(parseMoment('[UI:CLICK MailInbox]'), on)).toMatchObject({ kind: 'phone', name: 'Mail Inbox' });
-    expect(resolveMoment(parseMoment('[UI:DISPLAY shopping_list_doc]'), on)).toEqual({ kind: 'overlay', name: 'Shopping list', url: null });
+    expect(resolveMoment(parseMoment('[UI:DISPLAY shopping_list_doc]'), on)).toEqual({ kind: 'overlay', name: 'Shopping list', url: null, key: 'shopping_list_doc', asset_id: null, match: 'exact' });
     // The skeleton's names: "InviteLetterOverlay" is the invitation, "ClosetItems x5" the closet, "MailPanel" the inbox.
     expect(resolveMoment(parseMoment('[UI:DISPLAY InviteLetterOverlay]'), on)).toMatchObject({ kind: 'overlay', name: 'Invitation' });
     expect(resolveMoment(parseMoment('[UI:OPEN MailPanel]'), on)).toMatchObject({ kind: 'phone', name: 'Mail Inbox' });
@@ -108,7 +109,7 @@ describe("the phone's icons (Task #2801)", () => {
 
   test('a tap finds the icon; opening by name still finds the screen', () => {
     const on = { screens, icons };
-    expect(resolveMoment(parseMoment('[UI:CLICK mail_icon]'), on)).toEqual({ kind: 'icon', name: 'Mail', url: 'https://x/mail-icon.png', opens: 'Mail', on: 'Home' });
+    expect(resolveMoment(parseMoment('[UI:CLICK mail_icon]'), on)).toEqual({ kind: 'icon', name: 'Mail', url: 'https://x/mail-icon.png', opens: 'Mail', on: 'Home', key: 'mail_icon', asset_id: null, match: 'exact' });
     expect(resolveMoment(parseMoment('[UI:CLICK MailIcon]'), on)).toMatchObject({ kind: 'icon', name: 'Mail' });
     expect(resolveMoment(parseMoment('[UI:TAP Letter]'), on)).toMatchObject({ kind: 'icon', opens: 'Invitation Letter', on: 'Mail' });
     expect(resolveMoment(parseMoment('[UI:OPEN mail]'), on)).toMatchObject({ kind: 'phone', name: 'Mail' });

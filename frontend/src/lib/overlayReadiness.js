@@ -1,0 +1,268 @@
+/**
+ * The Episode Overlays readiness board's rows (E3, Evoni, 2026-11-29).
+ *
+ * A join, and nothing else. Every fact here is computed by the system that
+ * owns it, and this file only puts them side by side:
+ *
+ *   what the script asks for   lib/scriptMoments (parseMoment, resolveMoment,
+ *                              messageOf, phoneUpAtBeat) -- the same reader
+ *                              the Script tab uses, no second parser
+ *   is a screen ready          lib/phoneScreenDiagnostics + screenCardStatus
+ *   is an overlay ready        episodeOverlaysService's own piece status
+ *   is it in the edit          /edit/sources images and images_unresolved
+ *   can it be placed at all    /edit/sources can_place
+ *   is the beat approved       episodes.script_locked_beats
+ *
+ * Three dimensions, kept apart on purpose. A cue can be Ready, Not placed
+ * and Not yet available at once -- approved artwork, linked zones, and an
+ * edit that cannot hold that kind of item yet. Collapsing them would have to
+ * lie about one of the three.
+ *
+ * Read-only and pure: no I/O, no clock, no randomness. It never rewrites a
+ * script line, never chooses between tied matches and never touches the
+ * edit. Resolving a fuzzy cue is the producer's own act on the Script tab,
+ * through its normal save; nothing is remembered here or anywhere else,
+ * because once the line names the thing's stable key the match is exact.
+ */
+
+import { normalizeBeatHeaders, BEAT_SPLIT, HAS_BEAT_HEADER, headerNumber } from './beatLabelNumber';
+import { parseMoment, resolveMoment, messageOf, phoneUpAtBeat } from './scriptMoments';
+import { isCutsceneBeat } from './scriptShowRules';
+import { screenCardStatus } from './phoneHubSummary';
+
+/** Is the artwork this cue needs there, and current? */
+export const READINESS = Object.freeze({
+  READY: 'ready',
+  MISSING: 'missing',
+  OUTDATED: 'outdated',
+  NEEDS_REVIEW: 'needs_review',
+});
+
+/** Is it in the episode's live edit? */
+export const USAGE = Object.freeze({
+  USED: 'used',
+  UNRESOLVED: 'unresolved',     // placed, and resolves to nothing: the render draws nothing
+  NOT_PLACED: 'not_placed',
+});
+
+/** Can the edit hold an item of this kind at all? */
+export const CAPABILITY = Object.freeze({ PLACEABLE: 'placeable', NOT_YET: 'not_yet_available' });
+
+const MESSAGE_KINDS = new Set(['notify', 'dm', 'post']);
+// episodeOverlaysService's words, mapped onto this board's.
+const PIECE_READINESS = { approved: READINESS.READY, outdated: READINESS.OUTDATED, not_made: READINESS.MISSING };
+
+/**
+ * The edit kind that would hold a resolved cue, or null when the edit has no
+ * kind for it. A message has none at all -- not even a reserved one -- so it
+ * can never be placed today, whatever its content says.
+ */
+export function placementKind(shown) {
+  if (!shown) return null;
+  if (shown.kind === 'overlay') return 'overlay';
+  if (shown.kind === 'phone' || shown.kind === 'icon' || shown.kind === 'device') return 'phone_screen';
+  return null;                               // notify, dm, post
+}
+
+/** The script's beats, numbered as the Script tab numbers them. */
+export function scriptBeats(scriptText) {
+  const script = normalizeBeatHeaders(scriptText || '');
+  if (!HAS_BEAT_HEADER.test(script)) return [];
+  return script
+    .split(BEAT_SPLIT)
+    .filter((s) => /^\s*##\s*BEAT:/i.test(s))
+    .map((section, i) => {
+      const [header, ...lines] = section.split('\n');
+      const label = (header.match(/##\s*BEAT:\s*(.+)/i)?.[1] || '').trim();
+      return { number: headerNumber(label) || i + 1, label, lines };
+    });
+}
+
+/** A message cue's content: enough words, and a sender where the form wants one. */
+function messageContent(message) {
+  if (!String(message.text || '').trim()) return { ok: false, why: 'The message has no words yet.' };
+  if (message.kind !== 'post' && !message.who) return { ok: false, why: 'The message names no sender.' };
+  return { ok: true, why: null };
+}
+
+/**
+ * Whether the phone can show a message of this kind at all: a screen the
+ * phone can draw has a content zone of the matching type. The runtime draws
+ * notifications, DMs and posts from a screen's content zones
+ * (components/ScreenContentRenderer), never from the cue itself.
+ */
+const MESSAGE_ZONE_TYPES = {
+  notify: ['notifications', 'feed_notifications'],
+  dm: ['dm_thread', 'pulse_messages'],
+  post: ['feed_posts', 'pulse_feed', 'feed_post'],
+};
+export function messageRuntime(kind, screens = []) {
+  const wanted = MESSAGE_ZONE_TYPES[kind] || [];
+  const zonesOf = (s) => s?.content_zones || s?.metadata?.content_zones || [];
+  const host = screens.find((s) => zonesOf(s).some((z) => wanted.includes(z?.content_type)));
+  return host ? { ok: true, on: host.name || host.id } : { ok: false, on: null };
+}
+
+/**
+ * One row per `[UI:]` cue in the script.
+ *
+ * @param {string} scriptText
+ * @param {object} ctx
+ * @param {object} ctx.on            { screens, overlays, icons, phoneFrame }, as scriptMoments reads it;
+ *                                   `overlays` entries may carry `status` and `asset_id` from
+ *                                   episodeOverlaysService, and `screens` carry `asset_id`.
+ * @param {Map}    [ctx.diagnostics] from lib/phoneScreenDiagnostics
+ * @param {Set}    [ctx.placedIds]   asset ids the live edit resolves (from /edit/sources images)
+ * @param {Set}    [ctx.unresolvedIds] asset ids the live edit names that resolve to nothing
+ * @param {object} [ctx.canPlace]    { overlay, phone_screen, gameplay_action } from /edit/sources
+ * @param {number[]} [ctx.lockedBeats] episodes.script_locked_beats
+ */
+export function requirementRows(scriptText, {
+  on = {},
+  diagnostics = new Map(),
+  placedIds = new Set(),
+  unresolvedIds = new Set(),
+  canPlace = {},
+  lockedBeats = [],
+} = {}) {
+  const locked = new Set((lockedBeats || []).map(Number));
+  const screens = on.screens || [];
+  const incoming = new Map();
+  for (const s of screens) {
+    for (const z of (s.screen_links || s.metadata?.screen_links || [])) {
+      if (z?.target) incoming.set(z.target, (incoming.get(z.target) || 0) + 1);
+    }
+  }
+
+  const rows = [];
+  const beats = scriptBeats(scriptText);
+  let carried = false;
+  let prevNumber = null;
+
+  for (const beat of beats) {
+    const phoneUp = phoneUpAtBeat(beat.number, carried, prevNumber);
+    const cutscene = isCutsceneBeat(beat.number);
+    beat.lines.forEach((line, lineIndex) => {
+      const moment = parseMoment(line);
+      if (!moment) return;
+      const shown = resolveMoment(moment, on);
+      const kind = placementKind(shown);
+      const row = {
+        beat: beat.number,
+        beat_label: beat.label,
+        line_index: lineIndex,
+        verb: moment.verb,
+        target: moment.target,
+        draft: !locked.has(Number(beat.number)),
+        resolved: shown,
+        placement_kind: kind,
+      };
+
+      // ── capability ──────────────────────────────────────────────────────
+      if (cutscene && shown && (shown.kind === 'phone' || shown.kind === 'icon' || shown.kind === 'device' || MESSAGE_KINDS.has(shown.kind))) {
+        row.capability = CAPABILITY.NOT_YET;
+        row.capability_reason = 'The cutscene has no phone in it, so this shows nothing on screen.';
+      } else if (!kind) {
+        row.capability = CAPABILITY.NOT_YET;
+        row.capability_reason = shown
+          ? 'The edit has no item kind for this yet.'
+          : 'Nothing to place until this cue names something.';
+      } else if (!canPlace[kind]) {
+        row.capability = CAPABILITY.NOT_YET;
+        row.capability_reason = `The edit cannot hold a ${kind.replace('_', ' ')} item yet (Gate 2b).`;
+      } else {
+        row.capability = CAPABILITY.PLACEABLE;
+        row.capability_reason = null;
+      }
+
+      // ── readiness ───────────────────────────────────────────────────────
+      if (!shown) {
+        row.readiness = READINESS.MISSING;
+        row.readiness_reason = `Nothing on the phone or in this episode's overlays is called "${moment.target}".`;
+      } else if (shown.ambiguous) {
+        row.readiness = READINESS.NEEDS_REVIEW;
+        row.readiness_reason = `"${moment.target}" could be ${shown.candidates.join(' or ')}. Choose it on the Script tab.`;
+      } else if (shown.match === 'fuzzy') {
+        row.readiness = READINESS.NEEDS_REVIEW;
+        row.readiness_reason = `"${moment.target}" was matched loosely to "${shown.name}". Confirm it on the Script tab.`;
+      } else if (MESSAGE_KINDS.has(shown.kind)) {
+        const message = messageOf(moment);
+        const content = messageContent(message);
+        row.message = { ...message, runtime: messageRuntime(message.kind, screens) };
+        row.readiness = content.ok ? READINESS.READY : READINESS.NEEDS_REVIEW;
+        row.readiness_reason = content.why;
+        if (content.ok && !row.message.runtime.ok) {
+          // Content is fine; the phone has nowhere to draw it.
+          row.capability = CAPABILITY.NOT_YET;
+          row.capability_reason = 'No screen has a content zone that shows this kind of message.';
+        }
+      } else if (shown.kind === 'overlay') {
+        const piece = (on.overlays || []).find((o) => o.key === shown.key);
+        row.readiness = PIECE_READINESS[piece?.status] || READINESS.MISSING;
+        row.readiness_reason = piece?.status === 'outdated' && piece.made_for
+          ? `Made for "${piece.made_for}".`
+          : null;
+      } else if (shown.kind === 'phone') {
+        const screen = screens.find((s) => s.id === shown.key);
+        const status = screenCardStatus({
+          hasImage: Boolean(screen?.url),
+          displayable: Boolean(shown.url) || Boolean(screen?.url),
+          diagnostics: diagnostics.get(shown.key),
+          isHome: Boolean(screen?.is_home),
+          incoming: incoming.get(shown.key) || 0,
+        });
+        row.screen_status = status;
+        row.readiness = status.ready ? READINESS.READY : READINESS.NEEDS_REVIEW;
+        row.readiness_reason = status.ready ? null : status.lines.filter((l) => l.warn).map((l) => l.text).join(' · ');
+      } else {
+        // An icon, or the phone itself: it resolved, so it is there.
+        row.readiness = READINESS.READY;
+        row.readiness_reason = null;
+      }
+
+      // ── editor usage ────────────────────────────────────────────────────
+      const assetId = shown?.asset_id ? String(shown.asset_id) : null;
+      if (assetId && unresolvedIds.has(assetId)) row.usage = USAGE.UNRESOLVED;
+      else if (assetId && placedIds.has(assetId)) row.usage = USAGE.USED;
+      else row.usage = USAGE.NOT_PLACED;
+
+      rows.push(row);
+    });
+    carried = phoneUp;
+    prevNumber = beat.number;
+  }
+  return rows;
+}
+
+/**
+ * The live edit's broken placements, on their own (E3): what /edit/sources
+ * reports as unresolved, whatever the script says. A placement whose cue was
+ * deleted is still broken, so this never passes through the cue rows.
+ */
+export function brokenPlacements(sources = {}) {
+  return (sources.images_unresolved || []).map((u) => ({
+    id: u.id,
+    reason: u.reason,
+    name: u.name || null,
+  }));
+}
+
+/**
+ * The counts the board shows. Draft (unlocked) beats are listed but kept out
+ * of the approved totals (Evoni, 2026-11-29, decision 2).
+ */
+export function readinessTotals(rows = []) {
+  const approved = rows.filter((r) => !r.draft);
+  const count = (list, value) => list.filter((r) => r.readiness === value).length;
+  return {
+    approved: {
+      total: approved.length,
+      ready: count(approved, READINESS.READY),
+      missing: count(approved, READINESS.MISSING),
+      outdated: count(approved, READINESS.OUTDATED),
+      needs_review: count(approved, READINESS.NEEDS_REVIEW),
+      not_yet_available: approved.filter((r) => r.capability === CAPABILITY.NOT_YET).length,
+    },
+    draft: { total: rows.length - approved.length },
+  };
+}
