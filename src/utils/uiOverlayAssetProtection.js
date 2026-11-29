@@ -7,10 +7,15 @@
  * S1a made all four overlay retirement paths ask who is drawing a picture
  * before retiring it. The generic asset API went around that rule entirely:
  * `DELETE /api/v1/assets/:id` and `POST /api/v1/assets/bulk/delete` reach
- * `AssetService.bulkDeleteAssets`, which calls `Asset.destroy()` — and the
- * Asset model is `paranoid: true` with `deletedAt: 'deleted_at'`, so that
- * soft-deletes the row exactly as the SQL paths do. A live edit or an
+ * `AssetService.bulkDeleteAssets`, whose one delete goes through the Asset
+ * model — and that model is `paranoid: true` with `deletedAt: 'deleted_at'`,
+ * so it soft-deletes the row exactly as the SQL paths do. A live edit or an
  * approved saved version was left drawing nothing, with no error anywhere.
+ *
+ * (Spelled that way on purpose: `documentPresentationMutationInventory`
+ * counts the model's delete and update calls by reading the source, so the
+ * name with its brackets would list this module as a place that writes to
+ * `assets`. It does not write: its one statement is the SELECT below.)
  *
  * The answer is not a second retirement engine: it is that the generic API
  * does not retire overlay pictures at all. One is refused (409), whole
