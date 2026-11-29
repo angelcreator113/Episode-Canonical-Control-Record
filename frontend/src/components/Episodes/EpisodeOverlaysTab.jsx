@@ -45,7 +45,7 @@ import EpisodeLibraryOverlays from './EpisodeLibraryOverlays';
 import EpisodeOverlayReadiness from './EpisodeOverlayReadiness';
 import EpisodeStatsPanel from '../StatsPanel/EpisodeStatsPanel';
 import EventDocuments from '../EventPackage/EventDocuments';
-import { overlayRows } from '../../lib/episodeOverlays';
+import { overlayRows, artworkInventory } from '../../lib/episodeOverlays';
 import PieceImage from '../Wardrobe/PieceImage';
 import './EpisodeOverlaysTab.css';
 
@@ -219,7 +219,14 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
   const event = data?.event || invitation?.event || null;
   const phoneHubPath = showId ? `/shows/${showId}/world?tab=overlays-tab` : '/phone-hub';
   const feedPath = showId ? `/shows/${showId}/world?tab=feed` : null;
-  const needed = overlayRows(pieces).filter((r) => r.needed).length;
+  // The artwork this episode can actually have, and how much of it is made
+  // (Evoni, 2026-11-29). An optional piece nobody made and a piece the
+  // episode cannot have are both left out, because neither is a gap any
+  // action could close -- before this, such an episode read "1 still needed"
+  // for ever. It counts artwork only: what the script asks for is the
+  // readiness board's own answer, and the phone, the PIP and the stats panel
+  // belong to their own systems.
+  const inventory = artworkInventory(pieces);
 
   return (
     <div className="eot-tab" data-testid="episode-overlays-tab">
@@ -230,8 +237,12 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
         <section className="eot-cards" aria-labelledby="eot-cards-title" data-testid="eot-bybeat">
           <div className="eot-cards-head">
             <h2 id="eot-cards-title" className="eot-kicker">This episode&apos;s overlays</h2>
-            <span className="eot-bybeat-needed" data-testid="eot-still-needed">
-              {needed === 0 ? 'all made' : `${needed} still needed`}
+            <span
+              className="eot-bybeat-needed"
+              data-testid="eot-still-needed"
+              title="The artwork this episode can have. It does not count what the script asks for, or the phone, PIP and stats panel, which belong to their own systems."
+            >
+              Artwork: {inventory.made} of {inventory.total} made
             </span>
             <span className="eot-grow" />
             <NewOverlayMenu feedPath={feedPath} phoneHubPath={phoneHubPath} />

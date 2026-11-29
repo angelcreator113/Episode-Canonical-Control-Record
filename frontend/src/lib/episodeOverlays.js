@@ -22,7 +22,7 @@ const KIND = {
 // What each piece shows, in the mock's words.
 const TEXT = {
   title_overlay: 'The episode title',
-  framed_card: 'Full-screen framed title card',
+  framed_card: 'Full-screen title card (optional)',
   invitation: 'Invitation, full screen',
   shopping_list_doc: 'Shopping list',
   offer_letter_doc: 'Offer letter',
@@ -34,6 +34,37 @@ export const DOCUMENT_KEYS = Object.freeze(['invitation', 'shopping_list_doc', '
 /** A piece is still needed until it is approved (not made, or outdated). */
 export function pieceNeeded(piece) {
   return piece?.status !== 'approved';
+}
+
+/**
+ * Does this piece belong in the artwork inventory count? (Evoni, 2026-11-29.)
+ *
+ * The count says how much of the artwork this episode can have is made. It is
+ * not a production-completion check: the script's own demands are the
+ * readiness board's answer, and the phone, the PIP and the stats panel belong
+ * to their own systems and are not artwork pieces at all.
+ *
+ *   format          always counted.
+ *   optional        counted only once it exists. A card someone made is real
+ *                   work and stays visible, outdated included, so it can be
+ *                   brought up to date; a card nobody made is not a gap.
+ *   not_applicable  never counted -- the episode cannot have it, so counting
+ *                   it would ask for something no action could supply.
+ *
+ * A piece with no requirement (an older response, or a client reading a
+ * server that predates the field) counts, which is what the page did before.
+ */
+export function pieceCounts(piece) {
+  if (!piece) return false;
+  if (piece.requirement === 'not_applicable') return false;
+  if (piece.requirement === 'optional') return Boolean(piece.status && piece.status !== 'not_made');
+  return true;
+}
+
+/** The inventory: how many applicable pieces there are, and how many are made. */
+export function artworkInventory(pieces = []) {
+  const counted = (pieces || []).filter(pieceCounts);
+  return { total: counted.length, made: counted.filter((p) => !pieceNeeded(p)).length };
 }
 
 /**
@@ -49,6 +80,8 @@ export function overlayRows(pieces = []) {
       kind: KIND[p.key] || 'Overlay',
       text: `${TEXT[p.key] || p.label}${note}`,
       needed: pieceNeeded(p),
+      requirement: p.requirement || null,
+      counts: pieceCounts(p),
       action: p.status === 'approved' ? 'Edit' : p.status === 'outdated' ? 'Update' : 'Add',
     };
   });

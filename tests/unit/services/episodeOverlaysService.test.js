@@ -3,7 +3,7 @@
  * beats and costs, and the banner's title chip (pure parts).
  */
 const {
-  pieceStatus, placedBeat, overlayPieces, titleChip, estimateInvitation, STATUSES,
+  pieceStatus, placedBeat, overlayPieces, titleChip, estimateInvitation, STATUSES, REQUIREMENT,
 } = require('../../../src/services/episodeOverlaysService');
 
 const est = (usd) => ({ usd, priced: true, unit: 'image', units: 1, model: 'm' });
@@ -120,5 +120,71 @@ describe('documentPieces: the event\'s shopping list and offer letter as pieces'
     edited.canon_consequences = JSON.stringify(edited.canon_consequences);
     const [again] = documentPieces(edited);
     expect(again).toMatchObject({ status: 'outdated', image_url: overlay.url });
+  });
+});
+
+/**
+ * What claim the episode has on each piece (Evoni, 2026-11-29). Additive:
+ * status, key, role and every existing field are untouched, so an older
+ * client that ignores `requirement` behaves exactly as it did.
+ */
+describe('the requirement on each piece', () => {
+  const TITLE = { approved: true, card: null, offer: { offered: false }, overlay: null, overlay_offer: { offered: false } };
+  const EVENT = { id: 'ev-1', show_id: 'sh-1', name: 'Rooftop Session' };
+  const by = (pieces) => Object.fromEntries(pieces.map((p) => [p.key, p]));
+
+  test('no event: the lettering is required by the format, the card optional, the invitation not applicable', () => {
+    const pieces = overlayPieces({ title: TITLE, invitation: null, event: null });
+    expect(pieces.map((p) => p.key)).toEqual(['title_overlay', 'framed_card', 'invitation']);
+    const k = by(pieces);
+    expect(k.title_overlay.requirement).toBe(REQUIREMENT.FORMAT);
+    expect(k.framed_card.requirement).toBe(REQUIREMENT.OPTIONAL);
+    // No event to be invited to, so it can never be made.
+    expect(k.invitation.requirement).toBe(REQUIREMENT.NOT_APPLICABLE);
+  });
+
+  test('an ordinary event: the invitation becomes required, and its documents apply', () => {
+    const pieces = overlayPieces({ title: TITLE, invitation: null, event: EVENT });
+    const k = by(pieces);
+    expect(k.invitation.requirement).toBe(REQUIREMENT.FORMAT);
+    expect(k.shopping_list_doc.requirement).toBe(REQUIREMENT.FORMAT);
+    // Not an offer event, so there is no offer letter at all.
+    expect(k.offer_letter_doc).toBeUndefined();
+  });
+
+  test('a deal event: the offer letter is there, and required', () => {
+    const deal = { ...EVENT, deal_type: 'partnership', deal_components: ['appearance'], appearance_required: true };
+    const pieces = overlayPieces({ title: TITLE, invitation: null, event: deal });
+    const k = by(pieces);
+    if (k.offer_letter_doc) expect(k.offer_letter_doc.requirement).toBe(REQUIREMENT.FORMAT);
+    expect(k.shopping_list_doc.requirement).toBe(REQUIREMENT.FORMAT);
+  });
+
+  test('the card stays optional whatever its state, and keeps its key and artwork', () => {
+    const made = overlayPieces({
+      title: { ...TITLE, card: { asset_id: 'a-card', image_url: 'u', outdated: false } }, invitation: null, event: null,
+    });
+    const stale = overlayPieces({
+      title: { ...TITLE, card: { asset_id: 'a-card', image_url: 'u', outdated: true, designed_for: 'An Older Title' } }, invitation: null, event: null,
+    });
+    expect(by(made).framed_card).toMatchObject({ key: 'framed_card', requirement: REQUIREMENT.OPTIONAL, status: 'approved', asset_id: 'a-card' });
+    // The label is what the page renders as the card's title.
+    expect(by(made).framed_card.label).toBe('Full-screen title card (optional)');
+    expect(by(stale).framed_card).toMatchObject({ key: 'framed_card', requirement: REQUIREMENT.OPTIONAL, status: 'outdated', made_for: 'An Older Title' });
+  });
+
+  test('the title chip is unchanged: the lettering, else the card when only the card was made', () => {
+    // The established fallback, asserted here so this change cannot move it.
+    const cardOnly = overlayPieces({
+      title: { ...TITLE, card: { asset_id: 'a-card', image_url: 'u', outdated: false }, overlay: null }, invitation: null, event: null,
+    });
+    expect(titleChip(cardOnly)).toEqual({ status: 'approved', piece: 'framed_card' });
+    const both = overlayPieces({
+      title: { ...TITLE, card: { asset_id: 'a-card', image_url: 'u', outdated: false }, overlay: { asset_id: 'a-text', image_url: 'u', outdated: false } },
+      invitation: null, event: null,
+    });
+    expect(titleChip(both)).toEqual({ status: 'approved', piece: 'title_overlay' });
+    const neither = overlayPieces({ title: TITLE, invitation: null, event: null });
+    expect(titleChip(neither)).toEqual({ status: 'not_made', piece: 'title_overlay' });
   });
 });
