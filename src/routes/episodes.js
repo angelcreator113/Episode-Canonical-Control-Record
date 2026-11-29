@@ -358,11 +358,20 @@ router.get('/:id/events', validateUUIDParam('id'), requireAuth, async (req, res)
 // ==================== TITLE APPROVAL + TITLE CARD (Task #2386, P11) ====================
 // services/episodeTitleCardService.js holds the rules; these handlers only
 // map its errors (TitleCardError status/code, image budget 429) to JSON.
-function sendTitleCardError(res, err, where) {
+function sendTitleCardError(res, res_err, where) {
   const { isBudgetError } = require('../services/imageCostService');
+  // S1c: a refusal because editing work still draws the artwork keeps its own
+  // 409 and its blocked_by, and a lost lock race becomes the house's
+  // retryable 409, rather than either being flattened into a 500.
+  const err = require('../utils/episodeTitleAssetLock').asOverlayRetirementError(res_err);
   console.error(`[EpisodeTitleCard] ${where} failed:`, err.message);
   const status = isBudgetError(err) ? 429 : (err.status && err.status < 600 ? err.status : 500);
-  return res.status(status).json({ success: false, error: err.message, code: err.code || null });
+  return res.status(status).json({
+    success: false,
+    error: err.message,
+    code: err.code || null,
+    ...(err.blocked_by ? { blocked_by: err.blocked_by } : {}),
+  });
 }
 
 // Approval and card state, with the design/redesign offer and its estimate.

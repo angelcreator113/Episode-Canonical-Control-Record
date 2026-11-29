@@ -20,11 +20,18 @@ const {
   protectDocumentPresentations, refuseDocumentPresentationType, isDocumentPresentationType, exceptDocumentPresentations,
   hideDocumentPresentations, isAdmin,
 } = require('../utils/documentPresentationAssets');
+const {
+  protectUiOverlayAssets, refuseManagedOverlay, UiOverlayManagedError,
+} = require('../utils/uiOverlayAssetProtection');
 
 // A document presentation is kept by its document (V2-2a): the operations
 // below that change assets refuse one, whichever of these names it.
 const presentationById = protectDocumentPresentations((req) => req.params.id);
 const presentationAmongIds = protectDocumentPresentations((req) => req.body?.assetIds);
+// An overlay picture is removed where it is made, so that path can ask who is
+// still drawing it (S1a). Deleting one here is refused, whole request (G1).
+const overlayById = protectUiOverlayAssets((req) => req.params.id);
+const overlayAmongIds = protectUiOverlayAssets((req) => req.body?.assetIds);
 // The four bulk routes take a list of asset id strings and nothing else.
 const assetIdList = validateBodyAssetIds('assetIds');
 // Reading one through this API is an ADMIN's. Anyone else is answered as
@@ -598,7 +605,7 @@ router.post('/labels', requireAuth, async (req, res) => {
  * POST /api/v1/assets/bulk/delete
  * Bulk delete assets
  */
-router.post('/bulk/delete', requireAuth, assetIdList, presentationAmongIds, async (req, res) => {
+router.post('/bulk/delete', requireAuth, assetIdList, presentationAmongIds, overlayAmongIds, async (req, res) => {
   try {
     const { assetIds } = req.body;
 
@@ -618,7 +625,8 @@ router.post('/bulk/delete', requireAuth, assetIdList, presentationAmongIds, asyn
     });
   } catch (error) {
     console.error('Bulk delete failed:', error);
-    res.status(500).json({
+    if (error instanceof UiOverlayManagedError) return refuseManagedOverlay(res, error.blocked_by);
+    return res.status(500).json({
       error: 'Bulk delete failed',
       message: error.message,
     });
@@ -1113,7 +1121,7 @@ router.put('/:id', validateUUIDParam('id'), requireAuth, refuseDocumentPresentat
  * DELETE /api/v1/assets/:id
  * Delete asset
  */
-router.delete('/:id', validateUUIDParam('id'), requireAuth, presentationById, async (req, res) => {
+router.delete('/:id', validateUUIDParam('id'), requireAuth, presentationById, overlayById, async (req, res) => {
   try {
     const { id } = req.params;
     await AssetService.bulkDeleteAssets([id]);
@@ -1124,7 +1132,10 @@ router.delete('/:id', validateUUIDParam('id'), requireAuth, presentationById, as
     });
   } catch (error) {
     console.error('Failed to delete asset:', error);
-    res.status(500).json({
+    // The overlay refusal keeps its own 409 rather than being flattened to a
+    // 500; the middleware answers first, so this is the internal-caller path.
+    if (error instanceof UiOverlayManagedError) return refuseManagedOverlay(res, error.blocked_by);
+    return res.status(500).json({
       error: 'Failed to delete asset',
       message: error.message,
     });
