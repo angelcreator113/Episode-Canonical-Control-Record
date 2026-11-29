@@ -65,12 +65,23 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
   const ordinary2 = uuid();
   const ordinaryBulk = uuid();
 
+  // An episode with a current title design and three that are no longer it:
+  // one still drawn by a live Editor item, one named only by a saved version,
+  // one already retired. The rule must answer all four the same way, because
+  // none of its conditions is "is this the current design".
+  const episode = uuid();
+  const current = uuid();
+  const historicalLive = uuid();
+  const historicalVersion = uuid();
+  const alreadyRetired = uuid();
+  const liveItem = uuid();
+
   const rowOf = async (id) => (await q('SELECT * FROM assets WHERE id = :id', { id }))[0];
-  const insertAsset = (id, type, role, name) => run(
-    `INSERT INTO assets (id, name, asset_type, asset_role, asset_group, asset_scope, category, show_id,
+  const insertAsset = (id, type, role, name, forEpisode = null) => run(
+    `INSERT INTO assets (id, name, asset_type, asset_role, asset_group, asset_scope, category, show_id, episode_id,
        approval_status, s3_url_raw, s3_url_processed, metadata, created_at, updated_at)
-     VALUES (:id, :name, :type, :role, 'EPISODE', 'SHOW', 'overlay', :show, 'approved', :url, :url, '{}'::jsonb, NOW(), NOW())`,
-    { id, name, type, role, show, url: `https://x.s3.amazonaws.com/${id}.png` }
+     VALUES (:id, :name, :type, :role, 'EPISODE', 'SHOW', 'overlay', :show, :forEpisode, 'approved', :url, :url, '{}'::jsonb, NOW(), NOW())`,
+    { id, name, type, role, show, forEpisode, url: `https://x.s3.amazonaws.com/${id}.png` }
   );
 
   beforeAll(async () => {
@@ -85,10 +96,43 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
     await insertAsset(ordinary, 'PROMO_LALA', 'CHAR.HOST.LALA', `G1 ordinary ${show.slice(0, 8)}`);
     await insertAsset(ordinary2, 'EPISODE_FRAME', 'CHAR.HOST.LALA', `G1 ordinary two ${show.slice(0, 8)}`);
     await insertAsset(ordinaryBulk, 'EPISODE_FRAME', 'CHAR.HOST.LALA', `G1 ordinary bulk ${show.slice(0, 8)}`);
+
+    // The episode, its current title design and three superseded ones.
+    await run('INSERT INTO episodes (id, title, show_id, created_at, updated_at) VALUES (:episode, :title, :show, NOW(), NOW())',
+      { episode, title: `G1 episode ${show.slice(0, 8)}`, show });
+    const TEXT = 'UI.OVERLAY.EPISODE_TITLE_TEXT';
+    await insertAsset(current, 'UI_OVERLAY', TEXT, `G1 current title ${show.slice(0, 8)}`, episode);
+    await insertAsset(historicalLive, 'UI_OVERLAY', TEXT, `G1 historical live ${show.slice(0, 8)}`, episode);
+    await insertAsset(historicalVersion, 'UI_OVERLAY', TEXT, `G1 historical version ${show.slice(0, 8)}`, episode);
+    await insertAsset(alreadyRetired, 'UI_OVERLAY', TEXT, `G1 already retired ${show.slice(0, 8)}`, episode);
+    await run('UPDATE episodes SET title_overlay_asset_id = :current WHERE id = :episode', { current, episode });
+    await run('UPDATE assets SET deleted_at = NOW() WHERE id = :id', { id: alreadyRetired });
+    // A live Editor item still draws the first superseded one.
+    await run(
+      `INSERT INTO timeline_items (id, episode_id, kind, anchor_kind, anchor_beat, "values", created_at, updated_at)
+       VALUES (:liveItem, :episode, 'overlay', 'beat_start', 1, CAST(:values AS jsonb), NOW(), NOW())`,
+      { liveItem, episode, values: JSON.stringify({ asset_id: historicalLive }) }
+    );
+    // A saved version names the second, with no live item of its own.
+    await run(
+      `INSERT INTO edit_versions (episode_id, name, snapshot, snapshot_sha256, edit_revision, script_revision, script_seq, created_by, created_at, updated_at)
+       VALUES (:episode, 'G1 saved version', CAST(:snapshot AS jsonb), :hash, 1, :scriptRevision, 1, :user, NOW(), NOW())`,
+      {
+        episode,
+        snapshot: JSON.stringify({ items: [{ kind: 'overlay', values: { asset_id: historicalVersion } }] }),
+        hash: 'a'.repeat(64),
+        scriptRevision: `sr1-${'b'.repeat(40)}`,
+        user: uuid(),
+      }
+    );
   });
 
   afterAll(async () => {
+    await run('DELETE FROM timeline_items WHERE episode_id = :episode', { episode }).catch((e) => console.error('cleanup items:', e.message));
+    await run('DELETE FROM edit_versions WHERE episode_id = :episode', { episode }).catch((e) => console.error('cleanup versions:', e.message));
+    await run('UPDATE episodes SET title_overlay_asset_id = NULL WHERE id = :episode', { episode }).catch((e) => console.error('cleanup stamp:', e.message));
     await run('DELETE FROM assets WHERE show_id = :show', { show }).catch((e) => console.error('cleanup assets:', e.message));
+    await run('DELETE FROM episodes WHERE id = :episode', { episode }).catch((e) => console.error('cleanup episodes:', e.message));
     await run('DELETE FROM shows WHERE id = :show', { show }).catch((e) => console.error('cleanup shows:', e.message));
   });
 
@@ -173,6 +217,69 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
       const res = await as('editor', request(app).post('/api/v1/assets/bulk/delete').send({ assetIds: [ordinaryBulk] }));
       expect(res.status).toBe(200);
       expect((await rowOf(ordinaryBulk)).deleted_at).not.toBeNull();
+    });
+  });
+
+  describe('a historical overlay picture is protected exactly as the current one', () => {
+    const countItems = async () => (await q(
+      `SELECT count(*)::int AS n FROM timeline_items WHERE id = :liveItem AND deleted_at IS NULL`, { liveItem }))[0].n;
+    const countVersions = async () => (await q(
+      `SELECT count(*)::int AS n FROM edit_versions WHERE episode_id = :episode AND deleted_at IS NULL`, { episode }))[0].n;
+
+    it('the episode\'s current title design is refused', async () => {
+      const before = await rowOf(current);
+      const res = await as('editor', request(app).delete(`/api/v1/assets/${current}`));
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject(MANAGED);
+      expect(await rowOf(current)).toEqual(before);
+    });
+
+    it('one superseded but still drawn by a live Editor item is refused, and the item survives', async () => {
+      expect(await countItems()).toBe(1);
+      const before = await rowOf(historicalLive);
+      // It is not the episode's current design.
+      const stamp = (await q('SELECT title_overlay_asset_id AS id FROM episodes WHERE id = :episode', { episode }))[0].id;
+      expect(String(stamp)).not.toBe(historicalLive);
+      const res = await as('editor', request(app).delete(`/api/v1/assets/${historicalLive}`));
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject(MANAGED);
+      expect(await rowOf(historicalLive)).toEqual(before);
+      expect(await countItems()).toBe(1);
+    });
+
+    it('one named only by a saved version is refused, and the version survives', async () => {
+      expect(await countVersions()).toBe(1);
+      const before = await rowOf(historicalVersion);
+      const res = await as('editor', request(app).delete(`/api/v1/assets/${historicalVersion}`));
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject(MANAGED);
+      expect(await rowOf(historicalVersion)).toEqual(before);
+      expect(await countVersions()).toBe(1);
+    });
+
+    it('one already retired is still refused, and its row is not touched further', async () => {
+      const before = await rowOf(alreadyRetired);
+      expect(before.deleted_at).not.toBeNull();
+      const res = await as('editor', request(app).delete(`/api/v1/assets/${alreadyRetired}`));
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject(MANAGED);
+      // Not hard-deleted, and not re-stamped with a new deleted_at.
+      expect(await rowOf(alreadyRetired)).toEqual(before);
+    });
+
+    it('a bulk list mixing current, historical, retired and ordinary deletes nothing', async () => {
+      const ids = [ordinary2, current, historicalLive, historicalVersion, alreadyRetired];
+      const before = await Promise.all(ids.map(rowOf));
+      const res = await as('editor', request(app).post('/api/v1/assets/bulk/delete').send({ assetIds: ids }));
+      expect(res.status).toBe(409);
+      expect(res.body).toMatchObject(MANAGED);
+      // Every protected id is named, and the ordinary one is untouched.
+      expect(res.body.blocked_by.map((b) => b.asset_id).sort())
+        .toEqual([current, historicalLive, historicalVersion, alreadyRetired].sort());
+      expect(await Promise.all(ids.map(rowOf))).toEqual(before);
+      expect((await rowOf(ordinary2)).deleted_at).toBeNull();
+      expect(await countItems()).toBe(1);
+      expect(await countVersions()).toBe(1);
     });
   });
 
