@@ -20,6 +20,8 @@ describe('the three dimensions stay independent', () => {
     const rows = rowsFor(script({ n: 2, lines: ['[UI:OPEN home]'] }), {
       on: { screens: [home, screen('closet')] },
       diagnostics: new Map([['home', { counts: { tap: 1, icon: 0, content: 0 }, issues: [], missingTarget: 0, brokenTarget: 0 }]]),
+      // Read, and nothing placed: that has to be said, not implied.
+      placedIds: new Set(), unresolvedIds: new Set(),
       lockedBeats: [2],
     });
     expect(rows).toHaveLength(1);
@@ -33,7 +35,7 @@ describe('the three dimensions stay independent', () => {
     const piece = { key: 'title_overlay', label: 'Title overlay', status: 'outdated', made_for: 'The Old Name', asset_id: 'a-1', image_url: 'u' };
     const rows = rowsFor(script({ n: 3, lines: ['[UI:DISPLAY title_overlay]'] }), {
       on: { screens: [], overlays: [piece] },
-      placedIds: new Set(['a-1']),
+      placedIds: new Set(['a-1']), unresolvedIds: new Set(),
       lockedBeats: [3],
     });
     expect(rows[0].readiness).toBe(READINESS.OUTDATED);
@@ -46,10 +48,47 @@ describe('the three dimensions stay independent', () => {
     const piece = { key: 'invitation', label: 'Invitation', status: 'approved', asset_id: 'a-2', image_url: 'u' };
     const rows = rowsFor(script({ n: 5, lines: ['[UI:DISPLAY invitation]'] }), {
       on: { screens: [], overlays: [piece] },
-      unresolvedIds: new Set(['a-2']),
+      placedIds: new Set(), unresolvedIds: new Set(['a-2']),
       lockedBeats: [5],
     });
     expect(rows[0].usage).toBe(USAGE.UNRESOLVED);
+  });
+});
+
+describe('unknown placement is not "not placed"', () => {
+  const on = { screens: [screen('closet', { is_home: true })], overlays: [] };
+  const diagnostics = new Map([['closet', { counts: { tap: 0, icon: 0, content: 0 }, issues: [], missingTarget: 0, brokenTarget: 0 }]]);
+  const text = script({ n: 8, lines: ['[UI:OPEN closet]'] });
+
+  test('with the editor unread, usage is UNKNOWN and readiness still answers', () => {
+    // null, not an empty Set: the sources were never read.
+    const rows = rowsFor(text, { on, diagnostics, lockedBeats: [8] });
+    expect(rows[0].usage).toBe(USAGE.UNKNOWN);
+    expect(rows[0].readiness).toBe(READINESS.READY);   // readiness does not depend on the editor
+  });
+
+  test('with the editor read and nothing placed, usage is NOT_PLACED', () => {
+    const rows = rowsFor(text, { on, diagnostics, placedIds: new Set(), unresolvedIds: new Set(), lockedBeats: [8] });
+    expect(rows[0].usage).toBe(USAGE.NOT_PLACED);
+  });
+
+  test('one set without the other is still unread, not half-known', () => {
+    expect(rowsFor(text, { on, diagnostics, placedIds: new Set(), lockedBeats: [8] })[0].usage).toBe(USAGE.UNKNOWN);
+    expect(rowsFor(text, { on, diagnostics, unresolvedIds: new Set(), lockedBeats: [8] })[0].usage).toBe(USAGE.UNKNOWN);
+  });
+
+  test('a cue that names no asset at all is NOT_PLACED, not unknown', () => {
+    // A message names nothing to place; that is a verified answer.
+    const rows = rowsFor(script({ n: 4, lines: ['[UI:NOTIFY Sable: Here]'] }), {
+      on: { screens: [screen('mail', { content_zones: [{ content_type: 'notifications' }] })] },
+      placedIds: new Set(), unresolvedIds: new Set(), lockedBeats: [4],
+    });
+    expect(rows[0].usage).toBe(USAGE.NOT_PLACED);
+  });
+
+  test('the totals count how many placements are unknown', () => {
+    const rows = rowsFor(text, { on, diagnostics, lockedBeats: [8] });
+    expect(readinessTotals(rows).approved.usage_unknown).toBe(1);
   });
 });
 

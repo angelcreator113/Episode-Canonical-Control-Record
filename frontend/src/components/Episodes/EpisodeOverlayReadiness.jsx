@@ -42,6 +42,7 @@ const USAGE_LABEL = {
   [USAGE.USED]: 'Used in Editor',
   [USAGE.UNRESOLVED]: 'Placed, unresolvable',
   [USAGE.NOT_PLACED]: 'Not placed',
+  [USAGE.UNKNOWN]: 'Editor usage unknown',
 };
 const BROKEN_REASON = {
   retired: 'the picture was retired',
@@ -52,12 +53,18 @@ const BROKEN_REASON = {
 
 export default function EpisodeOverlayReadiness({ episode, showId }) {
   const episodeId = episode?.id;
-  const [onScreen, setOnScreen] = useState(EMPTY_ON_SCREEN);
-  const [sources, setSources] = useState(null);
+  // Readiness cannot be answered before the episode's screens and overlays are
+  // read: with nothing to resolve against, every cue would look Missing. So the
+  // board waits rather than showing a false answer it then takes back.
+  const [onScreen, setOnScreen] = useState(null);
+  // 'loading' | 'ready' | 'failed'. A failed read leaves placement UNKNOWN,
+  // never "not placed" (Evoni, 2026-11-29).
+  const [sources, setSources] = useState({ state: 'loading', data: null });
 
   useEffect(() => {
     if (!episodeId) return undefined;
     let cancelled = false;
+    setOnScreen(null);
     loadOnScreen(api, { showId, episodeId, logTag: 'EpisodeOverlayReadiness' })
       .then((next) => { if (!cancelled) setOnScreen(next); });
     return () => { cancelled = true; };
@@ -66,32 +73,35 @@ export default function EpisodeOverlayReadiness({ episode, showId }) {
   useEffect(() => {
     if (!episodeId) return undefined;
     let cancelled = false;
+    setSources({ state: 'loading', data: null });
     api.get(`/api/v1/episodes/${episodeId}/edit/sources`)
-      .then((res) => { if (!cancelled) setSources(res.data?.data || res.data || null); })
+      .then((res) => { if (!cancelled) setSources({ state: 'ready', data: res.data?.data || res.data || {} }); })
       .catch((err) => {
-        // The editor's own read: without it the board still shows readiness,
-        // and says nothing about placement rather than guessing.
+        // The editor's own read. Without it the board still answers readiness,
+        // which does not depend on it, and says placement is unknown.
         console.error('[EpisodeOverlayReadiness] edit sources load failed:', err);
-        if (!cancelled) setSources(null);
+        if (!cancelled) setSources({ state: 'failed', data: null });
       });
     return () => { cancelled = true; };
   }, [episodeId]);
 
   const diagnostics = useMemo(() => phoneScreenDiagnostics(
-    [...(onScreen.screens || []), ...(onScreen.icons || [])],
+    [...(onScreen?.screens || []), ...(onScreen?.icons || [])],
   ), [onScreen]);
 
-  const rows = useMemo(() => requirementRows(episode?.script_content || '', {
+  const known = sources.state === 'ready';
+  const rows = useMemo(() => (onScreen ? requirementRows(episode?.script_content || '', {
     on: onScreen,
     diagnostics,
-    placedIds: new Set((sources?.images || []).map((i) => String(i.id))),
-    unresolvedIds: new Set((sources?.images_unresolved || []).map((u) => String(u.id))),
-    canPlace: sources?.can_place || {},
+    // null, not an empty Set, until the editor's sources are really read.
+    placedIds: known ? new Set((sources.data?.images || []).map((i) => String(i.id))) : null,
+    unresolvedIds: known ? new Set((sources.data?.images_unresolved || []).map((u) => String(u.id))) : null,
+    canPlace: sources.data?.can_place || {},
     lockedBeats: Array.isArray(episode?.script_locked_beats) ? episode.script_locked_beats : [],
-  }), [episode?.script_content, episode?.script_locked_beats, onScreen, diagnostics, sources]);
+  }) : []), [episode?.script_content, episode?.script_locked_beats, onScreen, diagnostics, sources, known]);
 
   const totals = useMemo(() => readinessTotals(rows), [rows]);
-  const broken = useMemo(() => brokenPlacements(sources || {}), [sources]);
+  const broken = useMemo(() => brokenPlacements(sources.data || {}), [sources]);
 
   if (!episodeId) return null;
 
@@ -109,7 +119,9 @@ export default function EpisodeOverlayReadiness({ episode, showId }) {
         )}
       </div>
 
-      {rows.length === 0 ? (
+      {onScreen === null ? (
+        <p className="eot-note" data-testid="eor-loading">Checking what the script asks for…</p>
+      ) : rows.length === 0 ? (
         <p className="eot-note" data-testid="eor-none">
           No on-screen cues in this episode&apos;s script yet. A cue looks like
           {' '}<code>[UI:OPEN closet]</code>, written on the <Link to={scriptHref}>Script tab</Link>.
@@ -159,6 +171,13 @@ export default function EpisodeOverlayReadiness({ episode, showId }) {
             </li>
           ))}
         </ul>
+      )}
+
+      {rows.length > 0 && sources.state === 'failed' && (
+        <p className="eot-note" data-testid="eor-usage-unknown">
+          The Video Editor&apos;s sources could not be read, so this page cannot say what is placed.
+          Readiness above is unaffected.
+        </p>
       )}
 
       {broken.length > 0 && (

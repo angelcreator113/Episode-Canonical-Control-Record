@@ -38,11 +38,20 @@ export const READINESS = Object.freeze({
   NEEDS_REVIEW: 'needs_review',
 });
 
-/** Is it in the episode's live edit? */
+/**
+ * Is it in the episode's live edit?
+ *
+ * UNKNOWN is not a nicety: without the editor's own read there is no way to
+ * tell a cue that is genuinely unplaced from one whose placement simply has
+ * not been read yet, and reporting the second as NOT_PLACED is a false
+ * negative a producer would act on (Evoni, 2026-11-29). Pass `placedIds` or
+ * `unresolvedIds` as null to say "not read", and every row reads UNKNOWN.
+ */
 export const USAGE = Object.freeze({
   USED: 'used',
   UNRESOLVED: 'unresolved',     // placed, and resolves to nothing: the render draws nothing
   NOT_PLACED: 'not_placed',
+  UNKNOWN: 'unknown',           // the editor's sources could not be read
 });
 
 /** Can the edit hold an item of this kind at all? */
@@ -112,19 +121,23 @@ export function messageRuntime(kind, screens = []) {
  *                                   `overlays` entries may carry `status` and `asset_id` from
  *                                   episodeOverlaysService, and `screens` carry `asset_id`.
  * @param {Map}    [ctx.diagnostics] from lib/phoneScreenDiagnostics
- * @param {Set}    [ctx.placedIds]   asset ids the live edit resolves (from /edit/sources images)
- * @param {Set}    [ctx.unresolvedIds] asset ids the live edit names that resolve to nothing
+ * @param {Set|null} [ctx.placedIds]   asset ids the live edit resolves (from /edit/sources
+ *                                    images); null means the editor's sources were not read,
+ *                                    and every row's usage is UNKNOWN
+ * @param {Set|null} [ctx.unresolvedIds] asset ids the live edit names that resolve to nothing;
+ *                                    null means the same
  * @param {object} [ctx.canPlace]    { overlay, phone_screen, gameplay_action } from /edit/sources
  * @param {number[]} [ctx.lockedBeats] episodes.script_locked_beats
  */
 export function requirementRows(scriptText, {
   on = {},
   diagnostics = new Map(),
-  placedIds = new Set(),
-  unresolvedIds = new Set(),
+  placedIds = null,
+  unresolvedIds = null,
   canPlace = {},
   lockedBeats = [],
 } = {}) {
+  const usageKnown = placedIds instanceof Set && unresolvedIds instanceof Set;
   const locked = new Set((lockedBeats || []).map(Number));
   const screens = on.screens || [];
   const incoming = new Map();
@@ -221,8 +234,12 @@ export function requirementRows(scriptText, {
       }
 
       // ── editor usage ────────────────────────────────────────────────────
+      // Not read yet, or the read failed: say so rather than claim nothing is
+      // placed. A cue that names no asset at all is a different thing — there
+      // is nothing to place — and reads NOT_PLACED.
       const assetId = shown?.asset_id ? String(shown.asset_id) : null;
-      if (assetId && unresolvedIds.has(assetId)) row.usage = USAGE.UNRESOLVED;
+      if (!usageKnown) row.usage = USAGE.UNKNOWN;
+      else if (assetId && unresolvedIds.has(assetId)) row.usage = USAGE.UNRESOLVED;
       else if (assetId && placedIds.has(assetId)) row.usage = USAGE.USED;
       else row.usage = USAGE.NOT_PLACED;
 
@@ -262,6 +279,7 @@ export function readinessTotals(rows = []) {
       outdated: count(approved, READINESS.OUTDATED),
       needs_review: count(approved, READINESS.NEEDS_REVIEW),
       not_yet_available: approved.filter((r) => r.capability === CAPABILITY.NOT_YET).length,
+      usage_unknown: approved.filter((r) => r.usage === USAGE.UNKNOWN).length,
     },
     draft: { total: rows.length - approved.length },
   };
