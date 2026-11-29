@@ -4,7 +4,8 @@
  */
 import { describe, test, expect } from 'vitest';
 import {
-  requirementRows, brokenPlacements, readinessTotals, placementKind, scriptBeats, messageRuntime,
+  requirementRows, brokenPlacements, readinessTotals, nextActionableRow,
+  placementKind, scriptBeats, messageRuntime,
   READINESS, USAGE, CAPABILITY,
 } from './overlayReadiness';
 
@@ -310,5 +311,109 @@ describe('helpers', () => {
   test('scriptBeats numbers beats as the Script tab does', () => {
     expect(scriptBeats(script({ n: 8, lines: ['x'] }, { n: 9, lines: ['y'] })).map((b) => b.number)).toEqual([8, 9]);
     expect(scriptBeats('no headers here')).toEqual([]);
+  });
+});
+
+/**
+ * E4: the one next task. The selector picks from rows requirementRows already
+ * built; it decides no readiness of its own, so these cases are about what it
+ * is willing to call a task.
+ */
+describe('E4: the next actionable task', () => {
+  const row = (over = {}) => ({
+    beat: 3, line_index: 0, verb: 'OPEN', target: 'closet', draft: false,
+    readiness: READINESS.READY, usage: USAGE.USED, capability: CAPABILITY.PLACEABLE,
+    resolved: { kind: 'overlay', key: 'title_overlay', name: 'Title overlay' },
+    ...over,
+  });
+
+  test('nothing to do when every approved cue is ready and placed', () => {
+    expect(nextActionableRow([row(), row({ beat: 4 })])).toBeNull();
+    expect(nextActionableRow([])).toBeNull();
+    expect(nextActionableRow()).toBeNull();
+  });
+
+  test('artwork comes before placement, because placing the wrong picture is wasted work', () => {
+    const unplaced = row({ beat: 2, usage: USAGE.NOT_PLACED });
+    const missing = row({ beat: 9, readiness: READINESS.MISSING });
+    const picked = nextActionableRow([unplaced, missing]);
+    expect(picked.action).toBe(READINESS.MISSING);
+    expect(picked.row.beat).toBe(9);
+  });
+
+  test('missing, then outdated, then needs review', () => {
+    const needs = row({ beat: 1, readiness: READINESS.NEEDS_REVIEW });
+    const outdated = row({ beat: 2, readiness: READINESS.OUTDATED });
+    const missing = row({ beat: 3, readiness: READINESS.MISSING });
+    expect(nextActionableRow([needs, outdated, missing]).action).toBe(READINESS.MISSING);
+    expect(nextActionableRow([needs, outdated]).action).toBe(READINESS.OUTDATED);
+    expect(nextActionableRow([needs]).action).toBe(READINESS.NEEDS_REVIEW);
+  });
+
+  test('within one kind it keeps script order', () => {
+    const first = row({ beat: 4, readiness: READINESS.MISSING });
+    const later = row({ beat: 11, readiness: READINESS.MISSING });
+    expect(nextActionableRow([first, later]).row.beat).toBe(4);
+  });
+
+  test('a draft beat is never a task: it is the producer\'s own unfinished writing', () => {
+    expect(nextActionableRow([row({ readiness: READINESS.MISSING, draft: true })])).toBeNull();
+  });
+
+  test('a cue the edit cannot hold stays informational, never a task', () => {
+    expect(nextActionableRow([
+      row({ readiness: READINESS.MISSING, capability: CAPABILITY.NOT_YET }),
+      row({ beat: 5, usage: USAGE.NOT_PLACED, capability: CAPABILITY.NOT_YET }),
+    ])).toBeNull();
+  });
+
+  test('an unknown is not a task: unable to verify, and placement still being read or unreadable', () => {
+    // Artwork that never answered. Calling this Missing would be the guess E3
+    // exists to refuse.
+    expect(nextActionableRow([row({ readiness: READINESS.UNVERIFIABLE })])).toBeNull();
+    // Ready artwork whose placement is not known either way.
+    expect(nextActionableRow([row({ usage: USAGE.CHECKING })])).toBeNull();
+    expect(nextActionableRow([row({ usage: USAGE.UNAVAILABLE })])).toBeNull();
+    // Placed-but-unresolvable is a broken placement, reported in its own
+    // section, not this cue's task.
+    expect(nextActionableRow([row({ usage: USAGE.UNRESOLVED })])).toBeNull();
+  });
+
+  test('ready and genuinely not on the timeline is a task', () => {
+    const picked = nextActionableRow([row({ usage: USAGE.NOT_PLACED })]);
+    expect(picked.action).toBe(USAGE.NOT_PLACED);
+    expect(picked.row.resolved.name).toBe('Title overlay');
+  });
+
+  test('NOT_PLACED only ever comes from a finished read, so the task is a verified one', () => {
+    // Driven through requirementRows rather than asserted about it. An
+    // approved overlay reads Ready, so readiness offers no task; with the id
+    // sets absent its placement is CHECKING, so placement offers none either.
+    const piece = { key: 'title_overlay', label: 'Title overlay', status: 'approved', asset_id: 'a-9', image_url: 'u' };
+    const text = script({ n: 1, lines: ['[UI:DISPLAY title_overlay]'] });
+    const checking = rowsFor(text, {
+      on: { screens: [], overlays: [piece] }, lockedBeats: [1], canPlace: { overlay: true },
+    });
+    expect(checking[0].readiness).toBe(READINESS.READY);
+    expect(checking[0].usage).toBe(USAGE.CHECKING);
+    expect(nextActionableRow(checking)).toBeNull();
+
+    // The same cue once the read has finished and it is genuinely not placed.
+    const read = rowsFor(text, {
+      on: { screens: [], overlays: [piece] }, lockedBeats: [1], canPlace: { overlay: true },
+      placedIds: new Set(), unresolvedIds: new Set(), usageState: 'ready',
+    });
+    expect(read[0].usage).toBe(USAGE.NOT_PLACED);
+    expect(nextActionableRow(read).action).toBe(USAGE.NOT_PLACED);
+  });
+
+  test('readinessTotals counts the not-placed cues it is now asked for', () => {
+    const totals = readinessTotals([
+      row({ usage: USAGE.NOT_PLACED }), row({ beat: 5, usage: USAGE.NOT_PLACED }), row({ beat: 6 }),
+      row({ beat: 7, draft: true, usage: USAGE.NOT_PLACED }),
+    ]);
+    expect(totals.approved.not_placed).toBe(2);
+    expect(totals.approved.total).toBe(3);
+    expect(totals.draft.total).toBe(1);
   });
 });
