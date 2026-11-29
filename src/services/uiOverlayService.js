@@ -13,6 +13,7 @@ const { v4: uuidv4 } = require('uuid');
 const axios = require('axios');
 const { S3Client, PutObjectCommand } = require('@aws-sdk/client-s3');
 const { runImageCall } = require('./imageCostService');
+const { lockOverlayAssets, refuseUsedOverlayAssets } = require('../utils/overlayAssetLock');
 
 const S3_BUCKET = process.env.S3_PRIMARY_BUCKET || process.env.AWS_S3_BUCKET;
 const AWS_REGION = process.env.AWS_REGION || 'us-east-1';
@@ -317,10 +318,22 @@ async function generateAllOverlays(showId, models, options = {}) {
           const assetUuid = uuidv4();
           await models.sequelize.transaction(async (t) => {
             if (lifecycle === 'per_episode' && episodeId) {
+              const where = `asset_type = 'UI_OVERLAY' AND show_id = :showId
+                 AND episode_id = :episodeId AND metadata::text LIKE :typePattern AND deleted_at IS NULL`;
+              const replacements = { showId, episodeId, typePattern: `%"overlay_type": "${overlayType.id}"%` };
+              // S1a (Evoni, 2026-11-28): the episode's own version of this
+              // screen is retired here, so it takes the same coordination
+              // rule as every other retirement — the rows FOR UPDATE, then
+              // who draws them, then the write. A live overlay item or a
+              // saved version refuses this one overlay's regeneration
+              // (Promise.allSettled below reports it as a rejection) and
+              // nothing is retired or inserted for it.
+              const locked = await lockOverlayAssets(models.sequelize, { where, replacements }, t);
+              await refuseUsedOverlayAssets(models.sequelize, locked.map((r) => r.id), t,
+                { what: `"${overlayType.name}"` });
               await models.sequelize.query(
-                `UPDATE assets SET deleted_at = NOW() WHERE asset_type = 'UI_OVERLAY' AND show_id = :showId
-                 AND episode_id = :episodeId AND metadata::text LIKE :typePattern AND deleted_at IS NULL`,
-                { replacements: { showId, episodeId, typePattern: `%"overlay_type": "${overlayType.id}"%` }, transaction: t }
+                `UPDATE assets SET deleted_at = NOW() WHERE ${where}`,
+                { replacements, transaction: t }
               );
             }
             await models.sequelize.query(

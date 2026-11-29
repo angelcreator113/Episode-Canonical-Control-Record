@@ -1111,6 +1111,12 @@ class AssetService {
    */
   async bulkDeleteAssets(assetIds) {
     try {
+      // An overlay picture is removed where it is made, so that path can ask
+      // who is still drawing it (S1a). Asked before the first destroy, so a
+      // list holding one deletes nothing at all (G1, Evoni 2026-11-29). The
+      // routes refuse it too; this is here because a future internal caller
+      // would not pass through a route.
+      await require('../utils/uiOverlayAssetProtection').refuseManagedOverlays(assetIds);
       const results = await Promise.allSettled(
         assetIds.map(async (id) => {
           console.log(`Attempting to delete asset: ${id}`);
