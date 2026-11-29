@@ -243,7 +243,12 @@
   background: var(--lala-ink);
   box-shadow: 0 8px 18px rgba(44, 44, 44, 0.18);
 }
-.eot-invite-frame img { display: block; width: 100%; border-radius: 6px; }
+/* E1 (Evoni, 2026-11-28): bounded in both directions. `width: 100%` with no
+   height cap let a portrait invitation run to several hundred pixels inside
+   a 260px-wide frame; max-* with auto keeps its proportions and its
+   transparency, and the whole of it stays inside the 196px tile. */
+.eot-invite-frame { display: flex; align-items: flex-start; justify-content: center; }
+.eot-invite-frame img { display: block; max-width: 100%; max-height: var(--evd-tile-inner, 180px); width: auto; height: auto; object-fit: contain; border-radius: 6px; }
 
 .eot-btn {
   display: inline-flex;

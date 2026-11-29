@@ -133,6 +133,17 @@ describe('updates of an assets row by its id, with no condition on its type', ()
     'src/services/AssetRoleService.js': [1, 'called only by POST /roles/bulk-assign, which carries the rule'],
     'src/services/AssetService.js': [1, 'bulkDeleteAssets, called only by the two delete routes, which carry the rule'],
     'src/services/ImageProcessingService.js': [3, "the image-processing routes' own service"],
+    // S1c (2026-11-29): the two retirements in each file -- the replacement
+    // path's and the deletion path's. The role used to sit in each statement's
+    // own WHERE; it now sits in the locked read these ids come from
+    // (episodeTitleAssetLock.lockTitleAssets: episode_id AND asset_role IN
+    // (...) AND deleted_at IS NULL, ORDER BY id FOR UPDATE, same transaction),
+    // so the ids are the code's own, read by role first, and a caller cannot
+    // name one. The same read also drops any row whose show is not this
+    // episode's, so neither statement can reach another episode's or another
+    // show's asset.
+    'src/services/episodeTitleOverlayService.js': [2, 'ids from its own locked read by episode and title role (lockTitleAssets)'],
+    'src/services/episodeTitleCardService.js': [2, 'ids from its own locked read by episode and card role (lockTitleAssets)'],
     'src/services/eventDocumentsService.js': [1, "the document's own canonical overlay (doc.overlay.asset_id)"],
     'src/services/invitationGeneratorService.js': [1, 'a version loaded by its type (INVITATION_LETTER) and event'],
     'src/services/todoListService.js': [1, 'the id from its own read by role'],

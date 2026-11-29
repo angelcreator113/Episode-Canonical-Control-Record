@@ -116,7 +116,10 @@ function InvitationDocCard({ piece, showId }) {
     <article className="evd-card eot-doc-invite" data-testid="eot-doc-invitation">
       <h3 className="evd-title">Invitation</h3>
       <p className="evd-from">From the event: date, venue, host, dress code, pay</p>
-      <div className="evd-stage">
+      {/* E1: the same bounded tile as the other documents (is-thumb). The
+          invitation's image had a width cap but no height cap, so a portrait
+          invitation ran well past the tile. */}
+      <div className="evd-stage is-thumb">
         {piece.image_url ? (
           <span className="eot-invite-frame">
             <img src={piece.image_url} alt="Invitation preview" className={piece.status === 'outdated' ? 'eot-preview-outdated' : ''} />

@@ -38,7 +38,7 @@
  * invitation keeps its place in 1. The Event.
  */
 import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Check, ExternalLink, History, Image as ImageIcon, Loader2, Pencil, Plus, RefreshCw, RotateCcw, Shirt, Trash2, Wand2, X } from 'lucide-react';
+import { AlertTriangle, Check, ExternalLink, FileText, History, Image as ImageIcon, Loader2, Pencil, Plus, RefreshCw, RotateCcw, Shirt, Trash2, Wand2, X } from 'lucide-react';
 import {
   getEventDocumentsApi, draftEventDocumentApi, editEventDocumentApi, approveEventDocumentApi,
   restoreEventDocumentApi, redraftEventDocumentLineApi, keepShoppingListLookApi, editOfferLetterApi,
@@ -186,6 +186,39 @@ function OfferLetter({ doc, event, terms = [], agreement = null }) {
           <div className="evd-offer-sender">Lala · Creator</div>
         </div>
       </div>
+    </div>
+  );
+}
+
+/**
+ * The document as a bounded thumbnail (E1, Evoni, 2026-11-28), on the
+ * Episode Overlays board only (layout="wide"). That board is a production
+ * board, not a reading surface: a full-length document rendered there made
+ * the page several thousand pixels long and moved the producer's place as
+ * each document arrived (measured: the row being read jumped ~3030px).
+ *
+ * It draws the document's own rendered artwork, which the page already has
+ * (docOverlay's url, the image eventDocumentOverlayService draws on
+ * approval) — never a new rendering, and nothing is regenerated to make a
+ * preview. Sized by max-width/max-height so the image keeps its own
+ * proportions and its transparency: never stretched, never cropped.
+ *
+ * With no artwork — not drafted, not approved yet, or the drawing failed —
+ * it says so in a compact placeholder with the document's name and its real
+ * state (Evoni, 2026-11-28, decision 3: no unreadably scaled document).
+ * The full document is read in the Event Package, and in E2's viewer.
+ */
+function DocThumb({ title, doc, overlay }) {
+  const state = docState(doc);
+  if (overlay?.url) {
+    return <img className="evd-thumb-art" src={overlay.url} alt={`${title}, as drawn for the episode`} data-testid="evd-thumb-art" />;
+  }
+  return (
+    <div className="evd-thumb-none" data-testid="evd-thumb-none">
+      <FileText size={20} aria-hidden="true" />
+      <span className="evd-thumb-name">{title}</span>
+      <span className={`evd-state is-${state.key}`}>{state.label}</span>
+      <span className="evd-thumb-note">{overlay?.label || 'No overlay drawn yet'}</span>
     </div>
   );
 }
@@ -439,6 +472,8 @@ export default function EventDocuments({ showId, eventId, event, outfitPieces = 
   // pieces only until it loads. The episode's Overlays tab passes none, so
   // its list read a total of 0.
   const listPieces = docs?.look ? docs.look.pieces : outfitPieces;
+  // E1: the Episode Overlays board (the only caller passing layout="wide").
+  const isWide = layout === 'wide';
   const listTotal = docs?.shopping_list && docs?.look ? shoppingLines(docs.shopping_list, docs.look.pieces).total : null;
   // What she has against what the look's pieces to buy cost.
   const balance = docs?.balance == null ? null : Number(docs.balance);
@@ -459,10 +494,26 @@ export default function EventDocuments({ showId, eventId, event, outfitPieces = 
         The invitation is in <a href="#epp-sec-invitation">1. The Event</a>.
       </p>}
       {error && <p className="evd-error" role="alert">{error}</p>}
-      {!docs && !error && <p className="evd-muted">Loading documents…</p>}
-      {(docs || lead) && (
-        <div className={`evd-grid${lead ? ' has-lead' : ''}${only ? ' is-single' : ''}`}>
+      {!docs && !error && !isWide && <p className="evd-muted">Loading documents…</p>}
+      {(docs || lead || (isWide && !error)) && (
+        <div className={`evd-grid${lead ? ' has-lead' : ''}${only ? ' is-single' : ''}`} aria-busy={!docs && !error ? 'true' : undefined}>
           {lead}
+          {/* E1: the board reserves each tile while the documents load, so
+              the page is the same height before and after they land. The
+              other callers keep their "Loading documents…" line. */}
+          {!docs && !error && isWide && DOCS.filter((d) => !only || d.type === only).map(({ type, title, from }) => (
+            <article key={type} className="evd-card" data-testid={`evd-${type}-loading`}>
+              <h3 className="evd-title">{title}</h3>
+              <p className="evd-from">{from}</p>
+              <div className="evd-stage is-thumb">
+                <div className="evd-thumb-none is-loading">
+                  <FileText size={20} aria-hidden="true" />
+                  <span className="evd-thumb-name">{title}</span>
+                </div>
+              </div>
+              <div className="evd-actions"><span className="evd-state is-none">Loading…</span></div>
+            </article>
+          ))}
           {docs && DOCS.filter((d) => !only || d.type === only).map(({ type, title, from }) => {
             const doc = docs[type];
             const state = docState(doc);
@@ -475,13 +526,21 @@ export default function EventDocuments({ showId, eventId, event, outfitPieces = 
             // The offer letter is for deal events only (Evoni, 2026-10-24).
             const notEligible = type === 'offer_letter' && docs.offer_eligible === false;
             const termsChanged = type === 'offer_letter' && Boolean(doc) && docs.offer_terms_changed === true;
+            // E1: the bounded thumbnail replaces the full paper only on the
+            // Episode Overlays board, and only when nothing is being edited.
+            const isThumb = isWide && Boolean(doc) && editing !== type;
             return (
               // Not drafted yet: one line, its title, what it comes from and
               // Draft (Evoni's review, item 6); the paper appears once drafted.
               <article key={type} className={`evd-card${doc ? '' : ' is-blank'}`} data-testid={`evd-${type}`}>
                 <h3 className="evd-title">{title}</h3>
                 <p className="evd-from">{from}</p>
-                <div className="evd-stage">
+                {/* E1: on the Episode Overlays board a settled document is a
+                    bounded thumbnail; while it is being edited the editor
+                    still gets the room it has today, and every other caller
+                    (the Event Package, the wardrobe gameplay panel, the
+                    phone) keeps the full paper. */}
+                <div className={`evd-stage${isThumb ? ' is-thumb' : ''}`}>
                   {notEligible && !doc && (
                     <p className="evd-muted" data-testid="evd-offer-not-eligible">
                       Only a deal event gets an offer letter. This event has no deal terms yet; set them in Terms.
@@ -501,10 +560,13 @@ export default function EventDocuments({ showId, eventId, event, outfitPieces = 
                       onSave={(letter) => act(type, 'edit', () => editOfferLetterApi(showId, eventId, letter))}
                     />
                   )}
-                  {doc && editing !== type && type === 'shopping_list' && (
+                  {isThumb && (
+                    <DocThumb title={title} doc={doc} overlay={docOverlay(doc, type === 'shopping_list' ? listTotal : null, termsChanged)} />
+                  )}
+                  {!isThumb && doc && editing !== type && type === 'shopping_list' && (
                     <ShoppingPaper doc={doc} event={event} outfitPieces={listPieces} closet={ro ? {} : (docs.closet || {})} onRedraftLine={onLine} lineBusy={busyLine} />
                   )}
-                  {doc && editing !== type && type === 'offer_letter' && (
+                  {!isThumb && doc && editing !== type && type === 'offer_letter' && (
                     <OfferLetter doc={doc} event={event} terms={docs.offer_terms || []} agreement={docs.offer_agreement || null} />
                   )}
                 </div>

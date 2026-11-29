@@ -249,7 +249,21 @@ async function designTitleCard(models, episodeId, { showId = null } = {}) {
     replaces_asset_id: ep.title_card_asset_id || null,
     prompt,
   };
+  const titleLock = require('../utils/episodeTitleAssetLock');
+  let retained = [];
+  let notRetired = [];
   await sequelize.transaction(async (transaction) => {
+    // S1c (Evoni, 2026-11-29). The gate and the lock first, then who still
+    // draws what was locked, then the new row, then retire only what is
+    // neither the new card nor still drawn. Designing a card is never refused
+    // because a predecessor is in use; the predecessor is kept instead.
+    const locked = await titleLock.lockTitleAssets(
+      sequelize, { episodeId, roles: [TITLE_CARD_ROLE] }, transaction
+    );
+    notRetired = locked.foreign;
+    retained = await titleLock.titleAssetsInUse(sequelize, locked.mine.map((r) => r.id), transaction);
+    const stillDrawn = new Set(retained.map((r) => r.asset_id));
+
     await sequelize.query(
       `INSERT INTO assets (id, name, asset_type, asset_role, asset_group, asset_scope, purpose, category, entity_type,
          s3_url_raw, s3_url_processed, show_id, episode_id, metadata, created_at, updated_at)
@@ -260,13 +274,18 @@ async function designTitleCard(models, episodeId, { showId = null } = {}) {
         showId: ownerShowId, episodeId, metadata: JSON.stringify(metadata),
       }, transaction }
     );
-    // One current card: every earlier live title card of this episode is
-    // soft-deleted (including ones made before P11 by the old button).
-    await sequelize.query(
-      `UPDATE assets SET deleted_at = NOW(), updated_at = NOW()
-        WHERE episode_id = :episodeId AND asset_role = :role AND deleted_at IS NULL AND id <> :assetId`,
-      { replacements: { episodeId, role: TITLE_CARD_ROLE, assetId }, transaction }
-    );
+    // One current card, as before — except that a predecessor editing work
+    // still draws stays live and resolvable, and only the episode's stamp
+    // decides which card is current.
+    const retire = locked.mine
+      .map((r) => String(r.id))
+      .filter((id) => id !== String(assetId) && !stillDrawn.has(id));
+    if (retire.length > 0) {
+      await sequelize.query(
+        'UPDATE assets SET deleted_at = NOW(), updated_at = NOW() WHERE id IN (:retire)',
+        { replacements: { retire }, transaction }
+      );
+    }
     await sequelize.query(
       `UPDATE episodes SET title_card_asset_id = :assetId, title_card_title = :title, updated_at = NOW()
         WHERE id = :episodeId`,
@@ -280,6 +299,10 @@ async function designTitleCard(models, episodeId, { showId = null } = {}) {
     imageUrl: url,
     title,
     replaced: ep.title_card_asset_id || null,
+    // Decision 4: earlier artwork kept because something still draws it, and
+    // any row of another show's that was left alone.
+    retained: titleLock.retentionNotes(retained, 'The previous title card'),
+    not_retired: notRetired,
     state: titleCardState(after || { ...ep, title_card_asset_id: assetId, title_card_title: title },
       { s3_url_processed: url }),
   };
@@ -293,26 +316,39 @@ async function designTitleCard(models, episodeId, { showId = null } = {}) {
  */
 async function deleteTitleCard(models, episodeId) {
   const { sequelize } = models;
+  const titleLock = require('../utils/episodeTitleAssetLock');
   const ep = await loadEpisode(sequelize, episodeId);
   if (!ep) throw notFound();
   await sequelize.transaction(async (transaction) => {
-    const [gone] = await sequelize.query(
-      `UPDATE assets SET deleted_at = NOW(), updated_at = NOW()
-        WHERE ((episode_id = :episodeId AND asset_role = :role) OR id = :cardId) AND deleted_at IS NULL
-        RETURNING id`,
-      { replacements: { episodeId, role: TITLE_CARD_ROLE, cardId: ep.title_card_asset_id || '00000000-0000-0000-0000-000000000000' }, transaction }
+    // S1c (Evoni, 2026-11-29). The `OR id = :cardId` arm this statement used
+    // to carry was scoped to nothing: episodes.title_card_asset_id has no
+    // foreign key, so a stamp that had drifted to ANOTHER episode's — or
+    // another show's — asset made deleting this episode's card retire that
+    // one. Measured: it did. The retirement set is now this episode's own
+    // card rows and nothing else, and a drifted stamp is reported rather than
+    // acted on. The deletion is also all or nothing: if the card is still
+    // drawn by a live edit or named by a saved version, nothing is retired.
+    const locked = await titleLock.lockTitleAssets(
+      sequelize, { episodeId, roles: [TITLE_CARD_ROLE] }, transaction
     );
-    const ids = (gone || []).map((r) => r.id);
-    const [[reg]] = await sequelize.query(
-      "SELECT to_regclass('public.timeline_placements') IS NOT NULL AS present",
-      { transaction }
-    );
-    if (ids.length > 0 && reg?.present) {
+    const ids = locked.mine.map((r) => String(r.id));
+    await titleLock.refuseUsedOverlayAssets(sequelize, ids, transaction, { what: 'This title card' });
+    if (ids.length > 0) {
       await sequelize.query(
-        `UPDATE timeline_placements SET deleted_at = NOW(), updated_at = NOW()
-          WHERE episode_id = :episodeId AND asset_id IN (:ids) AND deleted_at IS NULL`,
-        { replacements: { episodeId, ids }, transaction }
+        'UPDATE assets SET deleted_at = NOW(), updated_at = NOW() WHERE id IN (:ids)',
+        { replacements: { ids }, transaction }
       );
+      const [[reg]] = await sequelize.query(
+        "SELECT to_regclass('public.timeline_placements') IS NOT NULL AS present",
+        { transaction }
+      );
+      if (reg?.present) {
+        await sequelize.query(
+          `UPDATE timeline_placements SET deleted_at = NOW(), updated_at = NOW()
+            WHERE episode_id = :episodeId AND asset_id IN (:ids) AND deleted_at IS NULL`,
+          { replacements: { episodeId, ids }, transaction }
+        );
+      }
     }
     await sequelize.query(
       `UPDATE episodes SET title_card_asset_id = NULL, title_card_title = NULL, updated_at = NOW()

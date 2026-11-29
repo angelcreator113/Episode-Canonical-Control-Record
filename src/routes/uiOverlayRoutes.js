@@ -10,6 +10,26 @@ const { protectDocumentPresentations } = require('../utils/documentPresentationA
 // presentation is kept by its document and is not one of the phone's (V2-2a).
 const presentationByAssetId = protectDocumentPresentations((req) => req.params.assetId);
 const { isBudgetError } = require('../services/imageCostService');
+const { lockOverlayAssets, refuseUsedOverlayAssets, asOverlayRetirementError } = require('../utils/overlayAssetLock');
+
+/**
+ * S1a (Evoni, 2026-11-28): a retirement refused because editing work still
+ * draws the picture, or lost to a bounded lock wait, answers 409 with its
+ * code — not the 500 these handlers used to flatten every failure into.
+ * Returns true when it answered.
+ */
+function answerRetirementRefusal(res, err, fallbackPrefix) {
+  const mapped = asOverlayRetirementError(err);
+  if (mapped.status !== 409) return false;
+  console.error(`[UIOverlay] ${fallbackPrefix}:`, mapped.message);
+  res.status(409).json({
+    success: false,
+    error: mapped.message,
+    code: mapped.code,
+    ...(mapped.blocked_by ? { blocked_by: mapped.blocked_by } : {}),
+  });
+  return true;
+}
 
 // Images only (phone audit, 2026-10-07): the stored file keeps the type it
 // was sent with, so an HTML or SVG file posing as an overlay could run as a
@@ -280,6 +300,10 @@ router.post('/:showId/generate/:overlayType', requireAuth, async (req, res) => {
         },
       }));
     } catch (assetErr) {
+      // S1a: a refusal (the picture is still drawn) or a lost lock race is a
+      // 409 with its code; the image was made and charged for, and the
+      // response says so rather than reporting a save failure.
+      if (answerRetirementRefusal(res, assetErr, 'generate: the picture is still in use (the old one stays)')) return undefined;
       console.error('[UIOverlay] generate: saving the new image failed (the old one stays):', assetErr.message);
       return res.status(500).json({ success: false, error: `The new image was made but could not be saved: ${assetErr.message}` });
     }
@@ -348,6 +372,9 @@ router.post('/:showId/upload/:overlayType', requireAuth, upload.single('image'),
         },
       }));
     } catch (assetErr) {
+      // S1a, as the generate path above: the refusal keeps its 409 and its
+      // blocked_by, so the page can say what still draws the picture.
+      if (answerRetirementRefusal(res, assetErr, 'upload: the picture is still in use (the old one stays)')) return undefined;
       console.error('[UIOverlay] upload: saving the new image failed (the old one stays):', assetErr.message);
       return res.status(500).json({ success: false, error: `The image was uploaded but could not be saved: ${assetErr.message}` });
     }
@@ -992,11 +1019,21 @@ router.delete('/:showId/types/:typeId', requireAuth, async (req, res) => {
          WHERE show_id = :showId AND opens_screen = :deletedKey AND deleted_at IS NULL`,
         { replacements: { showId, deletedKey }, transaction }
       );
+      // S1a (Evoni, 2026-11-28): deleting the type retires every image of
+      // it, show-wide and per-episode, so it takes the same coordination
+      // rule — the rows FOR UPDATE, then who draws them, then the write. If
+      // any episode's edit or any saved version still draws one of them the
+      // whole delete is refused (409 OVERLAY_IN_USE) and the type, its
+      // images, the icons' opens_screen and every zone stay as they were.
+      const assetWhere = `asset_type = 'UI_OVERLAY' AND show_id = :showId AND deleted_at IS NULL
+           AND metadata->>'overlay_type' = :deletedKey`;
+      const assetReplacements = { showId, deletedKey };
+      const lockedAssets = await lockOverlayAssets(models.sequelize, { where: assetWhere, replacements: assetReplacements }, transaction);
+      await refuseUsedOverlayAssets(models.sequelize, lockedAssets.map((r) => r.id), transaction,
+        { what: `The "${deletedKey}" screen` });
       await models.sequelize.query(
-        `UPDATE assets SET deleted_at = NOW(), updated_at = NOW()
-         WHERE asset_type = 'UI_OVERLAY' AND show_id = :showId AND deleted_at IS NULL
-           AND metadata->>'overlay_type' = :deletedKey`,
-        { replacements: { showId, deletedKey }, transaction }
+        `UPDATE assets SET deleted_at = NOW(), updated_at = NOW() WHERE ${assetWhere}`,
+        { replacements: assetReplacements, transaction }
       );
       const [screens] = await models.sequelize.query(
         `SELECT id, metadata::text AS metadata_text FROM assets
@@ -1089,6 +1126,8 @@ router.delete('/:showId/types/:typeId', requireAuth, async (req, res) => {
 
     return res.json({ success: true, data: result });
   } catch (err) {
+    // S1a: an image of this type is still drawn, so the type stays too.
+    if (answerRetirementRefusal(res, err, 'type delete refused: an image of it is still in use')) return undefined;
     console.error('[UIOverlay] type delete error:', err.message);
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -1100,13 +1139,23 @@ router.delete('/:showId/asset/:assetId', requireAuth, presentationByAssetId, asy
     const models = require('../models');
     const { showId, assetId } = req.params;
 
-    const [rows] = await models.sequelize.query(
-      `UPDATE assets
-       SET deleted_at = NOW(), updated_at = NOW()
-       WHERE id = :assetId AND show_id = :showId AND deleted_at IS NULL
-       RETURNING id`,
-      { replacements: { assetId, showId } }
-    );
+    // S1a (Evoni, 2026-11-28): this was one bare UPDATE, outside any
+    // transaction — the Delete button could retire a picture an episode's
+    // edit or an approved saved version still draws, with nothing to stop
+    // it. Now one transaction taking the same coordination rule: the row
+    // FOR UPDATE, then who draws it, then the write.
+    const where = 'id = :assetId AND show_id = :showId AND deleted_at IS NULL';
+    const replacements = { assetId, showId };
+    const rows = await models.sequelize.transaction(async (transaction) => {
+      const locked = await lockOverlayAssets(models.sequelize, { where, replacements }, transaction);
+      if (!locked.length) return [];
+      await refuseUsedOverlayAssets(models.sequelize, locked.map((r) => r.id), transaction, { what: 'This picture' });
+      const [updated] = await models.sequelize.query(
+        `UPDATE assets SET deleted_at = NOW(), updated_at = NOW() WHERE ${where} RETURNING id`,
+        { replacements, transaction }
+      );
+      return updated || [];
+    });
 
     if (!rows?.length) {
       return res.status(404).json({ success: false, error: 'Asset not found' });
@@ -1114,6 +1163,7 @@ router.delete('/:showId/asset/:assetId', requireAuth, presentationByAssetId, asy
 
     return res.json({ success: true, message: 'Asset deleted' });
   } catch (err) {
+    if (answerRetirementRefusal(res, err, 'asset delete refused: the picture is still in use')) return undefined;
     console.error('[UIOverlays] Delete asset error:', err.message);
     return res.status(500).json({ success: false, error: err.message });
   }
