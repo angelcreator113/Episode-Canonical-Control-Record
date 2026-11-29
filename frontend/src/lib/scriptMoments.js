@@ -101,18 +101,33 @@ export function resolveMoment(moment, on = {}, { at = null } = {}) {
   const stem = targetStem(moment.target);
   // A tap is on an icon first (Task #2801); any other verb finds a screen or
   // an overlay first, and an icon after them.
-  const iconOptions = icons.map((i) => ({ kind: 'icon', keys: [i.key, i.name], name: i.name, url: i.url, icon: i }));
+  // `key` and `assetId` travel with each option (E3): the readiness board
+  // needs the thing's own stable key, and the asset id the edit would name.
+  const iconOptions = icons.map((i) => ({ kind: 'icon', keys: [i.key, i.name], name: i.name, url: i.url, icon: i, key: i.key, assetId: i.asset_id || null }));
   const others = [
-    ...screens.map((s) => ({ kind: 'phone', keys: [s.id, s.name], name: s.name || s.id, url: s.url || null })),
-    ...overlays.map((o) => ({ kind: 'overlay', keys: [o.key, o.label], name: o.label || o.key, url: o.image_url || null })),
+    ...screens.map((s) => ({ kind: 'phone', keys: [s.id, s.name], name: s.name || s.id, url: s.url || null, key: s.id, assetId: s.asset_id || null })),
+    ...overlays.map((o) => ({ kind: 'overlay', keys: [o.key, o.label], name: o.label || o.key, url: o.image_url || null, key: o.key, assetId: o.asset_id || null })),
   ];
   const options = (TAP_VERBS.has(moment.verb) ? [...iconOptions, ...others] : [...others, ...iconOptions])
     .map((o) => ({ ...o, keys: o.keys.map(normKey).filter(Boolean) }));
-  const found = (o) => (o.kind === 'icon'
-    ? { kind: 'icon', name: o.name, url: o.url, opens: o.icon.opensName, on: o.icon.onName }
-    : { kind: o.kind, name: o.name, url: o.url });
-  const exact = options.find((o) => o.keys.includes(target));
-  if (exact) return found(exact);
+  // E3 (Evoni, 2026-11-29): how it matched, reported alongside what it found.
+  // `match` is 'exact' when the cue names the thing's own stable key or its
+  // name outright, 'fuzzy' when it was reached by the stem rules below.
+  // `ambiguous` is true when more than one thing matched equally well: the
+  // old code took the first and said nothing, so a tie was invisible. The
+  // fields are additive -- every earlier caller reads the same kind, name
+  // and url it always did.
+  const found = (o, match, candidates = []) => ({
+    ...(o.kind === 'icon'
+      ? { kind: 'icon', name: o.name, url: o.url, opens: o.icon.opensName, on: o.icon.onName }
+      : { kind: o.kind, name: o.name, url: o.url }),
+    key: o.key ?? null,
+    asset_id: o.assetId ?? null,
+    match,
+    ...(candidates.length > 1 ? { ambiguous: true, candidates: candidates.map((c) => c.name) } : {}),
+  });
+  const exacts = options.filter((o) => o.keys.includes(target));
+  if (exacts.length) return found(exacts[0], 'exact', exacts);
   const score = (k) => {
     if (k.length < 4 || stem.length < 4) return 0;
     if (k === stem) return 1000;
@@ -120,11 +135,16 @@ export function resolveMoment(moment, on = {}, { at = null } = {}) {
     const shared = sharedStart(k, stem);
     return shared >= 5 ? shared : 0;
   };
-  const loose = options
+  const scored = options
     .flatMap((o) => o.keys.map((k) => ({ o, s: score(k) })))
     .filter((c) => c.s > 0)
-    .sort((a, b) => b.s - a.s)[0];
-  return loose ? found(loose.o) : null;
+    .sort((a, b) => b.s - a.s);
+  if (!scored.length) return null;
+  // The options that share the best score, each counted once.
+  const best = scored[0].s;
+  const tied = [];
+  for (const c of scored) { if (c.s === best && !tied.includes(c.o)) tied.push(c.o); }
+  return found(scored[0].o, 'fuzzy', tied);
 }
 
 const TAP_VERBS = new Set(['CLICK', 'TAP', 'SELECT']);

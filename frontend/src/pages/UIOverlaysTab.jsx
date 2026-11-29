@@ -31,6 +31,9 @@ import ToolbarMenu from '../components/phone/ToolbarMenu';
 import PhoneFrame from '../components/phone/PhoneFrame';
 import PhoneSetupGuide, { phoneSetupProgress } from '../components/phone/PhoneSetupGuide';
 import { deadNavigateZones, missionScreenIssues, stripScreenFromLinks } from '../lib/phoneDeadLinks';
+// E3: the screens' zone diagnostics, moved out of this page so the Episode
+// Overlays readiness board asks the same question and gets the same answer.
+import { phoneScreenDiagnostics, zonesOverlap } from '../lib/phoneScreenDiagnostics';
 import PhoneMapStage from '../components/phone/PhoneMapStage';
 import ConnectScreenList from '../components/phone/ConnectScreenList';
 import ContentAreaPicker from '../components/phone/ContentAreaPicker';
@@ -70,14 +73,6 @@ class OverlayErrorBoundary extends Component {
   }
 }
 
-function zonesOverlap(a, b) {
-  const left = Math.max(a.x, b.x);
-  const right = Math.min(a.x + a.w, b.x + b.w);
-  const top = Math.max(a.y, b.y);
-  const bottom = Math.min(a.y + a.h, b.y + b.h);
-  return right > left && bottom > top;
-}
-
 function countZoneOverlaps(zones = []) {
   let count = 0;
   for (let i = 0; i < zones.length; i += 1) {
@@ -86,18 +81,6 @@ function countZoneOverlaps(zones = []) {
     }
   }
   return count;
-}
-
-function findZoneOverlapPairs(zones = []) {
-  const pairs = [];
-  for (let i = 0; i < zones.length; i += 1) {
-    for (let j = i + 1; j < zones.length; j += 1) {
-      if (zonesOverlap(zones[i], zones[j])) {
-        pairs.push([zones[i]?.id, zones[j]?.id]);
-      }
-    }
-  }
-  return pairs;
 }
 
 // The flow test (Connect's Flow Test card, and the setup guide's Run,
@@ -621,154 +604,10 @@ export default function UIOverlaysTab({ showId: propShowId }) {
   // drawn, not as last saved (phone audit, 2026-10-07: health named problems
   // already fixed, or missed new ones, until Save).
   const draftScreenId = editingLinks && tapZonesDirty ? activeScreen?.id : null;
-  const screenDiagnostics = useMemo(() => {
-    // EXISTS and CAN BE DRAWN are two different questions (A1). A zone may
-    // point at a screen that is really there but has no picture yet: that is
-    // not a missing screen, and it asks for a different thing.
-    const allScreenRows = overlays.filter(isScreen);
-    const existingKeys = new Set(allScreenRows.map(s => s.id));
-    const generatedKeys = new Set(allScreenRows.filter(isDisplayable).map(s => s.id));
-    const screens = allScreenRows.filter(isDisplayable);
-    const diagnostics = new Map();
-
-    screens.forEach((screen) => {
-      const links = screen.id === draftScreenId ? tapZonesDraft : getScreenLinks(screen);
-      const contentZones = screen.content_zones || screen.metadata?.content_zones || [];
-      const iconCount = links.filter(link => (
-        !!link?.icon_overlay_id
-        || !!link?.icon_url
-        || (Array.isArray(link?.icon_urls) && link.icon_urls.length > 0)
-      )).length;
-      const tapCount = Math.max(0, links.length - iconCount);
-
-      const invalidBoundsZones = links.filter(isZoneOutOfBounds);
-
-      const missingTargetZones = links.filter(link => !link?.target);
-      // Not on the phone at all: the screen has to be made.
-      const brokenTargetZones = links.filter(link => link?.target && !existingKeys.has(link.target));
-      // On the phone, but the phone cannot draw it yet: it needs a picture.
-      const unpaintedTargetZones = links.filter(link => link?.target
-        && existingKeys.has(link.target) && !generatedKeys.has(link.target));
-      // A "Go to" action wins over the target on the phone, so one to a
-      // missing screen is a dead link too (phone round step 1, D1).
-      const deadActionZones = deadNavigateZones(links, existingKeys);
-      const untypedContentZones = contentZones.filter(zone => !zone?.content_type);
-      const overlapPairs = findZoneOverlapPairs(links);
-
-      const invalidBounds = invalidBoundsZones.length;
-      const missingTarget = missingTargetZones.length;
-      const brokenTarget = new Set([...brokenTargetZones, ...deadActionZones]).size;
-      const unpaintedTarget = unpaintedTargetZones.length;
-      const deadAction = deadActionZones.length;
-      const untypedContent = untypedContentZones.length;
-      const overlapCount = overlapPairs.length;
-
-      const issues = [];
-      const issueItems = [];
-      if (brokenTarget > 0) issues.push(`${brokenTarget} zone${brokenTarget > 1 ? 's have' : ' has'} a destination that isn't on the phone`);
-      if (unpaintedTarget > 0) {
-        issues.push(`${unpaintedTarget} zone${unpaintedTarget > 1 ? 's open screens' : ' opens a screen'} with no picture yet`);
-        const names = [...new Set(unpaintedTargetZones.map(z => (allScreenRows.find(x => x.id === z.target)?.name) || z.target))];
-        issueItems.push({
-          id: `${screen.id}-unpainted-target`,
-          text: names.length === 1
-            ? `"${names[0]}" is on the phone but has no picture yet, so this tap goes nowhere Lala can see`
-            : `${names.length} screens these zones open have no picture yet: ${names.slice(0, 3).join(', ')}${names.length > 3 ? ` +${names.length - 3}` : ''}`,
-          mode: 'zones',
-          screenId: screen.id,
-          zoneId: unpaintedTargetZones[0]?.id,
-        });
-      }
-      if (deadAction > 0) {
-        const name = (z) => `"${z.label || z.target || `Zone ${links.indexOf(z) + 1}`}"`;
-        issueItems.push({
-          id: `${screen.id}-dead-action`,
-          text: deadAction === 1
-            ? `${name(deadActionZones[0])} has a Go to action to a screen that isn't on the phone`
-            : `${deadAction} zones have a Go to action to a screen that isn't on the phone`,
-          mode: 'zones',
-          screenId: screen.id,
-          zoneId: deadActionZones[0]?.id,
-        });
-      }
-      if (brokenTargetZones.length > 0) {
-        issueItems.push({
-          id: `${screen.id}-broken-target`,
-          text: `${brokenTargetZones.length} broken target${brokenTargetZones.length > 1 ? 's' : ''}`,
-          mode: 'zones',
-          screenId: screen.id,
-          zoneId: brokenTargetZones[0]?.id,
-        });
-      }
-      if (invalidBounds > 0) issues.push(`${invalidBounds} zone${invalidBounds > 1 ? 's are' : ' is'} outside valid bounds`);
-      if (invalidBounds > 0) {
-        // Name the zones, and offer the one-click fix (Task #2014).
-        const names = invalidBoundsZones.map(z => `"${z.label || z.target || `Zone ${links.indexOf(z) + 1}`}"`);
-        issueItems.push({
-          id: `${screen.id}-invalid-bounds`,
-          text: invalidBounds === 1
-            ? `${names[0]} is out of bounds`
-            : `${invalidBounds} zones out of bounds: ${names.slice(0, 3).join(', ')}${invalidBounds > 3 ? ` +${invalidBounds - 3}` : ''}`,
-          mode: 'zones',
-          screenId: screen.id,
-          zoneId: invalidBoundsZones[0]?.id,
-          fix: { kind: 'move-inside', zoneIds: invalidBoundsZones.map(z => z.id) },
-        });
-      }
-      if (missingTarget > 0) issues.push(`${missingTarget} zone${missingTarget > 1 ? 's are' : ' is'} missing a target`);
-      if (missingTarget > 0) {
-        issueItems.push({
-          id: `${screen.id}-missing-target`,
-          text: `${missingTarget} zone${missingTarget > 1 ? 's' : ''} missing target`,
-          mode: 'zones',
-          screenId: screen.id,
-          zoneId: missingTargetZones[0]?.id,
-        });
-      }
-      if (untypedContent > 0) issues.push(`${untypedContent} content zone${untypedContent > 1 ? 's are' : ' is'} unassigned`);
-      if (untypedContent > 0) {
-        issueItems.push({
-          id: `${screen.id}-content-untyped`,
-          text: `${untypedContent} content zone${untypedContent > 1 ? 's' : ''} unassigned`,
-          mode: 'content',
-          screenId: screen.id,
-          zoneId: untypedContentZones[0]?.id,
-        });
-      }
-      if (overlapCount > 0) issues.push(`${overlapCount} zone overlap${overlapCount > 1 ? 's need' : ' needs'} review`);
-      if (overlapCount > 0) {
-        issueItems.push({
-          id: `${screen.id}-overlap`,
-          text: `${overlapCount} overlap${overlapCount > 1 ? 's' : ''} found`,
-          mode: 'zones',
-          screenId: screen.id,
-          zoneId: overlapPairs[0]?.[0],
-        });
-      }
-
-      let severity = 'ok';
-      if (brokenTarget > 0 || invalidBounds > 0) severity = 'error';
-      else if (issues.length > 0) severity = 'warn';
-
-      diagnostics.set(screen.id, {
-        counts: {
-          tap: tapCount,
-          icon: iconCount,
-          content: contentZones.length,
-        },
-        issues,
-        issueItems,
-        issueCount: issues.length,
-        severity,
-        // Zones with no destination, for the screen cards' status (Task
-        // #2042): no target set, or a target that is no generated screen.
-        missingTarget,
-        brokenTarget,
-      });
-    });
-
-    return diagnostics;
-  }, [overlays, draftScreenId, tapZonesDraft]);
+  const screenDiagnostics = useMemo(
+    () => phoneScreenDiagnostics(overlays, { draftScreenId, tapZonesDraft }),
+    [overlays, draftScreenId, tapZonesDraft]
+  );
   // Missions that need a screen the phone doesn't have (phone round step 1,
   // D1): a reward that opens it, or an objective or start condition that
   // asks for a visit to it. Missions are edited on the episode's Missions tab.
