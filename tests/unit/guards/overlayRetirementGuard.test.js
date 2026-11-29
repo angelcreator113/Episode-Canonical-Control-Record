@@ -49,6 +49,24 @@ const OVERLAY_REFUSED = [
   'src/routes/assets.js',           // DELETE /:id and POST /bulk/delete
 ];
 
+/**
+ * S1c: the episode's title artwork. These take the same rule through
+ * episodeTitleAssetLock, which imports S1a's and adds the episode-level gate
+ * and the ownership scoping — so they are asserted on their own terms rather
+ * than on the show paths':
+ *
+ *   lockTitleAssets        the gate, then S1a's lock, ascending id
+ *   titleAssetsInUse       the replacement paths: a referenced predecessor is
+ *                          kept, never a reason to refuse new artwork
+ *   refuseUsedOverlayAssets  the deletion paths: all or nothing
+ */
+const TITLE_PROTECTED = [
+  'src/services/episodeTitleOverlayService.js',  // the lettering and its flourish
+  'src/services/episodeTitleCardService.js',     // the full-screen framed card
+];
+const TITLE_GATE = /lockTitleAssets\s*\(/;
+const TITLE_KEEPS = /titleAssetsInUse\s*\(/;
+
 /** Retirement through the ORM, which `RETIRES` (SQL) cannot see. */
 const ORM_RETIRES = /\bAsset\.destroy\s*\(|\bAsset\.update\s*\([^)]*deleted_at/;
 
@@ -67,9 +85,8 @@ const OUT_OF_SCOPE = {
   'src/routes/worldEvents/overlays.js': 'an event document overlay, by the same rule as the generator',
   'src/services/eventDocumentOverlayService.js': 'DOCUMENT_OVERLAY, one current per document',
   'src/routes/shows.js': "deleting a show, which takes its assets with it",
-  // Reported 2026-11-28, out of S1a's scope (S1c):
-  'src/services/episodeTitleOverlayService.js': 'S1c: detaches timeline_placements only, which does not exist',
-  'src/services/episodeTitleCardService.js': 'S1c: one current title card per episode, same no-op detach',
+  // The two title services were parked here by S1a and are now in
+  // TITLE_PROTECTED above: S1c gave them the rule.
 };
 
 const RETIRES = /UPDATE\s+assets\s+SET\s+[^;]*deleted_at\s*=\s*NOW\(\)/i;
@@ -101,9 +118,70 @@ describe('S1a: every overlay retirement takes the coordination rule', () => {
     // lockEdit to any of them is the one shape that deadlocks against the
     // editor, which holds that lock and then wants the asset row.
     for (const f of ['src/utils/overlayAssetLock.js', 'src/utils/uiOverlayAssetProtection.js',
-      ...PROTECTED, ...OVERLAY_REFUSED]) {
+      'src/utils/episodeTitleAssetLock.js',
+      ...PROTECTED, ...OVERLAY_REFUSED, ...TITLE_PROTECTED]) {
       expect({ file: f, takesEditLock: /lockEdit\s*\(/.test(strip(read(f))) }).toEqual({ file: f, takesEditLock: false });
     }
+  });
+
+  test.each(TITLE_PROTECTED)('%s takes the title rule: the gate and lock, keeping on replace, refusing on delete', (f) => {
+    const code = strip(read(f));
+    expect(code).toMatch(TITLE_GATE);
+    expect(code).toMatch(TITLE_KEEPS);
+    expect(code).toMatch(RULE);
+  });
+
+  test('the title gate is NO KEY UPDATE, never FOR UPDATE, so it cannot block the editor', () => {
+    const code = strip(read('src/utils/episodeTitleAssetLock.js'));
+    expect(code).toMatch(/FROM episodes WHERE id = :episodeId FOR NO KEY UPDATE/);
+    expect(code).not.toMatch(/FROM episodes[^;]*FOR UPDATE/);
+  });
+
+  test('a title retirement is scoped to its own episode, so no other episode loses artwork', () => {
+    const code = strip(read('src/utils/episodeTitleAssetLock.js'));
+    expect(code).toMatch(/episode_id = :episodeId AND asset_role IN \(:roles\)/);
+    // The unscoped arm that made a drifted stamp retire another episode's card.
+    expect(strip(read('src/services/episodeTitleCardService.js'))).not.toMatch(/OR id = :cardId/);
+  });
+
+  /**
+   * The inventory in documentPresentationMutationInventory lists these two
+   * files' retirements as "ids from its own locked read", which is only true
+   * while it stays true. Each retirement must take its ids from `locked.mine`
+   * — the rows lockTitleAssets returned, scoped to this episode and these
+   * roles, same transaction — so no caller-supplied, foreign or arbitrary id
+   * can reach the statement.
+   */
+  test.each(TITLE_PROTECTED)('%s retires only ids that came from its own locked read', (f) => {
+    const code = strip(read(f));
+    const statements = [...code.matchAll(/UPDATE assets SET deleted_at[^`']*WHERE id IN \(:(\w+)\)/g)].map((m) => m[1]);
+    // Both paths of each file: the replacement's and the deletion's.
+    expect(statements).toHaveLength(2);
+    for (const name of statements) {
+      // The bound array is built from locked.mine and nothing else.
+      const decl = new RegExp(`const ${name} = locked\\.mine`);
+      expect({ file: f, binding: name, fromLockedRead: decl.test(code) })
+        .toEqual({ file: f, binding: name, fromLockedRead: true });
+    }
+    // And neither file reads an asset id from a request or an argument.
+    expect(code).not.toMatch(/\breq\./);
+    expect(code).not.toMatch(/assetIds|asset_ids/);
+  });
+
+  test('the locked read these ids come from is scoped to the episode and the roles', () => {
+    const code = strip(read('src/utils/episodeTitleAssetLock.js'));
+    expect(code).toMatch(/where: 'episode_id = :episodeId AND asset_role IN \(:roles\) AND deleted_at IS NULL'/);
+    // mine is the same-show subset; foreign rows are reported, never retired.
+    expect(code).toMatch(/mine: locked\.filter\(sameShow\)/);
+    expect(code).toMatch(/foreign: locked\.filter\(\(r\) => !sameShow\(r\)\)/);
+  });
+
+  test('the flourish is inserted inside the transaction that stamps the episode', () => {
+    const code = strip(read('src/services/episodeTitleOverlayService.js'));
+    // addTitleFlourish hands the row to recordOverlay rather than writing it.
+    const flourish = code.slice(code.indexOf('async function addTitleFlourish'));
+    expect(flourish).not.toMatch(/INSERT INTO assets/);
+    expect(code).toMatch(/if \(flourishRow\) \{/);
   });
 
   test('the asset rows are locked in one order (ascending id), so two retirements cannot deadlock', () => {
@@ -115,7 +193,8 @@ describe('S1a: every overlay retirement takes the coordination rule', () => {
     // that only describes the pattern is not mistaken for one that uses it.
     const retires = (f) => { const c = strip(read(f)); return RETIRES.test(c) || ORM_RETIRES.test(c); };
     const retiring = files('src').filter(retires).sort();
-    const unaccounted = retiring.filter((f) => !PROTECTED.includes(f) && !OVERLAY_REFUSED.includes(f) && !OUT_OF_SCOPE[f]);
+    const unaccounted = retiring.filter((f) => !PROTECTED.includes(f) && !OVERLAY_REFUSED.includes(f)
+      && !TITLE_PROTECTED.includes(f) && !OUT_OF_SCOPE[f]);
     expect(unaccounted).toEqual([]);
     // And every file that claims protection really has it.
     for (const f of retiring.filter((x) => PROTECTED.includes(x))) {

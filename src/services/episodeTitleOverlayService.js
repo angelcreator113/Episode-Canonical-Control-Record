@@ -417,7 +417,7 @@ async function saveTitleOverlay(models, episodeId, { variant, band, flourish } =
   return writeOverlay(models, ep, { variant: key, band: readB.value, flourish: flourishRef });
 }
 
-async function writeOverlay(models, ep, style) {
+async function writeOverlay(models, ep, style, flourishRow = null) {
   const { sequelize } = models;
   const families = await fontFamiliesReady();
   const { event, direction } = await sourceDirection(sequelize, ep.id);
@@ -441,7 +441,7 @@ async function writeOverlay(models, ep, style) {
     height: HEIGHT,
     replaces_asset_id: ep.title_overlay_asset_id || null,
   };
-  return recordOverlay(models, ep, { assetId, url, metadata, style });
+  return recordOverlay(models, ep, { assetId, url, metadata, style, flourishRow });
 }
 
 /**
@@ -449,10 +449,46 @@ async function writeOverlay(models, ep, style) {
  * overlays (and their placements) retired, the episode stamped, and the
  * overlay placed on the opening beat. Shared by the drawn overlay and an
  * uploaded one.
+ *
+ * S1c (Evoni, 2026-11-29). A replacement is always allowed — a predecessor
+ * that editing work still draws is never a reason to refuse new artwork — but
+ * that predecessor is kept, live and resolvable, rather than retired beneath
+ * the edit that draws it. So the order inside the transaction is: the gate and
+ * the lock, then who still draws what was locked, then the new rows, then
+ * retire only what is neither still named by the episode nor still drawn, then
+ * the stamp. `flourishRow`, when given, is a newly generated flourish inserted
+ * here rather than on its own, so the ornament and the lettering that draws it
+ * cannot exist apart.
  */
-async function recordOverlay(models, ep, { assetId, url, metadata, style }) {
+async function recordOverlay(models, ep, { assetId, url, metadata, style, flourishRow = null }) {
   const { sequelize } = models;
+  const titleLock = require('../utils/episodeTitleAssetLock');
+  let retained = [];
+  let notRetired = [];
   await sequelize.transaction(async (transaction) => {
+    // The gate, then this episode's live title artwork FOR UPDATE in ascending
+    // id, split into what is this episode's to retire and what is not.
+    const locked = await titleLock.lockTitleAssets(
+      sequelize, { episodeId: ep.id, roles: [TITLE_OVERLAY_ROLE, FLOURISH_ROLE] }, transaction
+    );
+    notRetired = locked.foreign;
+    // Who still draws them. Asked holding the lock and under READ COMMITTED,
+    // so a reference committed while this transaction waited is visible.
+    retained = await titleLock.titleAssetsInUse(sequelize, locked.mine.map((r) => r.id), transaction);
+    const stillDrawn = new Set(retained.map((r) => r.asset_id));
+
+    if (flourishRow) {
+      await sequelize.query(
+        `INSERT INTO assets (id, name, asset_type, asset_role, asset_group, asset_scope, purpose, category, entity_type,
+           s3_url_raw, s3_url_processed, show_id, episode_id, metadata, created_at, updated_at)
+         VALUES (:id, :name, 'UI_OVERLAY', :role, 'EPISODE', 'EPISODE', 'MAIN', 'overlay', 'prop',
+           :url, :url, :showId, :episodeId, :metadata, NOW(), NOW())`,
+        { replacements: {
+          id: flourishRow.id, name: `${ep.title} — Title Flourish`, role: FLOURISH_ROLE, url: flourishRow.url,
+          showId: ep.show_id, episodeId: ep.id, metadata: JSON.stringify(flourishRow.metadata || {}),
+        }, transaction }
+      );
+    }
     await sequelize.query(
       `INSERT INTO assets (id, name, asset_type, asset_role, asset_group, asset_scope, purpose, category, entity_type,
          s3_url_raw, s3_url_processed, show_id, episode_id, metadata, created_at, updated_at)
@@ -463,24 +499,37 @@ async function recordOverlay(models, ep, { assetId, url, metadata, style }) {
         showId: ep.show_id, episodeId: ep.id, metadata: JSON.stringify(metadata),
       }, transaction }
     );
-    const [old] = await sequelize.query(
-      `UPDATE assets SET deleted_at = NOW(), updated_at = NOW()
-        WHERE episode_id = :episodeId AND asset_role = :role AND deleted_at IS NULL AND id <> :assetId
-        RETURNING id`,
-      { replacements: { episodeId: ep.id, role: TITLE_OVERLAY_ROLE, assetId }, transaction }
-    );
-    // The replaced overlay leaves the timeline with it.
-    const replaced = (old || []).map((r) => r.id);
-    const [[reg]] = await sequelize.query(
-      "SELECT to_regclass('public.timeline_placements') IS NOT NULL AS present",
-      { transaction }
-    );
-    if (replaced.length > 0 && reg?.present) {
+    // Artwork the episode will still name after this transaction keeps its
+    // place: the new lettering, and the flourish the new style draws (which a
+    // restyle usually carries over unchanged). Everything else of this
+    // episode's is retired — unless editing work still draws it, in which case
+    // it stays live and resolvable and the producer is told.
+    const stillNamed = new Set([
+      String(assetId),
+      ...(style?.flourish?.asset_id ? [String(style.flourish.asset_id)] : []),
+      ...(flourishRow ? [String(flourishRow.id)] : []),
+    ]);
+    const retire = locked.mine
+      .map((r) => String(r.id))
+      .filter((id) => !stillNamed.has(id) && !stillDrawn.has(id));
+    if (retire.length > 0) {
       await sequelize.query(
-        `UPDATE timeline_placements SET deleted_at = NOW(), updated_at = NOW()
-          WHERE episode_id = :episodeId AND asset_id IN (:replaced) AND deleted_at IS NULL`,
-        { replacements: { episodeId: ep.id, replaced }, transaction }
+        'UPDATE assets SET deleted_at = NOW(), updated_at = NOW() WHERE id IN (:retire)',
+        { replacements: { retire }, transaction }
       );
+      // What was really retired leaves the timeline with it — and only that,
+      // so a kept predecessor keeps its placement.
+      const [[reg]] = await sequelize.query(
+        "SELECT to_regclass('public.timeline_placements') IS NOT NULL AS present",
+        { transaction }
+      );
+      if (reg?.present) {
+        await sequelize.query(
+          `UPDATE timeline_placements SET deleted_at = NOW(), updated_at = NOW()
+            WHERE episode_id = :episodeId AND asset_id IN (:retire) AND deleted_at IS NULL`,
+          { replacements: { episodeId: ep.id, retire }, transaction }
+        );
+      }
     }
     await sequelize.query(
       `UPDATE episodes SET title_overlay_asset_id = :assetId, title_overlay_title = :title,
@@ -509,7 +558,13 @@ async function recordOverlay(models, ep, { assetId, url, metadata, style }) {
   }
 
   const after = await loadEpisode(sequelize, ep.id);
-  return titleOverlayState(after, { s3_url_processed: url });
+  return {
+    ...titleOverlayState(after, { s3_url_processed: url }),
+    // Decision 4: say so when earlier artwork was kept because something
+    // still draws it, and when a row of another show's was left alone.
+    retained: titleLock.retentionNotes(retained),
+    not_retired: notRetired,
+  };
 }
 
 const UPLOAD_TYPES = Object.freeze({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' });
@@ -567,21 +622,23 @@ async function addTitleFlourish(models, episodeId) {
   const res = await axios.get(imageUrl, { responseType: 'arraybuffer', timeout: 30000 });
   const url = await uploadPng(Buffer.from(res.data), `overlays/episode-title-flourish/${episodeId}/${crypto.randomUUID()}.png`);
   const flourishId = crypto.randomUUID();
-  await sequelize.query(
-    `INSERT INTO assets (id, name, asset_type, asset_role, asset_group, asset_scope, purpose, category, entity_type,
-       s3_url_raw, s3_url_processed, show_id, episode_id, metadata, created_at, updated_at)
-     VALUES (:id, :name, 'UI_OVERLAY', :role, 'EPISODE', 'EPISODE', 'MAIN', 'overlay', 'prop',
-       :url, :url, :showId, :episodeId, :metadata, NOW(), NOW())`,
-    { replacements: {
-      id: flourishId, name: `${ep.title} — Title Flourish`, role: FLOURISH_ROLE, url, showId: ep.show_id, episodeId,
-      metadata: JSON.stringify({ source: 'episode-title-flourish', prompt, options: FLOURISH_OPTIONS }),
-    } }
-  );
   const previous = parseJson(ep.title_overlay_style, {}) || {};
+  // S1c decision 6: the flourish row is NOT inserted here. It used to be
+  // written on its own, before the redraw that makes it the episode's — so a
+  // failed or refused redraw left a live ornament the episode did not name,
+  // and nothing retired it. It is handed to recordOverlay instead and inserted
+  // inside the one transaction that also draws the lettering and stamps the
+  // episode: either both rows exist and the episode names them, or neither
+  // does. The paid image call, the download and the upload stay out here,
+  // because a transaction must not be held across a network call.
   return writeOverlay(models, ep, {
     variant: previous.variant || 'classic',
     band: previous.band || { enabled: false, opacity: BAND_DEFAULT },
     flourish: { asset_id: flourishId, url },
+  }, {
+    id: flourishId,
+    url,
+    metadata: { source: 'episode-title-flourish', prompt, options: FLOURISH_OPTIONS },
   });
 }
 
@@ -631,26 +688,37 @@ async function setTitleWords(models, episodeId, words) {
  */
 async function deleteTitleOverlay(models, episodeId) {
   const { sequelize } = models;
+  const titleLock = require('../utils/episodeTitleAssetLock');
   const ep = await loadEpisode(sequelize, episodeId);
   if (!ep) throw new TitleOverlayError('Episode not found', 404, 'EPISODE_NOT_FOUND');
   return sequelize.transaction(async (transaction) => {
-    const [gone] = await sequelize.query(
-      `UPDATE assets SET deleted_at = NOW(), updated_at = NOW()
-        WHERE episode_id = :episodeId AND asset_role IN (:roles) AND deleted_at IS NULL
-        RETURNING id`,
-      { replacements: { episodeId, roles: [TITLE_OVERLAY_ROLE, FLOURISH_ROLE] }, transaction }
+    const locked = await titleLock.lockTitleAssets(
+      sequelize, { episodeId, roles: [TITLE_OVERLAY_ROLE, FLOURISH_ROLE] }, transaction
     );
-    const ids = (gone || []).map((r) => r.id);
-    const [[reg]] = await sequelize.query(
-      "SELECT to_regclass('public.timeline_placements') IS NOT NULL AS present",
-      { transaction }
-    );
-    if (ids.length > 0 && reg?.present) {
+    const ids = locked.mine.map((r) => String(r.id));
+    // S1c, Evoni 2026-11-29: deleting the title overlay is one act, so it is
+    // all or nothing. If the lettering OR any flourish — current or
+    // superseded — is still drawn by a live edit or named by a saved version,
+    // the WHOLE deletion is refused and not a single row is retired. Half a
+    // title is worse than none, and refusing before the first write is what
+    // makes that true rather than hoped for.
+    await titleLock.refuseUsedOverlayAssets(sequelize, ids, transaction, { what: 'This title overlay' });
+    if (ids.length > 0) {
       await sequelize.query(
-        `UPDATE timeline_placements SET deleted_at = NOW(), updated_at = NOW()
-          WHERE episode_id = :episodeId AND asset_id IN (:ids) AND deleted_at IS NULL`,
-        { replacements: { episodeId, ids }, transaction }
+        'UPDATE assets SET deleted_at = NOW(), updated_at = NOW() WHERE id IN (:ids)',
+        { replacements: { ids }, transaction }
       );
+      const [[reg]] = await sequelize.query(
+        "SELECT to_regclass('public.timeline_placements') IS NOT NULL AS present",
+        { transaction }
+      );
+      if (reg?.present) {
+        await sequelize.query(
+          `UPDATE timeline_placements SET deleted_at = NOW(), updated_at = NOW()
+            WHERE episode_id = :episodeId AND asset_id IN (:ids) AND deleted_at IS NULL`,
+          { replacements: { episodeId, ids }, transaction }
+        );
+      }
     }
     await sequelize.query(
       `UPDATE episodes SET title_overlay_asset_id = NULL, title_overlay_title = NULL, title_overlay_style = NULL,
@@ -658,7 +726,7 @@ async function deleteTitleOverlay(models, episodeId) {
         WHERE id = :episodeId`,
       { replacements: { episodeId }, transaction }
     );
-    return { deleted: ids.length };
+    return { deleted: ids.length, not_retired: locked.foreign };
   });
 }
 

@@ -47,6 +47,18 @@ const PINNED = {
   'src/services/venueLookService.js': { traced: false, locks: { world_events: 1 } },
   'src/services/voiceStudioService.js': { traced: false, locks: { episodes: 1 } },
   'src/services/youtubeThumbnailService.js': { traced: false, locks: { episodes: 1 } },
+  // S1c (2026-11-29): gateEpisode, the one lock the episode's title paths take
+  // on this table — FOR NO KEY UPDATE on the episode's own row, before the
+  // `assets` rows and before anything is written. It serializes two title
+  // transactions on one episode, which the asset lock alone cannot do when the
+  // episode has no title artwork yet. The weak mode is deliberate: the
+  // editor's insert of a timeline row takes a key-share lock on this episode
+  // through its foreign key, which this mode does not block, so the pair has
+  // no cycle (titleAssetConcurrency.integration.test.js: "the editor can place
+  // while a title transaction holds the episode gate", and 200 randomised
+  // rounds). It takes no other table of the lock order, so it is outside the
+  // Start and season trace.
+  'src/utils/episodeTitleAssetLock.js': { traced: false, locks: { episodes: 1 } },
   'src/utils/eventEpisodeLink.js': { traced: true, locks: { world_events: 1 } }, // lockLiveEvent (2026-11-12): Start Episode's and inject's lock on the event, moved here from those two files; it also refuses a deleted event
   'src/utils/eventScope.js': { traced: true, locks: { world_events: 1 } },
   'src/utils/frozenEpisode.js': { traced: true, locks: { world_events: 1 } },
