@@ -45,7 +45,8 @@ import EpisodeLibraryOverlays from './EpisodeLibraryOverlays';
 import EpisodeOverlayReadiness from './EpisodeOverlayReadiness';
 import EpisodeStatsPanel from '../StatsPanel/EpisodeStatsPanel';
 import EventDocuments from '../EventPackage/EventDocuments';
-import { overlayRows, artworkInventory } from '../../lib/episodeOverlays';
+import { overlayRows, artworkInventory, DOCUMENT_KEYS } from '../../lib/episodeOverlays';
+import { READINESS, USAGE } from '../../lib/overlayReadiness';
 import PieceImage from '../Wardrobe/PieceImage';
 import './EpisodeOverlaysTab.css';
 
@@ -149,6 +150,79 @@ const scrollToId = (id) => {
   if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'smooth', block: 'start' });
 };
 
+/**
+ * E4: one next task, and where to do it (Evoni, 2026-11-29).
+ *
+ * The task itself is chosen by E3's own nextActionableRow, over E3's own
+ * rows; this only words it and routes it. Every destination here is one the
+ * page already had: the Script tab, the Video Editor, the two places the
+ * "+ New overlay" menu already points at, and this page's own sections
+ * through scrollToId.
+ *
+ * It renders nothing at all unless there is a task, so the page never invents
+ * work -- and because the selector refuses unknowns, it never names a cue
+ * whose artwork or placement has not actually been read.
+ */
+function NextTask({ next, partial, phoneHubPath }) {
+  if (!next) return null;
+  const { action, beat, name, kind, key } = next;
+
+  // Where this kind of thing is actually made or placed. Only routes that
+  // resolve: `scripts` and `edit` are real tab keys (utils/episodeTabs), and
+  // the two world paths are the ones NewOverlayMenu already uses.
+  let where = null;
+  if (action === USAGE.NOT_PLACED) {
+    where = <Link className="eot-next-go" to="?tab=edit">Place it in the Video Editor</Link>;
+  } else if (action === READINESS.NEEDS_REVIEW) {
+    where = <Link className="eot-next-go" to="?tab=scripts">Fix the cue on the Script tab</Link>;
+  } else if (kind === 'overlay' && DOCUMENT_KEYS.includes(key)) {
+    where = (
+      <button type="button" className="eot-next-go is-jump" onClick={() => scrollToId('eot-docs')}>
+        Go to the documents below
+      </button>
+    );
+  } else if (kind === 'overlay') {
+    where = (
+      <button type="button" className="eot-next-go is-jump" onClick={() => scrollToId('eot-pieces')}>
+        Go to the title artwork below
+      </button>
+    );
+  } else if (kind === 'phone' || kind === 'icon' || kind === 'device') {
+    where = <Link className="eot-next-go" to={phoneHubPath}>Make it in the Phone Hub</Link>;
+  }
+
+  // Fail closed: a task with nowhere to go is not worth showing, because the
+  // producer cannot act on it (Evoni, 2026-11-29). No reachable input lands
+  // here today -- a cue becomes a task only when it is PLACEABLE, and
+  // placementKind returns a kind only for an overlay or a phone screen, both
+  // covered above. So this guards a kind the edit might gain later rather
+  // than a case that exists now, and no test exercises it.
+  if (!where) return null;
+
+  return (
+    <p className="eot-next" data-testid="eot-next-task">
+      <span className="eot-next-label">Next:</span>{' '}
+      <span className="eot-next-what" data-testid="eot-next-what">
+        {NEXT_WORDS[action]} <strong>{name}</strong> (beat {beat})
+      </span>
+      {' '}— {where}
+      {partial && (
+        <span className="eot-next-partial" data-testid="eot-next-partial">
+          {' '}Some reads did not finish, so there may be more.
+        </span>
+      )}
+    </p>
+  );
+}
+
+/** What each action asks the producer to do, in the board's own words. */
+const NEXT_WORDS = {
+  [READINESS.MISSING]: 'make the artwork for',
+  [READINESS.OUTDATED]: 'remake the artwork for',
+  [READINESS.NEEDS_REVIEW]: 'confirm which thing is meant by',
+  [USAGE.NOT_PLACED]: 'put on the timeline',
+};
+
 /** "+ New overlay": the ways to add one (Evoni's mock, 2026-10-06), in a menu. */
 function NewOverlayMenu({ feedPath, phoneHubPath }) {
   const [open, setOpen] = useState(false);
@@ -212,6 +286,13 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
   // An action on a card changes the summary and the banner chip.
   const changed = useCallback(() => { load(); setTitleVersion((v) => v + 1); onChanged?.(); }, [load, onChanged]);
 
+  // E4: what the readiness board below has worked out, so the head can say it
+  // without the producer scrolling. The board owns the calculation and tells
+  // us null while it is still reading, when the episode changes and when it
+  // unmounts, so this can never hold another episode's numbers.
+  const [readiness, setReadiness] = useState(null);
+  const onReadinessSummary = useCallback((next) => setReadiness(next), []);
+
   if (!episodeId) return null;
   const pieces = data?.pieces || [];
   const byKey = Object.fromEntries(pieces.map((p) => [p.key, p]));
@@ -219,13 +300,23 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
   const event = data?.event || invitation?.event || null;
   const phoneHubPath = showId ? `/shows/${showId}/world?tab=overlays-tab` : '/phone-hub';
   const feedPath = showId ? `/shows/${showId}/world?tab=feed` : null;
-  // The artwork this episode can actually have, and how much of it is made
-  // (Evoni, 2026-11-29). An optional piece nobody made and a piece the
-  // episode cannot have are both left out, because neither is a gap any
-  // action could close -- before this, such an episode read "1 still needed"
-  // for ever. It counts artwork only: what the script asks for is the
-  // readiness board's own answer, and the phone, the PIP and the stats panel
-  // belong to their own systems.
+  // Two measures, deliberately kept apart (Evoni, 2026-11-29).
+  //
+  //   inventory  the artwork this episode can actually have, and how much of
+  //              it is made. An optional piece nobody made and a piece the
+  //              episode cannot have are both left out, because neither is a
+  //              gap any action could close -- such an episode used to read
+  //              "1 still needed" for ever (lib/episodeOverlays
+  //              artworkInventory, from each piece's `requirement`).
+  //   cues       what the script actually asks for in approved beats, and
+  //              whether each is ready and placed (E3's readinessTotals).
+  //
+  // They are not the same question, so they are never added together and
+  // never collapsed into one verdict. Both carry the name of what they count,
+  // because "all made" on its own used to read as "this episode is ready"
+  // while an approved beat's cue sat unplaced and the render drew nothing.
+  // The inventory counts artwork only: the phone, the PIP and the stats panel
+  // belong to their own systems and are not pieces.
   const inventory = artworkInventory(pieces);
 
   return (
@@ -244,11 +335,46 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
             >
               Artwork: {inventory.made} of {inventory.total} made
             </span>
+            {readiness && readiness.cues > 0 && (
+              <span className="eot-cue-total" data-testid="eot-cue-total">
+                Script cues: {readiness.approved_ready} of {readiness.approved_total} ready in approved beats
+                {readiness.not_placed > 0 ? `, ${readiness.not_placed} not placed` : ''}
+                {readiness.not_yet_available > 0 ? `, ${readiness.not_yet_available} not yet available` : ''}
+                {readiness.unverifiable > 0 ? `, ${readiness.unverifiable} unable to verify` : ''}
+                {/* Placement that has not been read is not placement that is
+                    absent. Without this the head read "1 of 1 ready in
+                    approved beats" while the Editor's own read was still
+                    outstanding or had failed, which is the head overstating
+                    readiness -- the very thing this section exists to stop
+                    (found in the E4 visual review, 2026-11-29). */}
+                {readiness.usage_unverified > 0 ? `, placement unknown for ${readiness.usage_unverified}` : ''}
+              </span>
+            )}
+            {!readiness && (
+              <span className="eot-cue-total is-quiet" data-testid="eot-cue-checking">
+                Script cues: checking…
+              </span>
+            )}
             <span className="eot-grow" />
             <NewOverlayMenu feedPath={feedPath} phoneHubPath={phoneHubPath} />
           </div>
 
-          <div className="eot-card-list">
+          <NextTask
+            next={readiness?.next || null}
+            partial={Boolean(readiness?.partial)}
+            phoneHubPath={phoneHubPath}
+          />
+
+          {/* E4: what the script asks for comes directly below the head, so
+              the producer reads the demand before the artefacts. Moved, not
+              copied -- this is E3's one board. */}
+          <EpisodeOverlayReadiness
+            episode={episode}
+            showId={data.show_id || showId}
+            onSummary={onReadinessSummary}
+          />
+
+          <div id="eot-pieces" className="eot-card-list">
             {byKey.title_overlay && (
               <PieceCard piece={byKey.title_overlay}>
                 <EpisodeTitleCard key={`overlay-${titleVersion}`} part="overlay" episode={episode} showCardImage={false} onChange={changed} />
@@ -302,9 +428,6 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
 
           {/* The audience's stats panel (Task #3164): Lala's numbers before → after, as a PNG. */}
           <EpisodeStatsPanel showId={data.show_id || showId} episode={episode} />
-
-          {/* E3: what the script asks for, and whether it is ready. Read-only. */}
-          <EpisodeOverlayReadiness episode={episode} showId={data.show_id || showId} />
         </section>
       )}
 

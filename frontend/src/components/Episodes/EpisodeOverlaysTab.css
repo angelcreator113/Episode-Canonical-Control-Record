@@ -151,6 +151,50 @@
 
 .eot-bybeat-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .eot-bybeat-needed { font-family: 'DM Sans', system-ui, sans-serif; font-size: 14px; color: var(--lala-ink-muted); }
+
+/* E4: the two measures, side by side and each named. They are different
+   questions, so they are never one chip. */
+.eot-cue-total {
+  font-family: 'DM Sans', system-ui, sans-serif;
+  font-size: 14px;
+  color: var(--lala-ink-muted);
+}
+.eot-cue-total::before { content: '·'; margin: 0 8px; }
+.eot-cue-total.is-quiet { font-style: italic; }
+
+/* E4: one next task. Quiet, one line, and absent when there is nothing to do. */
+.eot-next {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--lala-lavender-line);
+  border-radius: 10px;
+  background: var(--lala-lavender-soft);
+  font-family: 'DM Sans', system-ui, sans-serif;
+  font-size: 14px;
+  color: var(--lala-ink);
+}
+.eot-next-label { font-weight: 600; }
+.eot-next-what strong { font-weight: 600; }
+.eot-next-go {
+  font: inherit;
+  color: var(--lala-lavender-text);
+  text-decoration: underline;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+.eot-next-go:hover { text-decoration: none; }
+.eot-next-partial { color: var(--lala-ink-muted); font-style: italic; }
+
+@media (max-width: 420px) {
+  .eot-next { flex-direction: column; gap: 4px; }
+  .eot-cue-total::before { content: none; margin: 0; }
+}
 .eot-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
 .eot-row {
   display: grid;

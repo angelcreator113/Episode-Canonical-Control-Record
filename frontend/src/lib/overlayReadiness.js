@@ -306,8 +306,43 @@ export function readinessTotals(rows = []) {
       needs_review: count(approved, READINESS.NEEDS_REVIEW),
       not_yet_available: approved.filter((r) => r.capability === CAPABILITY.NOT_YET).length,
       unverifiable: count(approved, READINESS.UNVERIFIABLE),
+      not_placed: approved.filter((r) => r.usage === USAGE.NOT_PLACED).length,
       usage_unverified: approved.filter((r) => r.usage === USAGE.CHECKING || r.usage === USAGE.UNAVAILABLE).length,
     },
     draft: { total: rows.length - approved.length },
   };
+}
+
+/**
+ * The one thing to do next, chosen from the rows this module already built
+ * (E4, Evoni, 2026-11-29). It computes no readiness of its own: it reads the
+ * fields requirementRows set and picks one, so readiness keeps a single owner.
+ *
+ * What may become a task, and what may never:
+ *
+ *   - only a cue in an approved (locked) beat. A draft beat is the producer's
+ *     own unfinished writing, not work to chase.
+ *   - only a PLACEABLE cue. "Not yet available" is the edit's own limit
+ *     (Gate 2b, or a message, which has no edit kind at all), so it stays
+ *     informational: there is nothing the producer could do about it.
+ *   - never an UNVERIFIABLE cue, and never one whose placement is still being
+ *     read or could not be read. Those are unknowns, and an unknown is not a
+ *     task -- suggesting one would be this board guessing, which is the whole
+ *     thing E3 was built not to do. USAGE.NOT_PLACED is itself only reachable
+ *     from a finished read (see the usage branch above), so asking for it is
+ *     asking for a verified answer.
+ *
+ * Artwork before placement, because placing a picture that is wrong is wasted
+ * work. Within one kind, script order -- the order the rows already carry.
+ */
+const ACTION_BY_READINESS = Object.freeze([READINESS.MISSING, READINESS.OUTDATED, READINESS.NEEDS_REVIEW]);
+
+export function nextActionableRow(rows = []) {
+  const live = (rows || []).filter((r) => !r.draft && r.capability === CAPABILITY.PLACEABLE);
+  for (const readiness of ACTION_BY_READINESS) {
+    const row = live.find((r) => r.readiness === readiness);
+    if (row) return { row, action: readiness };
+  }
+  const unplaced = live.find((r) => r.readiness === READINESS.READY && r.usage === USAGE.NOT_PLACED);
+  return unplaced ? { row: unplaced, action: USAGE.NOT_PLACED } : null;
 }
