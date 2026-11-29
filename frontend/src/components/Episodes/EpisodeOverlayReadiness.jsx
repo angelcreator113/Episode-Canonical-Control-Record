@@ -65,6 +65,11 @@ export default function EpisodeOverlayReadiness({ episode, showId }) {
   // Retry: the page's own reload tick, as EventPackagePage and the Overlays
   // tab already use. No new client, no new endpoint, nothing stored.
   const [reloadTick, setReloadTick] = useState(0);
+  // Reads in flight, so a re-read can say so. Without it a retry looked like
+  // nothing happened and the retained answers read as freshly verified
+  // (Evoni, 2026-11-29).
+  const [inFlight, setInFlight] = useState(0);
+  const refreshing = reloadTick > 0 && inFlight > 0;
   const retry = useCallback(() => setReloadTick((t) => t + 1), []);
   // A retry must not blank results that already loaded, so the context is
   // cleared only when the episode or show really changes.
@@ -75,8 +80,10 @@ export default function EpisodeOverlayReadiness({ episode, showId }) {
     let cancelled = false;
     const key = `${showId}|${episodeId}`;
     if (forRef.current !== key) { forRef.current = key; setOnScreen(null); }
+    setInFlight((n) => n + 1);
     loadOnScreen(api, { showId, episodeId, logTag: 'EpisodeOverlayReadiness' })
-      .then((next) => { if (!cancelled) setOnScreen(next); });
+      .then((next) => { if (!cancelled) setOnScreen(next); })
+      .finally(() => setInFlight((n) => n - 1));
     return () => { cancelled = true; };
   }, [episodeId, showId, reloadTick]);
 
@@ -85,6 +92,7 @@ export default function EpisodeOverlayReadiness({ episode, showId }) {
     let cancelled = false;
     // Keep a good answer on screen while re-reading it.
     setSources((prev) => (prev.state === 'ready' ? prev : { state: 'loading', data: null }));
+    setInFlight((n) => n + 1);
     api.get(`/api/v1/episodes/${episodeId}/edit/sources`)
       .then((res) => { if (!cancelled) setSources({ state: 'ready', data: res.data?.data || res.data || {} }); })
       .catch((err) => {
@@ -92,7 +100,8 @@ export default function EpisodeOverlayReadiness({ episode, showId }) {
         // which does not depend on it, and says placement is unavailable.
         console.error('[EpisodeOverlayReadiness] edit sources load failed:', err);
         if (!cancelled) setSources({ state: 'failed', data: null });
-      });
+      })
+      .finally(() => setInFlight((n) => n - 1));
     return () => { cancelled = true; };
   }, [episodeId, reloadTick]);
 
@@ -192,8 +201,8 @@ export default function EpisodeOverlayReadiness({ episode, showId }) {
           <AlertTriangle size={13} aria-hidden="true" />
           This episode&apos;s artwork could not be read, so some cues cannot be checked. Anything
           that did load is still shown.
-          <button type="button" className="eor-retry" onClick={retry} data-testid="eor-retry-context">
-            <RefreshCw size={12} aria-hidden="true" /> Try again
+          <button type="button" className="eor-retry" onClick={retry} disabled={refreshing} data-testid="eor-retry-context">
+            <RefreshCw size={12} aria-hidden="true" /> {refreshing ? 'Checking…' : 'Try again'}
           </button>
         </p>
       )}
@@ -203,8 +212,8 @@ export default function EpisodeOverlayReadiness({ episode, showId }) {
           <AlertTriangle size={13} aria-hidden="true" />
           The Video Editor&apos;s sources could not be read, so this page cannot say what is placed.
           Readiness above is unaffected.
-          <button type="button" className="eor-retry" onClick={retry} data-testid="eor-retry-sources">
-            <RefreshCw size={12} aria-hidden="true" /> Try again
+          <button type="button" className="eor-retry" onClick={retry} disabled={refreshing} data-testid="eor-retry-sources">
+            <RefreshCw size={12} aria-hidden="true" /> {refreshing ? 'Checking…' : 'Try again'}
           </button>
         </p>
       )}

@@ -478,3 +478,4 @@
 .eor-chip.is-unverifiable,
 .eor-chip.is-usage-checking,
 .eor-chip.is-usage-unavailable { border-style: dashed; }
+.eor-retry:disabled { cursor: default; opacity: 0.6; }

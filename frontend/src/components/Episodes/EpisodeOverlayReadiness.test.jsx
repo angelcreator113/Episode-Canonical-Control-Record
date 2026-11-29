@@ -210,6 +210,89 @@ describe('retry', () => {
     expect(api.delete).not.toHaveBeenCalled();
   });
 
+  test('while re-reading, the button says so and cannot be pressed again', async () => {
+    let contextAttempt = 0;
+    api.get.mockImplementation((url) => {
+      if (url.startsWith(`/api/v1/ui-overlays/${SHOW}?episode_id=`)) {
+        contextAttempt += 1;
+        // The first read fails; the re-read is slow, so the refreshing state
+        // is observable rather than sampled.
+        if (contextAttempt === 1) return Promise.reject(new Error('overlays down'));
+        return later({ data: { success: true, data: [screenRow('home', { is_home: true })] } }, 300);
+      }
+      if (url === `/api/v1/ui-overlays/${SHOW}/frame`) return later({ data: { frame_url: null } });
+      if (url === `/api/v1/episodes/${EP}/overlays`) return later({ data: { success: true, data: { pieces: [], wardrobe: [] } } });
+      if (url === `/api/v1/episodes/${EP}/edit/sources`) return later({ data: { success: true, data: { images: [], images_unresolved: [], can_place: { overlay: true, phone_screen: false, gameplay_action: false } } } });
+      return later({ data: { success: true, data: [] } });
+    });
+    board({ id: EP, script_content: beat(2, '[UI:OPEN home]'), script_locked_beats: [2] });
+
+    await waitFor(() => expect(screen.getByTestId('eor-readiness-2-0').textContent).toBe('Unable to verify'));
+    const button = screen.getByTestId('eor-retry-context');
+    expect(button.textContent).toMatch(/Try again/);
+    expect(button.disabled).toBe(false);
+
+    fireEvent.click(button);
+    // Synchronously after the click: the board says it is re-reading, and the
+    // button is shut so a second press cannot queue another read.
+    expect(screen.getByTestId('eor-retry-context').textContent).toMatch(/Checking/);
+    expect(screen.getByTestId('eor-retry-context').disabled).toBe(true);
+
+    await waitFor(() => expect(screen.getByTestId('eor-readiness-2-0').textContent).toBe('Ready'));
+    expect(screen.queryByTestId('eor-context-failed')).toBeNull();
+  });
+
+  test('on the first load, a failed context offers Try again even while another read is in flight', async () => {
+    // The context fails at once; the editor's sources are still being read.
+    // Nothing has been retried yet, so the button must be offered, not shut:
+    // the read the producer would retry has already finished.
+    api.get.mockImplementation((url) => {
+      if (url.startsWith(`/api/v1/ui-overlays/${SHOW}?episode_id=`)) return Promise.reject(new Error('overlays down'));
+      if (url === `/api/v1/ui-overlays/${SHOW}/frame`) return later({ data: { frame_url: null } });
+      if (url === `/api/v1/episodes/${EP}/overlays`) return later({ data: { success: true, data: { pieces: [], wardrobe: [] } } });
+      if (url === `/api/v1/episodes/${EP}/edit/sources`) return later({ data: { success: true, data: { images: [], images_unresolved: [], can_place: { overlay: true, phone_screen: false, gameplay_action: false } } } }, 400);
+      return later({ data: { success: true, data: [] } });
+    });
+    board({ id: EP, script_content: beat(2, '[UI:OPEN home]'), script_locked_beats: [2] });
+
+    const button = await screen.findByTestId('eor-retry-context');
+    expect(screen.getByTestId('eor-usage-2-0').textContent).toBe('Editor usage: checking');  // sources still reading
+    expect(button.textContent).toMatch(/Try again/);
+    expect(button.disabled).toBe(false);
+  });
+
+  test('a second click while re-reading issues no further request', async () => {
+    let contextAttempt = 0;
+    api.get.mockImplementation((url) => {
+      if (url.startsWith(`/api/v1/ui-overlays/${SHOW}?episode_id=`)) {
+        contextAttempt += 1;
+        if (contextAttempt === 1) return Promise.reject(new Error('overlays down'));
+        return later({ data: { success: true, data: [screenRow('home', { is_home: true })] } }, 300);
+      }
+      if (url === `/api/v1/ui-overlays/${SHOW}/frame`) return later({ data: { frame_url: null } });
+      if (url === `/api/v1/episodes/${EP}/overlays`) return later({ data: { success: true, data: { pieces: [], wardrobe: [] } } });
+      if (url === `/api/v1/episodes/${EP}/edit/sources`) return later({ data: { success: true, data: { images: [], images_unresolved: [], can_place: { overlay: true, phone_screen: false, gameplay_action: false } } } });
+      return later({ data: { success: true, data: [] } });
+    });
+    board({ id: EP, script_content: beat(2, '[UI:OPEN home]'), script_locked_beats: [2] });
+
+    await waitFor(() => expect(screen.getByTestId('eor-readiness-2-0').textContent).toBe('Unable to verify'));
+    fireEvent.click(screen.getByTestId('eor-retry-context'));
+    const after = contextAttempt;
+
+    // Three more presses on a shut button change nothing.
+    fireEvent.click(screen.getByTestId('eor-retry-context'));
+    fireEvent.click(screen.getByTestId('eor-retry-context'));
+    fireEvent.click(screen.getByTestId('eor-retry-context'));
+    expect(contextAttempt).toBe(after);
+
+    await waitFor(() => expect(screen.getByTestId('eor-readiness-2-0').textContent).toBe('Ready'));
+    expect(contextAttempt).toBe(2);        // the first read, and one re-read
+    expect(api.post).not.toHaveBeenCalled();
+    expect(api.put).not.toHaveBeenCalled();
+    expect(api.delete).not.toHaveBeenCalled();
+  });
+
   test('a retry does not blank an answer that already loaded', async () => {
     let sourcesAttempt = 0;
     let contextAttempt = 0;
