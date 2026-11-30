@@ -499,6 +499,10 @@
 .eor-chip.is-outdated,
 .eor-chip.is-needs_review { border-color: var(--lala-gold); color: var(--lala-ink); }
 .eor-chip.is-not-yet { border-style: dashed; }
+/* #3972: the editor's rules have not been read yet. Dashed like not-yet,
+   because neither is a settled answer, and quiet because it is not a
+   finding -- it is the absence of one. */
+.eor-chip.is-capability-unknown { border-style: dashed; color: var(--lala-ink-muted); font-style: italic; }
 .eor-why { grid-column: 2 / -1; margin: 2px 0 0; font-size: 12px; line-height: 1.45; color: var(--lala-ink-muted); overflow-wrap: anywhere; }
 .eor-why.is-quiet { font-size: 11px; }
 

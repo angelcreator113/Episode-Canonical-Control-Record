@@ -157,6 +157,7 @@ export default function EpisodeOverlayReadiness({ episode, showId, onSummary = n
       draft_total: totals.draft.total,
       not_placed: totals.approved.not_placed,
       not_yet_available: totals.approved.not_yet_available,
+      capability_unknown: totals.approved.capability_unknown,
       unverifiable: totals.approved.unverifiable,
       usage_unverified: totals.approved.usage_unverified,
       partial: contextFailed || sources.state !== 'ready',
@@ -236,6 +237,13 @@ export default function EpisodeOverlayReadiness({ episode, showId, onSummary = n
                     Not yet available
                   </span>
                 )}
+                {/* #3972: the editor's rules have not been read, so this says
+                    so rather than claiming a Gate 2b limit it cannot know. */}
+                {r.capability === CAPABILITY.UNKNOWN && (
+                  <span className="eor-chip is-capability-unknown" data-testid={`eor-capability-${r.beat}-${r.line_index}`}>
+                    Can it be placed: checking
+                  </span>
+                )}
               </span>
               {/* Detail only where it is relevant. */}
               {(r.readiness === READINESS.NEEDS_REVIEW || r.readiness === READINESS.MISSING) && r.readiness_reason && (
@@ -256,7 +264,7 @@ export default function EpisodeOverlayReadiness({ episode, showId, onSummary = n
               {r.readiness === READINESS.OUTDATED && r.readiness_reason && (
                 <p className="eor-why">{r.readiness_reason}</p>
               )}
-              {r.capability === CAPABILITY.NOT_YET && r.capability_reason && (
+              {(r.capability === CAPABILITY.NOT_YET || r.capability === CAPABILITY.UNKNOWN) && r.capability_reason && (
                 <p className="eor-why is-quiet">{r.capability_reason}</p>
               )}
             </li>

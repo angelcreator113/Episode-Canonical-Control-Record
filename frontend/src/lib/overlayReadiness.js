@@ -64,8 +64,23 @@ export const USAGE = Object.freeze({
   UNAVAILABLE: 'unavailable',   // the editor's sources could not be read
 });
 
-/** Can the edit hold an item of this kind at all? */
-export const CAPABILITY = Object.freeze({ PLACEABLE: 'placeable', NOT_YET: 'not_yet_available' });
+/**
+ * Can the edit hold an item of this kind at all?
+ *
+ *   PLACEABLE   the editor's own rules say yes.
+ *   NOT_YET     it genuinely cannot, and that is known without asking the
+ *               editor: a cutscene has no phone in it, a message has no edit
+ *               kind at all, or the editor answered and said no (Gate 2b).
+ *   UNKNOWN     the editor's rules have not been read yet, or the read
+ *               failed. Not the same as "it cannot" (#3972, 2026-11-30):
+ *               `canPlace` is empty before /edit/sources answers, so every
+ *               cue used to fall into the Gate 2b branch and claim a limit
+ *               from a source that never replied -- beside its own
+ *               "Editor usage: checking" chip. Readiness has UNVERIFIABLE
+ *               and usage has CHECKING and UNAVAILABLE for exactly this;
+ *               capability had no such state and asserted instead.
+ */
+export const CAPABILITY = Object.freeze({ PLACEABLE: 'placeable', NOT_YET: 'not_yet_available', UNKNOWN: 'unknown' });
 
 const MESSAGE_KINDS = new Set(['notify', 'dm', 'post']);
 // episodeOverlaysService's words, mapped onto this board's.
@@ -201,9 +216,18 @@ export function requirementRows(scriptText, {
         row.capability_reason = shown
           ? 'The edit has no item kind for this yet.'
           : 'Nothing to place until this cue names something.';
+      } else if (!usageKnown) {
+        // The only source-dependent branch. The two above do not consult
+        // /edit/sources at all, so they keep answering while it is unread.
+        row.capability = CAPABILITY.UNKNOWN;
+        row.capability_reason = usageState === 'failed'
+          ? 'Whether the edit can hold this could not be checked.'
+          : 'Whether the edit can hold this has not been checked yet.';
       } else if (!canPlace[kind]) {
         row.capability = CAPABILITY.NOT_YET;
-        row.capability_reason = `The edit cannot hold a ${kind.replace('_', ' ')} item yet (Gate 2b).`;
+        // Worded so no article is needed: `kind` is "overlay" or "phone
+        // screen", and the old sentence hardcoded "a", giving "a overlay".
+        row.capability_reason = `The edit has no place for a ${kind.replace('_', ' ')} item yet (Gate 2b).`;
       } else {
         row.capability = CAPABILITY.PLACEABLE;
         row.capability_reason = null;
@@ -305,6 +329,9 @@ export function readinessTotals(rows = []) {
       outdated: count(approved, READINESS.OUTDATED),
       needs_review: count(approved, READINESS.NEEDS_REVIEW),
       not_yet_available: approved.filter((r) => r.capability === CAPABILITY.NOT_YET).length,
+      // Counted apart from not_yet_available, which now means only a real
+      // limit. An unknown is not a limit (#3972).
+      capability_unknown: approved.filter((r) => r.capability === CAPABILITY.UNKNOWN).length,
       unverifiable: count(approved, READINESS.UNVERIFIABLE),
       not_placed: approved.filter((r) => r.usage === USAGE.NOT_PLACED).length,
       usage_unverified: approved.filter((r) => r.usage === USAGE.CHECKING || r.usage === USAGE.UNAVAILABLE).length,
