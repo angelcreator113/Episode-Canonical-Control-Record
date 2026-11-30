@@ -272,35 +272,77 @@ function fitFont(ctx, text, maxWidth, maxHeight) {
  * opens no connection, so the pixels cannot disagree with the fingerprint
  * taken from these inputs.
  */
-async function captureInputs(models, showId, episodeId, size = '1080p', transaction = undefined) {
+/**
+ * The database half on its own (Phase 2): everything the drawing depends on
+ * that lives in a row. Separated from the bytes so the comparator at
+ * persistence time can re-read exactly these, inside the write transaction,
+ * without fetching anything -- which is the boundary Phase 1 established and
+ * this must not cross.
+ *
+ * captureInputs is this plus the pictures, so the comparator and the render
+ * provably read the same things: there is one function, not two that have to
+ * be kept in step.
+ */
+async function captureSources(models, showId, episodeId, size = '1080p', transaction = undefined) {
   const dims = SIZES[size];
   if (!dims) throw new StatsPanelError(`size must be one of ${Object.keys(SIZES).join(', ')}`, 400, 'INVALID_SIZE');
   const data = await episodePanel(models, showId, episodeId, transaction);
   const icons = await iconRows(models.sequelize, showId, data.spots.map((sp) => sp.icon), transaction);
+  return { size, dims, episode: data.episode, spots: data.spots, before: data.before, after: data.after, panel: data.panel, icons };
+}
+
+/**
+ * What the comparator compares (Evoni, 2026-11-30, Decision 1).
+ *
+ * Database-visible source identity only. `assets.file_hash` is deliberately
+ * NOT part of it: uiOverlayService never populates that column, so it is
+ * null for every master and icon, and a null-to-null comparison would read
+ * as "unchanged" for artwork that had in fact been regenerated. The URL is
+ * what moves, because every overlay upload writes a new key.
+ *
+ * The byte sha256 of what was actually drawn is recorded separately as the
+ * generated panel's provenance. The two answer different questions and
+ * neither stands in for the other.
+ */
+function sourceFingerprint(sources) {
+  const { createHash } = require('crypto');
+  const icons = Object.keys(sources.icons).sort().map((k) => {
+    const i = sources.icons[k];
+    return [k, i.asset_id, i.url, i.updated_at];
+  });
+  return createHash('sha256').update(JSON.stringify({
+    episode_id: sources.episode.id,
+    size: sources.size,
+    // The numbers exactly as they will be drawn, not the raw stat objects:
+    // this is the text the producer sees on the panel.
+    spots: sources.spots.map((sp) => [sp.id, sp.stat, sp.text, sp.x, sp.y, sp.w, sp.h, sp.icon, sp.color]),
+    master: [sources.panel.asset_id, sources.panel.url, sources.panel.updated_at],
+    master_spots: sources.panel.spots,
+    icons,
+    // The whole of both readings, not only the stats that have a spot: a
+    // number that gains a spot later must not read as unchanged (Evoni,
+    // 2026-11-30, Decision 1: "the full stats fingerprint").
+    before: sources.before,
+    after: sources.after,
+  })).digest('hex');
+}
+
+async function captureInputs(models, showId, episodeId, size = '1080p', transaction = undefined) {
+  const sources = await captureSources(models, showId, episodeId, size, transaction);
+  const { panel, icons } = sources;
 
   // Past this line nothing touches the database. Images are fetched and
   // hashed here so the bytes that are drawn are the bytes that were
   // measured -- a master re-uploaded to the same URL changes the picture
   // while every row-level identifier stays the same.
-  const master = data.panel.url ? await loadImageBytes(data.panel.url) : null;
+  const master = panel.url ? await loadImageBytes(panel.url) : null;
   const iconBytes = {};
   for (const [key, row] of Object.entries(icons)) {
     // eslint-disable-next-line no-await-in-loop
     const got = await loadImageBytes(row.url, { optional: true });
     if (got) iconBytes[key] = got;
   }
-  return {
-    size,
-    dims,
-    episode: data.episode,
-    spots: data.spots,
-    before: data.before,
-    after: data.after,
-    panel: data.panel,
-    icons,
-    master,
-    iconBytes,
-  };
+  return { ...sources, master, iconBytes, source_fingerprint: sourceFingerprint(sources) };
 }
 
 /** Fetch an image's bytes once, with its sha256. */
@@ -363,5 +405,297 @@ async function renderPng(models, showId, episodeId, size = '1080p') {
 module.exports = {
   STATS, SIZES, SPOTS_MAX, StatsPanelError, LOWER_IS_BETTER, TREND_COLORS,
   spotsProblem, valueText, trendOf, spotTexts, episodeStats, findPanel, iconUrls, iconRows, saveSpots, episodePanel,
-  captureInputs, renderFrom, renderPng,
+  captureSources, sourceFingerprint, captureInputs, renderFrom, renderPng,
+  storePanelPng, currentPanel, panelState, generatePanel,
 };
+
+// ─── Phase 2: the panel, kept (Evoni, 2026-11-30) ───────────────────────────
+//
+// Phase 1 drew a panel on request and handed it straight back. This keeps it:
+// the PNG becomes an asset, and the episode points at the current one, so the
+// Editor and the producer see the same panel and a stale one is visible as
+// stale.
+//
+// The ordering is set by one rule from Phase 1 that this must not break:
+// nothing fetches over the network inside a database transaction, and nothing
+// holds the episode gate while it does. So:
+//
+//   1. read the sources, with no transaction, and take their fingerprint;
+//   2. if the episode already points at a live panel with that fingerprint,
+//      hand it back and write nothing -- the idempotent path, which never
+//      fetches an image or draws anything;
+//   3. otherwise fetch the pictures and draw (still no transaction);
+//   4. store the PNG under a key that is its own hash (so a repeat is the
+//      same object, and a panel that is drawn but never pointed at is a
+//      harmless orphan, not a corruption);
+//   5. in one transaction: gate the episode, lock the master and icon rows,
+//      read the sources again and compare. Equal means the drawing still
+//      matches what is in the database, and the pointer is written. Different
+//      means the artwork or the numbers moved while we were drawing, so
+//      nothing is written and the caller is told to try again.
+//
+// Step 5 is the whole protection: the comparison is made from captureSources,
+// the same function the drawing's own inputs came from, inside the write
+// transaction, with the rows locked -- so there is no window between "this is
+// what I checked" and "this is what I saved".
+//
+// What this deliberately does NOT do: it never deletes an S3 object. A
+// replaced panel's row is tombstoned when nothing is using it, and the file
+// stays. Deleting stored objects is on the gated list in CLAUDE.md and needs
+// Evoni's explicit yes for the one action.
+
+const PANEL_SOURCE = 'stats-panel-generator';
+
+/**
+ * Stores the panel PNG under a key that is its own hash, modelled on
+ * eventDocumentOverlayService.storePresentationPanel: what is already there
+ * is read first and never written over, the write is conditional on nothing
+ * being there, and what the store kept is read back and checked.
+ *
+ * This mirrors that function rather than sharing it. Extracting a common
+ * helper would mean editing the event-document path, which four integration
+ * suites spy on and which is outside Phase 2's scope; the duplication is
+ * flagged for Evoni to rule on instead.
+ *
+ * Returns { url, key, sha256, reused }.
+ */
+async function storePanelPng(buffer, { showId, episodeId, size }) {
+  const bucket = process.env.S3_PRIMARY_BUCKET || process.env.AWS_S3_BUCKET || null;
+  if (!bucket) throw new StatsPanelError('No storage is configured for stats panels.', 500, 'STORAGE_NOT_CONFIGURED');
+  const crypto = require('crypto');
+  const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
+  const region = process.env.AWS_REGION || 'us-east-1';
+  const client = new S3Client({ region });
+  const hash = crypto.createHash('sha256').update(buffer).digest('hex');
+  const key = `overlays/stats-panel/${showId}/${episodeId}/${size}-${hash}.png`;
+  const url = `https://${bucket}.s3.${region}.amazonaws.com/${key}`;
+
+  const missing = (err) => {
+    const status = err && err.$metadata ? err.$metadata.httpStatusCode : null;
+    return status === 404 || err.name === 'NoSuchKey' || err.name === 'NotFound';
+  };
+  const readBack = async () => {
+    const got = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+    const chunks = [];
+    for await (const chunk of got.Body) chunks.push(chunk);
+    return Buffer.concat(chunks);
+  };
+
+  let stored = null;
+  try {
+    stored = await readBack();
+  } catch (err) {
+    if (!missing(err)) throw new StatsPanelError(`The storage could not be read to see whether this panel is kept (${err.name || 'error'}).`, 502, 'STORAGE_UNREADABLE');
+  }
+  let reused = stored !== null;
+  if (!stored) {
+    try {
+      await client.send(new PutObjectCommand({
+        Bucket: bucket, Key: key, Body: buffer, ContentType: 'image/png',
+        CacheControl: 'max-age=31536000, immutable', IfNoneMatch: '*',
+      }));
+    } catch (err) {
+      const status = err && err.$metadata ? err.$metadata.httpStatusCode : null;
+      const taken = status === 412 || err.name === 'PreconditionFailed';
+      if (!taken) {
+        if (status === 501 || err.name === 'NotImplemented') {
+          throw new StatsPanelError('This storage cannot promise a file is written only once.', 500, 'STORAGE_NOT_IMMUTABLE');
+        }
+        throw new StatsPanelError(`The stats panel could not be stored (${err.name || 'error'}).`, 502, 'STORAGE_WRITE_FAILED');
+      }
+      reused = true; // Another request wrote it between the look and the write.
+    }
+    try {
+      stored = await readBack();
+    } catch (err) {
+      throw new StatsPanelError(`The stored stats panel could not be read back (${err.name || 'error'}).`, 502, 'STORAGE_UNREADABLE');
+    }
+  }
+  if (crypto.createHash('sha256').update(stored).digest('hex') !== hash) {
+    throw new StatsPanelError('A different file is already stored where this panel belongs. It was not replaced.', 409, 'STORAGE_CONFLICT');
+  }
+  return { url, key, sha256: hash, reused };
+}
+
+/**
+ * The episode's current panel, if it still has one: the pointer followed to
+ * a live asset row. A pointer at a retired or missing row reads as no panel,
+ * which is why the column carries no foreign key.
+ */
+async function currentPanel(sequelize, showId, episodeId, transaction = undefined) {
+  const [[row]] = await sequelize.query(
+    `SELECT e.stats_panel_fingerprint AS fingerprint, a.id AS asset_id, a.metadata::text AS metadata_text,
+            COALESCE(a.s3_url_processed, a.s3_url_raw) AS url
+       FROM episodes e
+       LEFT JOIN assets a
+         ON a.id = e.stats_panel_asset_id AND a.deleted_at IS NULL AND a.asset_type = 'UI_OVERLAY'
+      WHERE e.id = :episodeId AND e.show_id = :showId AND e.deleted_at IS NULL`,
+    { replacements: { episodeId, showId }, transaction });
+  if (!row) throw new StatsPanelError('Episode not found', 404, 'EPISODE_NOT_FOUND');
+  if (!row.asset_id || !row.url) return null;
+  const meta = parse(row.metadata_text);
+  return { asset_id: row.asset_id, url: row.url, fingerprint: row.fingerprint || null, provenance: meta.stats_panel_provenance || null };
+}
+
+/**
+ * Is the episode's kept panel still the panel its sources would draw? Read
+ * only, for the producer's "outdated" mark. `size` matters: the size is part
+ * of the fingerprint, so asking about 4K when the kept panel is 1080p
+ * correctly answers "outdated".
+ */
+async function panelState(models, showId, episodeId, size = '1080p') {
+  const sources = await captureSources(models, showId, episodeId, size);
+  const fingerprint = sourceFingerprint(sources);
+  const kept = await currentPanel(models.sequelize, showId, episodeId);
+  if (!kept) return { state: 'missing', current: false, fingerprint, panel: null, reason: 'No stats panel has been made for this episode yet.' };
+  if (kept.fingerprint !== fingerprint) {
+    return { state: 'outdated', current: false, fingerprint, panel: kept, reason: 'The panel art, an icon or the numbers have changed since this panel was made.' };
+  }
+  return { state: 'current', current: true, fingerprint, panel: kept, reason: null };
+}
+
+/**
+ * Makes (or re-uses) the episode's stats panel. Idempotent: called twice with
+ * nothing changed in between, the second call writes nothing, stores nothing
+ * and draws nothing -- it returns the panel the first call made.
+ *
+ * Returns { panel, created, reused_storage, retention }.
+ */
+async function generatePanel(models, { showId, episodeId, size = '1080p' }) {
+  const { sequelize } = models;
+  // The house coordination helpers, reused rather than reimplemented.
+  // gateEpisode is deliberately the same gate the title paths take, on the
+  // same row in the same mode, so a title transaction and a stats panel
+  // transaction on one episode serialize against each other instead of
+  // racing to write the same row. It is also why no new file appears in the
+  // lock-order guard's list: the lock statement stays in that util.
+  // titleAssetsInUse is title-named but asks a general question -- which of
+  // these overlay assets the edit is using (episodeEditService.overlayAssetUses).
+  const { gateEpisode, titleAssetsInUse } = require('../utils/episodeTitleAssetLock');
+  const { lockOverlayAssets } = require('../utils/overlayAssetLock');
+  const { RetryableConflictError } = require('../utils/episodeLocks');
+  if (!SIZES[size]) throw new StatsPanelError(`size must be one of ${Object.keys(SIZES).join(', ')}`, 400, 'INVALID_SIZE');
+
+  // 1-2. The idempotent path, before any picture is fetched or drawn.
+  const first = await captureSources(models, showId, episodeId, size);
+  const wanted = sourceFingerprint(first);
+  const already = await currentPanel(sequelize, showId, episodeId);
+  if (already && already.fingerprint === wanted) {
+    return { panel: already, created: false, reused_storage: true, retention: [] };
+  }
+
+  // 3. The pictures and the drawing, with no transaction open.
+  const inputs = await captureInputs(models, showId, episodeId, size);
+  const drawn = await renderFrom(inputs);
+
+  // 4. The file, under its own hash.
+  const stored = await storePanelPng(drawn.buffer, { showId, episodeId, size });
+
+  // 5. The pointer, with the sources re-read and locked.
+  const { randomUUID } = require('crypto');
+  const assetId = randomUUID();
+  const retention = [];
+  const { asOverlayRetirementError } = require('../utils/overlayAssetLock');
+  const writePointer = async (t) => {
+    await gateEpisode(sequelize, episodeId, t);
+
+    // The pointer, read under the gate. The gate is FOR NO KEY UPDATE on this
+    // episode's row, which blocks another transaction from updating it, so
+    // what is read here cannot move under us -- and it is read before the
+    // asset lock so that every row this transaction will touch can be locked
+    // in ONE ordered statement below.
+    const now = await currentPanel(sequelize, showId, episodeId, t);
+
+    // Every assets row this transaction touches -- the master, the icons and
+    // the panel being replaced -- in one statement, ascending id, through the
+    // house helper. One statement rather than two so there is no order to get
+    // wrong between them: two lock statements on one table are a deadlock
+    // question even when the sets happen to be disjoint today (the master and
+    // icons are show rows, `episode_id IS NULL`, and a generated panel is an
+    // episode row, so they cannot in fact overlap -- but that is a property of
+    // today's queries, not something this transaction should depend on).
+    const lockIds = [...new Set([
+      inputs.panel.asset_id,
+      ...Object.values(inputs.icons).map((i) => i.asset_id),
+      now ? now.asset_id : null,
+    ].filter(Boolean))];
+    if (lockIds.length) {
+      await lockOverlayAssets(sequelize, { where: 'id IN (:lockIds)', replacements: { lockIds } }, t);
+    }
+
+    // On this transaction, so it reads under the locks just taken. Read off
+    // it and the comparison would be worthless: a separate connection sees
+    // neither the gate nor the row locks, so artwork could change between the
+    // check and the write.
+    const again = await captureSources(models, showId, episodeId, size, t);
+    if (sourceFingerprint(again) !== inputs.source_fingerprint) {
+      throw new RetryableConflictError('The panel art, an icon or the numbers changed while this panel was being drawn. Nothing was saved: try again.', 'SOURCES_CHANGED');
+    }
+
+    // Another request may have made this very panel while we were drawing.
+    if (now && now.fingerprint === inputs.source_fingerprint) {
+      retention.push('This panel had already been made by another request; that one was kept.');
+      return;
+    }
+
+    // The one being replaced: tombstoned when nothing is using it, left alone
+    // when something is. Its row is already locked FOR UPDATE above, and the
+    // transaction is READ COMMITTED (requireReadCommitted, inside the helper),
+    // so this read sees any placement committed while we waited for that lock
+    // -- which is what makes "nothing is using it" still true at commit. The
+    // stored file is never deleted either way.
+    if (now && now.asset_id) {
+      const inUse = await titleAssetsInUse(sequelize, [now.asset_id], t);
+      if (inUse.length) {
+        retention.push(`The previous stats panel is still used in the edit, so it was kept: ${inUse[0].label}.`);
+      } else {
+        await sequelize.query('UPDATE assets SET deleted_at = NOW() WHERE id = :assetId',
+          { replacements: { assetId: now.asset_id }, transaction: t });
+        retention.push('The previous stats panel was retired. Its file was not deleted.');
+      }
+    }
+
+    await sequelize.query(
+      `INSERT INTO assets (id, name, asset_type, s3_url_raw, s3_url_processed, show_id, episode_id, metadata, created_at, updated_at)
+       VALUES (:id, :name, 'UI_OVERLAY', :url, :url, :showId, :episodeId, :metadata, NOW(), NOW())`,
+      { replacements: {
+        id: assetId,
+        name: `Stats panel: episode ${inputs.episode.episode_number ?? '?'} (${size})`,
+        url: stored.url,
+        showId,
+        episodeId,
+        metadata: JSON.stringify({
+          source: PANEL_SOURCE,
+          overlay_type: 'stats_panel_generated',
+          overlay_beat: 13,
+          overlay_lifecycle: 'per_episode',
+          episode_id: episodeId,
+          stats_panel_provenance: {
+            size,
+            source_fingerprint: inputs.source_fingerprint,
+            // The bytes that were actually drawn from, kept alongside the
+            // database comparison and not in place of it (Decision 1).
+            panel_sha256: stored.sha256,
+            master_sha256: inputs.master ? inputs.master.sha256 : null,
+            icon_sha256: Object.fromEntries(Object.entries(inputs.iconBytes).map(([k, v]) => [k, v.sha256])),
+            drawn_at: new Date().toISOString(),
+          },
+        }),
+      }, transaction: t });
+
+    await sequelize.query(
+      'UPDATE episodes SET stats_panel_asset_id = :assetId, stats_panel_fingerprint = :fingerprint, updated_at = NOW() WHERE id = :episodeId AND show_id = :showId',
+      { replacements: { assetId, fingerprint: inputs.source_fingerprint, episodeId, showId }, transaction: t });
+  };
+  try {
+    await sequelize.transaction(writePointer);
+  } catch (err) {
+    // A lock timeout or a deadlock here means another transaction held the
+    // episode or its artwork: the same "try again" the retirement paths give,
+    // not a server error.
+    throw asOverlayRetirementError(err);
+  }
+
+  const panel = await currentPanel(sequelize, showId, episodeId);
+  return { panel, created: panel ? panel.asset_id === assetId : false, reused_storage: stored.reused, retention };
+}

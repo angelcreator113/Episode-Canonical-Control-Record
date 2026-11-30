@@ -138,6 +138,7 @@ describe('A1c R1 static guards', () => {
       'src/migrations/20261110230000-add-season-slot-release-position.js': 'Season Planning A2 (Evoni, 2026-11-10: Step 3, the release-position migration PR authorized): release_position and its three rules on season_slots only',
       'src/migrations/20261111230000-converge-activity-logs.js': 'Audit logger repair, issue #1948 (Evoni, 2026-11-11: Step 5 authorized): activity_logs brought to production\'s shape, resource_id widened to text, one index; activity_logs only',
       'src/migrations/20261116120000-add-asset-processing-columns.js': 'Assets drift (Evoni, 2026-11-16: migration specification approved for a draft PR): s3_url_no_bg, s3_url_enhanced and processing_metadata added if absent, nullable, no default; a no-op where they exist. Touches assets only.',
+      'src/migrations/20261130120000-add-episode-stats-panel.js': "Stats Panel Phase 2 (Evoni, 2026-11-30, Decision 1 Option A): stats_panel_asset_id and stats_panel_fingerprint added to episodes if absent, nullable, no default, no foreign key; down drops both in reverse. Touches episodes only, and names no script table.",
     };
     const migrations = files('src/migrations').filter((f) => /\/2026102[7-9]|\/20261[1-2]|\/2027/.test(f));
     expect(migrations.sort()).toEqual(Object.keys(LATER).sort());

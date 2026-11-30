@@ -256,6 +256,17 @@ module.exports = (sequelize) => {
         allowNull: true,
         comment: '{ variant, band: { enabled, opacity }, flourish: { asset_id, url } | null }',
       },
+      // The stats panel (Phase 2, 2026-11-30; statsPanelService).
+      stats_panel_asset_id: {
+        type: DataTypes.UUID,
+        allowNull: true,
+        comment: 'The current generated stats panel (assets.id)',
+      },
+      stats_panel_fingerprint: {
+        type: DataTypes.TEXT,
+        allowNull: true,
+        comment: 'What that panel was drawn from; outdated when a fresh reading differs (sourceFingerprint)',
+      },
     },
     {
       sequelize,
