@@ -78,6 +78,29 @@ function placedBeat(placement) {
  * @param {object} input.placements  — { [asset_id]: timeline_placements row }
  * @param {object} input.estimates   — { invitation } image estimate
  */
+/**
+ * What kind of claim this episode has on a piece (Evoni, 2026-11-29). It says
+ * nothing about whether the piece is made -- that is `status` -- and nothing
+ * about whether the script asks for it, which is the readiness board's own
+ * answer from the script and must not be restated here.
+ *
+ *   format           the 14-beat format calls for it in every episode that
+ *                    can have it: the title lettering (beat 1) and, when an
+ *                    event started the episode, its invitation (beat 5).
+ *   optional         the producer may choose it; nothing asks for it. The
+ *                    full-screen title card is the only one today: no beat
+ *                    names it, and titleChip already treats it as an
+ *                    alternative to the lettering rather than an addition.
+ *   not_applicable   this episode cannot have it at all. An invitation with
+ *                    no event is the case: there is no event to invite her
+ *                    to, so it can never be made.
+ *
+ * Why it exists: counting an optional piece that was never made, or a piece
+ * the episode cannot have, left those episodes reading "one still needed"
+ * for ever, with no action that could ever satisfy it.
+ */
+const REQUIREMENT = Object.freeze({ FORMAT: 'format', OPTIONAL: 'optional', NOT_APPLICABLE: 'not_applicable' });
+
 function overlayPieces({ title, invitation, event, placements = {}, estimates = {}, lookTotals = {} }) {
   const beatOf = (assetId) => (assetId ? placedBeat(placements[assetId]) : null);
   const overlay = title?.overlay || null;
@@ -86,6 +109,7 @@ function overlayPieces({ title, invitation, event, placements = {}, estimates = 
   const titleOverlay = {
     key: 'title_overlay',
     label: 'Title overlay',
+    requirement: REQUIREMENT.FORMAT,
     status: pieceStatus(Boolean(overlay?.asset_id), overlay?.outdated),
     image_url: overlay?.image_url || null,
     asset_id: overlay?.asset_id || null,
@@ -101,7 +125,13 @@ function overlayPieces({ title, invitation, event, placements = {}, estimates = 
 
   const framedCard = {
     key: 'framed_card',
-    label: 'Full-screen framed card',
+    // Optional, and its artwork is untouched by that: the key, the
+    // UI.OVERLAY.EPISODE_TITLE role and every approved card stay as they are.
+    requirement: REQUIREMENT.OPTIONAL,
+    // The label says it is optional, because the page renders this string
+    // as the card's title. The key and the UI.OVERLAY.EPISODE_TITLE role are
+    // deliberately unchanged, so no artwork moves.
+    label: 'Full-screen title card (optional)',
     status: pieceStatus(Boolean(card?.asset_id), card?.outdated),
     image_url: card?.image_url || null,
     asset_id: card?.asset_id || null,
@@ -117,6 +147,9 @@ function overlayPieces({ title, invitation, event, placements = {}, estimates = 
 
   const invitationPiece = {
     key: 'invitation',
+    // With no event there is nothing to be invited to, so this episode can
+    // never make one; it is not a gap the producer can close.
+    requirement: event ? REQUIREMENT.FORMAT : REQUIREMENT.NOT_APPLICABLE,
     label: 'Invitation',
     status: pieceStatus(Boolean(invitation?.id), false),
     image_url: invitation?.url || null,
@@ -157,6 +190,9 @@ function documentPieces(event, lookTotals = {}, beatOf = () => null) {
     return {
       key,
       label,
+      // documentPieces is reached only with an event, and the offer letter
+      // only for an offer event, so a document that is here does apply.
+      requirement: REQUIREMENT.FORMAT,
       status: DOC_STATUS[overlayState(doc, lookTotals[type] ?? null)],
       image_url: doc?.overlay?.url || null,
       asset_id: doc?.overlay?.asset_id || null,
@@ -337,5 +373,6 @@ module.exports = {
   documentPieces,
   lookOverlayPieces,
   titleChip,
+  REQUIREMENT,
   getEpisodeOverlays,
 };

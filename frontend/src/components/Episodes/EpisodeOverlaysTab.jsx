@@ -45,7 +45,7 @@ import EpisodeLibraryOverlays from './EpisodeLibraryOverlays';
 import EpisodeOverlayReadiness from './EpisodeOverlayReadiness';
 import EpisodeStatsPanel from '../StatsPanel/EpisodeStatsPanel';
 import EventDocuments from '../EventPackage/EventDocuments';
-import { overlayRows, DOCUMENT_KEYS } from '../../lib/episodeOverlays';
+import { overlayRows, artworkInventory, DOCUMENT_KEYS } from '../../lib/episodeOverlays';
 import { READINESS, USAGE } from '../../lib/overlayReadiness';
 import PieceImage from '../Wardrobe/PieceImage';
 import './EpisodeOverlaysTab.css';
@@ -302,10 +302,12 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
   const feedPath = showId ? `/shows/${showId}/world?tab=feed` : null;
   // Two measures, deliberately kept apart (Evoni, 2026-11-29).
   //
-  //   inventory  this episode's five fixed pieces -- the title overlay, the
-  //              framed card and the event's documents -- and how many are
-  //              approved. It counts a piece whether or not the script asks
-  //              for it (lib/episodeOverlays pieceNeeded).
+  //   inventory  the artwork this episode can actually have, and how much of
+  //              it is made. An optional piece nobody made and a piece the
+  //              episode cannot have are both left out, because neither is a
+  //              gap any action could close -- such an episode used to read
+  //              "1 still needed" for ever (lib/episodeOverlays
+  //              artworkInventory, from each piece's `requirement`).
   //   cues       what the script actually asks for in approved beats, and
   //              whether each is ready and placed (E3's readinessTotals).
   //
@@ -313,8 +315,9 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
   // never collapsed into one verdict. Both carry the name of what they count,
   // because "all made" on its own used to read as "this episode is ready"
   // while an approved beat's cue sat unplaced and the render drew nothing.
-  const madeCount = overlayRows(pieces).filter((r) => !r.needed).length;
-  const pieceTotal = overlayRows(pieces).length;
+  // The inventory counts artwork only: the phone, the PIP and the stats panel
+  // belong to their own systems and are not pieces.
+  const inventory = artworkInventory(pieces);
 
   return (
     <div className="eot-tab" data-testid="episode-overlays-tab">
@@ -325,8 +328,12 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
         <section className="eot-cards" aria-labelledby="eot-cards-title" data-testid="eot-bybeat">
           <div className="eot-cards-head">
             <h2 id="eot-cards-title" className="eot-kicker">This episode&apos;s overlays</h2>
-            <span className="eot-bybeat-needed" data-testid="eot-still-needed">
-              Artwork: {madeCount} of {pieceTotal} made
+            <span
+              className="eot-bybeat-needed"
+              data-testid="eot-still-needed"
+              title="The artwork this episode can have. It does not count what the script asks for, or the phone, PIP and stats panel, which belong to their own systems."
+            >
+              Artwork: {inventory.made} of {inventory.total} made
             </span>
             {readiness && readiness.cues > 0 && (
               <span className="eot-cue-total" data-testid="eot-cue-total">

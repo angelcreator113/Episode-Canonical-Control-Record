@@ -211,8 +211,10 @@ describe('EpisodeOverlaysTab — one card per overlay', () => {
     expect(order).toEqual(['eot-piece-title_overlay', 'eot-piece-framed_card', 'eot-doc-invitation', 'evd-shopping_list', 'evd-offer_letter']);
     expect(within(section).queryByText(/Beat \d/)).toBeNull();
     expect(screen.getByTestId('event-documents').className).toContain('is-wide');
-    // E4: the count now names what it counts. Three of the five pieces are
-    // approved, which is the same fact the old '2 still needed' carried.
+    // The count names what it counts. These fixtures carry no `requirement`,
+    // which is the older response shape, so every piece counts exactly as the
+    // page did before the field existed. Three of the five are approved,
+    // which is the same fact the old '2 still needed' carried.
     expect(screen.getByTestId('eot-still-needed').textContent).toBe('Artwork: 3 of 5 made');
     // Each title card says what it is, and carries only its own controls.
     expect(within(screen.getByTestId('eot-piece-title_overlay')).getByText(/real lettering/)).toBeTruthy();
