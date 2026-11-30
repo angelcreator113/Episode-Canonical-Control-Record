@@ -1176,7 +1176,15 @@ router.delete('/:showId/asset/:assetId', requireAuth, presentationByAssetId, asy
 
 function sendStatsPanelError(res, err, where) {
   const { StatsPanelError } = require('../services/statsPanelService');
+  const { RetryableConflictError } = require('../utils/episodeLocks');
   if (err instanceof StatsPanelError) return res.status(err.status).json({ success: false, error: err.message, code: err.code });
+  // "Someone else changed this at the same moment, try again" -- a retryable
+  // conflict, not a server error. Generating a panel takes the episode gate
+  // and the artwork rows, so the producer can meet one.
+  if (err instanceof RetryableConflictError || err?.code === 'OVERLAY_IN_USE') {
+    const status = err.status || 409;
+    return res.status(status).json({ success: false, error: err.message, code: err.code, retryable: status === 409 });
+  }
   console.error(`[UIOverlay] ${where} error:`, err);
   return res.status(500).json({ success: false, error: err.message });
 }
@@ -1213,6 +1221,35 @@ router.get('/:showId/stats-panel/episode/:episodeId/png', requireAuth, async (re
     return res.send(buffer);
   } catch (err) {
     return sendStatsPanelError(res, err, 'GET stats-panel png');
+  }
+});
+
+// GET /api/v1/ui-overlays/:showId/stats-panel/episode/:episodeId/state?size=1080p|4k
+// — is the episode's kept panel still the one its sources would draw?
+router.get('/:showId/stats-panel/episode/:episodeId/state', requireAuth, async (req, res) => {
+  try {
+    const { panelState } = require('../services/statsPanelService');
+    const data = await panelState(require('../models'), req.params.showId, req.params.episodeId, String(req.query.size || '1080p'));
+    return res.json({ success: true, data });
+  } catch (err) {
+    return sendStatsPanelError(res, err, 'GET stats-panel state');
+  }
+});
+
+// POST /api/v1/ui-overlays/:showId/stats-panel/episode/:episodeId/generate?size=1080p|4k
+// — make the episode's stats panel and point the episode at it. Idempotent:
+// asking again with nothing changed returns the same panel and writes nothing.
+router.post('/:showId/stats-panel/episode/:episodeId/generate', requireAuth, async (req, res) => {
+  try {
+    const { generatePanel } = require('../services/statsPanelService');
+    const data = await generatePanel(require('../models'), {
+      showId: req.params.showId,
+      episodeId: req.params.episodeId,
+      size: String(req.query.size || req.body?.size || '1080p'),
+    });
+    return res.json({ success: true, data });
+  } catch (err) {
+    return sendStatsPanelError(res, err, 'POST stats-panel generate');
   }
 });
 

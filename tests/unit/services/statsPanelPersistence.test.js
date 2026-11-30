@@ -1,0 +1,528 @@
+/**
+ * Stats Panel Phase 2: the panel kept, and the comparator that decides
+ * whether the kept one is still right (Evoni, 2026-11-30).
+ *
+ * The real captureSources, sourceFingerprint, captureInputs, renderFrom and
+ * generatePanel run here. Only the two outside edges are stood in for: the
+ * stats reader (lalaStats) and S3. The pictures are data: URLs, which
+ * fetchImageBuffer decodes without a network call, so the real node-canvas
+ * drawing runs on real PNG bytes.
+ */
+jest.mock('../../../src/services/lalaStats', () => ({ statsAt: jest.fn() }));
+jest.mock('@aws-sdk/client-s3', () => {
+  const sent = [];
+  class NoSuchKey extends Error { constructor() { super('missing'); this.name = 'NoSuchKey'; } }
+  const store = new Map();
+  class PutObjectCommand { constructor(input) { this.input = input; this.kind = 'put'; } }
+  class GetObjectCommand { constructor(input) { this.input = input; this.kind = 'get'; } }
+  class S3Client {
+    async send(cmd) {
+      sent.push({ kind: cmd.kind, key: cmd.input.Key, ifNoneMatch: cmd.input.IfNoneMatch, cacheControl: cmd.input.CacheControl });
+      if (cmd.kind === 'put') {
+        if (store.has(cmd.input.Key)) { const e = new Error('taken'); e.name = 'PreconditionFailed'; throw e; }
+        store.set(cmd.input.Key, Buffer.from(cmd.input.Body));
+        return {};
+      }
+      if (!store.has(cmd.input.Key)) throw new NoSuchKey();
+      const buf = store.get(cmd.input.Key);
+      return { Body: (async function* gen() { yield buf; }()) };
+    }
+  }
+  return { S3Client, PutObjectCommand, GetObjectCommand, __sent: sent, __store: store };
+});
+
+const { createCanvas } = require('canvas');
+const s3 = require('@aws-sdk/client-s3');
+const { statsAt } = require('../../../src/services/lalaStats');
+const svc = require('../../../src/services/statsPanelService');
+
+const pngDataUrl = (w, h, fill) => {
+  const c = createCanvas(w, h);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = fill;
+  ctx.fillRect(0, 0, w, h);
+  return `data:image/png;base64,${c.toBuffer('image/png').toString('base64')}`;
+};
+
+const MASTER_A = pngDataUrl(1920, 220, '#102030');
+const MASTER_B = pngDataUrl(1920, 220, '#304050');
+const ICON_A = pngDataUrl(64, 64, '#B8962E');
+const ICON_B = pngDataUrl(64, 64, '#2C2C2C');
+
+const SPOTS = [
+  { id: 's1', stat: 'coins', x: 5, y: 30, w: 20, h: 40, icon: 'coin_icon', color: null },
+  { id: 's2', stat: 'reputation', x: 40, y: 30, w: 20, h: 40, icon: null, color: '#B8962E' },
+];
+
+/**
+ * A database standing in for the real one: it holds the episode, the master,
+ * the icons and the episode's pointer, answers the service's statements, and
+ * is changed by its INSERT and UPDATE. Every statement is recorded with
+ * whether a transaction was open, which is how the "no network while a
+ * transaction is open" and lock-order checks are made.
+ */
+function fakeDb(overrides = {}) {
+  const state = {
+    episode: { id: 'ep-1', episode_number: 7 },
+    master: { id: 'asset-master', url: MASTER_A, file_hash: null, updated_at: '2026-11-01T00:00:00.000Z', spots: SPOTS },
+    icons: { coin_icon: { asset_id: 'asset-coin', url: ICON_A, file_hash: null, updated_at: '2026-11-01T00:00:00.000Z' } },
+    pointer: { asset_id: null, fingerprint: null },
+    assets: new Map(),
+    inUse: [],
+    ...overrides,
+  };
+  const log = [];
+  let inTx = 0;
+  const query = jest.fn(async (sql, opts = {}) => {
+    log.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), transaction: opts.transaction, inTx: inTx > 0 });
+    const s = String(sql);
+    if (s.includes('transaction_isolation')) return [[{ iso: 'read committed' }], {}];
+    if (s.includes('SET LOCAL lock_timeout')) return [[], {}];
+    if (s.includes('FOR NO KEY UPDATE')) return [[{ id: state.episode.id }], {}];
+    if (s.includes('SELECT id, episode_number FROM episodes')) {
+      return [state.episode ? [state.episode] : [], {}];
+    }
+    if (s.includes('FROM episodes e') && s.includes('LEFT JOIN assets a')) {
+      const live = state.pointer.asset_id && state.assets.get(state.pointer.asset_id);
+      return [[{
+        fingerprint: state.pointer.fingerprint,
+        asset_id: live && !live.deleted_at ? live.id : null,
+        metadata_text: live ? live.metadata : null,
+        url: live && !live.deleted_at ? live.url : null,
+      }], {}];
+    }
+    if (s.includes("jsonb_exists(metadata, 'stats_panel')")) {
+      if (!state.master) return [[], {}];
+      return [[{
+        id: state.master.id,
+        metadata_text: JSON.stringify({ overlay_type: 'stats_panel', stats_panel: { spots: state.master.spots } }),
+        file_hash: state.master.file_hash,
+        updated_at: state.master.updated_at,
+        url: state.master.url,
+      }], {}];
+    }
+    if (s.includes("metadata->>'overlay_type' AS key")) {
+      return [Object.entries(state.icons).map(([key, i]) => ({
+        key, asset_id: i.asset_id, file_hash: i.file_hash, updated_at: i.updated_at, url: i.url,
+      })), {}];
+    }
+    if (s.includes('FOR UPDATE')) {
+      const ids = opts.replacements?.sourceIds || (opts.replacements?.assetId ? [opts.replacements.assetId] : []);
+      return [ids.map((id) => ({ id, metadata: {}, created_at: '2026-11-01' })).sort((a, b) => String(a.id).localeCompare(String(b.id))), {}];
+    }
+    if (s.includes('INSERT INTO assets')) {
+      const r = opts.replacements;
+      state.assets.set(r.id, { id: r.id, url: r.url, metadata: r.metadata, deleted_at: null });
+      return [[], {}];
+    }
+    if (s.includes('UPDATE assets SET deleted_at')) {
+      const a = state.assets.get(opts.replacements.assetId);
+      if (a) a.deleted_at = 'now';
+      return [[], {}];
+    }
+    if (s.includes('UPDATE episodes SET stats_panel_asset_id')) {
+      state.pointer = { asset_id: opts.replacements.assetId, fingerprint: opts.replacements.fingerprint };
+      return [[], {}];
+    }
+    throw new Error(`unexpected SQL: ${s.slice(0, 120)}`);
+  });
+  const transaction = jest.fn(async (fn) => {
+    inTx += 1;
+    const t = { id: `t${inTx}` };
+    try { return await fn(t); } finally { inTx -= 1; }
+  });
+  const db = { sequelize: { query, transaction, QueryTypes: { SELECT: 'SELECT' } } };
+  return { db, state, log, openTx: () => inTx > 0 };
+}
+
+const BEFORE = { coins: 450, reputation: 2, influence: 1, stress: 3, scale: 10, followers: null };
+const AFTER = { coins: 650, reputation: 3, influence: 2, stress: 2, scale: 10, followers: null };
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  s3.__sent.length = 0;
+  s3.__store.clear();
+  process.env.S3_PRIMARY_BUCKET = 'test-bucket';
+  statsAt.mockImplementation(async (_db, _show, at) => (at % 10 === 7 ? { ...AFTER } : { ...BEFORE }));
+  jest.spyOn(require('../../../src/services/episodeEditService'), 'overlayAssetUses')
+    .mockImplementation(async () => []);
+});
+
+// ── The comparator ──────────────────────────────────────────────────────────
+//
+// Decision 1: database-visible source identity, and NOT assets.file_hash --
+// uiOverlayService never fills that column in, so it is null for every master
+// and icon. These are the negative controls Evoni asked for: each proves the
+// change is still seen when both compared file_hash values are null.
+describe('the comparator sees a source change with file_hash null on both sides', () => {
+  const fp = async (db) => svc.sourceFingerprint(await svc.captureSources(db, 'show-1', 'ep-1', '1080p'));
+
+  test('the master regenerated: a new file at a new url, both hashes null', async () => {
+    const a = fakeDb();
+    const b = fakeDb({ master: { id: 'asset-master', url: MASTER_B, file_hash: null, updated_at: '2026-11-01T00:00:00.000Z', spots: SPOTS } });
+    expect(a.state.master.file_hash).toBeNull();
+    expect(b.state.master.file_hash).toBeNull();
+    expect(await fp(a.db)).not.toBe(await fp(b.db));
+  });
+
+  test('the master re-saved in place: the same url, a later updated_at, both hashes null', async () => {
+    const a = fakeDb();
+    const b = fakeDb({ master: { id: 'asset-master', url: MASTER_A, file_hash: null, updated_at: '2026-11-20T00:00:00.000Z', spots: SPOTS } });
+    expect(await fp(a.db)).not.toBe(await fp(b.db));
+  });
+
+  test('the master replaced by a different row: a new asset id, both hashes null', async () => {
+    const a = fakeDb();
+    const b = fakeDb({ master: { id: 'asset-master-2', url: MASTER_A, file_hash: null, updated_at: '2026-11-01T00:00:00.000Z', spots: SPOTS } });
+    expect(await fp(a.db)).not.toBe(await fp(b.db));
+  });
+
+  test('an icon regenerated: a new url, both hashes null', async () => {
+    const a = fakeDb();
+    const b = fakeDb({ icons: { coin_icon: { asset_id: 'asset-coin', url: ICON_B, file_hash: null, updated_at: '2026-11-01T00:00:00.000Z' } } });
+    expect(a.state.icons.coin_icon.file_hash).toBeNull();
+    expect(b.state.icons.coin_icon.file_hash).toBeNull();
+    expect(await fp(a.db)).not.toBe(await fp(b.db));
+  });
+
+  test('an icon re-saved in place: a later updated_at, both hashes null', async () => {
+    const a = fakeDb();
+    const b = fakeDb({ icons: { coin_icon: { asset_id: 'asset-coin', url: ICON_A, file_hash: null, updated_at: '2026-11-25T00:00:00.000Z' } } });
+    expect(await fp(a.db)).not.toBe(await fp(b.db));
+  });
+
+  test('two readings with nothing changed are the same fingerprint', async () => {
+    expect(await fp(fakeDb().db)).toBe(await fp(fakeDb().db));
+  });
+
+  test('the numbers changed, the artwork untouched', async () => {
+    const a = await fp(fakeDb().db);
+    statsAt.mockImplementation(async (_db, _show, at) => (at % 10 === 7 ? { ...AFTER, coins: 999 } : { ...BEFORE }));
+    expect(await fp(fakeDb().db)).not.toBe(a);
+  });
+
+  test('a stat with no spot on the master still counts: the full reading, not only what is drawn', async () => {
+    const a = await fp(fakeDb().db);
+    // `influence` has no spot in SPOTS, so nothing drawn changes.
+    statsAt.mockImplementation(async (_db, _show, at) => (at % 10 === 7 ? { ...AFTER, influence: 9 } : { ...BEFORE }));
+    expect(await fp(fakeDb().db)).not.toBe(a);
+  });
+
+  test('the spots moved on the master', async () => {
+    const a = fakeDb();
+    const moved = [{ ...SPOTS[0], x: 55 }, SPOTS[1]];
+    const b = fakeDb({ master: { ...a.state.master, spots: moved } });
+    expect(await fp(a.db)).not.toBe(await fp(b.db));
+  });
+
+  test('the size is part of it, so 4K and 1080p never match', async () => {
+    const { db } = fakeDb();
+    const at1080 = svc.sourceFingerprint(await svc.captureSources(db, 'show-1', 'ep-1', '1080p'));
+    const at4k = svc.sourceFingerprint(await svc.captureSources(db, 'show-1', 'ep-1', '4k'));
+    expect(at1080).not.toBe(at4k);
+  });
+});
+
+// ── The boundary Phase 1 set ────────────────────────────────────────────────
+describe('captureSources is the database half, and only that', () => {
+  test('it opens no transaction and fetches no picture', async () => {
+    const { db, log } = fakeDb();
+    const sources = await svc.captureSources(db, 'show-1', 'ep-1', '1080p');
+    expect(db.sequelize.transaction).not.toHaveBeenCalled();
+    expect(log.every((c) => !c.inTx)).toBe(true);
+    // No bytes: that is captureInputs' job.
+    expect(sources.master).toBeUndefined();
+    expect(sources.iconBytes).toBeUndefined();
+  });
+
+  test('its reading carries exactly what the comparator compares', async () => {
+    const { db } = fakeDb();
+    const s = await svc.captureSources(db, 'show-1', 'ep-1', '1080p');
+    expect(s.panel).toMatchObject({ asset_id: expect.any(String), url: expect.any(String), updated_at: expect.any(String) });
+    expect(s.panel.spots).toEqual(SPOTS);
+    expect(s.icons.coin_icon).toMatchObject({ asset_id: 'asset-coin', url: ICON_A, updated_at: expect.any(String) });
+    expect(s.before).toBeTruthy();
+    expect(s.after).toBeTruthy();
+  });
+
+  test('captureInputs is that same reading plus the bytes, and agrees on the fingerprint', async () => {
+    const { db } = fakeDb();
+    const sources = await svc.captureSources(db, 'show-1', 'ep-1', '1080p');
+    const inputs = await svc.captureInputs(db, 'show-1', 'ep-1', '1080p');
+    expect(inputs.source_fingerprint).toBe(svc.sourceFingerprint(sources));
+    expect(inputs.master.sha256).toEqual(expect.any(String));
+    expect(inputs.iconBytes.coin_icon.sha256).toEqual(expect.any(String));
+  });
+});
+
+// ── Generating ──────────────────────────────────────────────────────────────
+describe('generatePanel', () => {
+  test('the first call draws it, stores it under its own hash, and points the episode at it', async () => {
+    const { db, state } = fakeDb();
+    const out = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(out.created).toBe(true);
+    expect(out.panel.url).toMatch(/^https:\/\/test-bucket\.s3\./);
+    expect(state.pointer.asset_id).toBe(out.panel.asset_id);
+    expect(state.pointer.fingerprint).toEqual(expect.any(String));
+    const put = s3.__sent.find((c) => c.kind === 'put');
+    expect(put.ifNoneMatch).toBe('*');
+    expect(put.cacheControl).toMatch(/immutable/);
+    // The key is the panel's own sha256, and the provenance records it.
+    const prov = JSON.parse(state.assets.get(out.panel.asset_id).metadata).stats_panel_provenance;
+    expect(put.key).toContain(prov.panel_sha256);
+    expect(prov.source_fingerprint).toBe(state.pointer.fingerprint);
+    expect(prov.master_sha256).toEqual(expect.any(String));
+    expect(prov.icon_sha256.coin_icon).toEqual(expect.any(String));
+  });
+
+  test('asked again with nothing changed it writes nothing, stores nothing and draws nothing', async () => {
+    const { db, state } = fakeDb();
+    const first = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    s3.__sent.length = 0;
+    db.sequelize.transaction.mockClear();
+    const again = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(again.created).toBe(false);
+    expect(again.panel.asset_id).toBe(first.panel.asset_id);
+    expect(s3.__sent).toEqual([]);
+    expect(db.sequelize.transaction).not.toHaveBeenCalled();
+    expect(state.assets.size).toBe(1);
+  });
+
+  test('the same panel asked for at 4K is a second panel, not a reuse', async () => {
+    const { db, state } = fakeDb();
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const wide = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '4k' });
+    expect(wide.created).toBe(true);
+    expect(state.assets.size).toBe(2);
+  });
+
+  test('after the master is regenerated it is made again, and the old row is retired', async () => {
+    const { db, state } = fakeDb();
+    const first = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    state.master.url = MASTER_B;
+    const second = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(second.created).toBe(true);
+    expect(second.panel.asset_id).not.toBe(first.panel.asset_id);
+    expect(state.assets.get(first.panel.asset_id).deleted_at).toBe('now');
+    expect(second.retention.join(' ')).toMatch(/retired\. Its file was not deleted/);
+  });
+
+  test('a previous panel the edit is using is kept, not retired', async () => {
+    const { db, state } = fakeDb();
+    const first = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    require('../../../src/services/episodeEditService').overlayAssetUses
+      .mockImplementation(async (_s, id) => (id === first.panel.asset_id ? [{ kind: 'item' }] : []));
+    state.master.url = MASTER_B;
+    const second = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(state.assets.get(first.panel.asset_id).deleted_at).toBeNull();
+    expect(second.retention.join(' ')).toMatch(/still used in the edit, so it was kept/);
+  });
+
+  test('no S3 object is ever deleted', async () => {
+    const { db, state } = fakeDb();
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    state.master.url = MASTER_B;
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(s3.__sent.some((c) => c.kind === 'delete')).toBe(false);
+    expect(s3.__store.size).toBe(2);
+  });
+
+  test('a pointer at a retired row reads as no panel and is made afresh', async () => {
+    const { db, state } = fakeDb();
+    const first = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    state.assets.get(first.panel.asset_id).deleted_at = 'now';
+    const again = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(again.created).toBe(true);
+    expect(again.panel.asset_id).not.toBe(first.panel.asset_id);
+  });
+});
+
+// ── Revalidation inside the write transaction ───────────────────────────────
+describe('the sources are checked again, inside the transaction, before the pointer is written', () => {
+  test('artwork that moves while the panel is drawn is refused, and nothing is written', async () => {
+    const { db, state } = fakeDb();
+    // The master changes after the drawing, before the pointer is written:
+    // the first FOR UPDATE inside the transaction is the moment to do it.
+    let moved = false;
+    const realQuery = db.sequelize.query.getMockImplementation();
+    db.sequelize.query.mockImplementation(async (sql, opts) => {
+      if (!moved && String(sql).includes('FOR UPDATE')) { moved = true; state.master.url = MASTER_B; }
+      return realQuery(sql, opts);
+    });
+    await expect(svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' }))
+      .rejects.toMatchObject({ code: 'SOURCES_CHANGED', status: 409 });
+    expect(state.pointer.asset_id).toBeNull();
+    expect(state.assets.size).toBe(0);
+  });
+
+  test('numbers that move while the panel is drawn are refused too', async () => {
+    const { db, state } = fakeDb();
+    let moved = false;
+    const realQuery = db.sequelize.query.getMockImplementation();
+    db.sequelize.query.mockImplementation(async (sql, opts) => {
+      if (!moved && String(sql).includes('FOR UPDATE')) {
+        moved = true;
+        statsAt.mockImplementation(async (_d, _s, at) => (at % 10 === 7 ? { ...AFTER, coins: 1 } : { ...BEFORE }));
+      }
+      return realQuery(sql, opts);
+    });
+    await expect(svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' }))
+      .rejects.toMatchObject({ code: 'SOURCES_CHANGED' });
+    expect(state.pointer.asset_id).toBeNull();
+  });
+
+  test('a panel another request made first is kept, and this one writes no second row', async () => {
+    const { db, state } = fakeDb();
+    const other = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    // Make the fast path miss, as it would if the pointer were written after
+    // this request read it, so the in-transaction check is the one that sees it.
+    let first = true;
+    const realQuery = db.sequelize.query.getMockImplementation();
+    db.sequelize.query.mockImplementation(async (sql, opts) => {
+      if (first && String(sql).includes('LEFT JOIN assets a') && !opts?.transaction) {
+        first = false;
+        return [[{ fingerprint: null, asset_id: null, metadata_text: null, url: null }], {}];
+      }
+      return realQuery(sql, opts);
+    });
+    const out = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(state.assets.size).toBe(1);
+    expect(out.panel.asset_id).toBe(other.panel.asset_id);
+    expect(out.created).toBe(false);
+    expect(out.retention.join(' ')).toMatch(/already been made by another request/);
+  });
+
+  test('a lock timeout is a retryable conflict, not a server error', async () => {
+    const { db } = fakeDb();
+    const realQuery = db.sequelize.query.getMockImplementation();
+    db.sequelize.query.mockImplementation(async (sql, opts) => {
+      if (String(sql).includes('FOR NO KEY UPDATE')) {
+        const err = new Error('canceling statement due to lock timeout');
+        err.original = { code: '55P03' };
+        throw err;
+      }
+      return realQuery(sql, opts);
+    });
+    await expect(svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' }))
+      .rejects.toMatchObject({ name: 'RetryableConflictError', status: 409 });
+  });
+});
+
+// ── The concurrency rules ───────────────────────────────────────────────────
+describe('what the write transaction does and does not do', () => {
+  test('no picture is fetched and no file stored while a transaction is open', async () => {
+    const { db, openTx } = fakeDb();
+    const seen = [];
+    const realQuery = db.sequelize.query.getMockImplementation();
+    db.sequelize.query.mockImplementation(async (sql, opts) => realQuery(sql, opts));
+    const client = new s3.S3Client();
+    const realSend = Object.getPrototypeOf(client).send;
+    jest.spyOn(Object.getPrototypeOf(client), 'send').mockImplementation(async function patched(cmd) {
+      seen.push(openTx());
+      return realSend.call(this, cmd);
+    });
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((wasOpen) => wasOpen === false)).toBe(true);
+    jest.restoreAllMocks();
+  });
+
+  test('the episode gate is taken first, then the artwork rows, and the transaction is READ COMMITTED', async () => {
+    const { db, log } = fakeDb();
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const inTx = log.filter((c) => c.inTx).map((c) => c.sql);
+    const gate = inTx.findIndex((s) => s.includes('FOR NO KEY UPDATE'));
+    const assets = inTx.findIndex((s) => s.includes('FROM assets') && s.includes('FOR UPDATE'));
+    const iso = inTx.findIndex((s) => s.includes('transaction_isolation'));
+    expect(gate).toBeGreaterThan(-1);
+    expect(assets).toBeGreaterThan(gate);
+    expect(iso).toBeGreaterThan(-1);
+    expect(iso).toBeLessThan(gate);
+  });
+
+  test('the artwork rows are locked in id order, in one statement', async () => {
+    const { db, log } = fakeDb();
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const locks = log.filter((c) => c.inTx && c.sql.includes('FROM assets') && c.sql.includes('FOR UPDATE'));
+    expect(locks.length).toBeGreaterThan(0);
+    for (const l of locks) expect(l.sql).toMatch(/ORDER BY id FOR UPDATE/);
+  });
+
+  test('every statement in the transaction carries it, and they never overlap', async () => {
+    const { db, log } = fakeDb();
+    let open = 0;
+    let maxOpen = 0;
+    const realQuery = db.sequelize.query.getMockImplementation();
+    db.sequelize.query.mockImplementation(async (sql, opts) => {
+      if (opts?.transaction) { open += 1; maxOpen = Math.max(maxOpen, open); }
+      await new Promise((r) => setTimeout(r, 0));
+      const out = await realQuery(sql, opts);
+      if (opts?.transaction) open -= 1;
+      return out;
+    });
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(maxOpen).toBe(1);
+    for (const c of log.filter((x) => x.inTx)) expect(c.transaction).toBeTruthy();
+  });
+});
+
+// ── The producer's "is this still right?" ───────────────────────────────────
+describe('panelState', () => {
+  test('missing, then current, then outdated when the artwork moves', async () => {
+    const { db, state } = fakeDb();
+    expect(await svc.panelState(db, 'show-1', 'ep-1', '1080p')).toMatchObject({ state: 'missing', current: false });
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(await svc.panelState(db, 'show-1', 'ep-1', '1080p')).toMatchObject({ state: 'current', current: true });
+    state.icons.coin_icon.url = ICON_B;
+    const after = await svc.panelState(db, 'show-1', 'ep-1', '1080p');
+    expect(after).toMatchObject({ state: 'outdated', current: false });
+    expect(after.reason).toMatch(/changed since this panel was made/);
+  });
+
+  test('a 1080p panel is not the 4K one', async () => {
+    const { db } = fakeDb();
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(await svc.panelState(db, 'show-1', 'ep-1', '4k')).toMatchObject({ state: 'outdated' });
+  });
+
+  test('it reads only: no transaction, no file stored', async () => {
+    const { db } = fakeDb();
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    db.sequelize.transaction.mockClear();
+    s3.__sent.length = 0;
+    await svc.panelState(db, 'show-1', 'ep-1', '1080p');
+    expect(db.sequelize.transaction).not.toHaveBeenCalled();
+    expect(s3.__sent).toEqual([]);
+  });
+});
+
+// ── Storage ─────────────────────────────────────────────────────────────────
+describe('storePanelPng', () => {
+  const buf = () => Buffer.from('a stats panel');
+
+  test('the same bytes twice are one object, reused the second time', async () => {
+    const a = await svc.storePanelPng(buf(), { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const b = await svc.storePanelPng(buf(), { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(b.key).toBe(a.key);
+    expect(a.reused).toBe(false);
+    expect(b.reused).toBe(true);
+    expect(s3.__store.size).toBe(1);
+  });
+
+  test('a different file already at the key is a conflict and is not written over', async () => {
+    const { sha256 } = await svc.storePanelPng(buf(), { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const key = [...s3.__store.keys()][0];
+    s3.__store.set(key, Buffer.from('something else'));
+    await expect(svc.storePanelPng(buf(), { showId: 'show-1', episodeId: 'ep-1', size: '1080p' }))
+      .rejects.toMatchObject({ code: 'STORAGE_CONFLICT' });
+    expect(s3.__store.get(key).toString()).toBe('something else');
+    expect(sha256).toEqual(expect.any(String));
+  });
+
+  test('with no bucket configured it says so instead of writing nowhere', async () => {
+    delete process.env.S3_PRIMARY_BUCKET;
+    delete process.env.AWS_S3_BUCKET;
+    await expect(svc.storePanelPng(buf(), { showId: 'show-1', episodeId: 'ep-1', size: '1080p' }))
+      .rejects.toMatchObject({ code: 'STORAGE_NOT_CONFIGURED' });
+  });
+});

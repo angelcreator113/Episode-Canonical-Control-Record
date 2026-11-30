@@ -67,6 +67,28 @@ const TITLE_PROTECTED = [
 const TITLE_GATE = /lockTitleAssets\s*\(/;
 const TITLE_KEEPS = /titleAssetsInUse\s*\(/;
 
+/**
+ * Phase 2 (2026-11-30): the episode's generated stats panel. A fourth shape,
+ * listed on its own terms because it is neither of the two above:
+ *
+ *   - it takes the SAME episode gate as the title paths (gateEpisode on the
+ *     episode's own row, FOR NO KEY UPDATE), so a title transaction and a
+ *     stats panel transaction on one episode serialize instead of racing to
+ *     write that row;
+ *   - it takes S1a's lock directly (lockOverlayAssets, ascending id) rather
+ *     than lockTitleAssets, because its rows are the show's panel master and
+ *     icons and the episode's own panel, not the title roles;
+ *   - on replacement it KEEPS a predecessor the edit is using
+ *     (titleAssetsInUse) and never refuses the new panel over it, which is
+ *     why refuseUsedOverlayAssets is deliberately absent: refusing would
+ *     make a panel unregenerable for as long as the old one sat in the edit.
+ *
+ * It also never deletes the stored file. Deleting stored objects is gated in
+ * CLAUDE.md and is not done from a code path.
+ */
+const PANEL_PROTECTED = ['src/services/statsPanelService.js'];
+const PANEL_GATE = /gateEpisode\s*\(/;
+
 /** Retirement through the ORM, which `RETIRES` (SQL) cannot see. */
 const ORM_RETIRES = /\bAsset\.destroy\s*\(|\bAsset\.update\s*\([^)]*deleted_at/;
 
@@ -119,7 +141,7 @@ describe('S1a: every overlay retirement takes the coordination rule', () => {
     // editor, which holds that lock and then wants the asset row.
     for (const f of ['src/utils/overlayAssetLock.js', 'src/utils/uiOverlayAssetProtection.js',
       'src/utils/episodeTitleAssetLock.js',
-      ...PROTECTED, ...OVERLAY_REFUSED, ...TITLE_PROTECTED]) {
+      ...PROTECTED, ...OVERLAY_REFUSED, ...TITLE_PROTECTED, ...PANEL_PROTECTED]) {
       expect({ file: f, takesEditLock: /lockEdit\s*\(/.test(strip(read(f))) }).toEqual({ file: f, takesEditLock: false });
     }
   });
@@ -129,6 +151,33 @@ describe('S1a: every overlay retirement takes the coordination rule', () => {
     expect(code).toMatch(TITLE_GATE);
     expect(code).toMatch(TITLE_KEEPS);
     expect(code).toMatch(RULE);
+  });
+
+  test.each(PANEL_PROTECTED)('%s takes the episode gate, S1a\'s lock, and keeps a used predecessor', (f) => {
+    const code = strip(read(f));
+    expect(code).toMatch(PANEL_GATE);
+    expect(code).toMatch(LOCK);
+    expect(code).toMatch(TITLE_KEEPS);
+    // Deliberately NOT the refusal: a replacement keeps the old panel, it does
+    // not refuse the new one. If this starts matching, the decision recorded
+    // above was changed and should be looked at rather than re-baselined.
+    expect(code).not.toMatch(RULE);
+  });
+
+  test.each(PANEL_PROTECTED)('%s retires only the panel its own locked read found, never an id from a request', (f) => {
+    const code = strip(read(f));
+    const retirements = [...code.matchAll(/deleted_at = NOW\(\) WHERE id = :(\w+)/g)].map((m) => m[1]);
+    expect(retirements).toHaveLength(1);
+    // The one bound id is the episode's current panel, read on this very
+    // transaction and locked immediately before the use check.
+    expect(code).toMatch(new RegExp(`replacements: \\{ ${retirements[0]}: now\\.asset_id \\}`));
+    expect(code).toMatch(/lockOverlayAssets\(sequelize, \{ where: 'id = :assetId'/);
+    expect(code).not.toMatch(/\breq\./);
+    expect(code).not.toMatch(/assetIds|asset_ids/);
+  });
+
+  test.each(PANEL_PROTECTED)('%s never deletes a stored file', (f) => {
+    expect(strip(read(f))).not.toMatch(/DeleteObjectCommand|DeleteObjectsCommand/);
   });
 
   test('the title gate is NO KEY UPDATE, never FOR UPDATE, so it cannot block the editor', () => {
@@ -194,7 +243,7 @@ describe('S1a: every overlay retirement takes the coordination rule', () => {
     const retires = (f) => { const c = strip(read(f)); return RETIRES.test(c) || ORM_RETIRES.test(c); };
     const retiring = files('src').filter(retires).sort();
     const unaccounted = retiring.filter((f) => !PROTECTED.includes(f) && !OVERLAY_REFUSED.includes(f)
-      && !TITLE_PROTECTED.includes(f) && !OUT_OF_SCOPE[f]);
+      && !TITLE_PROTECTED.includes(f) && !PANEL_PROTECTED.includes(f) && !OUT_OF_SCOPE[f]);
     expect(unaccounted).toEqual([]);
     // And every file that claims protection really has it.
     for (const f of retiring.filter((x) => PROTECTED.includes(x))) {
