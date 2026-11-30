@@ -69,9 +69,24 @@ export const episodeEditApi = {
     return d;
   }),
   /**
-   * The pictures the editor can offer (PR 1b): the episode's own pieces and
-   * the show's overlay images, from the two lists that already own them.
-   * One failure does not empty the other list.
+   * The pictures the editor can offer (PR 1b, Phase 3): the episode's own
+   * pieces, its generated stats panel and the show's overlay images, from the
+   * lists that already own them. One failure does not empty the others.
+   *
+   * Returns `{ items, unverified }`.
+   *
+   * `items` is the catalogue. `unverified` names the lists whose read failed,
+   * so the browser can say the catalogue is INCOMPLETE rather than show its
+   * confirmed-empty wording (Evoni, 2026-11-30: "a failed response must be
+   * represented as unverified or unavailable, not as a confirmed empty
+   * state"). A read that failed still contributes no entry — an unverified
+   * panel is never placeable — but the producer is told it could not be
+   * checked, and can try again.
+   *
+   * My first version swallowed the failure and returned only the array. That
+   * was wrong in a way a mutation exposed: the marker it carried was
+   * unobservable, so "failed" and "no panel" were the same fact downstream.
+   * The fix is to make it observable, which is this, not to drop it.
    */
   graphics: (episodeId, showId) => Promise.all([
     api.get(`/api/v1/episodes/${enc(episodeId)}/overlays`).then((r) => dataOf(r)?.pieces || dataOf(r) || [], (err) => {
@@ -82,7 +97,20 @@ export const episodeEditApi = {
       console.error('[EpisodeEditor] the show overlays could not be read:', err?.message);
       return [];
     }) : Promise.resolve([]),
-  ]).then(([pieces, overlays]) => graphicsCatalogue({ pieces: Array.isArray(pieces) ? pieces : [], overlays })),
+    showId ? api.get(`/api/v1/ui-overlays/${enc(showId)}/stats-panel/episode/${enc(episodeId)}/state`).then(
+      (r) => ({ state: dataOf(r) || null }),
+      (err) => {
+        console.error('[EpisodeEditor] the stats panel state could not be read:', err?.message);
+        // Not `null`: that is what "this episode has no panel" looks like.
+        return { unverified: 'the stats panel' };
+      },
+    ) : Promise.resolve({ state: null }),
+  ]).then(([pieces, overlays, panel]) => ({
+    items: graphicsCatalogue({
+      pieces: Array.isArray(pieces) ? pieces : [], overlays, statsPanel: panel.state || null,
+    }),
+    unverified: panel.unverified ? [panel.unverified] : [],
+  })),
   /** The episode's raw clips (Lala, guests, Prime), each with url_raw, url_cutout, thumbnail_url. */
   rawClips: (episodeId) => api.get(`/api/v1/episode-clips/${enc(episodeId)}`).then((r) => (Array.isArray(r?.data?.data) ? r.data.data : [])),
   /** The scene sets linked to the episode, each with its angles. */

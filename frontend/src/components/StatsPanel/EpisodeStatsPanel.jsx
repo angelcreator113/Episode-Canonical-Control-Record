@@ -10,6 +10,7 @@ import { Link } from 'react-router-dom';
 import { Download, Loader2 } from 'lucide-react';
 import api from '../../services/api';
 import StatsPanelPreview from './StatsPanelPreview';
+import StatsPanelState from './StatsPanelState';
 import { PANEL_SIZES, statsPanelApi, iconUrlsOf } from '../../lib/statsPanel';
 import './StatsPanel.css';
 
@@ -90,6 +91,10 @@ export default function EpisodeStatsPanel({ showId, episode }) {
               </button>
             ))}
           </div>
+          {/* The panel kept for the edit, and whether it is still right
+              (Phase 3). The download above always draws from the sources as
+              they stand now; this is about the one the episode points at. */}
+          <StatsPanelState showId={showId} episode={episode} editorPath={episodeId ? `/episodes/${episodeId}/editor` : null} />
         </>
       )}
       {error && <p className="spx-error" role="alert">{error}</p>}

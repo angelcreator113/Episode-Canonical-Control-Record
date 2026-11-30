@@ -9,10 +9,14 @@
  *   GET /ui-overlays/:showId?episode_id=   the Phone Hub's screens and
  *                                     icons, with this episode's overrides
  *                                     already merged in (phoneOverlays)
+ *   GET .../stats-panel/episode/:id/state  the episode's current generated
+ *                                     stats panel (Phase 3, statsPanelService)
  *
- * Nothing is uploaded, generated or designed here, and no third list is
- * invented: the Phone Hub stays the owner of phone design and content, and
- * Production › Overlays stays the owner of the episode's pieces.
+ * Nothing is uploaded, generated or designed here, and no list is invented:
+ * the Phone Hub stays the owner of phone design and content, Production ›
+ * Overlays stays the owner of the episode's pieces, and the Stats Panel stays
+ * the owner of its own generation. Each source is read from the list that
+ * already owns it and composed here; none of them is managed from here.
  *
  * Two rules the lists make necessary:
  *   - the same picture can arrive from both (an episode's title overlay is
@@ -58,14 +62,44 @@ export function showOverlayGraphics(overlays = []) {
 }
 
 /**
- * The catalogue: the episode's pieces first, then the show's images, each
- * picture once. A picture with no image address is left out — there is
- * nothing to place or to draw.
+ * The episode's generated stats panel (Phase 3; Evoni, 2026-11-30), from the
+ * state its own endpoint already answers:
+ *
+ *   GET /ui-overlays/:showId/stats-panel/episode/:episodeId/state
+ *     → { state: 'missing' | 'current' | 'outdated', panel: { asset_id, url } | null }
+ *
+ * Not a third list to manage: one more source into this same catalogue,
+ * fetched beside the other two and deduped with them. The panel is
+ * deliberately NOT routed through the episode's pieces, because those are the
+ * fixed Episode Overlays artwork inventory and the stats panel is counted by
+ * its own system, not that one (episodeOverlays.artworkInventory).
+ *
+ * Only the episode's CURRENT panel is offered: the state follows the
+ * episode's pointer, so an older panel kept because editing work still uses
+ * it is never put forward as the one to place. It stays resolvable where it
+ * is already placed, which is GET /edit/sources' job, not a catalogue's.
+ *
+ * `missing` and a state that could not be read both give no entry — there is
+ * nothing to place either way. The difference between them matters to the
+ * producer, not to this list, and is told in the Stats Panel's own panel.
  */
-export function graphicsCatalogue({ pieces = [], overlays = [] } = {}) {
+export function statsPanelGraphics(state) {
+  const panel = state && state.panel;
+  if (!panel || !panel.asset_id || !panel.url) return [];
+  const outdated = state.state === 'outdated';
+  return [entry(panel.asset_id, panel.url, 'Stats panel',
+    outdated ? 'Episode · stats panel · outdated' : 'Episode · stats panel')];
+}
+
+/**
+ * The catalogue: the episode's pieces first, then its stats panel, then the
+ * show's images, each picture once. A picture with no image address is left
+ * out — there is nothing to place or to draw.
+ */
+export function graphicsCatalogue({ pieces = [], overlays = [], statsPanel = null } = {}) {
   const seen = new Set();
   const out = [];
-  for (const g of [...episodePieceGraphics(pieces), ...showOverlayGraphics(overlays)]) {
+  for (const g of [...episodePieceGraphics(pieces), ...statsPanelGraphics(statsPanel), ...showOverlayGraphics(overlays)]) {
     if (!g.url || seen.has(g.asset_id)) continue;
     seen.add(g.asset_id);
     out.push(g);
