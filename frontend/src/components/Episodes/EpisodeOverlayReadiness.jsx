@@ -26,6 +26,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AlertTriangle, ChevronDown, Library, Link2Off, RefreshCw } from 'lucide-react';
 import api from '../../services/api';
+import { statsPanelApi } from '../../lib/statsPanel';
 import { loadOnScreen, anyFailed } from '../../lib/onScreenContext';
 import { phoneScreenDiagnostics } from '../../lib/phoneScreenDiagnostics';
 import {
@@ -123,6 +124,26 @@ export default function EpisodeOverlayReadiness({ episode, showId, onSummary = n
     return () => { cancelled = true; };
   }, [episodeId, reloadTick]);
 
+  // The episode's own generated stats panel (Decision 2, Evoni 2026-11-30),
+  // from the endpoint the Stats Panel already owns. A cue naming the stats
+  // panel is answered by THIS, not by the show's blank art. null means it was
+  // not read, which the board reports as unverifiable rather than as absent.
+  const [panel, setPanel] = useState(null);
+  useEffect(() => {
+    if (!showId || !episodeId) return undefined;
+    let cancelled = false;
+    setPanel(null);
+    setInFlight((n) => n + 1);
+    statsPanelApi.state(showId, episodeId)
+      .then((d) => { if (!cancelled && d && typeof d.state === 'string') setPanel(d); })
+      .catch((err) => {
+        // Not an error for this board: the stats panel cue reads unverifiable.
+        console.error('[EpisodeOverlayReadiness] stats panel state load failed:', err);
+      })
+      .finally(() => setInFlight((n) => n - 1));
+    return () => { cancelled = true; };
+  }, [showId, episodeId, reloadTick]);
+
   const diagnostics = useMemo(() => phoneScreenDiagnostics(
     [...(onScreen?.screens || []), ...(onScreen?.icons || [])],
   ), [onScreen]);
@@ -139,7 +160,8 @@ export default function EpisodeOverlayReadiness({ episode, showId, onSummary = n
     failedSources: onScreen.failed,
     canPlace: sources.data?.can_place || {},
     lockedBeats: Array.isArray(episode?.script_locked_beats) ? episode.script_locked_beats : [],
-  }) : []), [episode?.script_content, episode?.script_locked_beats, onScreen, diagnostics, sources, known]);
+    generatedPanel: panel,
+  }) : []), [episode?.script_content, episode?.script_locked_beats, onScreen, diagnostics, sources, known, panel]);
 
   const totals = useMemo(() => readinessTotals(rows), [rows]);
   const broken = useMemo(() => brokenPlacements(sources.data || {}), [sources]);
@@ -326,9 +348,15 @@ export default function EpisodeOverlayReadiness({ episode, showId, onSummary = n
           a cue naming the Start button reads as "the show has this" and not
           as a deficiency. Compact and collapsed, after the cue board, so it
           never pushes the board down a phone page. Nothing here is copied:
-          each row is one show asset, by its own id. */}
+          each row is one show asset, by its own id.
+
+          id="eot-library" is not new: the tab's "New -> From the show
+          library" menu option has called scrollToId('eot-library') all
+          along, and nothing on the page carried that id, so the option
+          scrolled nowhere (scrollToId's `if (el ...)` guard makes a missing
+          target silent). This section is what it was reaching for. */}
       {library.length > 0 && (
-        <div className={`eor-lib${libraryOpen ? ' is-open' : ''}`} data-testid="eor-library">
+        <div id="eot-library" className={`eor-lib${libraryOpen ? ' is-open' : ''}`} data-testid="eor-library">
           <button type="button" className="eor-lib-head" onClick={() => setLibraryOpen((o) => !o)}
             aria-expanded={libraryOpen} aria-controls="eor-lib-list" data-testid="eor-library-toggle">
             <Library size={14} aria-hidden="true" />

@@ -168,6 +168,11 @@ export function requirementRows(scriptText, {
   failedSources = null,
   canPlace = {},
   lockedBeats = [],
+  // The episode's own generated stats panel, from the state endpoint the
+  // Stats Panel already owns (Decision 2, Evoni 2026-11-30):
+  // { state: 'missing' | 'current' | 'outdated', panel: { asset_id } | null }.
+  // null means it was not read; that is not the same as "there is none".
+  generatedPanel = null,
 } = {}) {
   // A verified placement answer needs the read to have finished AND both id
   // sets to be there. Anything else is checking, or unavailable.
@@ -271,12 +276,31 @@ export function requirementRows(scriptText, {
           // from /edit/sources and nothing else.
           row.in_show_library = true;
           if (piece.is_panel_master) {
-            // The stats panel's ART, not the episode's finished panel. The
-            // blank master cannot satisfy a cue that wants the recap with
-            // this episode's numbers: statsPanelService generates that per
-            // episode, and it is offered in the Stats Panel section.
-            row.readiness = READINESS.NEEDS_REVIEW;
-            row.readiness_reason = 'This is the stats panel\'s blank art. The episode\'s panel, with its numbers, is made in the Stats panel section below.';
+            // A cue naming the stats panel wants the recap WITH this
+            // episode's numbers, so it is answered by the episode's own
+            // generated panel -- not by the show's blank art, which can
+            // never satisfy it however available the artwork is (Decision 2,
+            // Evoni 2026-11-30). The identity and the state both come from
+            // the Stats Panel's existing endpoint; nothing new renders,
+            // stores or registers anything here.
+            row.needs_generated_panel = true;
+            if (!generatedPanel) {
+              row.readiness = READINESS.UNVERIFIABLE;
+              row.readiness_reason = 'Whether this episode\'s stats panel has been made could not be checked.';
+            } else if (generatedPanel.state === 'current') {
+              row.readiness = READINESS.READY;
+              row.readiness_reason = null;
+            } else if (generatedPanel.state === 'outdated') {
+              row.readiness = READINESS.OUTDATED;
+              row.readiness_reason = generatedPanel.reason
+                || 'The panel art, an icon or the numbers have changed since this episode\'s panel was made.';
+            } else if (generatedPanel.state === 'missing') {
+              row.readiness = READINESS.MISSING;
+              row.readiness_reason = 'The show has the panel art, but this episode\'s panel has not been made yet. Make it in the Stats panel section below.';
+            } else {
+              row.readiness = READINESS.UNVERIFIABLE;
+              row.readiness_reason = 'This episode\'s stats panel state could not be read.';
+            }
           } else if (piece.available) {
             row.readiness = READINESS.READY;
             row.readiness_reason = null;
@@ -320,7 +344,13 @@ export function requirementRows(scriptText, {
       // Not read yet, or the read failed: say so rather than claim nothing is
       // placed. A cue that names no asset at all is a different thing — there
       // is nothing to place — and reads NOT_PLACED.
-      const assetId = shown?.asset_id ? String(shown.asset_id) : null;
+      // For a stats panel cue the thing the edit would hold is the episode's
+      // generated panel, not the show's art, so placement is judged on that
+      // id. Readiness and placement stay separate answers.
+      const forPlacement = row.needs_generated_panel
+        ? (generatedPanel && generatedPanel.panel ? generatedPanel.panel.asset_id : null)
+        : shown?.asset_id;
+      const assetId = forPlacement ? String(forPlacement) : null;
       if (usageState === 'failed') row.usage = USAGE.UNAVAILABLE;
       else if (!usageKnown) row.usage = USAGE.CHECKING;
       else if (assetId && unresolvedIds.has(assetId)) row.usage = USAGE.UNRESOLVED;

@@ -185,24 +185,70 @@ describe('9. episode artwork keeps its existing readiness rules', () => {
   });
 });
 
-describe('10. the blank Stats Panel master cannot satisfy a completed-recap cue', () => {
+describe('10. the recap cue is answered by the episode\'s generated panel', () => {
+  // Decision 2 (Evoni, 2026-11-30): a cue naming the stats panel wants the
+  // recap WITH this episode's numbers. The show's blank art can never
+  // satisfy it, however available the artwork is; the answer comes from the
+  // episode's own generated panel, by its identity and its state.
   const master = showAsset({ key: 'stats_art', label: 'Stats panel', asset_id: 'a-master', is_panel_master: true });
   const script = '## Beat 1\n[UI:DISPLAY Stats panel]';
+  const withPanel = (generatedPanel, opts = {}) => rowsFor(script, [master], { generatedPanel, ...opts })[0];
 
-  test('it is available artwork, but the cue is not satisfied by it', () => {
-    const [row] = rowsFor(script, [master]);
-    expect(row.readiness).toBe(READINESS.NEEDS_REVIEW);
-    expect(row.readiness).not.toBe(READINESS.READY);
-    expect(row.readiness_reason).toMatch(/blank art/i);
-    expect(row.readiness_reason).toMatch(/Stats panel section/i);
+  test('the blank master alone never satisfies it, whatever its availability', () => {
+    for (const available of [true, false]) {
+      const row = rowsFor(script, [showAsset({ key: 'stats_art', label: 'Stats panel', is_panel_master: true, available })], { generatedPanel: { state: 'missing', panel: null } })[0];
+      expect(row.readiness).toBe(READINESS.MISSING);
+      expect(row.readiness).not.toBe(READINESS.READY);
+      expect(row.needs_generated_panel).toBe(true);
+    }
   });
 
-  test('negative control: the same asset without the master flag IS satisfied', () => {
-    const [row] = rowsFor(script, [showAsset({ key: 'stats_art', label: 'Stats panel', is_panel_master: false })]);
+  test('the episode\'s panel made and current: the cue is satisfied', () => {
+    const row = withPanel({ state: 'current', panel: { asset_id: 'a-gen' } });
     expect(row.readiness).toBe(READINESS.READY);
   });
 
-  test('the master is library artwork, and says so in the library', () => {
+  test('made but outdated: outdated, with the reason the panel gave', () => {
+    const row = withPanel({ state: 'outdated', panel: { asset_id: 'a-gen' }, reason: 'An icon changed.' });
+    expect(row.readiness).toBe(READINESS.OUTDATED);
+    expect(row.readiness_reason).toBe('An icon changed.');
+  });
+
+  test('not made: Missing, pointing at where it is made', () => {
+    const row = withPanel({ state: 'missing', panel: null });
+    expect(row.readiness).toBe(READINESS.MISSING);
+    expect(row.readiness_reason).toMatch(/has not been made yet/i);
+    expect(row.readiness_reason).toMatch(/Stats panel section/i);
+  });
+
+  test('state unread or unreadable is unverifiable, never a confirmed absence', () => {
+    expect(withPanel(null).readiness).toBe(READINESS.UNVERIFIABLE);
+    expect(withPanel({ state: 'unknown-to-us', panel: null }).readiness).toBe(READINESS.UNVERIFIABLE);
+    // And never Missing, which a producer would act on.
+    expect(withPanel(null).readiness).not.toBe(READINESS.MISSING);
+  });
+
+  test('placement is judged on the GENERATED panel\'s id, not the art\'s', () => {
+    const placed = withPanel({ state: 'current', panel: { asset_id: 'a-gen' } }, { placedIds: new Set(['a-gen']), unresolvedIds: new Set() });
+    expect(placed.usage).toBe(USAGE.USED);
+    // The art being placed is NOT the recap being placed.
+    const artPlaced = withPanel({ state: 'current', panel: { asset_id: 'a-gen' } }, { placedIds: new Set(['a-master']), unresolvedIds: new Set() });
+    expect(artPlaced.usage).toBe(USAGE.NOT_PLACED);
+  });
+
+  test('readiness and placement stay distinct: current but unplaced', () => {
+    const row = withPanel({ state: 'current', panel: { asset_id: 'a-gen' } }, { placedIds: new Set(), unresolvedIds: new Set() });
+    expect(row.readiness).toBe(READINESS.READY);
+    expect(row.usage).toBe(USAGE.NOT_PLACED);
+  });
+
+  test('negative control: the same asset without the master flag is ordinary artwork', () => {
+    const row = rowsFor(script, [showAsset({ key: 'stats_art', label: 'Stats panel', is_panel_master: false })], { generatedPanel: { state: 'missing', panel: null } })[0];
+    expect(row.readiness).toBe(READINESS.READY);
+    expect(row.needs_generated_panel).toBeUndefined();
+  });
+
+  test('the master is still library artwork, and says so in the library', () => {
     const [entry] = showLibraryRows([master], []);
     expect(entry.is_panel_master).toBe(true);
     expect(entry.available).toBe(true);
