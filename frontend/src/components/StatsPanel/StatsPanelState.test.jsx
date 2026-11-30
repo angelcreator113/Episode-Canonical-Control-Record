@@ -142,3 +142,78 @@ describe('what it must never do', () => {
     expect(screen.getByTestId('spx-state-make').disabled).toBe(false);
   });
 });
+
+// ── The correction Evoni required (2026-11-30) ──────────────────────────────
+//
+// A failed read must never pass for a confirmed absence, and the producer
+// must be able to look again using the same request.
+describe('unverified, and looking again', () => {
+  test('loading says checking, and claims nothing about what is there', async () => {
+    let settle;
+    statsPanelApi.state.mockReturnValue(new Promise((r) => { settle = r; }));
+    mount();
+    expect(screen.getByTestId('spx-state-checking')).toBeTruthy();
+    expect(screen.getByTestId('spx-state').getAttribute('data-state')).toBe('checking');
+    // Neither answer is given while we are still asking.
+    expect(screen.queryByTestId('spx-state-none')).toBeNull();
+    expect(screen.queryByTestId('spx-state-unavailable')).toBeNull();
+    settle({ state: 'current', current: true, panel, reason: null });
+    await screen.findByTestId('spx-state-current');
+  });
+
+  test('loading then failure: unverified, with no offer to make a panel', async () => {
+    let reject;
+    statsPanelApi.state.mockReturnValue(new Promise((_r, rj) => { reject = rj; }));
+    mount();
+    expect(screen.getByTestId('spx-state-checking')).toBeTruthy();
+    reject(new Error('connection reset'));
+    await screen.findByTestId('spx-state-unavailable');
+    expect(screen.queryByTestId('spx-state-none')).toBeNull();
+    // Making one is deliberately not offered: we do not know what is there.
+    expect(screen.queryByTestId('spx-state-make')).toBeNull();
+    expect(screen.getByTestId('spx-state-retry')).toBeTruthy();
+  });
+
+  test('recovery after a retry: the same read, now succeeding', async () => {
+    statsPanelApi.state
+      .mockRejectedValueOnce(new Error('connection reset'))
+      .mockResolvedValue({ state: 'current', current: true, panel, reason: null });
+    mount();
+    await screen.findByTestId('spx-state-unavailable');
+    fireEvent.click(screen.getByTestId('spx-state-retry'));
+    await screen.findByTestId('spx-state-current');
+    expect(screen.queryByTestId('spx-state-unavailable')).toBeNull();
+    // The same endpoint, twice: no new request path for the retry.
+    expect(statsPanelApi.state).toHaveBeenCalledTimes(2);
+    expect(statsPanelApi.state).toHaveBeenLastCalledWith('show-1', 'ep-1', '1080p');
+    expect(statsPanelApi.generate).not.toHaveBeenCalled();
+  });
+
+  test('a retry that fails again stays unverified, and never flips to "no panel"', async () => {
+    statsPanelApi.state.mockRejectedValue(new Error('still down'));
+    mount();
+    await screen.findByTestId('spx-state-unavailable');
+    fireEvent.click(screen.getByTestId('spx-state-retry'));
+    await waitFor(() => expect(statsPanelApi.state).toHaveBeenCalledTimes(2));
+    expect(screen.getByTestId('spx-state-unavailable')).toBeTruthy();
+    expect(screen.queryByTestId('spx-state-none')).toBeNull();
+  });
+
+  test('a confirmed "no panel" is not unverified: it offers to make one', async () => {
+    statsPanelApi.state.mockResolvedValue({ state: 'missing', current: false, panel: null, reason: 'none yet' });
+    mount();
+    await screen.findByTestId('spx-state-none');
+    expect(screen.queryByTestId('spx-state-unavailable')).toBeNull();
+    expect(screen.queryByTestId('spx-state-retry')).toBeNull();
+    expect(screen.getByTestId('spx-state-make')).toBeTruthy();
+  });
+
+  test('a retry never writes: it cannot generate, retire or place anything', async () => {
+    statsPanelApi.state.mockRejectedValue(new Error('down'));
+    mount();
+    await screen.findByTestId('spx-state-unavailable');
+    fireEvent.click(screen.getByTestId('spx-state-retry'));
+    await waitFor(() => expect(statsPanelApi.state).toHaveBeenCalledTimes(2));
+    expect(statsPanelApi.generate).not.toHaveBeenCalled();
+  });
+});

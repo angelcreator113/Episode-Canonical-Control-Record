@@ -733,7 +733,15 @@ export default function EpisodeEditor() {
         <div className="tle-upper">
           <AssetBrowser episodeId={episodeId} rawClips={{ ...rawClips, error: messageOf(rawClips.error) }} sceneSets={{ ...sceneSets, error: messageOf(sceneSets.error) }}
             takes={{ ...takes, error: messageOf(takes.error) }} sources={{ ...sources, error: messageOf(sources.error) }} placedAngles={placedAngles} focusBeat={focusBeat}
-          graphics={{ loading: graphics.loading, error: messageOf(graphics.error), data: graphics.data || [] }}
+          graphics={{
+              loading: graphics.loading,
+              error: messageOf(graphics.error),
+              data: graphics.data?.items || [],
+              // The lists whose read failed: the catalogue is incomplete, not
+              // confirmed empty. Retried with the same read.
+              unverified: graphics.data?.unverified || [],
+              onRetry: graphics.reload,
+            }}
             editable={editable} onPlace={(asset) => placeAsset(asset, playhead)} onDragAsset={setDraggingAsset} />
           <div className="tle-split-v" role="separator" aria-orientation="vertical" aria-label="Resize the media panel" onPointerDown={(e) => dragLeft(e, { axis: 'x' })} onDoubleClick={resetLeft} />
           <EditorPreview frame={frame} duration={model.duration} selectedId={selectedId} onSelect={setSelectedId} onPrevEdit={prevEdit} onNextEdit={nextEdit} hidden={hidden}

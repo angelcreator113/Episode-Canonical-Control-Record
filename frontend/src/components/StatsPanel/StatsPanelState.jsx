@@ -21,7 +21,7 @@
  */
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, CheckCircle2, HelpCircle, Loader2, Sparkles } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, HelpCircle, Loader2, RotateCw, Sparkles } from 'lucide-react';
 import { PANEL_SIZES, statsPanelApi } from '../../lib/statsPanel';
 
 const errorText = (err) => err?.response?.data?.error || err?.message || 'Something went wrong';
@@ -35,6 +35,7 @@ export default function StatsPanelState({ showId, episode, editorPath }) {
   const [busy, setBusy] = useState(false);
   const [madeError, setMadeError] = useState(null);
   const [retention, setRetention] = useState([]);
+  const [retrying, setRetrying] = useState(false);
 
   /**
    * One read, used both on arrival and after making a panel. `alive` lets the
@@ -103,10 +104,19 @@ export default function StatsPanelState({ showId, episode, editorPath }) {
       {checking && <p className="eot-note" data-testid="spx-state-checking"><Loader2 size={13} aria-hidden="true" /> Checking the kept panel…</p>}
 
       {kind === 'unavailable' && (
-        <p className="spx-error" role="alert" data-testid="spx-state-unavailable">
-          <HelpCircle size={13} aria-hidden="true" /> The kept panel could not be checked: {unavailable} This does not mean the
-          episode has no panel — it means we could not find out. Nothing was changed.
-        </p>
+        <>
+          <p className="spx-error" role="alert" data-testid="spx-state-unavailable">
+            <HelpCircle size={13} aria-hidden="true" /> The kept panel could not be checked: {unavailable} This does not mean the
+            episode has no panel — it means we could not find out. Nothing was changed.
+          </p>
+          {/* The same read again, not a new request path. Making a panel is
+              deliberately NOT offered here: we do not know what is there to
+              replace, so the only safe action is to look again. */}
+          <button type="button" className="spx-btn" onClick={() => { setRetrying(true); read().finally(() => setRetrying(false)); }}
+            disabled={retrying} data-testid="spx-state-retry">
+            {retrying ? <Loader2 size={14} aria-hidden="true" /> : <RotateCw size={14} aria-hidden="true" />} {retrying ? 'Checking…' : 'Check again'}
+          </button>
+        </>
       )}
 
       {kind === 'missing' && (

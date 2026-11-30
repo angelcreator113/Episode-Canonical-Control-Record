@@ -385,6 +385,39 @@ const SPOTS = [
     expect(now.values.asset_id).toBe(first.panel.asset_id);
   });
 
+  // ── The correction (Evoni, 2026-11-30): unverified is not absent ────────
+  test('11. a failed state read places nothing and changes nothing already placed', async () => {
+    const w = await world();
+    const made = await gen(w);
+    const r = await add(w.ep, { kind: 'overlay', duration_ms: 2000, values: { asset_id: made.panel.asset_id, layer: 5 } });
+    const [before] = await rows('SELECT "values", duration_ms, offset_ms, anchor_kind, anchor_beat, anchor_ref FROM timeline_items WHERE id = :id', { id: r.item_id });
+    const [epBefore] = await rows('SELECT stats_panel_asset_id, stats_panel_fingerprint FROM episodes WHERE id = :ep', { ep: w.ep });
+
+    // The state read fails outright.
+    const real = sequelize.query.bind(sequelize);
+    const spy = jest.spyOn(sequelize, 'query').mockImplementation(async (sql, opts) => {
+      if (String(sql).includes("jsonb_exists(metadata, 'stats_panel')")) throw new Error('connection reset');
+      return real(sql, opts);
+    });
+    try {
+      await expect(stats.panelState(models, w.show, w.ep, '1080p')).rejects.toThrow(/connection reset/);
+      // A generation attempt in that state also refuses, and writes nothing.
+      await expect(gen(w)).rejects.toThrow(/connection reset/);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // The placed item is untouched, field for field, and so is the pointer.
+    const [after] = await rows('SELECT "values", duration_ms, offset_ms, anchor_kind, anchor_beat, anchor_ref FROM timeline_items WHERE id = :id', { id: r.item_id });
+    expect(after).toEqual(before);
+    expect(after.values.asset_id).toBe(made.panel.asset_id);
+    const [epAfter] = await rows('SELECT stats_panel_asset_id, stats_panel_fingerprint FROM episodes WHERE id = :ep', { ep: w.ep });
+    expect(epAfter).toEqual(epBefore);
+    // No panel row was invented while the state was unknown.
+    const live = await rows("SELECT id FROM assets WHERE episode_id = :ep AND deleted_at IS NULL AND metadata->>'overlay_type' = 'stats_panel_generated'", { ep: w.ep });
+    expect(live.map((x) => String(x.id))).toEqual([made.panel.asset_id]);
+  });
+
   // ── 10 · a failed read is not an absence ────────────────────────────────
   test('10. a state read that fails is an error, never a confirmed missing panel', async () => {
     const w = await world();

@@ -43,7 +43,7 @@ const editWith = (items = []) => ({
 });
 
 let server;
-function setup({ items = [], images = [], sourcesFails = false } = {}) {
+function setup({ items = [], images = [], sourcesFails = false, statsPanel = undefined } = {}) {
   server = { rev: 7, edit: editWith(items), writes: [] };
   vi.mocked(api.get).mockImplementation((url) => {
     if (url === `/api/v1/episodes/${EP}`) return Promise.resolve({ data: { data: { id: EP, show_id: SHOW, episode_number: 3, title: 'A New Alliance' } } });
@@ -56,6 +56,10 @@ function setup({ items = [], images = [], sourcesFails = false } = {}) {
     }
     if (url === `${BASE}/versions`) return ok([]);
     if (url === `/api/v1/episodes/${EP}/overlays`) return ok({ pieces: [{ key: 'title_overlay', label: 'Title overlay', status: 'approved', asset_id: 'img-1', image_url: 'https://cdn/title.png' }] });
+    if (url.includes('/stats-panel/episode/')) {
+      if (statsPanel === 'fails') return Promise.reject(Object.assign(new Error('down'), { response: { status: 502, data: { error: 'down' } } }));
+      return ok(statsPanel === undefined ? null : statsPanel);
+    }
     if (url.startsWith(`/api/v1/ui-overlays/${SHOW}`)) return ok([{ id: 'messages', name: 'Messages', category: 'phone', asset_id: 'img-phone', url: 'https://cdn/msg.png', variants: null }]);
     if (url === `/api/v1/episode-clips/${EP}`) return ok([]);
     if (url === `/api/v1/episodes/${EP}/scene-sets`) return ok([{ id: 'set1', name: 'Closet', angles: [{ id: 'a1', angle_label: 'Wide', still_image_url: 'https://cdn/a1.jpg' }] }]);
@@ -207,5 +211,84 @@ describe('moving and trimming a placed picture', () => {
     expect(w.url).toBe(`${BASE}/items/o1`);
     expect(Math.abs(w.body.duration_ms - 1000)).toBeLessThanOrEqual(34);  // a frame's tolerance
     expect(w.body.values).toBeUndefined();                                // only its length changed
+  });
+});
+
+// ── The correction (Evoni, 2026-11-30): the seam, end to end ────────────────
+//
+// The API reports an unverified list and the browser renders it; these prove
+// the page in between actually carries it. A mutation that drops it on the
+// way through (Q7) survives every other test in this change and fails here.
+describe('the Graphics tab when the stats panel cannot be checked', () => {
+  const CURRENT = { state: 'current', current: true, panel: { asset_id: 'img-panel', url: 'https://cdn/panel.png' }, reason: null };
+
+  test('a current panel reaches the catalogue and is placeable', async () => {
+    setup({ statsPanel: CURRENT });
+    draw();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Graphics' }));
+    expect(await screen.findByTitle('Stats panel')).toBeTruthy();
+    expect(screen.queryByTestId('tle-graphics-unverified')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Place Stats panel at the playhead' }));
+    await waitFor(() => expect(server.writes.length).toBe(1));
+    expect(server.writes[0].body.kind).toBe('overlay');
+    expect(server.writes[0].body.values.asset_id).toBe('img-panel');
+  });
+
+  test('a confirmed "no panel" offers nothing and says nothing is unverified', async () => {
+    setup({ statsPanel: { state: 'missing', current: false, panel: null, reason: 'none yet' } });
+    draw();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Graphics' }));
+    expect(await screen.findByTitle('Title overlay')).toBeTruthy();
+    expect(screen.queryByTitle('Stats panel')).toBeNull();
+    expect(screen.queryByTestId('tle-graphics-unverified')).toBeNull();
+  });
+
+  test('a failed state read is reported as unverified, and nothing is placed for it', async () => {
+    setup({ statsPanel: 'fails' });
+    draw();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Graphics' }));
+    const said = await screen.findByTestId('tle-graphics-unverified');
+    expect(said.textContent).toMatch(/the stats panel could not be checked/i);
+    expect(said.textContent).toMatch(/may be incomplete/i);
+    // The other lists are still there, and no panel tile was invented.
+    expect(screen.getByTitle('Title overlay')).toBeTruthy();
+    expect(screen.queryByTitle('Stats panel')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Place Stats panel/i })).toBeNull();
+    // Nothing was written anywhere by finding out.
+    expect(server.writes).toEqual([]);
+  });
+
+  test('the retry reads again, and a success clears the notice and offers the panel', async () => {
+    setup({ statsPanel: 'fails' });
+    draw();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Graphics' }));
+    await screen.findByTestId('tle-graphics-unverified');
+    const before = vi.mocked(api.get).mock.calls.filter((c) => String(c[0]).includes('/stats-panel/episode/')).length;
+
+    // The same endpoint, now answering.
+    const real = vi.mocked(api.get).getMockImplementation();
+    vi.mocked(api.get).mockImplementation((url) => (url.includes('/stats-panel/episode/')
+      ? Promise.resolve({ data: { data: CURRENT } }) : real(url)));
+    fireEvent.click(screen.getByTestId('tle-graphics-retry'));
+
+    expect(await screen.findByTitle('Stats panel')).toBeTruthy();
+    await waitFor(() => expect(screen.queryByTestId('tle-graphics-unverified')).toBeNull());
+    const after = vi.mocked(api.get).mock.calls.filter((c) => String(c[0]).includes('/stats-panel/episode/')).length;
+    expect(after).toBe(before + 1);
+    expect(server.writes).toEqual([]);
+  });
+
+  test('an unverified panel never changes an overlay item already on the timeline', async () => {
+    const placed = [{ id: 'o1', kind: 'overlay', anchor_kind: 'edit_start', anchor_beat: null, anchor_ref: null, offset_ms: 0,
+      duration_ms: 2000, values: { asset_id: 'img-panel', layout: { x: 0, y: 0, w: 1920, h: 1080 }, fit: 'contain', layer: 2 } }];
+    setup({ items: placed, statsPanel: 'fails' });
+    draw();
+    fireEvent.click(await screen.findByRole('tab', { name: 'Graphics' }));
+    await screen.findByTestId('tle-graphics-unverified');
+    // Reading, and failing to read, writes nothing at all.
+    expect(server.writes).toEqual([]);
+    expect(server.edit.items[0].values.asset_id).toBe('img-panel');
+    expect(server.edit.items[0].duration_ms).toBe(2000);
   });
 });

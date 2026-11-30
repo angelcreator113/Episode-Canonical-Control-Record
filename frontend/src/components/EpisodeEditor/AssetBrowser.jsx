@@ -255,7 +255,21 @@ export default function AssetBrowser({
           <>
             {graphics.loading && <p className="tle-empty">Reading the episode's graphics…</p>}
             {graphics.error && <p className="tle-empty tle-pending">The graphics could not be read: {graphics.error}</p>}
-            {!graphics.loading && !graphics.error && !graphics.data.length && (
+            {/* A list whose read failed: this catalogue is incomplete, and we
+                do not know what it is missing. Said before the list, and it
+                keeps the confirmed-empty wording below from claiming more
+                than we checked. Nothing unverified is placeable. */}
+            {!graphics.loading && !graphics.error && graphics.unverified?.length > 0 && (
+              <p className="tle-empty tle-pending" data-testid="tle-graphics-unverified">
+                {graphics.unverified.join(' and ')} could not be checked, so this list may be incomplete.
+                Nothing was changed.{graphics.onRetry ? (
+                  <>
+                    {' '}<button type="button" className="tle-linkbtn" onClick={() => graphics.onRetry()} data-testid="tle-graphics-retry">Try again</button>
+                  </>
+                ) : null}
+              </p>
+            )}
+            {!graphics.loading && !graphics.error && !graphics.data.length && !graphics.unverified?.length && (
               <p className="tle-empty">
                 No approved graphics yet. The title overlay and the framed card are made on
                 {' '}<Link to={`/episodes/${episodeId}?tab=overlays`}>Production › Overlays</Link>; phone screens are designed in the
