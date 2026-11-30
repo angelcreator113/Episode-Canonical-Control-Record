@@ -260,10 +260,44 @@ export function requirementRows(scriptText, {
         }
       } else if (shown.kind === 'overlay') {
         const piece = (on.overlays || []).find((o) => o.key === shown.key);
-        row.readiness = PIECE_READINESS[piece?.status] || READINESS.MISSING;
-        row.readiness_reason = piece?.status === 'outdated' && piece.made_for
-          ? `Made for "${piece.made_for}".`
-          : null;
+        row.scope = piece?.scope === 'show' ? 'show' : 'episode';
+        if (piece && piece.scope === 'show') {
+          // A SHOW asset, scored by the show library's own rule (Evoni,
+          // 2026-11-30). It has no episode-piece status and never did; the
+          // old `PIECE_READINESS[piece?.status] || MISSING` turned that
+          // absent field into "Missing" for artwork the show already had.
+          // Availability is the show's own fact, and it is kept separate from
+          // whether the edit uses it, which the usage branch below decides
+          // from /edit/sources and nothing else.
+          row.in_show_library = true;
+          if (piece.is_panel_master) {
+            // The stats panel's ART, not the episode's finished panel. The
+            // blank master cannot satisfy a cue that wants the recap with
+            // this episode's numbers: statsPanelService generates that per
+            // episode, and it is offered in the Stats Panel section.
+            row.readiness = READINESS.NEEDS_REVIEW;
+            row.readiness_reason = 'This is the stats panel\'s blank art. The episode\'s panel, with its numbers, is made in the Stats panel section below.';
+          } else if (piece.available) {
+            row.readiness = READINESS.READY;
+            row.readiness_reason = null;
+          } else {
+            row.readiness = READINESS.MISSING;
+            row.readiness_reason = `The show has "${piece.label || shown.key}" in its library, but its picture has not been made yet.`;
+          }
+        } else if (!piece) {
+          row.readiness = READINESS.MISSING;
+          row.readiness_reason = `Nothing on the phone or in this episode's overlays is called "${moment.target}".`;
+        } else if (!piece.status) {
+          // An episode piece that answered without a status: unknown, not
+          // absent. The old default asserted Missing here too.
+          row.readiness = READINESS.UNVERIFIABLE;
+          row.readiness_reason = `"${piece.label || shown.key}" was found, but its state could not be read.`;
+        } else {
+          row.readiness = PIECE_READINESS[piece.status] || READINESS.UNVERIFIABLE;
+          row.readiness_reason = piece.status === 'outdated' && piece.made_for
+            ? `Made for "${piece.made_for}".`
+            : null;
+        }
       } else if (shown.kind === 'phone') {
         const screen = screens.find((s) => s.id === shown.key);
         const status = screenCardStatus({
@@ -363,6 +397,72 @@ export function readinessTotals(rows = []) {
  * work. Within one kind, script order -- the order the rows already carry.
  */
 const ACTION_BY_READINESS = Object.freeze([READINESS.MISSING, READINESS.OUTDATED, READINESS.NEEDS_REVIEW]);
+
+/**
+ * The show's library, as the episode's Overlays page shows it (Evoni,
+ * 2026-11-30): every show-wide production overlay the episode may reuse,
+ * WITHOUT copying any of them. One asset, one row.
+ *
+ * The four things a producer asked to see, each from the source that already
+ * owns it and none inferred from another:
+ *
+ *   available   the show's own fact: it has the picture, or has not made it
+ *               yet. Never derived from whether the edit uses it.
+ *   referenced  this episode's script names it (a cue row resolved to it).
+ *   usage       the edit's own answer, from /edit/sources, with CHECKING and
+ *               UNAVAILABLE kept apart from NOT_PLACED so an unread source
+ *               never reads as "not placed" (the same rule as the cue board).
+ *   master      the stats panel's blank art, which is library artwork but is
+ *               not the episode's finished panel.
+ *
+ * Script-referenced assets come first so the page leads with what this
+ * episode needs; the rest stay listed and discoverable.
+ */
+export function showLibraryRows(production = [], rows = [], {
+  placedIds = null,
+  unresolvedIds = null,
+  usageState = null,
+} = {}) {
+  const setsKnown = placedIds instanceof Set && unresolvedIds instanceof Set;
+  const usageKnown = setsKnown && (usageState === null || usageState === 'ready');
+  // Which library keys this episode's cues actually name, and in which beats.
+  const cues = new Map();
+  for (const r of rows || []) {
+    const key = r?.resolved?.key;
+    if (!key || r.scope !== 'show') continue;
+    const at = cues.get(key) || { count: 0, beats: new Set() };
+    at.count += 1;
+    if (r.beat != null) at.beats.add(Number(r.beat));
+    cues.set(key, at);
+  }
+
+  const out = (production || []).filter((o) => o && o.key).map((o) => {
+    const assetId = o.asset_id ? String(o.asset_id) : null;
+    let usage;
+    if (usageState === 'failed') usage = USAGE.UNAVAILABLE;
+    else if (!usageKnown) usage = USAGE.CHECKING;
+    else if (assetId && unresolvedIds.has(assetId)) usage = USAGE.UNRESOLVED;
+    else if (assetId && placedIds.has(assetId)) usage = USAGE.USED;
+    else usage = USAGE.NOT_PLACED;
+    const cue = cues.get(o.key) || null;
+    return {
+      key: o.key,
+      label: o.label || o.key,
+      asset_id: assetId,
+      image_url: o.image_url || null,
+      available: Boolean(o.available),
+      is_panel_master: Boolean(o.is_panel_master),
+      is_episode_override: Boolean(o.is_episode_override),
+      referenced: Boolean(cue),
+      cue_count: cue ? cue.count : 0,
+      cue_beats: cue ? [...cue.beats].sort((a, b) => a - b) : [],
+      usage,
+    };
+  });
+  // Referenced first, then the available before the unmade, then by name.
+  const rank = (r) => (r.referenced ? 0 : 1) * 2 + (r.available ? 0 : 1);
+  return out.sort((a, b) => rank(a) - rank(b) || a.label.localeCompare(b.label));
+}
 
 export function nextActionableRow(rows = []) {
   const live = (rows || []).filter((r) => !r.draft && r.capability === CAPABILITY.PLACEABLE);

@@ -532,3 +532,47 @@
 .eor-chip.is-usage-checking,
 .eor-chip.is-usage-unavailable { border-style: dashed; }
 .eor-retry:disabled { cursor: default; opacity: 0.6; }
+
+/* The show's library on the episode's Overlays page (Evoni, 2026-11-30):
+   the reusable show-wide artwork, compact and collapsed, after the cue board
+   so eight entries never push it down the page. Same tokens as the rest. */
+.eor-lib { margin-top: 18px; border: 1px solid var(--lala-lavender-line); border-radius: 12px; background: var(--surface-bg); overflow: hidden; }
+.eor-lib-head {
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 10px 12px;
+  background: none; border: 0; cursor: pointer; text-align: left;
+  font-family: var(--font-ui); font-size: 13px; color: var(--lala-ink);
+}
+.eor-lib-head:hover { background: var(--lala-lavender-soft); }
+.eor-lib-title { font-weight: 600; }
+.eor-lib-count { color: var(--lala-lavender-text); font-size: 12px; }
+.eor-lib-chev { margin-left: auto; transition: transform 120ms ease; flex: 0 0 auto; }
+.eor-lib.is-open .eor-lib-chev { transform: rotate(180deg); }
+.eor-lib-list { list-style: none; margin: 0; padding: 4px 12px 12px; display: flex; flex-direction: column; gap: 6px; }
+.eor-lib-row {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  padding: 6px 8px; border-radius: 8px; background: var(--surface-card);
+  border: 1px solid transparent;
+}
+/* What this episode's script actually asks for, led with. */
+.eor-lib-row.is-used-by-script { border-color: var(--lala-gold); }
+.eor-lib-name { font-family: var(--font-ui); font-size: 13px; color: var(--lala-ink); margin-right: 2px; }
+.eor-lib-chip {
+  font-family: var(--font-ui); font-size: 11px; line-height: 1.6;
+  padding: 1px 7px; border-radius: 999px; white-space: nowrap;
+  border: 1px solid var(--lala-lavender-line); color: var(--lala-lavender-text);
+}
+.eor-lib-chip.is-ready { border-color: var(--success-border); color: var(--success-text); }
+.eor-lib-chip.is-unmade { border-color: var(--warning-border); color: var(--warning-text); }
+.eor-lib-chip.is-script { border-color: var(--lala-gold); color: var(--lala-ink); }
+.eor-lib-chip.is-placed { border-color: var(--success-border); color: var(--success-text); }
+.eor-lib-chip.is-broken { border-color: var(--danger-border); color: var(--danger-text); }
+.eor-lib-chip.is-unplaced { border-color: var(--lala-lavender-line); }
+.eor-lib-chip.is-quiet { font-style: italic; }
+.eor-lib-chip.is-note { border-style: dashed; }
+/* On a phone the name owns its line and the chips wrap under it, so a long
+   row never widens the page or hides a chip off the edge. */
+@media (max-width: 480px) {
+  .eor-lib-row { flex-direction: column; align-items: flex-start; gap: 4px; }
+  .eor-lib-name { margin-right: 0; }
+  .eor-lib-count { display: block; }
+}
