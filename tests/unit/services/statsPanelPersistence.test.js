@@ -72,9 +72,15 @@ function fakeDb(overrides = {}) {
     ...overrides,
   };
   const log = [];
+  const undo = [];
   let inTx = 0;
   const query = jest.fn(async (sql, opts = {}) => {
-    log.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), transaction: opts.transaction, inTx: inTx > 0 });
+    log.push({
+      sql: String(sql).replace(/\s+/g, ' ').trim(),
+      replacements: opts.replacements,
+      transaction: opts.transaction,
+      inTx: inTx > 0,
+    });
     const s = String(sql);
     if (s.includes('transaction_isolation')) return [[{ iso: 'read committed' }], {}];
     if (s.includes('SET LOCAL lock_timeout')) return [[], {}];
@@ -107,29 +113,58 @@ function fakeDb(overrides = {}) {
       })), {}];
     }
     if (s.includes('FOR UPDATE')) {
-      const ids = opts.replacements?.sourceIds || (opts.replacements?.assetId ? [opts.replacements.assetId] : []);
+      const ids = opts.replacements?.lockIds || [];
       return [ids.map((id) => ({ id, metadata: {}, created_at: '2026-11-01' })).sort((a, b) => String(a.id).localeCompare(String(b.id))), {}];
     }
+    // Each write records how to undo itself, but ONLY when it carried the
+    // transaction. A write issued without one is a separate connection that
+    // has already committed, so a rollback of this transaction must not undo
+    // it -- which is what makes the atomicity test mean something.
+    const undoable = (fn) => { if (opts.transaction) undo.push(fn); };
     if (s.includes('INSERT INTO assets')) {
       const r = opts.replacements;
       state.assets.set(r.id, { id: r.id, url: r.url, metadata: r.metadata, deleted_at: null });
+      undoable(() => state.assets.delete(r.id));
       return [[], {}];
     }
     if (s.includes('UPDATE assets SET deleted_at')) {
       const a = state.assets.get(opts.replacements.assetId);
-      if (a) a.deleted_at = 'now';
+      if (a) {
+        const was = a.deleted_at;
+        a.deleted_at = 'now';
+        undoable(() => { a.deleted_at = was; });
+      }
       return [[], {}];
     }
-    if (s.includes('UPDATE episodes SET stats_panel_asset_id')) {
-      state.pointer = { asset_id: opts.replacements.assetId, fingerprint: opts.replacements.fingerprint };
+    if (s.includes('UPDATE episodes SET stats_panel')) {
+      const was = { ...state.pointer };
+      state.pointer = {
+        asset_id: 'assetId' in opts.replacements ? opts.replacements.assetId : state.pointer.asset_id,
+        fingerprint: 'fingerprint' in opts.replacements ? opts.replacements.fingerprint : state.pointer.fingerprint,
+      };
+      undoable(() => { state.pointer = was; });
       return [[], {}];
     }
     throw new Error(`unexpected SQL: ${s.slice(0, 120)}`);
   });
+  // A real rollback, so the atomicity test is not vacuous: each write that
+  // carried the transaction left an undo on the log, and a throw runs them in
+  // reverse. A write issued WITHOUT the transaction left none, so it survives
+  // the rollback exactly as a separate connection's committed write would --
+  // which is how mutation M17 (the retirement written off the transaction) is
+  // caught rather than forgiven by a too-generous fake.
   const transaction = jest.fn(async (fn) => {
     inTx += 1;
+    const mark = undo.length;
     const t = { id: `t${inTx}` };
-    try { return await fn(t); } finally { inTx -= 1; }
+    try {
+      return await fn(t);
+    } catch (err) {
+      while (undo.length > mark) undo.pop()();
+      throw err;
+    } finally {
+      inTx -= 1;
+    }
   });
   const db = { sequelize: { query, transaction, QueryTypes: { SELECT: 'SELECT' } } };
   return { db, state, log, openTx: () => inTx > 0 };
@@ -463,6 +498,279 @@ describe('what the write transaction does and does not do', () => {
     await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
     expect(maxOpen).toBe(1);
     for (const c of log.filter((x) => x.inTx)) expect(c.transaction).toBeTruthy();
+  });
+});
+
+// ── Decision 3: the retirement category asserts protection, not exemption ───
+//
+// Evoni, 2026-11-30: the new guard category "must assert protective behavior,
+// not simply exempt the Stats Panel service from an old rule". These are the
+// seven guarantees, each as behaviour rather than as a claim about the source.
+describe('Decision 3: the seven retirement guarantees', () => {
+  const inTxSql = (log) => log.filter((c) => c.inTx).map((c) => c.sql);
+
+  test('1. the episode gate is acquired, on this episode, in the weak mode, before any write', async () => {
+    const { db, log } = fakeDb();
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const sql = inTxSql(log);
+    const gate = sql.findIndex((s) => /FROM episodes WHERE id = :episodeId FOR NO KEY UPDATE/.test(s));
+    expect(gate).toBeGreaterThan(-1);
+    // The gate is bound to this episode, and it is the weak mode: FOR UPDATE
+    // on an episode row would block the editor through its foreign key.
+    const gateCall = log.filter((c) => c.inTx).find((c) => /FOR NO KEY UPDATE/.test(c.sql));
+    expect(gateCall.replacements).toMatchObject({ episodeId: 'ep-1' });
+    expect(sql.some((s) => /FROM episodes[^;]*\bFOR UPDATE\b/.test(s))).toBe(false);
+    // Nothing is written before it.
+    const firstWrite = sql.findIndex((s) => /^(INSERT|UPDATE)/.test(s));
+    expect(firstWrite).toBeGreaterThan(gate);
+  });
+
+  test('2. every assets row is locked in one ascending-id statement, after the gate', async () => {
+    const { db, log, state } = fakeDb();
+    const first = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    state.master.url = MASTER_B;
+    log.length = 0; // only the replacing transaction's statements
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const locks = log.filter((c) => c.inTx && /FROM assets/.test(c.sql) && /FOR UPDATE/.test(c.sql));
+    // One statement, not one per row and not one per purpose.
+    expect(locks).toHaveLength(1);
+    expect(locks[0].sql).toMatch(/ORDER BY id FOR UPDATE/);
+    // It covers the master, the icon AND the predecessor being replaced.
+    expect(locks[0].replacements.lockIds).toEqual(expect.arrayContaining([
+      'asset-master', 'asset-coin', first.panel.asset_id,
+    ]));
+    // After the gate.
+    const sql = inTxSql(log);
+    expect(sql.findIndex((s) => /FOR UPDATE/.test(s) && /FROM assets/.test(s)))
+      .toBeGreaterThan(sql.findIndex((s) => /FOR NO KEY UPDATE/.test(s)));
+  });
+
+  test('3. the in-use check asks about live edit items AND saved versions', async () => {
+    const uses = require('../../../src/services/episodeEditService').overlayAssetUses;
+    const { db, state } = fakeDb();
+    const first = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    uses.mockClear();
+    state.master.url = MASTER_B;
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    // It is asked, about the predecessor, on the transaction.
+    expect(uses).toHaveBeenCalledWith(db.sequelize, first.panel.asset_id, expect.objectContaining({ id: expect.any(String) }));
+    // And the helper it delegates to reads both places. Asserted on the real
+    // implementation's SQL rather than on the mock, so the coverage claim is
+    // about the code that runs in production.
+    const code = require('fs').readFileSync(
+      require('path').join(__dirname, '../../../src/services/episodeEditService.js'), 'utf8');
+    const body = code.slice(code.indexOf('async function overlayAssetUses'));
+    const fn = body.slice(0, body.indexOf('\n}'));
+    expect(fn).toMatch(/LIVE\.items\.table/);            // the live edit
+    expect(fn).toMatch(/FROM edit_versions v/);          // the saved versions
+    expect(fn).toMatch(/jsonb_array_elements/);          // inside each snapshot
+  });
+
+  test('4. a referenced predecessor cannot be retired, live item or saved version', async () => {
+    for (const use of [
+      [{ kind: 'overlay_item', count: 1, episodes: ['ep-1'] }],
+      [{ kind: 'edit_version', versions: [{ id: 'v1', name: 'cut 2', episode_id: 'ep-1' }] }],
+    ]) {
+      const { db, state } = fakeDb();
+      const first = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+      require('../../../src/services/episodeEditService').overlayAssetUses
+        .mockImplementation(async (_s, id) => (id === first.panel.asset_id ? use : []));
+      state.master.url = MASTER_B;
+      const second = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+      // Kept: the row is still live, and the new panel is still made.
+      expect(state.assets.get(first.panel.asset_id).deleted_at).toBeNull();
+      expect(second.created).toBe(true);
+      expect(second.retention.join(' ')).toMatch(/still used in the edit, so it was kept/);
+    }
+  });
+
+  test('5. an unreferenced predecessor is retired, and only that one row', async () => {
+    const { db, state } = fakeDb();
+    const first = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    state.master.url = MASTER_B;
+    const second = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(state.assets.get(first.panel.asset_id).deleted_at).toBe('now');
+    // The replacement is untouched, and nothing else was retired.
+    expect(state.assets.get(second.panel.asset_id).deleted_at).toBeNull();
+    const retired = [...state.assets.values()].filter((a) => a.deleted_at);
+    expect(retired.map((a) => a.id)).toEqual([first.panel.asset_id]);
+  });
+
+  test('6. a placement committed while we waited for the lock protects that reference', async () => {
+    // The real protection is the pair of lock modes plus READ COMMITTED: the
+    // editor takes the asset row FOR SHARE under lockEdit, this path takes it
+    // FOR UPDATE, so one waits for the other. Whichever order they land in:
+    //
+    //   placement first -> this transaction blocks on FOR UPDATE, and because
+    //     it is READ COMMITTED its later in-use read sees that committed
+    //     placement, so the predecessor is kept (asserted here);
+    //   retirement first -> the placement blocks, then reads the row it now
+    //     sees as deleted_at and refuses with 404 (asserted below, against
+    //     the editor's own source).
+    const { db, state } = fakeDb();
+    const first = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const uses = require('../../../src/services/episodeEditService').overlayAssetUses;
+    // Nothing used it when the request began; the placement commits while we
+    // are inside the transaction, before the in-use read.
+    let placed = false;
+    uses.mockImplementation(async (_s, id) => (placed && id === first.panel.asset_id
+      ? [{ kind: 'overlay_item', count: 1, episodes: ['ep-1'] }] : []));
+    const realQuery = db.sequelize.query.getMockImplementation();
+    db.sequelize.query.mockImplementation(async (sql, opts) => {
+      if (/FROM assets/.test(String(sql)) && /FOR UPDATE/.test(String(sql))) placed = true;
+      return realQuery(sql, opts);
+    });
+    state.master.url = MASTER_B;
+    const second = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(state.assets.get(first.panel.asset_id).deleted_at).toBeNull();
+    expect(second.created).toBe(true);
+  });
+
+  test('6b. the editor refuses to place a retired picture, so the reverse order is safe too', () => {
+    const code = require('fs').readFileSync(
+      require('path').join(__dirname, '../../../src/services/episodeEditService.js'), 'utf8');
+    // The overlay arm takes the row FOR SHARE -- the mode that conflicts with
+    // this path's FOR UPDATE -- and refuses a retired one.
+    expect(code).toMatch(/FROM assets a WHERE a\.id = :id FOR SHARE/);
+    expect(code).toMatch(/if \(!a \|\| a\.deleted_at\) fail\(404, 'NOT_FOUND', 'Overlay image not found'\)/);
+  });
+
+  test('7. a failure rolls back the pointer and the retirement together', async () => {
+    const { db, state } = fakeDb();
+    const first = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const before = { pointer: { ...state.pointer }, count: state.assets.size };
+    state.master.url = MASTER_B;
+    // The last write fails, after the predecessor has been tombstoned and the
+    // new row inserted. All three must go back together.
+    const realQuery = db.sequelize.query.getMockImplementation();
+    db.sequelize.query.mockImplementation(async (sql, opts) => {
+      if (/UPDATE episodes SET stats_panel_asset_id/.test(String(sql))) throw new Error('the write failed');
+      return realQuery(sql, opts);
+    });
+    await expect(svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' }))
+      .rejects.toThrow('the write failed');
+    // The predecessor is still live, still current, and no orphan row remains.
+    expect(state.assets.get(first.panel.asset_id).deleted_at).toBeNull();
+    expect(state.pointer).toEqual(before.pointer);
+    expect(state.assets.size).toBe(before.count);
+  });
+});
+
+// ── The two acceptance checks ───────────────────────────────────────────────
+describe('the acceptance checks', () => {
+  test('the pointer and the fingerprint are written in one statement, inside the transaction', async () => {
+    const { db, log } = fakeDb();
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const writes = log.filter((c) => /UPDATE episodes SET stats_panel/.test(c.sql));
+    expect(writes).toHaveLength(1);
+    // Both columns, one statement, so neither can be current without the other.
+    expect(writes[0].sql).toMatch(/stats_panel_asset_id = :assetId, stats_panel_fingerprint = :fingerprint/);
+    expect(writes[0].inTx).toBe(true);
+    expect(writes[0].replacements).toMatchObject({ assetId: expect.any(String), fingerprint: expect.any(String) });
+  });
+
+  test('a retained older version never becomes current merely by staying live', async () => {
+    const { db, state } = fakeDb();
+    const first = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    // It stays live because the edit uses it.
+    require('../../../src/services/episodeEditService').overlayAssetUses
+      .mockImplementation(async (_s, id) => (id === first.panel.asset_id ? [{ kind: 'overlay_item', count: 1, episodes: ['ep-1'] }] : []));
+    state.master.url = MASTER_B;
+    const second = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(state.assets.get(first.panel.asset_id).deleted_at).toBeNull();
+    // Two live panel rows, and the current one is the new one -- by the
+    // pointer, not by liveness, and not by recency.
+    const live = [...state.assets.values()].filter((a) => !a.deleted_at);
+    expect(live).toHaveLength(2);
+    expect(state.pointer.asset_id).toBe(second.panel.asset_id);
+    const seen = await svc.currentPanel(db.sequelize, 'show-1', 'ep-1');
+    expect(seen.asset_id).toBe(second.panel.asset_id);
+    expect(await svc.panelState(db, 'show-1', 'ep-1', '1080p')).toMatchObject({ state: 'current' });
+  });
+
+  test('the render and the pointer carry the same fingerprint, over the same captured identities', async () => {
+    const { db, state } = fakeDb();
+    const inputs = await svc.captureInputs(db, 'show-1', 'ep-1', '1080p');
+    const out = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    // What was drawn, what the episode now points at, and what the panel's
+    // provenance records are one value.
+    const prov = JSON.parse(state.assets.get(out.panel.asset_id).metadata).stats_panel_provenance;
+    expect(state.pointer.fingerprint).toBe(inputs.source_fingerprint);
+    expect(prov.source_fingerprint).toBe(inputs.source_fingerprint);
+    // And the identities it was taken over are the ones with null file_hash.
+    expect(state.master.file_hash).toBeNull();
+    expect(state.icons.coin_icon.file_hash).toBeNull();
+    // The byte hashes are recorded as well, and are not what the comparison used.
+    expect(prov.master_sha256).toEqual(expect.any(String));
+    expect(prov.master_sha256).not.toBe(prov.source_fingerprint);
+  });
+});
+
+// ── Decision 2: the local storage helper's five confirmations ───────────────
+describe('Decision 2: storePanelPng stays a narrow local helper', () => {
+  const read = (p) => require('fs').readFileSync(require('path').join(__dirname, '../../../', p), 'utf8');
+
+  test('it uses the existing S3 configuration conventions, not new env vars', () => {
+    const code = read('src/services/statsPanelService.js');
+    const helper = code.slice(code.indexOf('async function storePanelPng'));
+    const body = helper.slice(0, helper.indexOf('\n}\n'));
+    expect(body).toMatch(/process\.env\.S3_PRIMARY_BUCKET \|\| process\.env\.AWS_S3_BUCKET/);
+    expect(body).toMatch(/process\.env\.AWS_REGION \|\| 'us-east-1'/);
+    // The same names the event-document path uses; no third convention.
+    const other = read('src/services/eventDocumentOverlayService.js');
+    expect(other).toMatch(/process\.env\.S3_PRIMARY_BUCKET \|\| process\.env\.AWS_S3_BUCKET/);
+    // And no other env var is read in the helper.
+    expect(body.match(/process\.env\.\w+/g).sort()).toEqual(
+      ['process.env.AWS_REGION', 'process.env.AWS_S3_BUCKET', 'process.env.S3_PRIMARY_BUCKET'],
+    );
+  });
+
+  test('the key is collision-resistant: the content hash, scoped by show, episode and size', async () => {
+    const one = await svc.storePanelPng(Buffer.from('panel one'), { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const two = await svc.storePanelPng(Buffer.from('panel two'), { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(one.key).not.toBe(two.key);
+    expect(one.key).toContain(one.sha256);
+    expect(one.key).toMatch(/^overlays\/stats-panel\/show-1\/ep-1\/1080p-[0-9a-f]{64}\.png$/);
+    // Nothing in the key is a timestamp or a random value, so two uploads in
+    // the same millisecond cannot collide (the defect filed as #3977).
+    const again = await svc.storePanelPng(Buffer.from('panel one'), { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(again.key).toBe(one.key);
+    expect(svc.storePanelPng.toString()).not.toMatch(/Date\.now|randomUUID/);
+  });
+
+  test('with no bucket, persistent generation is refused and nothing is written', async () => {
+    const { db, state } = fakeDb();
+    delete process.env.S3_PRIMARY_BUCKET;
+    delete process.env.AWS_S3_BUCKET;
+    await expect(svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' }))
+      .rejects.toMatchObject({ code: 'STORAGE_NOT_CONFIGURED', status: 500 });
+    expect(state.pointer.asset_id).toBeNull();
+    expect(state.assets.size).toBe(0);
+    expect(db.sequelize.transaction).not.toHaveBeenCalled();
+  });
+
+  test('a data URL can never reach a persisted asset row', async () => {
+    const { db, state } = fakeDb();
+    // The sources here ARE data URLs, which is how the drawing reads them.
+    expect(state.master.url.startsWith('data:')).toBe(true);
+    const out = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    // What is persisted is the stored object's https url, never the source's.
+    expect(out.panel.url).toMatch(/^https:\/\//);
+    for (const a of state.assets.values()) expect(a.url.startsWith('data:')).toBe(false);
+    // And the helper has no data-URL fallback of the kind storePng has.
+    const code = read('src/services/statsPanelService.js');
+    const helper = code.slice(code.indexOf('async function storePanelPng'));
+    expect(helper.slice(0, helper.indexOf('\n}\n'))).not.toMatch(/data:image\/png;base64/);
+  });
+
+  test('it duplicates no asset manager and leaves the event-document path alone', () => {
+    const code = read('src/services/statsPanelService.js');
+    // It does not reach into the other services' asset handling.
+    expect(code).not.toMatch(/require\(['"]\.\/AssetService['"]\)/);
+    expect(code).not.toMatch(/require\(['"]\.\/eventDocumentOverlayService['"]\)/);
+    expect(code).not.toMatch(/require\(['"]\.\/uiOverlayAssetReplace['"]\)/);
+    // Its one insert is its own panel row; it manages nothing else.
+    expect(code.match(/INSERT INTO assets/g)).toHaveLength(1);
   });
 });
 

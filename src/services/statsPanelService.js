@@ -599,12 +599,28 @@ async function generatePanel(models, { showId, episodeId, size = '1080p' }) {
   const writePointer = async (t) => {
     await gateEpisode(sequelize, episodeId, t);
 
-    // The master and the icons this was drawn from, locked in id order by the
-    // house helper, so the comparison below cannot be overtaken by a write to
-    // those rows before this transaction commits.
-    const sourceIds = [inputs.panel.asset_id, ...Object.values(inputs.icons).map((i) => i.asset_id)].filter(Boolean);
-    if (sourceIds.length) {
-      await lockOverlayAssets(sequelize, { where: 'id IN (:sourceIds)', replacements: { sourceIds } }, t);
+    // The pointer, read under the gate. The gate is FOR NO KEY UPDATE on this
+    // episode's row, which blocks another transaction from updating it, so
+    // what is read here cannot move under us -- and it is read before the
+    // asset lock so that every row this transaction will touch can be locked
+    // in ONE ordered statement below.
+    const now = await currentPanel(sequelize, showId, episodeId, t);
+
+    // Every assets row this transaction touches -- the master, the icons and
+    // the panel being replaced -- in one statement, ascending id, through the
+    // house helper. One statement rather than two so there is no order to get
+    // wrong between them: two lock statements on one table are a deadlock
+    // question even when the sets happen to be disjoint today (the master and
+    // icons are show rows, `episode_id IS NULL`, and a generated panel is an
+    // episode row, so they cannot in fact overlap -- but that is a property of
+    // today's queries, not something this transaction should depend on).
+    const lockIds = [...new Set([
+      inputs.panel.asset_id,
+      ...Object.values(inputs.icons).map((i) => i.asset_id),
+      now ? now.asset_id : null,
+    ].filter(Boolean))];
+    if (lockIds.length) {
+      await lockOverlayAssets(sequelize, { where: 'id IN (:lockIds)', replacements: { lockIds } }, t);
     }
 
     // On this transaction, so it reads under the locks just taken. Read off
@@ -617,25 +633,25 @@ async function generatePanel(models, { showId, episodeId, size = '1080p' }) {
     }
 
     // Another request may have made this very panel while we were drawing.
-    const now = await currentPanel(sequelize, showId, episodeId, t);
     if (now && now.fingerprint === inputs.source_fingerprint) {
       retention.push('This panel had already been made by another request; that one was kept.');
       return;
     }
 
     // The one being replaced: tombstoned when nothing is using it, left alone
-    // when something is. The stored file is never deleted either way.
+    // when something is. Its row is already locked FOR UPDATE above, and the
+    // transaction is READ COMMITTED (requireReadCommitted, inside the helper),
+    // so this read sees any placement committed while we waited for that lock
+    // -- which is what makes "nothing is using it" still true at commit. The
+    // stored file is never deleted either way.
     if (now && now.asset_id) {
-      const locked = await lockOverlayAssets(sequelize, { where: 'id = :assetId', replacements: { assetId: now.asset_id } }, t);
-      if (locked.length) {
-        const inUse = await titleAssetsInUse(sequelize, [now.asset_id], t);
-        if (inUse.length) {
-          retention.push('The previous stats panel is still used in the edit, so it was kept.');
-        } else {
-          await sequelize.query('UPDATE assets SET deleted_at = NOW() WHERE id = :assetId',
-            { replacements: { assetId: now.asset_id }, transaction: t });
-          retention.push('The previous stats panel was retired. Its file was not deleted.');
-        }
+      const inUse = await titleAssetsInUse(sequelize, [now.asset_id], t);
+      if (inUse.length) {
+        retention.push(`The previous stats panel is still used in the edit, so it was kept: ${inUse[0].label}.`);
+      } else {
+        await sequelize.query('UPDATE assets SET deleted_at = NOW() WHERE id = :assetId',
+          { replacements: { assetId: now.asset_id }, transaction: t });
+        retention.push('The previous stats panel was retired. Its file was not deleted.');
       }
     }
 

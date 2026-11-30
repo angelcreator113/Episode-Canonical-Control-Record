@@ -171,7 +171,12 @@ describe('S1a: every overlay retirement takes the coordination rule', () => {
     // The one bound id is the episode's current panel, read on this very
     // transaction and locked immediately before the use check.
     expect(code).toMatch(new RegExp(`replacements: \\{ ${retirements[0]}: now\\.asset_id \\}`));
-    expect(code).toMatch(/lockOverlayAssets\(sequelize, \{ where: 'id = :assetId'/);
+    // That id was locked FOR UPDATE in this transaction's single ordered lock
+    // statement, which covers the master, the icons and the predecessor at
+    // once -- one statement on `assets`, so there is no order to get wrong.
+    expect(code).toMatch(/lockOverlayAssets\(sequelize, \{ where: 'id IN \(:lockIds\)'/);
+    expect(code.match(/lockOverlayAssets\s*\(/g)).toHaveLength(1);
+    expect(code).toMatch(/now \? now\.asset_id : null,/);
     expect(code).not.toMatch(/\breq\./);
     expect(code).not.toMatch(/assetIds|asset_ids/);
   });
