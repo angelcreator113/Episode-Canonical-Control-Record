@@ -203,6 +203,43 @@ async function saveSpots(models, showId, assetId, spots) {
   const clear = spots === null;
   const problem = clear ? null : spotsProblem(spots);
   if (problem) throw new StatsPanelError(problem, 400, 'INVALID_SPOTS');
+
+  /**
+   * Who may become the panel's art (Evoni, 2026-11-30).
+   *
+   * Until now this checked only that the row was a live show-level
+   * UI_OVERLAY of this show, so ANY of the show's overlays -- the Start
+   * button, a cursor, the Login screen -- could be made the stats panel
+   * master, and the card offered it on every one of them.
+   *
+   * There is no field that says "this artwork is panel-shaped": the eight
+   * show overlays are all category 'production', and `assets.width`/`height`
+   * are NULL for them because uiOverlayService records neither. So this does
+   * NOT invent an eligibility flag (none is wanted, and no registry change
+   * is in scope). It enforces the one rule the existing data supports:
+   *
+   *   the designation is single, and it is not taken silently.
+   *
+   * A show has one master at a time. Editing or clearing the one that holds
+   * it is always allowed, so legitimate configuration is untouched. Moving
+   * it to different artwork means clearing the old one first, which is a
+   * deliberate act by the producer rather than a mis-click on a cursor.
+   */
+  if (!clear) {
+    const [[held]] = await models.sequelize.query(
+      `SELECT id FROM assets
+        WHERE show_id = :showId AND asset_type = 'UI_OVERLAY' AND episode_id IS NULL
+          AND deleted_at IS NULL AND jsonb_exists(metadata, 'stats_panel')
+          AND id <> :assetId
+        LIMIT 1`,
+      { replacements: { showId, assetId } });
+    if (held) {
+      throw new StatsPanelError(
+        'This show already has stats panel art. Open that one and choose "No longer the stats panel" first, then set this one.',
+        409, 'PANEL_ALREADY_SET',
+      );
+    }
+  }
   const [, meta] = await models.sequelize.query(
     `UPDATE assets
         SET metadata = ${clear ? `COALESCE(metadata, '{}'::jsonb) - 'stats_panel'` : `COALESCE(metadata, '{}'::jsonb) || CAST(:patch AS jsonb)`}, updated_at = NOW()

@@ -136,7 +136,15 @@ async function overlayStatusForShow(models, showId, episodeId = null) {
       // True when the screen shown is this episode's own override of the
       // show default (only possible with ?episode_id=). Additive (Task #1920).
       is_episode_override: !!primary?.is_episode_override,
-      // Category override from asset metadata (for built-in types reassigned by user)
+      // The type's own category already arrives through `...ot` above, from
+      // the ui_overlay_types row (getAllOverlayTypes resolves it, defaulting
+      // to 'phone'), so every entry carries an authoritative category whether
+      // or not it has an asset yet. Checked by
+      // tests/integration/showLibraryOverlays.integration.test.js, which
+      // nothing pinned before (Evoni, 2026-11-30).
+      //
+      // Category override from asset metadata (for built-in types reassigned
+      // by user). Last, so a deliberate reassignment still wins.
       ...(primary?.metadata?.overlay_category ? { category: primary.metadata.overlay_category } : {}),
       variants,
     };

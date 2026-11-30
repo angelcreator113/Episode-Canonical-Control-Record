@@ -61,6 +61,10 @@ export default function ProductionOverlaysTab({ showId: propShowId }) {
   const [sizesOpen, setSizesOpen] = useState(false);
   // The overlay whose stats panel boxes are being edited (Task 3164).
   const [panelFor, setPanelFor] = useState(null);
+  // The one overlay that holds the show's stats panel designation, if any.
+  // A show has one master, so the "Use as stats panel" action belongs to
+  // that card, and to every card only while no master is set at all.
+  const panelHolder = overlays.find((o) => o && o.stats_panel) || null;
   const fileInputRef = useRef(null);
   const uploadTarget = useRef(null);
 
@@ -283,7 +287,17 @@ export default function ProductionOverlaysTab({ showId: propShowId }) {
                     <button type="button" className="sol-btn" onClick={() => pickUpload(o)} disabled={!!busy} data-testid={`sol-upload-${o.id}`}>
                       {isBusy('upload') ? <Loader2 size={14} className="sol-spin" aria-hidden="true" /> : <Upload size={14} aria-hidden="true" />} Upload
                     </button>
-                    {o.url && (
+                    {/* The stats panel's art (Evaluated per card; Evoni,
+                        2026-11-30). This used to appear on EVERY overlay with
+                        a picture -- the Start button, the cursors, the Login
+                        screen -- because the original rule was "any overlay
+                        with a picture can be the panel's art". A show has one
+                        master, so once it is set the action belongs to that
+                        card alone: elsewhere it was only ever a way to take
+                        the designation by mis-click. Before one is set it
+                        stays offered, so a show can still be configured.
+                        The server enforces the same single designation. */}
+                    {o.url && (o.stats_panel || !panelHolder) && (
                       <button type="button" className={`sol-btn${o.stats_panel ? ' is-panel' : ''}`} onClick={() => setPanelFor(o)} disabled={!!busy} data-testid={`sol-panel-${o.id}`}>
                         <Gauge size={14} aria-hidden="true" /> {o.stats_panel ? 'Stats panel' : 'Use as stats panel'}
                       </button>

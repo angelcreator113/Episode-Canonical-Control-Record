@@ -67,7 +67,44 @@ export async function loadOnScreen(api, { showId, episodeId, logTag = 'onScreen'
           phone,
           // The icons on the phone, and the taps that reach each one (Task #2801).
           icons: phoneIcons(phone, all.filter(isIcon)),
-          production: all.filter(isProduction).map((o) => ({ key: o.id, label: o.name || o.id, image_url: o.url || null })),
+          // The show's production overlays, keeping the identity the
+          // readiness and usage calculations need (Evoni, 2026-11-30).
+          //
+          // This used to map to { key, label, image_url } only. Two things
+          // were dropped and both mattered:
+          //
+          //   asset_id  resolveMoment passes it through as the cue's
+          //             `asset_id`, and overlayReadiness compares THAT
+          //             against /edit/sources' placed and unresolved ids.
+          //             Without it a show overlay could never read as placed,
+          //             only ever NOT_PLACED -- the very "not placed means
+          //             missing" conflation we are removing elsewhere.
+          //   available whether the show actually has the picture. The
+          //             readiness branch looked for an episode-piece `status`
+          //             ('approved' / 'outdated' / 'not_made'), which a show
+          //             overlay has never had, and the lookup's `|| MISSING`
+          //             default turned that absent FIELD into a missing
+          //             ASSET. That is the reported defect.
+          //
+          // `scope` says where the asset lives, so readiness can score it by
+          // the right rule instead of the episode's. `is_panel_master` marks
+          // the stats panel's ART: it is an ordinary production overlay, so a
+          // cue can resolve to it, but the blank master is not the episode's
+          // finished panel (statsPanelService generates that per episode).
+          production: all.filter(isProduction).map((o) => ({
+            key: o.id,
+            label: o.name || o.id,
+            image_url: o.url || null,
+            asset_id: o.asset_id || null,
+            // No fallback: an entry is in this list only because isProduction
+            // matched `category === 'production'`, so a default here would be
+            // unreachable, and a mutation of it untestable.
+            category: o.category,
+            scope: 'show',
+            available: Boolean(o.generated && o.url),
+            is_panel_master: Boolean(o.stats_panel),
+            is_episode_override: Boolean(o.is_episode_override),
+          })),
         };
       })
       .catch((err) => {

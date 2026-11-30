@@ -437,3 +437,104 @@ describe('the readiness board', () => {
     expect(screen.queryByTestId('eor-broken')).toBeNull();
   });
 });
+
+// ── The Show Library section, on the board (Evoni, 2026-11-30) ─────────────
+describe('the show library section', () => {
+  const prodRow = (id, name, over = {}) => ({
+    id, name, category: 'production', generated: true, url: `https://img/${id}.png`, asset_id: `asset-${id}`, stats_panel: null, ...over,
+  });
+
+  const mountWith = (overlays, script = beat(1, '[UI:DISPLAY Start button]')) => {
+    api.get.mockImplementation((url) => {
+      if (url.startsWith(`/api/v1/ui-overlays/${SHOW}?episode_id=`)) return later({ data: { success: true, data: overlays } });
+      if (url === `/api/v1/ui-overlays/${SHOW}/frame`) return later({ data: { frame_url: null } });
+      if (url.includes('/stats-panel/episode/')) return later({ data: { success: true, data: { state: 'missing', current: false, panel: null } } });
+      if (url === `/api/v1/episodes/${EP}/overlays`) return later({ data: { success: true, data: { pieces: [], wardrobe: [] } } });
+      if (url === `/api/v1/episodes/${EP}/edit/sources`) return later({ data: { success: true, data: { images: [], images_unresolved: [], can_place: { overlay: true } } } });
+      return later({ data: { success: true, data: {} } });
+    });
+    return render(
+      <MemoryRouter>
+        <EpisodeOverlayReadiness episode={{ id: EP, script_content: script, script_locked_beats: [1] }} showId={SHOW} />
+      </MemoryRouter>,
+    );
+  };
+
+  beforeEach(() => { api.get.mockReset(); });
+
+  test('it carries #eot-library, the tab\'s "From the show library" jump target', async () => {
+    // The tab's New menu has always called scrollToId('eot-library'); nothing
+    // carried the id, so the option scrolled nowhere. This is that target.
+    mountWith([prodRow('start_button', 'Start button')]);
+    const lib = await screen.findByTestId('eor-library');
+    expect(lib.getAttribute('id')).toBe('eot-library');
+    expect(document.getElementById('eot-library')).toBe(lib);
+  });
+
+  test('it starts collapsed, and opens on its own control', async () => {
+    mountWith([prodRow('start_button', 'Start button')]);
+    const toggle = await screen.findByTestId('eor-library-toggle');
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('eor-lib-start_button')).toBeNull();
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(await screen.findByTestId('eor-lib-start_button')).toBeTruthy();
+  });
+
+  test('a ready show overlay the script names reads Ready in the library, not missing', async () => {
+    mountWith([prodRow('start_button', 'Start button')]);
+    fireEvent.click(await screen.findByTestId('eor-library-toggle'));
+    const have = await screen.findByTestId('eor-lib-have-start_button');
+    expect(have.textContent).toMatch(/Ready in library/i);
+    expect(screen.getByTestId('eor-lib-script-start_button').textContent).toMatch(/Script uses it/i);
+    // Ready is not placed: the two stay separate.
+    expect(screen.getByTestId('eor-lib-usage-start_button').textContent).toMatch(/Not placed/i);
+  });
+
+  // Decision 2's wiring: the board must actually PASS the fetched panel state
+  // into the join. Without this, dropping it in the component (so every stats
+  // panel cue reads unverifiable) survives every other test in this change.
+  test('a stats panel cue is answered by the episode\'s generated panel state', async () => {
+    const master = prodRow('stats_art', 'Stats panel', { stats_panel: { spots: [{ id: 's1', stat: 'coins' }] } });
+    const mountPanel = (panelState) => {
+      api.get.mockReset();
+      api.get.mockImplementation((url) => {
+        if (url.startsWith(`/api/v1/ui-overlays/${SHOW}?episode_id=`)) return later({ data: { success: true, data: [master] } });
+        if (url === `/api/v1/ui-overlays/${SHOW}/frame`) return later({ data: { frame_url: null } });
+        if (url.includes('/stats-panel/episode/')) return later({ data: { success: true, data: panelState } });
+        if (url === `/api/v1/episodes/${EP}/overlays`) return later({ data: { success: true, data: { pieces: [], wardrobe: [] } } });
+        if (url === `/api/v1/episodes/${EP}/edit/sources`) return later({ data: { success: true, data: { images: [], images_unresolved: [], can_place: { overlay: true } } } });
+        return later({ data: { success: true, data: {} } });
+      });
+      return render(
+        <MemoryRouter>
+          <EpisodeOverlayReadiness
+            episode={{ id: EP, script_content: beat(1, '[UI:DISPLAY Stats panel]'), script_locked_beats: [1] }}
+            showId={SHOW}
+          />
+        </MemoryRouter>,
+      );
+    };
+
+    // Made and current: the cue is satisfied.
+    const made = mountPanel({ state: 'current', current: true, panel: { asset_id: 'asset-generated' } });
+    await waitFor(() => expect(within(screen.getByTestId('eor-row-1-0')).getByText(/^Ready$/i)).toBeTruthy());
+    made.unmount();
+
+    // Not made: Missing, pointing at where it is made -- and NOT satisfied by
+    // the show's blank art, which is present and ready throughout.
+    mountPanel({ state: 'missing', current: false, panel: null });
+    const row = await screen.findByTestId('eor-row-1-0');
+    await waitFor(() => expect(row.textContent).toMatch(/Stats panel section/i));
+    expect(row.textContent).not.toMatch(/^Ready$/);
+  });
+
+  test('all the show\'s assets stay discoverable, with the script-referenced one first', async () => {
+    mountWith([prodRow('exit_button', 'Exit button'), prodRow('start_button', 'Start button')]);
+    fireEvent.click(await screen.findByTestId('eor-library-toggle'));
+    await screen.findByTestId('eor-lib-start_button');
+    const rows = screen.getAllByTestId(/^eor-lib-(start_button|exit_button)$/);
+    expect(rows).toHaveLength(2);
+    expect(rows[0].getAttribute('data-testid')).toBe('eor-lib-start_button');
+  });
+});

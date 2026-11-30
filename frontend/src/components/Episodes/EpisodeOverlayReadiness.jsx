@@ -24,12 +24,13 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, Link2Off, RefreshCw } from 'lucide-react';
+import { AlertTriangle, ChevronDown, Library, Link2Off, RefreshCw } from 'lucide-react';
 import api from '../../services/api';
+import { statsPanelApi } from '../../lib/statsPanel';
 import { loadOnScreen, anyFailed } from '../../lib/onScreenContext';
 import { phoneScreenDiagnostics } from '../../lib/phoneScreenDiagnostics';
 import {
-  requirementRows, brokenPlacements, readinessTotals, nextActionableRow,
+  requirementRows, brokenPlacements, readinessTotals, nextActionableRow, showLibraryRows,
   READINESS, USAGE, CAPABILITY,
 } from '../../lib/overlayReadiness';
 
@@ -47,6 +48,23 @@ const USAGE_LABEL = {
   [USAGE.CHECKING]: 'Editor usage: checking',
   [USAGE.UNAVAILABLE]: 'Editor usage unavailable',
 };
+// The edit's answer, in the producer's words. CHECKING and UNAVAILABLE are
+// deliberately NOT "not placed": an unread source is not an absence.
+const USAGE_TEXT = {
+  used: 'Placed in the edit',
+  unresolved: 'Placed, but draws nothing',
+  not_placed: 'Not placed',
+  checking: 'Checking the edit…',
+  unavailable: 'Edit could not be checked',
+};
+const USAGE_CHIP = {
+  used: 'is-placed',
+  unresolved: 'is-broken',
+  not_placed: 'is-unplaced',
+  checking: 'is-quiet',
+  unavailable: 'is-quiet',
+};
+
 const BROKEN_REASON = {
   retired: 'the picture was retired',
   wrong_show: 'the picture belongs to another show',
@@ -106,6 +124,26 @@ export default function EpisodeOverlayReadiness({ episode, showId, onSummary = n
     return () => { cancelled = true; };
   }, [episodeId, reloadTick]);
 
+  // The episode's own generated stats panel (Decision 2, Evoni 2026-11-30),
+  // from the endpoint the Stats Panel already owns. A cue naming the stats
+  // panel is answered by THIS, not by the show's blank art. null means it was
+  // not read, which the board reports as unverifiable rather than as absent.
+  const [panel, setPanel] = useState(null);
+  useEffect(() => {
+    if (!showId || !episodeId) return undefined;
+    let cancelled = false;
+    setPanel(null);
+    setInFlight((n) => n + 1);
+    statsPanelApi.state(showId, episodeId)
+      .then((d) => { if (!cancelled && d && typeof d.state === 'string') setPanel(d); })
+      .catch((err) => {
+        // Not an error for this board: the stats panel cue reads unverifiable.
+        console.error('[EpisodeOverlayReadiness] stats panel state load failed:', err);
+      })
+      .finally(() => setInFlight((n) => n - 1));
+    return () => { cancelled = true; };
+  }, [showId, episodeId, reloadTick]);
+
   const diagnostics = useMemo(() => phoneScreenDiagnostics(
     [...(onScreen?.screens || []), ...(onScreen?.icons || [])],
   ), [onScreen]);
@@ -122,11 +160,22 @@ export default function EpisodeOverlayReadiness({ episode, showId, onSummary = n
     failedSources: onScreen.failed,
     canPlace: sources.data?.can_place || {},
     lockedBeats: Array.isArray(episode?.script_locked_beats) ? episode.script_locked_beats : [],
-  }) : []), [episode?.script_content, episode?.script_locked_beats, onScreen, diagnostics, sources, known]);
+    generatedPanel: panel,
+  }) : []), [episode?.script_content, episode?.script_locked_beats, onScreen, diagnostics, sources, known, panel]);
 
   const totals = useMemo(() => readinessTotals(rows), [rows]);
   const broken = useMemo(() => brokenPlacements(sources.data || {}), [sources]);
   const next = useMemo(() => nextActionableRow(rows), [rows]);
+  // The show's library, from the context already loaded and the rows already
+  // computed: no second read, no copy of the assets, no new catalogue.
+  const library = useMemo(() => showLibraryRows(onScreen?.production || [], rows, {
+    placedIds: known ? new Set((sources.data?.images || []).map((i) => String(i.id))) : null,
+    unresolvedIds: known ? new Set((sources.data?.images_unresolved || []).map((u) => String(u.id))) : null,
+    usageState: sources.state,
+  }), [onScreen, rows, sources, known]);
+  // Collapsed by default so eight entries never push the cue board down the
+  // page, on a phone least of all (Evoni, 2026-11-30).
+  const [libraryOpen, setLibraryOpen] = useState(false);
 
   // E4: the page's head says the same thing this section's own head says, so
   // the producer reads it without scrolling. readinessTotals and
@@ -292,6 +341,61 @@ export default function EpisodeOverlayReadiness({ episode, showId, onSummary = n
             <RefreshCw size={12} aria-hidden="true" /> {refreshing ? 'Checking…' : 'Try again'}
           </button>
         </p>
+      )}
+
+      {/* The show's library (Evoni, 2026-11-30): the reusable show-wide
+          artwork this episode may draw on, shown ALONGSIDE its own pieces so
+          a cue naming the Start button reads as "the show has this" and not
+          as a deficiency. Compact and collapsed, after the cue board, so it
+          never pushes the board down a phone page. Nothing here is copied:
+          each row is one show asset, by its own id.
+
+          id="eot-library" is not new: the tab's "New -> From the show
+          library" menu option has called scrollToId('eot-library') all
+          along, and nothing on the page carried that id, so the option
+          scrolled nowhere (scrollToId's `if (el ...)` guard makes a missing
+          target silent). This section is what it was reaching for. */}
+      {library.length > 0 && (
+        <div id="eot-library" className={`eor-lib${libraryOpen ? ' is-open' : ''}`} data-testid="eor-library">
+          <button type="button" className="eor-lib-head" onClick={() => setLibraryOpen((o) => !o)}
+            aria-expanded={libraryOpen} aria-controls="eor-lib-list" data-testid="eor-library-toggle">
+            <Library size={14} aria-hidden="true" />
+            <span className="eor-lib-title">Show library</span>
+            <span className="eor-lib-count" data-testid="eor-library-count">
+              {library.length} reusable{library.filter((l) => l.referenced).length > 0
+                ? `, ${library.filter((l) => l.referenced).length} this script uses` : ''}
+            </span>
+            <ChevronDown size={14} aria-hidden="true" className="eor-lib-chev" />
+          </button>
+          {libraryOpen && (
+            <ul className="eor-lib-list" id="eor-lib-list">
+              {library.map((l) => (
+                <li key={l.key} className={`eor-lib-row${l.referenced ? ' is-used-by-script' : ''}`} data-testid={`eor-lib-${l.key}`}>
+                  <span className="eor-lib-name">{l.label}</span>
+                  {/* Each fact from its own source, and never one standing in
+                      for another: the show has it, the script asks for it,
+                      the edit uses it. A ready asset may be unplaced. */}
+                  <span className={`eor-lib-chip ${l.available ? 'is-ready' : 'is-unmade'}`} data-testid={`eor-lib-have-${l.key}`}>
+                    {l.available ? 'Ready in library' : 'Not made yet'}
+                  </span>
+                  {l.referenced && (
+                    <span className="eor-lib-chip is-script" data-testid={`eor-lib-script-${l.key}`}>
+                      Script uses it{l.cue_beats.length ? ` (beat ${l.cue_beats.join(', ')})` : ''}
+                    </span>
+                  )}
+                  <span className={`eor-lib-chip ${USAGE_CHIP[l.usage] || ''}`} data-testid={`eor-lib-usage-${l.key}`}>
+                    {USAGE_TEXT[l.usage]}
+                  </span>
+                  {l.is_panel_master && (
+                    <span className="eor-lib-chip is-note" data-testid={`eor-lib-master-${l.key}`}>
+                      Panel art — the episode&apos;s panel is generated
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
 
       {broken.length > 0 && (
