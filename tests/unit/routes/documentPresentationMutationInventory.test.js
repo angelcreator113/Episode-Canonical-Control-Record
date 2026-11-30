@@ -148,6 +148,15 @@ describe('updates of an assets row by its id, with no condition on its type', ()
     'src/services/invitationGeneratorService.js': [1, 'a version loaded by its type (INVITATION_LETTER) and event'],
     'src/services/todoListService.js': [1, 'the id from its own read by role'],
     'src/services/uiOverlayService.js': [1, "after its own read WHERE asset_type = 'UI_OVERLAY'"],
+    // Stats Panel Phase 2 (2026-11-30): the replaced panel, retired. The id is
+    // never a caller's: it is the episode's own stats_panel_asset_id, read on
+    // the transaction under the episode gate (gateEpisode, FOR NO KEY UPDATE)
+    // and joined to assets WHERE asset_type = 'UI_OVERLAY' AND deleted_at IS
+    // NULL, then locked FOR UPDATE in that same transaction's single ordered
+    // lock statement before the in-use check runs. So the type condition sits
+    // in the read the id comes from, as the title paths' does, and this is not
+    // a way to reach a document presentation.
+    'src/services/statsPanelService.js': [1, "the episode's own panel, from its gated read joined on asset_type = 'UI_OVERLAY', locked FOR UPDATE"],
   };
 
   const walk = (dir) => fs.readdirSync(path.join(ROOT, dir), { withFileTypes: true }).flatMap((entry) => {
