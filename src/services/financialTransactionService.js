@@ -37,11 +37,11 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  *  - the transactions table is unavailable (legacy envs),
  *  - seeding the first transaction.
  */
-async function getStartingBalance(sequelize, showId) {
+async function getStartingBalance(sequelize, showId, transaction = undefined) {
   try {
     const [row] = await sequelize.query(
       `SELECT metadata FROM shows WHERE id = :showId LIMIT 1`,
-      { replacements: { showId }, type: sequelize.QueryTypes.SELECT }
+      { replacements: { showId }, type: sequelize.QueryTypes.SELECT, transaction }
     );
     const meta = typeof row?.metadata === 'string' ? JSON.parse(row.metadata) : row?.metadata;
     const v = Number(meta?.starting_balance);
@@ -50,7 +50,11 @@ async function getStartingBalance(sequelize, showId) {
   return DEFAULT_STARTING_BALANCE;
 }
 
-async function getCurrentBalance(sequelize, showId) {
+async function getCurrentBalance(sequelize, showId, transaction = undefined) {
+  // With a caller's transaction the ledger read joins their snapshot. A
+  // failure then aborts that transaction (25P02), so the fallbacks below
+  // cannot run meaningfully and the error is re-thrown for the caller --
+  // the same rule the other readers follow (Phase 1, Evoni, 2026-11-30).
   try {
     // Sum the executed transactions that count (§8(aa) M6: a deleted
     // episode's rows stay as history but leave the balance; Task #2267)
@@ -64,7 +68,7 @@ async function getCurrentBalance(sequelize, showId) {
         ) as balance
       FROM financial_transactions ft
       WHERE ft.show_id = :showId AND ${countedLedgerRows('ft')}`,
-      { replacements: { showId }, type: sequelize.QueryTypes.SELECT }
+      { replacements: { showId }, type: sequelize.QueryTypes.SELECT, transaction }
     );
     const balance = parseFloat(row?.balance) || 0;
     // When the ledger is empty, Lala hasn't earned or spent anything yet —
@@ -72,12 +76,13 @@ async function getCurrentBalance(sequelize, showId) {
     // Callers that care about "is there a real history" can use the ledger
     // directly; most just want the displayable number.
     if ((row?.tx_count || 0) === 0) {
-      return await getStartingBalance(sequelize, showId);
+      return await getStartingBalance(sequelize, showId, transaction);
     }
     // Whole coins (§8(y) Q7), as syncCoinsFromLedger writes them, so every
     // display of Lala's balance shows the same number (Task #2273).
     return wholeCoins(balance);
   } catch (ledgerErr) {
+    if (transaction) throw ledgerErr;
     // Table might not exist yet — try character_state_history fallback. Said
     // in the log: the number shown then is not the ledger's (Evoni,
     // 2026-10-07).

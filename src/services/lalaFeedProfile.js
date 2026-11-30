@@ -36,7 +36,15 @@ const FRIENDS_SHOWN = 6;
 // The Friends tab lists them all (Task #2761), up to this many.
 const FRIENDS_ALL = 200;
 
-async function one(sequelize, sql, replacements, label) {
+async function one(sequelize, sql, replacements, label, transaction = undefined) {
+  // In a caller's transaction a failed statement has already aborted it
+  // (25P02), so a swallowed error would return a null the caller cannot
+  // tell from "no row". The error is the caller's to handle. Without a
+  // transaction the long-standing behaviour is unchanged.
+  if (transaction) {
+    const [rows] = await sequelize.query(sql, { replacements, transaction });
+    return rows?.[0] || null;
+  }
   try {
     const [rows] = await sequelize.query(sql, { replacements });
     return rows?.[0] || null;
@@ -47,21 +55,21 @@ async function one(sequelize, sql, replacements, label) {
 }
 
 /** Lala's registry character (her portrait and cover, her Feed link), the newest live one. */
-const lalaCharacter = (sequelize) => one(sequelize,
+const lalaCharacter = (sequelize, transaction = undefined) => one(sequelize,
   `SELECT id, feed_profile_id, portrait_url, cover_url FROM registry_characters
     WHERE character_key = 'lala' AND deleted_at IS NULL
-    ORDER BY (feed_profile_id IS NULL), updated_at DESC LIMIT 1`, {}, 'registry character');
+    ORDER BY (feed_profile_id IS NULL), updated_at DESC LIMIT 1`, {}, 'registry character', transaction);
 
-async function lalaProfile(sequelize, linkedId) {
+async function lalaProfile(sequelize, linkedId, transaction = undefined) {
   const cols = 'id, handle, display_name, follower_count_approx, relationship_status';
   if (linkedId) {
-    const linked = await one(sequelize, `SELECT ${cols} FROM social_profiles WHERE id = :id AND deleted_at IS NULL`, { id: linkedId }, 'linked profile');
+    const linked = await one(sequelize, `SELECT ${cols} FROM social_profiles WHERE id = :id AND deleted_at IS NULL`, { id: linkedId }, 'linked profile', transaction);
     if (linked) return linked;
   }
   return one(sequelize,
     `SELECT ${cols} FROM social_profiles
       WHERE deleted_at IS NULL AND feed_layer = 'lalaverse' AND LOWER(handle) = 'lala'
-      ORDER BY id LIMIT 1`, {}, 'lala profile');
+      ORDER BY id LIMIT 1`, {}, 'lala profile', transaction);
 }
 
 /**
@@ -146,9 +154,9 @@ async function getLalaFeedProfile(models, showId, { allFriends = false, at } = {
 }
 
 /** Lala's own Feed profile id (as getLalaFeedProfile finds her), or null. */
-async function lalaProfileId(sequelize) {
-  const character = await lalaCharacter(sequelize);
-  return (await lalaProfile(sequelize, character?.feed_profile_id))?.id || null;
+async function lalaProfileId(sequelize, transaction = undefined) {
+  const character = await lalaCharacter(sequelize, transaction);
+  return (await lalaProfile(sequelize, character?.feed_profile_id, transaction))?.id || null;
 }
 
 module.exports = { getLalaFeedProfile, lalaProfileId, lalaCharacter, followersOf, FRIENDS_SHOWN, FRIENDS_ALL };

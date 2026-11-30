@@ -27,6 +27,25 @@
  *               (pulseFollowers.countAt), with its tier; null before her
  *               numbers exist, so the panel leaves the row out. The profile's
  *               free-text estimate is never shown here.
+ *
+ * Reading inside a caller's transaction (Phase 1, Evoni, 2026-11-30). Every
+ * function here takes an optional `transaction` and passes it to each of its
+ * own queries, so a caller can put all six reads in one REPEATABLE READ
+ * snapshot and get a before/after pair that was true at one instant. Both
+ * readers anchor on the present -- the ledger balance now, character_state
+ * now -- and subtract backwards, so without a shared snapshot a write
+ * between the two calls moves the baseline of one and not the other, and
+ * the pair describes no moment that ever existed.
+ *
+ * Omit the transaction and nothing changes: same queries, same autocommit,
+ * same answers, same error handling as before.
+ *
+ * Zero is a real follower count and is kept as 0. Null means a documented
+ * absence -- Lala has no Feed profile, or the ledger holds no accepted count
+ * yet -- and never a failed read. With a transaction, a query error is
+ * thrown rather than swallowed: inside a transaction a failed statement
+ * aborts the whole transaction (25P02), so catching it would hand the caller
+ * a null drawn from a connection that can no longer answer anything.
  */
 
 const { countedLedgerRows } = require('../utils/ledgerBalanceFilter');
@@ -41,9 +60,9 @@ const counts = (alias) => `(COALESCE(${alias}.episode_number, 0) * 10 + 7 <= :at
 const num = (v) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
 const clamp = (v) => Math.max(0, Math.min(SCALE, v));
 
-async function coinsAt(sequelize, showId, at) {
+async function coinsAt(sequelize, showId, at, transaction = undefined) {
   const { getCurrentBalance } = require('./financialTransactionService');
-  const now = await getCurrentBalance(sequelize, showId);
+  const now = await getCurrentBalance(sequelize, showId, transaction);
   if (!Number.isInteger(at)) return wholeCoins(now);
   const [row] = await sequelize.query(
     `SELECT COALESCE(
@@ -52,12 +71,12 @@ async function coinsAt(sequelize, showId, at) {
        FROM financial_transactions ft
        JOIN episodes e ON e.id = ft.episode_id AND e.deleted_at IS NULL
       WHERE ft.show_id = :showId AND ${countedLedgerRows('ft')} AND NOT ${counts('e')}`,
-    { replacements: { showId, at }, type: sequelize.QueryTypes.SELECT });
+    { replacements: { showId, at }, type: sequelize.QueryTypes.SELECT, transaction });
   return wholeCoins(now - (parseFloat(row?.net) || 0));
 }
 
-async function standingAt(sequelize, showId, at) {
-  const q = (sql) => sequelize.query(sql, { replacements: { showId, at }, type: sequelize.QueryTypes.SELECT });
+async function standingAt(sequelize, showId, at, transaction = undefined) {
+  const q = (sql) => sequelize.query(sql, { replacements: { showId, at }, type: sequelize.QueryTypes.SELECT, transaction });
   const [state] = await q(
     `SELECT reputation, influence, stress FROM character_state WHERE show_id = :showId AND character_key = 'lala' LIMIT 1`);
   const out = Object.fromEntries(STATS.map((stat) => [stat, state ? num(state[stat]) : null]));
@@ -78,25 +97,45 @@ async function standingAt(sequelize, showId, at) {
   return out;
 }
 
-async function followersAt(db, showId, at, lalaProfileId) {
-  try {
-    const profileId = lalaProfileId !== undefined ? lalaProfileId : await require('./lalaFeedProfile').lalaProfileId(db.sequelize);
+async function followersAt(db, showId, at, lalaProfileId, transaction = undefined) {
+  // The two documented absences, both of which mean "no number to show" and
+  // neither of which is a failure: she has no Feed profile, or the follower
+  // ledger holds no accepted count at this moment. A count of 0 is a real
+  // number and is returned as 0.
+  const read = async () => {
+    const profileId = lalaProfileId !== undefined ? lalaProfileId : await require('./lalaFeedProfile').lalaProfileId(db.sequelize, transaction);
     if (!profileId) return null;
-    const count = await require('./pulseFollowers').countAt(db, showId, profileId, Number.isInteger(at) ? at : null);
+    const count = await require('./pulseFollowers').countAt(db, showId, profileId, Number.isInteger(at) ? at : null, transaction);
     if (count === null) return null;
     const tier = require('./pulseAudience').tierFor(count);
     return { count, tier: tier ? { key: tier.key, label: tier.label } : null };
+  };
+  // In a caller's transaction a read failure is the caller's to handle: the
+  // transaction is already aborted, so a swallowed error would return a null
+  // that means nothing. Without one, the long-standing behaviour stands and
+  // the row is left out rather than the panel failing (Task #3164).
+  if (transaction) return read();
+  try {
+    return await read();
   } catch (err) {
-    // The row is left out rather than the panel failing (Task #3164).
     console.error('[LalaStats] follower count read failed:', err.message);
     return null;
   }
 }
 
 /** { at, coins, reputation, influence, stress, scale, followers } as of `at` (a story order), or now. */
-async function statsAt(db, showId, at, { lalaProfileId } = {}) {
+async function statsAt(db, showId, at, { lalaProfileId, transaction } = {}) {
   const { sequelize } = db;
   const when = Number.isInteger(at) ? at : null;
+  // Sequential inside a transaction: one connection cannot run three
+  // statements at once, and Promise.all on a transaction interleaves them
+  // onto the same connection. Concurrent without one, as before.
+  if (transaction) {
+    const coins = await coinsAt(sequelize, showId, when, transaction);
+    const standing = await standingAt(sequelize, showId, when, transaction);
+    const followers = await followersAt(db, showId, when, lalaProfileId, transaction);
+    return { at: when, coins, ...standing, scale: SCALE, followers };
+  }
   const [coins, standing, followers] = await Promise.all([
     coinsAt(sequelize, showId, when),
     standingAt(sequelize, showId, when),
