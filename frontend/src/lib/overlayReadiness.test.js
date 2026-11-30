@@ -417,3 +417,97 @@ describe('E4: the next actionable task', () => {
     expect(totals.draft.total).toBe(1);
   });
 });
+
+/**
+ * #3972: capability must not be answered from a source that has not replied.
+ *
+ * Only one of the three capability branches consults /edit/sources. The other
+ * two are facts of the script and of the edit's kinds, so they keep answering
+ * while the read is outstanding — the negative controls below exist to make
+ * sure the fix did not sweep them into UNKNOWN.
+ */
+describe('#3972: unknown capability is not a Gate 2b limit', () => {
+  const piece = { key: 'title_overlay', label: 'Title overlay', status: 'approved', asset_id: 'a-1', image_url: 'u' };
+  const overlayCue = (ctx) => rowsFor(script({ n: 3, lines: ['[UI:DISPLAY title_overlay]'] }), {
+    on: { screens: [], overlays: [piece] }, lockedBeats: [3], ...ctx,
+  });
+  const READ = { placedIds: new Set(), unresolvedIds: new Set(), usageState: 'ready' };
+
+  test('the read has not finished: UNKNOWN, and no Gate 2b claim anywhere', () => {
+    const [row] = overlayCue({ canPlace: {} });
+    expect(row.capability).toBe(CAPABILITY.UNKNOWN);
+    expect(row.capability_reason).toBe('Whether the edit can hold this has not been checked yet.');
+    expect(row.capability_reason).not.toMatch(/Gate 2b/);
+    // Its own usage chip says the same thing, so the row no longer
+    // contradicts itself.
+    expect(row.usage).toBe(USAGE.CHECKING);
+  });
+
+  test('the read failed: UNKNOWN, worded as could not rather than has not', () => {
+    const [row] = overlayCue({ canPlace: {}, usageState: 'failed' });
+    expect(row.capability).toBe(CAPABILITY.UNKNOWN);
+    expect(row.capability_reason).toBe('Whether the edit can hold this could not be checked.');
+    expect(row.usage).toBe(USAGE.UNAVAILABLE);
+  });
+
+  test('the read finished and the edit cannot hold it: NOT_YET, with Gate 2b', () => {
+    const [row] = overlayCue({ ...READ, canPlace: { overlay: false } });
+    expect(row.capability).toBe(CAPABILITY.NOT_YET);
+    expect(row.capability_reason).toMatch(/Gate 2b/);
+  });
+
+  test('the read finished and the edit can hold it: PLACEABLE', () => {
+    const [row] = overlayCue({ ...READ, canPlace: { overlay: true } });
+    expect(row.capability).toBe(CAPABILITY.PLACEABLE);
+    expect(row.capability_reason).toBeNull();
+  });
+
+  test('the Gate 2b sentence reads correctly for every kind', () => {
+    const [overlayRow] = overlayCue({ ...READ, canPlace: { overlay: false } });
+    expect(overlayRow.capability_reason).toBe('The edit has no place for a overlay item yet (Gate 2b).');
+    const [phoneRow] = rowsFor(script({ n: 3, lines: ['[UI:OPEN closet]'] }), {
+      on: { screens: [screen('closet', { is_home: true })], overlays: [] },
+      lockedBeats: [3], ...READ, canPlace: { phone_screen: false },
+    });
+    expect(phoneRow.capability_reason).toBe('The edit has no place for a phone screen item yet (Gate 2b).');
+    // Neither reads "a overlay"/"a phone screen" wrongly: both are checked
+    // literally above, so a regression in the article fails here.
+  });
+
+  // ── negative controls: these must NOT become UNKNOWN ──────────────────
+  test('a cutscene cue stays NOT_YET with the read outstanding: the script said so, not the editor', () => {
+    const [row] = rowsFor(script({ n: 11, lines: ['[UI:OPEN closet]'] }), {
+      on: { screens: [screen('closet', { is_home: true })], overlays: [] }, lockedBeats: [11], canPlace: {},
+    });
+    expect(row.capability).toBe(CAPABILITY.NOT_YET);
+    expect(row.capability_reason).toMatch(/cutscene/);
+  });
+
+  test('a cue the edit has no kind for stays NOT_YET with the read outstanding', () => {
+    const [row] = rowsFor(script({ n: 3, lines: ['[UI:NOTIFY from Sable: it is on]'] }), {
+      on: { screens: [], overlays: [] }, lockedBeats: [3], canPlace: {},
+    });
+    expect(row.capability).toBe(CAPABILITY.NOT_YET);
+    expect(row.capability_reason).not.toMatch(/checked/);
+  });
+
+  test('an unknown capability never becomes a task', () => {
+    const [row] = overlayCue({ canPlace: {} });
+    expect(nextActionableRow([row])).toBeNull();
+    // Even when its artwork is missing, which would otherwise be a task:
+    // the selector requires PLACEABLE, and UNKNOWN is not it.
+    expect(nextActionableRow([{ ...row, readiness: READINESS.MISSING }])).toBeNull();
+  });
+
+  test('readinessTotals counts unknowns apart from real limits', () => {
+    const base = { beat: 1, line_index: 0, draft: false, readiness: READINESS.READY, usage: USAGE.USED };
+    const totals = readinessTotals([
+      { ...base, capability: CAPABILITY.UNKNOWN },
+      { ...base, beat: 2, capability: CAPABILITY.UNKNOWN },
+      { ...base, beat: 3, capability: CAPABILITY.NOT_YET },
+      { ...base, beat: 4, capability: CAPABILITY.PLACEABLE },
+    ]);
+    expect(totals.approved.capability_unknown).toBe(2);
+    expect(totals.approved.not_yet_available).toBe(1);
+  });
+});

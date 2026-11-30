@@ -340,6 +340,9 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
                 Script cues: {readiness.approved_ready} of {readiness.approved_total} ready in approved beats
                 {readiness.not_placed > 0 ? `, ${readiness.not_placed} not placed` : ''}
                 {readiness.not_yet_available > 0 ? `, ${readiness.not_yet_available} not yet available` : ''}
+                {/* #3972: an unknown is not a Gate 2b limit, so it is counted
+                    and worded apart from one. */}
+                {readiness.capability_unknown > 0 ? `, ${readiness.capability_unknown} not yet checked` : ''}
                 {readiness.unverifiable > 0 ? `, ${readiness.unverifiable} unable to verify` : ''}
                 {/* Placement that has not been read is not placement that is
                     absent. Without this the head read "1 of 1 ready in

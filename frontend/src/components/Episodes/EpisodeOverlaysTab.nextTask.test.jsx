@@ -136,6 +136,31 @@ describe('E4: the contradiction the two counts used to hide', () => {
     expect(screen.queryByTestId('eot-next-task')).toBeNull();
   });
 
+  test('#3972: an unread editor source reads "not yet checked", never "not yet available"', async () => {
+    // The Editor's own read never answers. Capability is therefore unknown,
+    // not limited, and the head must not report a Gate 2b limit it cannot
+    // know -- that was the defect: the row said "Editor usage: checking" and
+    // "Not yet available" at the same moment.
+    api.get.mockImplementation((url) => {
+      if (url === '/api/v1/episodes/ep-1/overlays') {
+        return ok({ episode_id: 'ep-1', show_id: 'sh-1', pieces: ALL_APPROVED, wardrobe: [], event: null });
+      }
+      if (url === '/api/v1/episodes/ep-1/edit/sources') return new Promise(() => {});
+      if (url.endsWith('/title-card')) {
+        return ok({ title: 'Gala Night', approved: true, card: null, overlay: null, offer: { offered: false }, overlay_offer: { offered: false } });
+      }
+      if (url === '/api/v1/ui-overlays/sh-1/frame') return Promise.resolve({ data: { frame_url: null } });
+      if (url.startsWith('/api/v1/ui-overlays/sh-1')) return ok([]);
+      return ok([]);
+    });
+    renderTab();
+    const cues = await screen.findByTestId('eot-cue-total');
+    expect(cues.textContent).toMatch(/not yet checked/);
+    expect(cues.textContent).not.toMatch(/not yet available/);
+    expect(cues.textContent).toMatch(/placement unknown for/);
+    expect(screen.queryByTestId('eot-next-task')).toBeNull();
+  });
+
   test('a cue the edit cannot hold is reported but never offered as a task', async () => {
     // A phone cue: can_place.phone_screen is false, so capability is "not yet
     // available". It is counted and shown, and it is not work to chase.
