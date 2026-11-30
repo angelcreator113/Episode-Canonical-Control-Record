@@ -97,13 +97,15 @@ async function proposeStarts(db, showId, { lalaProfileId = null } = {}) {
 const atWhere = (at) => (Number.isInteger(at) ? 'AND story_order <= :at' : '');
 
 /** The profile's accepted count at or before `at` (a story order; none: the latest), else null. */
-async function countAt(db, showId, profileId, at) {
+async function countAt(db, showId, profileId, at, transaction = undefined) {
   const [[row]] = await db.sequelize.query(
     `SELECT count_after FROM pulse_followers
       WHERE show_id = :showId AND social_profile_id = :profileId AND status = 'accepted' AND deleted_at IS NULL ${atWhere(at)}
       ORDER BY story_order DESC, decided_at DESC NULLS LAST, created_at DESC
       LIMIT 1`,
-    { replacements: { showId, profileId, at: Number.isInteger(at) ? at : null } });
+    { replacements: { showId, profileId, at: Number.isInteger(at) ? at : null }, transaction });
+  // null is "no accepted count recorded at this moment", a documented
+  // absence; a recorded 0 is a real count and comes back as 0.
   return row ? Number(row.count_after) : null;
 }
 

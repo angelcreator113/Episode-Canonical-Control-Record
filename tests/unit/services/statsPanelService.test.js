@@ -74,3 +74,122 @@ describe('stress on the panel', () => {
     expect(spotTexts([spot({ stat: 'reputation' })], before, { ...before, reputation: 2 })[0].color).toBeNull();
   });
 });
+
+/**
+ * Phase 1 (Evoni, 2026-11-30): the renderer is split so the pixels can only
+ * come from inputs that were captured and measured together.
+ *
+ *   captureInputs  reads the database half (optionally in one transaction),
+ *                  then fetches and hashes the image bytes. No query runs
+ *                  after the first fetch.
+ *   renderFrom     draws from those inputs alone: no query, no fetch.
+ *   renderPng      capture then draw, which is what the download route has
+ *                  always done.
+ */
+describe('Phase 1: capture and render are separate', () => {
+  const svc = require('../../../src/services/statsPanelService');
+
+  test('renderFrom touches neither the database nor the network', async () => {
+    // A models object that throws if anything asks it for a query, and an
+    // axios that throws if anything asks it for bytes.
+    const axios = require('axios');
+    const realGet = axios.get;
+    axios.get = () => { throw new Error('renderFrom must not fetch'); };
+    try {
+      const inputs = {
+        size: '1080p',
+        dims: svc.SIZES['1080p'],
+        episode: { id: 'ep-1', episode_number: 4 },
+        spots: [{ id: 's1', stat: 'coins', x: 10, y: 20, w: 30, h: 50, icon: null, color: null, text: '100 → 120' }],
+        before: {}, after: {}, panel: { url: null, spots: [] }, icons: {},
+        master: null, iconBytes: {},
+      };
+      const out = await svc.renderFrom(inputs);
+      expect(Buffer.isBuffer(out.buffer)).toBe(true);
+      expect(out.filename).toBe('stats-panel-episode-04-1080p.png');
+    } finally {
+      axios.get = realGet;
+    }
+  });
+
+  test('renderFrom draws the captured master bytes and never refetches them', async () => {
+    // With a master present, the drawing path actually runs. If it reached
+    // for the URL instead of the captured buffer, this fetch would fire.
+    const { createCanvas } = require('canvas');
+    const src = createCanvas(8, 8);
+    const sctx = src.getContext('2d');
+    sctx.fillStyle = '#B8962E';
+    sctx.fillRect(0, 0, 8, 8);
+    const masterBuffer = src.toBuffer('image/png');
+
+    const axios = require('axios');
+    const realGet = axios.get;
+    let fetched = 0;
+    axios.get = () => { fetched += 1; throw new Error('renderFrom must not fetch'); };
+    try {
+      const out = await svc.renderFrom({
+        size: '1080p',
+        dims: svc.SIZES['1080p'],
+        episode: { id: 'ep-1', episode_number: 7 },
+        spots: [],
+        before: {}, after: {},
+        panel: { url: 'https://example.invalid/master.png', spots: [] },
+        icons: {},
+        // The URL is present and wrong on purpose: only the buffer is valid.
+        master: { url: 'https://example.invalid/master.png', buffer: masterBuffer, sha256: 'deadbeef' },
+        iconBytes: {},
+      });
+      expect(Buffer.isBuffer(out.buffer)).toBe(true);
+      expect(out.buffer.length).toBeGreaterThan(0);
+      expect(fetched).toBe(0);
+    } finally {
+      axios.get = realGet;
+    }
+  });
+
+  test('renderFrom draws a captured icon from its bytes without refetching', async () => {
+    const { createCanvas } = require('canvas');
+    const ic = createCanvas(4, 4);
+    ic.getContext('2d').fillRect(0, 0, 4, 4);
+    const iconBuffer = ic.toBuffer('image/png');
+    const axios = require('axios');
+    const realGet = axios.get;
+    let fetched = 0;
+    axios.get = () => { fetched += 1; throw new Error('must not fetch'); };
+    try {
+      await svc.renderFrom({
+        size: '1080p', dims: svc.SIZES['1080p'], episode: { id: 'e', episode_number: 1 },
+        spots: [{ id: 's1', stat: 'coins', x: 5, y: 5, w: 40, h: 40, icon: 'coin_icon', color: null, text: '10 → 12' }],
+        before: {}, after: {}, panel: { url: null, spots: [] },
+        icons: { coin_icon: { url: 'https://example.invalid/i.png' } },
+        master: null,
+        iconBytes: { coin_icon: { url: 'https://example.invalid/i.png', buffer: iconBuffer, sha256: 'x' } },
+      });
+      expect(fetched).toBe(0);
+    } finally {
+      axios.get = realGet;
+    }
+  });
+
+  test('renderFrom names the file from the captured episode, not a fresh read', async () => {
+    const base = {
+      size: '1080p', dims: svc.SIZES['1080p'], spots: [], before: {}, after: {},
+      panel: { url: null, spots: [] }, icons: {}, master: null, iconBytes: {},
+    };
+    expect((await svc.renderFrom({ ...base, episode: { id: 'e', episode_number: 12 } })).filename)
+      .toBe('stats-panel-episode-12-1080p.png');
+    expect((await svc.renderFrom({ ...base, episode: { id: 'e', episode_number: null } })).filename)
+      .toBe('stats-panel-episode-episode-1080p.png');
+  });
+
+  test('an unknown size is refused before anything is read', async () => {
+    const models = { sequelize: { query: () => { throw new Error('must not query'); } } };
+    await expect(svc.captureInputs(models, 'sh-1', 'ep-1', '720p')).rejects.toMatchObject({ code: 'INVALID_SIZE' });
+  });
+
+  test('captureInputs and renderFrom are both exported, and renderPng still is', () => {
+    expect(typeof svc.captureInputs).toBe('function');
+    expect(typeof svc.renderFrom).toBe('function');
+    expect(typeof svc.renderPng).toBe('function');
+  });
+});
