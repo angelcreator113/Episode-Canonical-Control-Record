@@ -32,7 +32,19 @@
 
 const { lockOverlayAssets, refuseUsedOverlayAssets } = require('../utils/overlayAssetLock');
 
-const CARRIED_KEYS = Object.freeze(['screen_links', 'content_zones', 'image_fit', 'overlay_category']);
+// `stats_panel` was missing here until 2026-11-30 (#3983), and the omission
+// destroyed data: replacing the panel art retired the asset that held the
+// designation and inserted one without it, so the show lost its stats panel
+// and every configured number box, silently and with no undo. Carried now.
+//
+// Carrying the boxes is not the same as calling them right: they are
+// percentages of the master, so they are positioned against artwork whose
+// CONTENT has just changed. New art of identical size but a different layout
+// puts the numbers over the wrong part of the picture, which no dimensions
+// check would catch (and `assets.width`/`height` are null for these rows
+// anyway). So the replacement keeps them and marks them for review below,
+// rather than passing them on as verified.
+const CARRIED_KEYS = Object.freeze(['screen_links', 'content_zones', 'image_fit', 'overlay_category', 'stats_panel']);
 
 const parse = (meta) => {
   if (!meta) return {};
@@ -77,6 +89,17 @@ async function replaceOverlayAsset(sequelize, { showId, overlayId, variantLabel 
     await refuseUsedOverlayAssets(sequelize, previous.map((r) => r.id), transaction,
       { what: name ? `"${name}"` : 'This picture' });
     const carried = previous[0] ? carriedFrom(previous[0].metadata) : {};
+    // The panel's boxes survive the replacement, but not as verified ones:
+    // the producer is asked to check them against the new art. Re-saving the
+    // spots clears this, because saveSpots replaces the whole `stats_panel`
+    // object (statsPanelService). Nothing else writes the flag.
+    if (carried.stats_panel && Array.isArray(carried.stats_panel.spots) && carried.stats_panel.spots.length) {
+      carried.stats_panel = {
+        ...carried.stats_panel,
+        needs_position_review: true,
+        reviewed_against_asset_id: previous[0].id,
+      };
+    }
     await sequelize.query(`UPDATE assets SET deleted_at = NOW() WHERE ${where}`, { replacements, transaction });
     await sequelize.query(
       `INSERT INTO assets (id, name, asset_type, s3_url_raw, s3_url_processed, show_id, metadata, created_at, updated_at)

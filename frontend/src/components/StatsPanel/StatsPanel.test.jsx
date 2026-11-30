@@ -115,4 +115,32 @@ describe('EpisodeStatsPanel', () => {
     expect((await screen.findByTestId('eot-stats-none')).textContent).toMatch(/Use as stats panel/);
     expect(screen.queryByTestId('eot-stats-download-1080p')).toBeNull();
   });
+  // #3983: the art can be regenerated or re-uploaded under the boxes. The
+  // boxes are kept, but they are percentages of the master, so new art of
+  // any size can put a number over the wrong part of the picture. The
+  // episode says so rather than presenting the layout as checked.
+  test('after the art is replaced it says the box positions have not been checked', async () => {
+    vi.mocked(api.get).mockImplementation((url) => (url.includes('/stats-panel/episode/')
+      ? Promise.resolve({ data: { data: { panel: { url: 'https://x/new.png', needs_position_review: true }, spots: [{ ...SPOT, text: '700 \u2192 600' }] } } })
+      : Promise.resolve({ data: { data: [] } })));
+    renderPanel();
+    const note = await screen.findByTestId('eot-stats-review');
+    expect(note.textContent).toMatch(/replaced after these number boxes were placed/);
+    expect(note.getAttribute('role')).toBe('status');
+    // It points at the one page where the boxes can be confirmed.
+    expect(within(note).getByRole('link', { name: 'Overlays' }).getAttribute('href'))
+      .toBe('/shows/show-1/world?tab=production-overlays');
+    // The panel is still shown and still downloadable: this is a caution, not a block.
+    expect(screen.getByTestId('stats-panel-spot-c')).toBeTruthy();
+    expect(screen.getByTestId('eot-stats-download-1080p')).toBeTruthy();
+  });
+
+  test('a panel whose boxes have been confirmed shows no such notice', async () => {
+    vi.mocked(api.get).mockImplementation((url) => (url.includes('/stats-panel/episode/')
+      ? Promise.resolve({ data: { data: { panel: { url: 'https://x/art.png', needs_position_review: false }, spots: [{ ...SPOT, text: '700 \u2192 600' }] } } })
+      : Promise.resolve({ data: { data: [] } })));
+    renderPanel();
+    await screen.findByTestId('stats-panel-spot-c');
+    expect(screen.queryByTestId('eot-stats-review')).toBeNull();
+  });
 });

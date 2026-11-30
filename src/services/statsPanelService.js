@@ -154,6 +154,11 @@ async function findPanel(sequelize, showId, transaction = undefined) {
     file_hash: row.file_hash || null,
     updated_at: row.updated_at ? String(row.updated_at) : null,
     spots: Array.isArray(meta.stats_panel?.spots) ? meta.stats_panel.spots : [],
+    // Set when the art was replaced under the boxes (#3983,
+    // uiOverlayAssetReplace): the positions were kept but not checked against
+    // the new picture. Reported so the producer is asked rather than told the
+    // layout is fine; saving the spots again clears it.
+    needs_position_review: meta.stats_panel?.needs_position_review === true,
   };
 }
 
