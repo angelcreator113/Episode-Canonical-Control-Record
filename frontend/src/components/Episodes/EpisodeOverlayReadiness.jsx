@@ -72,7 +72,7 @@ const BROKEN_REASON = {
   not_found: 'the picture no longer exists',
 };
 
-export default function EpisodeOverlayReadiness({ episode, showId, onSummary = null }) {
+export default function EpisodeOverlayReadiness({ episode, showId, onSummary = null, openLibraryToken = 0 }) {
   const episodeId = episode?.id;
   // Readiness cannot be answered before the episode's screens and overlays are
   // read: with nothing to resolve against, every cue would look Missing. So the
@@ -176,6 +176,15 @@ export default function EpisodeOverlayReadiness({ episode, showId, onSummary = n
   // Collapsed by default so eight entries never push the cue board down the
   // page, on a phone least of all (Evoni, 2026-11-30).
   const [libraryOpen, setLibraryOpen] = useState(false);
+  // #3985: the page's "From the show library" jump landed on this section.
+  // A jump to a collapsed section shows the producer a closed header, so the
+  // jump opens it. The token only ever rises, and the first render is not a
+  // jump, so an episode that opens on this page starts collapsed as before.
+  const jumpedTo = useRef(openLibraryToken);
+  if (jumpedTo.current !== openLibraryToken) {
+    jumpedTo.current = openLibraryToken;
+    if (!libraryOpen) setLibraryOpen(true);
+  }
 
   // E4: the page's head says the same thing this section's own head says, so
   // the producer reads it without scrolling. readinessTotals and
@@ -350,11 +359,18 @@ export default function EpisodeOverlayReadiness({ episode, showId, onSummary = n
           never pushes the board down a phone page. Nothing here is copied:
           each row is one show asset, by its own id.
 
-          id="eot-library" is not new: the tab's "New -> From the show
-          library" menu option has called scrollToId('eot-library') all
-          along, and nothing on the page carried that id, so the option
-          scrolled nowhere (scrollToId's `if (el ...)` guard makes a missing
-          target silent). This section is what it was reaching for. */}
+          This section owns id="eot-library", the tab's "New -> From the show
+          library" jump target (#3985).
+
+          Correcting what this comment said when #3982 added the id: it
+          claimed nothing on the page carried it, so the menu option
+          "scrolled nowhere". That was wrong -- EpisodeLibraryOverlays had
+          carried the id since it was written and renders on the same tab, so
+          the jump worked and landed there. Two elements then carried one id,
+          which is invalid and leaves getElementById to document order.
+          Evoni's ruling of 2026-11-30 settles it on this section; the chip
+          list now carries id="eot-library-chips". The jump also has to open
+          this section, which openLibraryToken does. */}
       {library.length > 0 && (
         <div id="eot-library" className={`eor-lib${libraryOpen ? ' is-open' : ''}`} data-testid="eor-library">
           <button type="button" className="eor-lib-head" onClick={() => setLibraryOpen((o) => !o)}

@@ -38,14 +38,17 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ImageOff, Plus } from 'lucide-react';
+import { ChevronDown, ImageOff, Plus } from 'lucide-react';
 import { getEpisodeOverlaysApi, STATUS_LABELS } from './EpisodeTitleChip';
 import EpisodeTitleCard, { formatEstimate } from './EpisodeTitleCard';
 import EpisodeLibraryOverlays from './EpisodeLibraryOverlays';
 import EpisodeOverlayReadiness from './EpisodeOverlayReadiness';
 import EpisodeStatsPanel from '../StatsPanel/EpisodeStatsPanel';
 import EventDocuments from '../EventPackage/EventDocuments';
-import { overlayRows, artworkInventory, DOCUMENT_KEYS } from '../../lib/episodeOverlays';
+import {
+  overlayRows, artworkInventory, DOCUMENT_KEYS,
+  documentPieces, documentsAttention, lookAttention, pieceAttention, sectionSignature,
+} from '../../lib/episodeOverlays';
 import { READINESS, USAGE } from '../../lib/overlayReadiness';
 import PieceImage from '../Wardrobe/PieceImage';
 import './EpisodeOverlaysTab.css';
@@ -145,6 +148,69 @@ function InvitationDocCard({ piece, showId }) {
   );
 }
 
+/**
+ * One informational section, collapsed when it is complete (Plan A, Evoni
+ * 2026-11-30, approved behaviours 2 to 5 and 9).
+ *
+ * Deliberately not a new component family: this is the same header button,
+ * chevron and count the readiness board's Show library already uses, so a
+ * phone page reads the same way down its whole length. Nothing inside is
+ * removed, replaced or re-implemented -- the section's existing children are
+ * rendered exactly as before once it is open.
+ *
+ * Three rules, in order of authority:
+ *   1. `attention` opens it, and keeps it open. Required work that is
+ *      missing, and anything out of date, is not something to be hidden
+ *      behind a click (behaviour 3).
+ *   2. the producer's own click wins over the default for as long as the
+ *      thing being asked for does not change (behaviour 5). `signature`
+ *      carries that: when it moves, the manual choice is dropped and the
+ *      rules apply afresh.
+ *   3. otherwise it is closed, because a completed informational section is
+ *      a summary, not a task (behaviour 2).
+ *
+ * `openToken` is the page's jump landing on this section: a jump must show
+ * what it jumped to, so it opens the section whatever the rules above say,
+ * and counts as the producer's own choice from then on.
+ */
+function CollapsibleSection({ id, testid, title, count, attention, signature, openToken = 0, children }) {
+  const [manual, setManual] = useState(null);
+  const lastSignature = useRef(signature);
+  const lastToken = useRef(openToken);
+  if (lastSignature.current !== signature) {
+    lastSignature.current = signature;
+    // What is being asked for has changed, so the producer's earlier answer
+    // was about a different question (behaviour 5).
+    if (manual !== null) setManual(null);
+  }
+  if (lastToken.current !== openToken) {
+    lastToken.current = openToken;
+    if (manual !== true) setManual(true);
+  }
+  const open = manual === null ? Boolean(attention) : manual;
+  const listId = `${id}-body`;
+  return (
+    <div id={id} className={`eot-fold${open ? ' is-open' : ''}${attention ? ' has-work' : ''}`} data-testid={testid}
+      data-open={open ? 'yes' : 'no'} data-attention={attention ? 'yes' : 'no'}>
+      {/* The heading the section used to carry as plain text, now the control
+          that opens it: a collapsed section still has to be findable by
+          heading, so the h3 stays and the button sits inside it. */}
+      <h3 className="eot-fold-h">
+        <button type="button" className="eot-fold-head" onClick={() => setManual(!open)}
+          aria-expanded={open} aria-controls={listId} data-testid={`${testid}-toggle`}>
+          <span className="eot-fold-title">{title}</span>
+          {count && <span className="eot-fold-count" data-testid={`${testid}-count`}>{count}</span>}
+          {attention && <span className="eot-fold-flag" data-testid={`${testid}-flag`}>needs work</span>}
+          <ChevronDown size={14} aria-hidden="true" className="eot-fold-chev" />
+        </button>
+      </h3>
+      {/* Hidden rather than unmounted: the children keep their own state, and
+          nothing inside is torn down by a collapse. */}
+      <div className="eot-fold-body" id={listId} hidden={!open}>{children}</div>
+    </div>
+  );
+}
+
 const scrollToId = (id) => {
   const el = typeof document !== 'undefined' && document.getElementById(id);
   if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -224,7 +290,7 @@ const NEXT_WORDS = {
 };
 
 /** "+ New overlay": the ways to add one (Evoni's mock, 2026-10-06), in a menu. */
-function NewOverlayMenu({ feedPath, phoneHubPath }) {
+function NewOverlayMenu({ feedPath, phoneHubPath, onShowLibrary }) {
   const [open, setOpen] = useState(false);
   const ref = useRef(null);
   useEffect(() => {
@@ -246,7 +312,12 @@ function NewOverlayMenu({ feedPath, phoneHubPath }) {
           <button type="button" role="menuitem" className="eot-add-option is-document" onClick={() => go('eot-docs')}>
             <strong>From a document</strong> <span>the invitation, the shopping list, the career plan</span>
           </button>
-          <button type="button" role="menuitem" className="eot-add-option is-library" onClick={() => go('eot-library')}>
+          {/* #3985: one anchor, one element. The Show library section in the
+              readiness board owns id="eot-library"; onShowLibrary opens it
+              before the scroll, because a jump to a collapsed section would
+              land on a closed header and show the producer nothing. */}
+          <button type="button" role="menuitem" className="eot-add-option is-library"
+            onClick={() => { onShowLibrary?.(); go('eot-library'); }}>
             <strong>From the show library</strong> <span>the show&apos;s title, lower thirds, buttons</span>
           </button>
           {feedPath && (
@@ -293,6 +364,12 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
   const [readiness, setReadiness] = useState(null);
   const onReadinessSummary = useCallback((next) => setReadiness(next), []);
 
+  // #3985: the "From the show library" jump, counted. The Show library is
+  // the readiness board's own collapsible section, so the page cannot open
+  // it directly; raising this tells the board to open it and scroll to it.
+  const [libraryJump, setLibraryJump] = useState(0);
+  const showLibrary = useCallback(() => setLibraryJump((n) => n + 1), []);
+
   if (!episodeId) return null;
   const pieces = data?.pieces || [];
   const byKey = Object.fromEntries(pieces.map((p) => [p.key, p]));
@@ -318,6 +395,14 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
   // The inventory counts artwork only: the phone, the PIP and the stats panel
   // belong to their own systems and are not pieces.
   const inventory = artworkInventory(pieces);
+  // Plan A: what each informational section is being asked for, and what
+  // the producer's manual choice is an answer to (lib/episodeOverlays).
+  const docPieces = documentPieces(pieces);
+  const docsWork = documentsAttention(pieces);
+  const lookWork = lookAttention(data?.wardrobe);
+  const foldSignature = sectionSignature(pieces, data?.wardrobe);
+  const docsMade = docPieces.filter((pc) => !pieceAttention(pc)).length;
+  const lookCount = (data?.wardrobe || []).length;
 
   return (
     <div className="eot-tab" data-testid="episode-overlays-tab">
@@ -359,7 +444,7 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
               </span>
             )}
             <span className="eot-grow" />
-            <NewOverlayMenu feedPath={feedPath} phoneHubPath={phoneHubPath} />
+            <NewOverlayMenu feedPath={feedPath} phoneHubPath={phoneHubPath} onShowLibrary={showLibrary} />
           </div>
 
           <NextTask
@@ -375,6 +460,7 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
             episode={episode}
             showId={data.show_id || showId}
             onSummary={onReadinessSummary}
+            openLibraryToken={libraryJump}
           />
 
           <div id="eot-pieces" className="eot-card-list">
@@ -390,7 +476,21 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
             )}
           </div>
 
-          <div id="eot-docs" className="eot-docs" data-testid="eot-docs">
+          {/* Plan A: the documents, folded when there is nothing to do with
+              them. id="eot-docs" stays on the outer element, so the tab's
+              own two jumps -- the New menu's "From a document" and the next
+              task's "Go to the documents below" -- still land here, and the
+              fold opens itself whenever one of them is what the next task is
+              about (docsWork). */}
+          <CollapsibleSection
+            id="eot-docs"
+            testid="eot-docs"
+            title="In-world documents"
+            count={docPieces.length ? `${docsMade} of ${docPieces.length} ready` : null}
+            attention={docsWork}
+            signature={foldSignature}
+          >
+          <div className="eot-docs" data-testid="eot-docs-list">
             {event ? (
               <EventDocuments
                 showId={event.show_id || showId}
@@ -407,11 +507,19 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
               <p className="eot-note" data-testid="eot-docs-none">No event started this episode, so it has no invitation, shopping list or career plan.</p>
             )}
           </div>
+          </CollapsibleSection>
 
           {/* The look's approved wardrobe pieces, each an overlay (Evoni,
               2026-10-09; Task #2791): the Script tab puts them on screen. */}
-          <div className="eot-look" data-testid="eot-look">
-            <h3 className="eot-look-title">Lala&apos;s look</h3>
+          <CollapsibleSection
+            id="eot-look-fold"
+            testid="eot-look"
+            title="Lala&apos;s look"
+            count={lookCount ? `${lookCount} piece${lookCount === 1 ? '' : 's'}` : null}
+            attention={lookWork}
+            signature={foldSignature}
+          >
+          <div className="eot-look" data-testid="eot-look-list">
             {(data.wardrobe || []).length ? (
               <ul className="eot-look-list">
                 {data.wardrobe.map((w) => (
@@ -428,6 +536,7 @@ export default function EpisodeOverlaysTab({ episode, showId, onChanged }) {
             )}
             <p className="eot-look-hint">Put a piece on screen from the Script tab: a beat&apos;s Phone / overlay button.</p>
           </div>
+          </CollapsibleSection>
 
           {/* The audience's stats panel (Task #3164): Lala's numbers before → after, as a PNG. */}
           <EpisodeStatsPanel showId={data.show_id || showId} episode={episode} />
