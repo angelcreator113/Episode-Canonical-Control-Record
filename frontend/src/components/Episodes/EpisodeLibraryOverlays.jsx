@@ -34,7 +34,13 @@ export default function EpisodeLibraryOverlays({ showId }) {
   const libraryPath = `/shows/${showId}/world?tab=production-overlays`;
 
   return (
-    <section className="eot-section eot-library" id="eot-library" aria-labelledby="eot-library-title" data-testid="eot-library">
+    // #3985: this section used to carry id="eot-library" as well as the
+    // readiness board's Show library, two elements for one anchor. The
+    // anchor is the board's (Evoni, 2026-11-30); this keeps its own id so
+    // nothing that wants to reach the chips is left without one. Everything
+    // else here -- the chips, the images, the "Edit in the show's Overlays"
+    // link, the empty note -- is unchanged.
+    <section className="eot-section eot-library" id="eot-library-chips" aria-labelledby="eot-library-title" data-testid="eot-library">
       <div className="eot-section-head">
         <div>
           <h2 id="eot-library-title" className="eot-section-title">Show-wide overlays this episode can use</h2>
