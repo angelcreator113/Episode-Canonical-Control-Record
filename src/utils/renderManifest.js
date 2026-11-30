@@ -100,7 +100,13 @@ function rangeOf(range, durationMs) {
  * already read. A compositor must therefore handle null by looking at the
  * file itself, and must not read it as "opaque".
  */
-const TRANSPARENCY_RECORDED_BY = ['episode-title-overlay'];
+// Phase 3 (Evoni, 2026-11-30): the stats panel generator joins the list on
+// the same terms. It draws on a fresh canvas with no background fill and
+// puts the master -- itself a transparent PNG -- over it, so it knows the
+// output keeps its alpha and records `transparent: true` with the row. That
+// is the maker's own account of the file, not an inference from its name or
+// its mimetype, which is what this list is for.
+const TRANSPARENCY_RECORDED_BY = ['episode-title-overlay', 'stats-panel-generator'];
 const FORMATS_WITHOUT_ALPHA = ['image/jpeg', 'image/jpg'];
 function alphaOf(a) {
   if (!a) return false;

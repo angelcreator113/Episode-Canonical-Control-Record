@@ -391,7 +391,23 @@ async function renderFrom(inputs) {
     ctx.fillText(spot.text, textX, box.y + box.h / 2);
   }
   const n = episode.episode_number != null ? String(episode.episode_number).padStart(2, '0') : 'episode';
-  return { buffer: canvas.toBuffer('image/png'), filename: `stats-panel-episode-${n}-${size}.png` };
+  // Whether this drawing actually carries transparency, measured rather than
+  // assumed (Phase 3 part C). The canvas is RGBA and starts empty, but what
+  // the output ends up with is the MASTER's: an opaque master covering the
+  // frame leaves no transparent pixel, so a flat `transparent: true` would be
+  // a false account of the file -- and renderManifest's alphaOf trusts this
+  // flag from a source on its list instead of looking at the bytes. So look
+  // here, once, where the pixels are already in hand.
+  const { data } = ctx.getImageData(0, 0, dims.width, dims.height);
+  let hasAlpha = false;
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i] < 255) { hasAlpha = true; break; }
+  }
+  return {
+    buffer: canvas.toBuffer('image/png'),
+    filename: `stats-panel-episode-${n}-${size}.png`,
+    has_alpha: hasAlpha,
+  };
 }
 
 /**
@@ -656,20 +672,36 @@ async function generatePanel(models, { showId, episodeId, size = '1080p' }) {
     }
 
     await sequelize.query(
-      `INSERT INTO assets (id, name, asset_type, s3_url_raw, s3_url_processed, show_id, episode_id, metadata, created_at, updated_at)
-       VALUES (:id, :name, 'UI_OVERLAY', :url, :url, :showId, :episodeId, :metadata, NOW(), NOW())`,
+      `INSERT INTO assets (id, name, asset_type, s3_url_raw, s3_url_processed, show_id, episode_id, file_hash, content_type, metadata, created_at, updated_at)
+       VALUES (:id, :name, 'UI_OVERLAY', :url, :url, :showId, :episodeId, :fileHash, :contentType, :metadata, NOW(), NOW())`,
       { replacements: {
         id: assetId,
         name: `Stats panel: episode ${inputs.episode.episode_number ?? '?'} (${size})`,
         url: stored.url,
         showId,
         episodeId,
+        // Phase 3 (Evoni, 2026-11-30): the sha256 of the PNG that was
+        // actually stored -- the file's own identity, NOT the source
+        // fingerprint, which is a different thing entirely (it is a hash of
+        // the rows the drawing came from). The render manifest reads this
+        // column as the asset's sha256 and marks the asset `pinned` rather
+        // than `weak` (utils/renderManifest assetBook), so a render can say
+        // which file it drew. Left null in Phase 2, which was an omission:
+        // the value was already in hand.
+        fileHash: stored.sha256,
+        contentType: 'image/png',
         metadata: JSON.stringify({
           source: PANEL_SOURCE,
           overlay_type: 'stats_panel_generated',
           overlay_beat: 13,
           overlay_lifecycle: 'per_episode',
           episode_id: episodeId,
+          // Measured on the drawing itself (renderFrom), not assumed: the
+          // output's transparency is the master's, so a master that covers
+          // the frame opaquely leaves none. renderManifest's alphaOf trusts
+          // this flag from a source on its list instead of reading the file,
+          // so it has to be the truth about these bytes and not a hope.
+          transparent: drawn.has_alpha === true,
           stats_panel_provenance: {
             size,
             source_fingerprint: inputs.source_fingerprint,

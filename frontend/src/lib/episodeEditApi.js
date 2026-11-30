@@ -69,9 +69,17 @@ export const episodeEditApi = {
     return d;
   }),
   /**
-   * The pictures the editor can offer (PR 1b): the episode's own pieces and
-   * the show's overlay images, from the two lists that already own them.
-   * One failure does not empty the other list.
+   * The pictures the editor can offer (PR 1b, Phase 3): the episode's own
+   * pieces, its generated stats panel and the show's overlay images, from the
+   * lists that already own them. One failure does not empty the others.
+   *
+   * A failed read gives no entry, exactly as "this episode has no panel"
+   * does: either way there is nothing to place, which is all a catalogue can
+   * say. The difference between the two matters to the producer, and is told
+   * where it can be acted on — the Stats Panel's own panel in Production ›
+   * Overlays (components/StatsPanel/StatsPanelState), which reads the state
+   * itself and never reports an absence it did not confirm. Carrying a
+   * marker through here as well would be a flag nothing reads.
    */
   graphics: (episodeId, showId) => Promise.all([
     api.get(`/api/v1/episodes/${enc(episodeId)}/overlays`).then((r) => dataOf(r)?.pieces || dataOf(r) || [], (err) => {
@@ -82,7 +90,16 @@ export const episodeEditApi = {
       console.error('[EpisodeEditor] the show overlays could not be read:', err?.message);
       return [];
     }) : Promise.resolve([]),
-  ]).then(([pieces, overlays]) => graphicsCatalogue({ pieces: Array.isArray(pieces) ? pieces : [], overlays })),
+    showId ? api.get(`/api/v1/ui-overlays/${enc(showId)}/stats-panel/episode/${enc(episodeId)}/state`).then(
+      (r) => dataOf(r) || null,
+      (err) => {
+        console.error('[EpisodeEditor] the stats panel state could not be read:', err?.message);
+        return null;
+      },
+    ) : Promise.resolve(null),
+  ]).then(([pieces, overlays, statsPanel]) => graphicsCatalogue({
+    pieces: Array.isArray(pieces) ? pieces : [], overlays, statsPanel,
+  })),
   /** The episode's raw clips (Lala, guests, Prime), each with url_raw, url_cutout, thumbnail_url. */
   rawClips: (episodeId) => api.get(`/api/v1/episode-clips/${enc(episodeId)}`).then((r) => (Array.isArray(r?.data?.data) ? r.data.data : [])),
   /** The scene sets linked to the episode, each with its angles. */

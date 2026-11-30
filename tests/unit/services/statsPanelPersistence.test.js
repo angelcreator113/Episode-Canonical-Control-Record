@@ -53,8 +53,20 @@ const pngDataUrl = (w, h, fill) => {
   return `data:image/png;base64,${c.toBuffer('image/png').toString('base64')}`;
 };
 
-const MASTER_A = pngDataUrl(1920, 220, '#102030');
-const MASTER_B = pngDataUrl(1920, 220, '#304050');
+// The real master is a transparent PNG: 1920 × 220 with the 1600 × 180
+// design centred inside it, so there is clear space around the design. The
+// fixtures match that, because the output's alpha is inherited from it.
+const bandDataUrl = (fill) => {
+  const c = createCanvas(1920, 220);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = fill;
+  ctx.fillRect(160, 20, 1600, 180); // the design, with clear space around it
+  return `data:image/png;base64,${c.toBuffer('image/png').toString('base64')}`;
+};
+const MASTER_A = bandDataUrl('#102030');
+const MASTER_B = bandDataUrl('#304050');
+/** A master that covers the whole frame: its output has no transparency. */
+const MASTER_OPAQUE = pngDataUrl(1920, 220, '#102030');
 const ICON_A = pngDataUrl(64, 64, '#B8962E');
 const ICON_B = pngDataUrl(64, 64, '#2C2C2C');
 
@@ -132,7 +144,10 @@ function fakeDb(overrides = {}) {
     const undoable = (fn) => { if (opts.transaction) undo.push(fn); };
     if (s.includes('INSERT INTO assets')) {
       const r = opts.replacements;
-      state.assets.set(r.id, { id: r.id, url: r.url, metadata: r.metadata, deleted_at: null });
+      state.assets.set(r.id, {
+        id: r.id, url: r.url, metadata: r.metadata, deleted_at: null,
+        file_hash: r.fileHash ?? null, content_type: r.contentType ?? null,
+      });
       undoable(() => state.assets.delete(r.id));
       return [[], {}];
     }
@@ -712,6 +727,73 @@ describe('the acceptance checks', () => {
     // The byte hashes are recorded as well, and are not what the comparison used.
     expect(prov.master_sha256).toEqual(expect.any(String));
     expect(prov.master_sha256).not.toBe(prov.source_fingerprint);
+  });
+});
+
+// ── Phase 3 part C: the file's identity and its alpha ───────────────────────
+//
+// Phase 2 left assets.file_hash null, so the render manifest could only call
+// the panel `weak` -- it could not say which file a render drew. The value was
+// already in hand. These prove the column now carries the PNG's own sha256
+// (not the source fingerprint, which hashes database rows) and that the
+// transparency the generator knows about is recorded rather than left for a
+// compositor to probe.
+describe('Phase 3 C: the generated panel pins its file and declares its alpha', () => {
+  test('file_hash is the sha256 of the stored PNG, and is NOT the source fingerprint', async () => {
+    const { db, state } = fakeDb();
+    const out = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const row = state.assets.get(out.panel.asset_id);
+    const prov = JSON.parse(row.metadata).stats_panel_provenance;
+    const key = [...s3.__store.keys()][0];
+    const actual = require('crypto').createHash('sha256').update(s3.__store.get(key)).digest('hex');
+    expect(row.file_hash).toBe(actual);
+    expect(row.file_hash).toBe(prov.panel_sha256);
+    // The two hashes answer different questions and must not be confused.
+    expect(row.file_hash).not.toBe(prov.source_fingerprint);
+    expect(row.file_hash).not.toBe(state.pointer.fingerprint);
+    expect(row.content_type).toBe('image/png');
+  });
+
+  test('the drawn PNG really does carry alpha, so transparent: true is not a claim', async () => {
+    const { db } = fakeDb();
+    const inputs = await svc.captureInputs(db, 'show-1', 'ep-1', '1080p');
+    const { buffer } = await svc.renderFrom(inputs);
+    // Decode it and look: at least one pixel must be less than fully opaque.
+    const { loadImage, createCanvas } = require('canvas');
+    const img = await loadImage(buffer);
+    const c = createCanvas(img.width, img.height);
+    c.getContext('2d').drawImage(img, 0, 0);
+    const { data } = c.getContext('2d').getImageData(0, 0, img.width, img.height);
+    let transparentPixels = 0;
+    for (let i = 3; i < data.length; i += 4) if (data[i] < 255) transparentPixels += 1;
+    expect(transparentPixels).toBeGreaterThan(0);
+  });
+
+  test('a master that covers the frame opaquely is recorded as NOT transparent', async () => {
+    // The flag is the truth about these bytes. renderManifest trusts it from
+    // this source without reading the file, so overstating it would have the
+    // compositor blend an alpha channel that carries nothing.
+    const { db, state } = fakeDb({
+      master: { id: 'asset-master', url: MASTER_OPAQUE, file_hash: null, updated_at: '2026-11-01T00:00:00.000Z', spots: SPOTS },
+    });
+    const inputs = await svc.captureInputs(db, 'show-1', 'ep-1', '1080p');
+    expect((await svc.renderFrom(inputs)).has_alpha).toBe(false);
+    const out = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(JSON.parse(state.assets.get(out.panel.asset_id).metadata).transparent).toBe(false);
+  });
+
+  test('the metadata records it the way alphaOf requires, and alphaOf answers true', async () => {
+    const { db, state } = fakeDb();
+    const out = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const meta = JSON.parse(state.assets.get(out.panel.asset_id).metadata);
+    expect(meta.transparent).toBe(true);
+    expect(meta.source).toBe('stats-panel-generator');
+    // The manifest's own rule, run on this row: a recorded source it trusts.
+    const { TRANSPARENCY_RECORDED_BY } = require('../../../src/utils/renderManifest');
+    if (TRANSPARENCY_RECORDED_BY) expect(TRANSPARENCY_RECORDED_BY).toContain('stats-panel-generator');
+    const manifestSrc = require('fs').readFileSync(
+      require('path').join(__dirname, '../../../src/utils/renderManifest.js'), 'utf8');
+    expect(manifestSrc).toMatch(/TRANSPARENCY_RECORDED_BY = \[[^\]]*'stats-panel-generator'/);
   });
 });
 

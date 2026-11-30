@@ -50,6 +50,22 @@ const base = (showId) => `/api/v1/ui-overlays/${showId}/stats-panel`;
 export const statsPanelApi = {
   save: (showId, assetId, spots) => api.put(`${base(showId)}/${assetId}`, { spots }).then((r) => r.data?.data),
   episode: (showId, episodeId) => api.get(`${base(showId)}/episode/${episodeId}`).then((r) => r.data?.data),
+  /**
+   * Is the episode's kept panel still the one its sources would draw?
+   * Reads only: { state: 'missing' | 'current' | 'outdated', panel, reason }.
+   */
+  state: (showId, episodeId, size = '1080p') => api
+    .get(`${base(showId)}/episode/${episodeId}/state?size=${encodeURIComponent(size)}`)
+    .then((r) => r.data?.data),
+  /**
+   * Makes the panel and points the episode at it. Idempotent: asked again
+   * with nothing changed it returns the same panel and writes nothing.
+   * Only ever called from a producer's click -- never on a state read, never
+   * because the numbers moved.
+   */
+  generate: (showId, episodeId, size = '1080p') => api
+    .post(`${base(showId)}/episode/${episodeId}/generate?size=${encodeURIComponent(size)}`)
+    .then((r) => r.data?.data),
   async download(showId, episodeId, size, episodeNumber) {
     const res = await api.get(`${base(showId)}/episode/${episodeId}/png?size=${encodeURIComponent(size)}`, { responseType: 'blob' });
     const disposition = res.headers?.['content-disposition'] || '';

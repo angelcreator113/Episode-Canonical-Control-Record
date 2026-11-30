@@ -79,3 +79,55 @@
 @media (max-width: 600px) {
   .spx-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 }
+
+/* The kept panel's state (Phase 3): none, current, outdated, or unable to
+   check. One block under the downloads, in the page's own tokens. */
+.spx-state {
+  margin-top: 0.9rem;
+  padding: 0.75rem 0.85rem;
+  border: 1px solid color-mix(in srgb, var(--lala-gold, #B8962E) 28%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--lala-parchment, #FAF7F0) 60%, transparent);
+}
+.spx-state-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.4rem;
+}
+.spx-state-label {
+  font-family: var(--lala-font-ui, 'DM Mono', monospace);
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, var(--lala-ink, #2C2C2C) 70%, transparent);
+}
+.spx-state-sizes { display: flex; gap: 0.3rem; }
+.spx-size {
+  font-family: var(--lala-font-ui, 'DM Mono', monospace);
+  font-size: 0.72rem;
+  padding: 0.2rem 0.5rem;
+  border: 1px solid color-mix(in srgb, var(--lala-ink, #2C2C2C) 20%, transparent);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--lala-ink, #2C2C2C);
+  cursor: pointer;
+}
+.spx-size.is-on {
+  border-color: var(--lala-gold, #B8962E);
+  background: color-mix(in srgb, var(--lala-gold, #B8962E) 16%, transparent);
+}
+.spx-state .spx-ok { color: color-mix(in srgb, #2F7D4F 85%, var(--lala-ink, #2C2C2C)); }
+.spx-warn {
+  font-family: var(--lala-font-ui, 'DM Mono', monospace);
+  font-size: 0.82rem;
+  color: color-mix(in srgb, #8A5A00 85%, var(--lala-ink, #2C2C2C));
+  margin: 0.2rem 0;
+}
+.spx-retention { margin: 0.4rem 0 0; padding-left: 1.1rem; }
+.spx-retention li { margin: 0.15rem 0; }
+@media (max-width: 420px) {
+  .spx-state-head { flex-direction: column; align-items: flex-start; }
+}
