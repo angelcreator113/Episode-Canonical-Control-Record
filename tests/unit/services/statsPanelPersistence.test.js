@@ -19,7 +19,16 @@ jest.mock('@aws-sdk/client-s3', () => {
     async send(cmd) {
       sent.push({ kind: cmd.kind, key: cmd.input.Key, ifNoneMatch: cmd.input.IfNoneMatch, cacheControl: cmd.input.CacheControl });
       if (cmd.kind === 'put') {
-        if (store.has(cmd.input.Key)) { const e = new Error('taken'); e.name = 'PreconditionFailed'; throw e; }
+        // The condition is HONOURED rather than assumed: a store refuses the
+        // write only when the caller asked it to. Without IfNoneMatch a real
+        // bucket overwrites, so dropping the flag has to show up as a
+        // behavioural failure, not merely as a missing literal.
+        if (store.has(cmd.input.Key) && cmd.input.IfNoneMatch === '*') {
+          const e = new Error('taken');
+          e.name = 'PreconditionFailed';
+          e.$metadata = { httpStatusCode: 412 };
+          throw e;
+        }
         store.set(cmd.input.Key, Buffer.from(cmd.input.Body));
         return {};
       }
@@ -825,6 +834,113 @@ describe('storePanelPng', () => {
       .rejects.toMatchObject({ code: 'STORAGE_CONFLICT' });
     expect(s3.__store.get(key).toString()).toBe('something else');
     expect(sha256).toEqual(expect.any(String));
+  });
+
+  // The five confirmations Evoni asked for on the content-addressed write
+  // (2026-11-30). The mock honours IfNoneMatch, so these are behavioural: the
+  // protection is shown working, not asserted from the source.
+  test('1. the one PUT is conditional on nothing being there', async () => {
+    await svc.storePanelPng(buf(), { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const puts = s3.__sent.filter((c) => c.kind === 'put');
+    expect(puts).toHaveLength(1);
+    expect(puts[0].ifNoneMatch).toBe('*');
+    expect(puts[0].cacheControl).toMatch(/immutable/);
+  });
+
+  test('2. an identical retry reuses the object and issues no write at all', async () => {
+    const first = await svc.storePanelPng(buf(), { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const kept = Buffer.from(s3.__store.get(first.key));
+    s3.__sent.length = 0;
+    const again = await svc.storePanelPng(buf(), { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    // Looked at, never written: the object is found first and the PUT skipped.
+    expect(s3.__sent.filter((c) => c.kind === 'put')).toEqual([]);
+    expect(again).toMatchObject({ key: first.key, sha256: first.sha256, reused: true });
+    expect(s3.__store.get(first.key).equals(kept)).toBe(true);
+  });
+
+  test('3. a writer that lands between our look and our write is never overwritten', async () => {
+    // The race window: our GET misses, then someone else stores at this key,
+    // then our PUT runs. The condition must refuse it.
+    const mine = buf();
+    const hash = require('crypto').createHash('sha256').update(mine).digest('hex');
+    const key = `overlays/stats-panel/show-1/ep-1/1080p-${hash}.png`;
+    const theirs = Buffer.from('a different file entirely');
+    const proto = Object.getPrototypeOf(new s3.S3Client());
+    const realSend = proto.send;
+    let raced = false;
+    jest.spyOn(proto, 'send').mockImplementation(async function patched(cmd) {
+      if (!raced && cmd.kind === 'get') {
+        raced = true;
+        const out = await realSend.call(this, cmd).catch((e) => e);
+        s3.__store.set(key, theirs); // they commit after our look
+        if (out instanceof Error) throw out;
+        return out;
+      }
+      return realSend.call(this, cmd);
+    });
+    // Different bytes at our key: refused, and theirs survive untouched.
+    await expect(svc.storePanelPng(mine, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' }))
+      .rejects.toMatchObject({ code: 'STORAGE_CONFLICT' });
+    expect(s3.__store.get(key).equals(theirs)).toBe(true);
+    jest.restoreAllMocks();
+  });
+
+  test('3b. two identical concurrent uploads write once and agree, and the object never changes', async () => {
+    const [a, b] = await Promise.all([
+      svc.storePanelPng(buf(), { showId: 'show-1', episodeId: 'ep-1', size: '1080p' }),
+      svc.storePanelPng(buf(), { showId: 'show-1', episodeId: 'ep-1', size: '1080p' }),
+    ]);
+    expect(a.key).toBe(b.key);
+    expect(a.sha256).toBe(b.sha256);
+    expect(s3.__store.size).toBe(1);
+    // At most one write actually landed; the loser was refused by the condition.
+    expect(s3.__sent.filter((c) => c.kind === 'put').length).toBeLessThanOrEqual(2);
+    expect(require('crypto').createHash('sha256').update(s3.__store.get(a.key)).digest('hex')).toBe(a.sha256);
+  });
+
+  test('3c. an object already referenced by an asset row is never rewritten', async () => {
+    const { db, state } = fakeDb();
+    const out = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const key = [...s3.__store.keys()][0];
+    const bytes = Buffer.from(s3.__store.get(key));
+    expect(state.assets.get(out.panel.asset_id).url).toContain(key);
+    s3.__sent.length = 0;
+    // Ask again, and ask again at the same size after a forced regeneration:
+    // the referenced object's bytes must not move either way.
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    state.master.url = MASTER_B;
+    await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(s3.__store.get(key).equals(bytes)).toBe(true);
+    expect(s3.__sent.filter((c) => c.kind === 'put' && c.key === key)).toEqual([]);
+  });
+
+  test('4. the key carries the sha256 of exactly the bytes stored', async () => {
+    const png = buf();
+    const out = await svc.storePanelPng(png, { showId: 'show-9', episodeId: 'ep-9', size: '4k' });
+    const actual = require('crypto').createHash('sha256').update(s3.__store.get(out.key)).digest('hex');
+    expect(out.sha256).toBe(actual);
+    expect(out.key).toBe(`overlays/stats-panel/show-9/ep-9/4k-${actual}.png`);
+    expect(s3.__store.get(out.key).equals(png)).toBe(true);
+    // The scope is in the key too, so one show's panel cannot land on another's.
+    const other = await svc.storePanelPng(png, { showId: 'show-8', episodeId: 'ep-9', size: '4k' });
+    expect(other.key).not.toBe(out.key);
+    expect(other.sha256).toBe(out.sha256);
+  });
+
+  test('5. the event-document helper cannot be reused for this without changing it', () => {
+    const overlays = require('../../../src/services/eventDocumentOverlayService');
+    // It is exported, so "just call it" is the obvious option -- but its key
+    // is hardcoded to the event-document path and its arguments are an
+    // event's, so calling it would file stats panels under
+    // overlays/event-documents/<eventId>/presentations/... with invented
+    // eventId/type/version/presentation/index/count. The convention is
+    // reusable; this function is not, without editing it.
+    expect(typeof overlays.storePresentationPanel).toBe('function');
+    const code = require('fs').readFileSync(
+      require('path').join(__dirname, '../../../src/services/eventDocumentOverlayService.js'), 'utf8');
+    const fn = code.slice(code.indexOf('async function storePresentationPanel'));
+    expect(fn.slice(0, fn.indexOf('\n}\n'))).toMatch(/overlays\/event-documents\/\$\{eventId\}\/presentations\//);
+    expect(overlays.storePresentationPanel.length).toBe(2); // (buffer, { eventId, ... })
   });
 
   test('with no bucket configured it says so instead of writing nowhere', async () => {

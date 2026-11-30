@@ -185,6 +185,33 @@ describe('S1a: every overlay retirement takes the coordination rule', () => {
     expect(strip(read(f))).not.toMatch(/DeleteObjectCommand|DeleteObjectsCommand/);
   });
 
+  /**
+   * The Phase 3 contract (Evoni, 2026-11-30): "The Stats Panel must use the
+   * existing 'overlay' timeline item kind. Do not introduce a dedicated
+   * timeline kind, as the existing 'overlayAssetUses' protections depend on
+   * that classification."
+   *
+   * This is the ratchet for it, not a note. overlayAssetUses matches
+   * `kind = 'overlay'` in both of its reads -- the live edit and the saved
+   * versions -- so a stats panel placed under any other kind would be
+   * invisible to the in-use check, and a referenced predecessor could be
+   * retired out from under a live edit or a restorable version. A new kind
+   * whose name suggests a panel fails here, pointing at the ruling.
+   */
+  test('the stats panel stays an "overlay" item: no dedicated timeline kind', () => {
+    const edit = strip(read('src/services/episodeEditService.js'));
+    const kinds = [...edit.matchAll(/^const C1B?_(?:ITEM|LATER)_KINDS = \[([^\]]*)\]/gm)]
+      .flatMap((m) => m[1].split(',').map((s) => s.trim().replace(/^'|'$/g, '')))
+      .filter(Boolean);
+    expect(kinds).toContain('overlay');
+    expect(kinds.filter((k) => /stat|panel|hud/i.test(k))).toEqual([]);
+    // And the in-use check both services depend on still classifies by that
+    // kind, in both of its reads.
+    const body = edit.slice(edit.indexOf('async function overlayAssetUses'));
+    const fn = body.slice(0, body.indexOf('\n}'));
+    expect(fn.match(/kind'? = 'overlay'/g) || []).toHaveLength(2);
+  });
+
   test('the title gate is NO KEY UPDATE, never FOR UPDATE, so it cannot block the editor', () => {
     const code = strip(read('src/utils/episodeTitleAssetLock.js'));
     expect(code).toMatch(/FROM episodes WHERE id = :episodeId FOR NO KEY UPDATE/);
