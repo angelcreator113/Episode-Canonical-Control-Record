@@ -36,7 +36,7 @@ const { randomUUID } = require('crypto');
 const models = require('../../src/models');
 const editService = require('../../src/services/episodeEditService');
 const { generateAllOverlays } = require('../../src/services/uiOverlayService');
-const { deleteShowFixtures, assertShowFixturesGone } = require('../helpers/showFixtureCleanup');
+const { showIdRecorder, teardownShowFixtures } = require('../helpers/showFixtureCleanup');
 
 const { sequelize } = models;
 
@@ -50,34 +50,22 @@ const shouldSkip =
 
   const rows = async (sql, replacements) => (await sequelize.query(sql, { replacements }))[0];
 
-  // #3998: every show this suite builds, so the teardown below removes
-  // exactly its own rows. Measured alone against a clean database, this
-  // suite used to leave 10 rows across five tables.
-  const createdShows = [];
+  // #3998: the recorder mints every show id this suite uses and records it
+  // in the same call, so there is no separate registration step to forget.
+  // Measured alone against a clean database, this suite used to leave 10
+  // rows across five tables.
+  const shows = showIdRecorder();
 
   beforeAll(() => { delete process.env.REMOVEBG_API_KEY; });
 
-  // The connection is closed whether or not the cleanup succeeds -- leaving
-  // it open would hang the worker -- and a cleanup failure is raised after
-  // the close, so it is reported alongside any test failure rather than in
-  // place of it. This suite holds no locks of its own past a test.
-  afterAll(async () => {
-    let failure = null;
-    try {
-      await deleteShowFixtures(sequelize, createdShows);
-      await assertShowFixturesGone(sequelize, createdShows, { label: 'overlayAssetRetirementRegenerate' });
-    } catch (err) {
-      failure = err;
-      console.error(`overlayAssetRetirementRegenerate: fixture cleanup failed: ${err.message}`);
-    }
-    await sequelize.close();
-    if (failure) throw failure;
-  }, 60000);
+  // teardownShowFixtures refuses an empty recording, deletes only these
+  // shows' rows, asserts none survive, and closes the connection whatever
+  // happened without letting a close failure replace a cleanup failure.
+  afterAll(() => teardownShowFixtures(sequelize, shows, { label: 'overlayAssetRetirementRegenerate' }), 60000);
 
   /** A show with one per-episode screen type, an episode, and that episode's own image of it. */
   async function fixture() {
-    const showId = randomUUID();
-    createdShows.push(showId);
+    const showId = shows.next();
     const episodeId = randomUUID();
     const typeId = randomUUID();
     const ownId = randomUUID();

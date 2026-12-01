@@ -147,4 +147,92 @@ async function assertShowFixturesGone(sequelize, showIds, { label = 'suite' } = 
   return true;
 }
 
-module.exports = { CLEANUP_STEPS, deleteShowFixtures, surviving, assertShowFixturesGone };
+/**
+ * The only way these suites get a show id.
+ *
+ * `assertShowFixturesGone` can only check the ids it is handed, so a show
+ * created but never registered is invisible to it — and an empty id list
+ * makes it pass trivially. A separate `ids.push(showId)` next to a
+ * `randomUUID()` is exactly the kind of line a later edit drops.
+ *
+ * So minting and registering are the same call: `shows.next()` returns a
+ * fresh uuid and records it. There is no second step to forget.
+ * tests/integration/showFixtureCleanup.integration.test.js also asserts
+ * statically that neither suite mints a show id any other way, so
+ * reintroducing `const showId = randomUUID()` fails the build rather than
+ * quietly shrinking what gets cleaned up.
+ */
+function showIdRecorder() {
+  const { randomUUID } = require('crypto');
+  const ids = [];
+  return {
+    /** A fresh show id, recorded for teardown. */
+    next() {
+      const id = randomUUID();
+      ids.push(id);
+      return id;
+    },
+    ids,
+  };
+}
+
+/**
+ * The whole teardown for a suite that owns show fixtures: refuse an empty
+ * recording, delete, assert nothing survives, and close the connection
+ * whatever happened.
+ *
+ * Error precedence is the point of putting this in one place. The
+ * connection must be closed or the Jest worker hangs, but closing must not
+ * be able to hide why the cleanup failed:
+ *
+ *   - cleanup failed, close fine      -> the cleanup error
+ *   - cleanup failed, close failed    -> the cleanup error, with the close
+ *                                        failure appended to its message
+ *   - cleanup fine, close failed      -> the close error
+ *
+ * A thrown `afterAll` error is reported by Jest in addition to any test
+ * failures, not instead of them (measured in
+ * tests/unit/guards/schemaGuardReporting.test.js), so the suite's own
+ * failures survive this too.
+ *
+ * @param {{ ids: string[] }} recorder from showIdRecorder()
+ */
+async function teardownShowFixtures(sequelize, recorder, { label = 'suite', requireRecorded = true } = {}) {
+  let failure = null;
+  try {
+    if (requireRecorded && !recorder.ids.length) {
+      // The teardown only runs when the suite ran, so by here it must have
+      // built at least one show. None recorded means the recorder stopped
+      // being used, and a silent pass would be the worst outcome.
+      throw new Error(
+        `${label}: no show ids were recorded, so nothing could be cleaned up or checked. `
+        + 'Fixtures must take their show id from showIdRecorder().next() (#3998).',
+      );
+    }
+    await deleteShowFixtures(sequelize, recorder.ids);
+    await assertShowFixturesGone(sequelize, recorder.ids, { label });
+  } catch (err) {
+    failure = err;
+    console.error(`${label}: fixture cleanup failed: ${err.message}`);
+  }
+  try {
+    await sequelize.close();
+  } catch (closeErr) {
+    console.error(`${label}: closing the connection failed: ${closeErr.message}`);
+    if (!failure) throw closeErr;
+    // Keep the cleanup failure as the error, so a close problem cannot
+    // replace it, but say that the close failed too.
+    failure.message += ` (the connection also failed to close: ${closeErr.message})`;
+  }
+  if (failure) throw failure;
+  return true;
+}
+
+module.exports = {
+  CLEANUP_STEPS,
+  deleteShowFixtures,
+  surviving,
+  assertShowFixturesGone,
+  showIdRecorder,
+  teardownShowFixtures,
+};

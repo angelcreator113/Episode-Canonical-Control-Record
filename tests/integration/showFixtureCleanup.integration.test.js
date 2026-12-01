@@ -14,7 +14,12 @@ jest.unmock('uuid');
 
 const { randomUUID } = require('crypto');
 const models = require('../../src/models');
-const { CLEANUP_STEPS, deleteShowFixtures, surviving, assertShowFixturesGone } = require('../helpers/showFixtureCleanup');
+const fs = require('fs');
+const path = require('path');
+const {
+  CLEANUP_STEPS, deleteShowFixtures, surviving, assertShowFixturesGone,
+  showIdRecorder, teardownShowFixtures,
+} = require('../helpers/showFixtureCleanup');
 
 const { sequelize } = models;
 
@@ -37,11 +42,14 @@ const rows = async (sql, replacements = {}) => (await run(sql, replacements))[0]
    * the long-lived test database.
    */
   async function buildShow(tagPrefix) {
-    const showId = randomUUID();
+    return buildShowWithId(randomUUID(), tagPrefix);
+  }
+
+  async function buildShowWithId(showId, tagPrefix) {
     const episodeId = randomUUID();
     const assetId = randomUUID();
     const tag = showId.slice(0, 8);
-    built.push(showId);
+    if (!built.includes(showId)) built.push(showId);
     await run(`INSERT INTO shows (id, name, slug, created_at, updated_at)
                VALUES (:showId, :name, :slug, NOW(), NOW())`,
     { showId, name: `${tagPrefix} ${tag}`, slug: `${tagPrefix.toLowerCase().replace(/\s+/g, '-')}-${tag}` });
@@ -179,6 +187,130 @@ const rows = async (sql, replacements = {}) => (await run(sql, replacements))[0]
     await expect(deleteShowFixtures(sequelize, [mine.showId])).resolves.toEqual({});
     await expect(deleteShowFixtures(sequelize, [])).resolves.toEqual({});
     await expect(assertShowFixturesGone(sequelize, [])).resolves.toBe(true);
+  });
+
+  // ── Registration cannot be forgotten (#3999 review, point 2) ─────────
+  //
+  // assertShowFixturesGone only checks the ids it is handed, so on its own it
+  // cannot see a show that was created but never registered, and an empty id
+  // list makes it pass trivially. These are the three things that close that
+  // hole: the recorder makes minting and registering one call, the teardown
+  // refuses an empty recording, and a static check stops a show id being
+  // minted any other way.
+
+  test('the hole is real: a show created outside the recorder survives cleanup unnoticed', async () => {
+    const shows = showIdRecorder();
+    const registered = shows.next();
+    await buildShowWithId(registered, 'Cleanup registered');
+    // The same suite builds a second show without going through the recorder.
+    const unregistered = randomUUID();
+    built.push(unregistered);
+    await buildShowWithId(unregistered, 'Cleanup unregistered');
+
+    await deleteShowFixtures(sequelize, shows.ids);
+    // The assertion is satisfied — and the second show is still there. This
+    // is why the recorder exists rather than a separate push() call.
+    await expect(assertShowFixturesGone(sequelize, shows.ids)).resolves.toBe(true);
+    const [{ n }] = await rows('SELECT count(*)::int AS n FROM shows WHERE id = :id', { id: unregistered });
+    expect(n).toBe(1);
+  });
+
+  test('the recorder records every id it mints, so there is no second step to forget', () => {
+    const shows = showIdRecorder();
+    const a = shows.next();
+    const b = shows.next();
+    expect(shows.ids).toEqual([a, b]);
+    expect(new Set(shows.ids).size).toBe(2);
+    expect(a).toMatch(/^[0-9a-f-]{36}$/i);
+  });
+
+  test('a teardown that recorded nothing fails instead of passing quietly', async () => {
+    const closed = [];
+    const fake = { query: async () => [[]], close: async () => closed.push(true) };
+    await expect(teardownShowFixtures(fake, showIdRecorder(), { label: 'EMPTY' }))
+      .rejects.toThrow(/EMPTY: no show ids were recorded/);
+    // It still closed the connection: a hanging worker is not an improvement.
+    expect(closed).toEqual([true]);
+  });
+
+  test('neither repaired suite mints a show id outside the recorder', () => {
+    // Static, so reintroducing `const showId = randomUUID()` in a fixture
+    // fails here rather than silently shrinking what gets cleaned up.
+    const suites = [
+      'overlayAssetRetirementLock.integration.test.js',
+      'overlayAssetRetirementRegenerate.integration.test.js',
+    ];
+    for (const name of suites) {
+      const src = fs.readFileSync(path.join(__dirname, name), 'utf8');
+      // Every `const showId = ...` in the file, by what it is assigned, so
+      // the check cannot be fooled by a regex that backtracks to nothing.
+      const assignments = [...src.matchAll(/const\s+showId\s*=\s*([^\n;]+)/g)].map((m) => m[1].trim());
+      expect({ name, assignments }).toEqual({ name, assignments: ['shows.next()'] });
+      // And no hand-rolled registration step beside it to drop.
+      expect({ name, pushes: /\.push\(\s*showId\s*\)/.test(src) }).toEqual({ name, pushes: false });
+      // And the teardown is the shared one, which refuses an empty recording.
+      expect({ name, teardown: /teardownShowFixtures\(sequelize, shows,/.test(src) })
+        .toEqual({ name, teardown: true });
+    }
+  });
+
+  test('that static check would catch the pattern it exists to forbid', () => {
+    // A control for the control: the same extraction, run over the code as
+    // it was written before this fix, must report the hand-minted id. An
+    // earlier version of the check used a lookahead that could backtrack to
+    // zero width and so passed on both the good and the bad shape.
+    const asItWas = [
+      'const showId = randomUUID();',
+      'createdShows.push(showId);',
+    ].join('\n');
+    const assignments = [...asItWas.matchAll(/const\s+showId\s*=\s*([^\n;]+)/g)].map((m) => m[1].trim());
+    expect(assignments).toEqual(['randomUUID()']);
+    expect(assignments).not.toEqual(['shows.next()']);
+    expect(/\.push\(\s*showId\s*\)/.test(asItWas)).toBe(true);
+  });
+
+  // ── A close failure cannot replace a cleanup failure (point 4) ────────
+
+  describe('teardown error precedence', () => {
+    const recorderWith = (n = 1) => { const r = showIdRecorder(); for (let i = 0; i < n; i += 1) r.next(); return r; };
+    // Leaves a row behind, so the cleanup assertion fails.
+    const dirtyDb = (close) => ({
+      query: async (sql) => (/^DELETE/i.test(sql) ? [[], { rowCount: 0 }] : [[{ n: 3 }]]),
+      close,
+    });
+
+    test('cleanup fails and the close fails: the cleanup error survives, and says the close failed too', async () => {
+      const db = dirtyDb(async () => { throw new Error('socket already gone'); });
+      await expect(teardownShowFixtures(db, recorderWith(), { label: 'BOTH' }))
+        .rejects.toThrow(/BOTH: fixture cleanup left rows behind.*the connection also failed to close: socket already gone/s);
+    });
+
+    test('cleanup fails and the close succeeds: the cleanup error, unchanged', async () => {
+      const db = dirtyDb(async () => {});
+      await expect(teardownShowFixtures(db, recorderWith(), { label: 'CLEANUP_ONLY' }))
+        .rejects.toThrow(/CLEANUP_ONLY: fixture cleanup left rows behind/);
+      await expect(teardownShowFixtures(db, recorderWith(), { label: 'CLEANUP_ONLY' }))
+        .rejects.not.toThrow(/failed to close/);
+    });
+
+    test('cleanup succeeds and the close fails: the close error is raised, not swallowed', async () => {
+      const clean = {
+        query: async (sql) => (/^DELETE/i.test(sql) ? [[], { rowCount: 1 }] : [[{ n: 0 }]]),
+        close: async () => { throw new Error('socket already gone'); },
+      };
+      await expect(teardownShowFixtures(clean, recorderWith(), { label: 'CLOSE_ONLY' }))
+        .rejects.toThrow(/socket already gone/);
+    });
+
+    test('both succeed: the connection is closed exactly once and nothing is thrown', async () => {
+      let closes = 0;
+      const clean = {
+        query: async (sql) => (/^DELETE/i.test(sql) ? [[], { rowCount: 1 }] : [[{ n: 0 }]]),
+        close: async () => { closes += 1; },
+      };
+      await expect(teardownShowFixtures(clean, recorderWith(), { label: 'OK' })).resolves.toBe(true);
+      expect(closes).toBe(1);
+    });
   });
 
   test('it refuses anything that is not a show id, rather than building a loose query', async () => {
