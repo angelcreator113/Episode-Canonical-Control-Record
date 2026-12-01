@@ -24,6 +24,16 @@ const editMigration = require('../../src/migrations/20261028100000-create-episod
 const footageMigration = require('../../src/migrations/20261030120000-create-voice-footage-jobs');
 
 const { sequelize } = models;
+
+// #3966: these suites drop tables. The table set is snapshotted here, before
+// anything runs, and checked at the very bottom of the file, after the
+// suite's own restore — so an incomplete rollback fails in THIS file instead
+// of in whichever later file happens to read the missing table first.
+// Declaration order matters: Jest runs beforeAll and afterAll in the order
+// they are declared, so this call must stay first and `check()` last.
+const { tableSetGuard } = require('../helpers/migrationDatabase');
+const schemaGuard = tableSetGuard({ label: 'voiceStudio.integration' });
+schemaGuard.snapshot();
 const shouldSkip =
   !process.env.DATABASE_URL ||
   process.env.DATABASE_URL?.includes('amazonaws.com') ||
@@ -951,3 +961,6 @@ const SCRIPT = [
     await expectRefusal(summaryOf(ep), 404);
   });
 });
+
+// #3966: declared last, so it runs after the suite's own restore.
+schemaGuard.check();
