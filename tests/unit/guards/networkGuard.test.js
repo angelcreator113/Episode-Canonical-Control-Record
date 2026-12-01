@@ -376,11 +376,27 @@ describe('the guard cannot be bypassed silently', () => {
   const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/validate.yml'), 'utf8');
 
   test('jest.config wires every part: setupFiles, setupFilesAfterEnv (first), globalSetup, reporter', () => {
-    expect(config.setupFiles).toContain('<rootDir>/tests/networkGuard/setup.js');
-    expect(config.setupFilesAfterEnv[0]).toBe('<rootDir>/tests/networkGuard/afterEnv.js');
-    expect(config.setupFilesAfterEnv).toContain('<rootDir>/tests/setup.js');
+    // Since #3966 the run is split into projects (`default` and
+    // `migrations`). Jest does NOT pass a root-level setupFiles down to a
+    // project, so a root-only entry would leave the guard uninstalled in
+    // every suite while still reading correctly here. So EVERY project must
+    // wire it itself, and there must be at least one project to check.
+    expect(Array.isArray(config.projects)).toBe(true);
+    expect(config.projects.length).toBeGreaterThan(0);
+    for (const project of config.projects) {
+      const where = project.displayName || '(unnamed project)';
+      expect({ where, v: project.setupFiles }).toEqual({ where, v: expect.arrayContaining(['<rootDir>/tests/networkGuard/setup.js']) });
+      expect({ where, v: project.setupFilesAfterEnv[0] }).toEqual({ where, v: '<rootDir>/tests/networkGuard/afterEnv.js' });
+      expect({ where, v: project.setupFilesAfterEnv }).toEqual({ where, v: expect.arrayContaining(['<rootDir>/tests/setup.js']) });
+    }
+    // globalSetup and reporters are run-wide, not per-project.
     expect(config.globalSetup).toBe('<rootDir>/tests/networkGuard/globalSetup.js');
     expect(config.reporters).toEqual(expect.arrayContaining(['default', '<rootDir>/tests/networkGuard/reporter.js']));
+    // And no project may quietly set its own, which would shadow the above.
+    for (const project of config.projects) {
+      expect({ where: project.displayName, globalSetup: project.globalSetup, reporters: project.reporters })
+        .toEqual({ where: project.displayName, globalSetup: undefined, reporters: undefined });
+    }
   });
 
   test('no test script overrides the config, the setup files, the reporters or the guard mode', () => {

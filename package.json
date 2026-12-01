@@ -14,6 +14,8 @@
     "test": "cross-env NODE_ENV=test NODE_OPTIONS=--max-old-space-size=5120 jest --coverage --forceExit",
     "test:unit": "cross-env NODE_ENV=test jest tests/unit --runInBand",
     "test:integration": "cross-env NODE_ENV=test jest tests/integration --runInBand",
+    "test:migrations:setup": "node scripts/provision-migration-test-db.js",
+    "test:migrations": "cross-env NODE_ENV=test jest --selectProjects migrations --runInBand",
     "test:watch": "cross-env NODE_ENV=test jest --watch",
     "test:route-health": "cross-env NODE_ENV=test jest tests/unit/route-health.test.js --runInBand --forceExit",
     "lint": "eslint src/ tests/ && bash scripts/lint-silent-catches.sh",

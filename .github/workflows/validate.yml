@@ -119,6 +119,18 @@ jobs:
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/episode_metadata_test
           NODE_ENV: test
 
+      # #3966: the three suites that roll a migration back AND drop tables run
+      # as the `migrations` Jest project, against this disposable database, so
+      # a rollback that refuses halfway can no longer leave the database above
+      # two tables short for every suite that follows. The project refuses to
+      # start if this database is missing rather than falling back to the one
+      # created above, so this step is not optional.
+      - name: Setup the migrations test database
+        run: npm run test:migrations:setup
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/episode_metadata_test
+          NODE_ENV: development
+
       - name: Run tests
         run: npm test
         env:

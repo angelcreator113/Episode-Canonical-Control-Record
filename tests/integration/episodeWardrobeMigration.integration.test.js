@@ -17,6 +17,16 @@ const shouldSkip =
   process.env.DATABASE_URL?.includes('amazonaws.com') ||
   !process.env.DATABASE_URL?.includes('episode_metadata_test');
 
+// #3966: these suites drop tables. The table set is snapshotted here, before
+// anything runs, and checked at the very bottom of the file, after the
+// suite's own restore — so an incomplete rollback fails in THIS file instead
+// of in whichever later file happens to read the missing table first.
+// Declaration order matters: Jest runs beforeAll and afterAll in the order
+// they are declared, so this call must stay first and `check()` last.
+const { tableSetGuard } = require('../helpers/migrationDatabase');
+const schemaGuard = tableSetGuard({ label: 'episodeWardrobeMigration.integration' });
+schemaGuard.snapshot();
+
 const q = (sql, replacements = {}) => sequelize.query(sql, { replacements, type: sequelize.QueryTypes.SELECT });
 const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
 
@@ -131,3 +141,6 @@ const quietly = async (fn) => {
     expect(await catalog()).toEqual(before);
   });
 });
+
+// #3966: declared last, so it runs after the suite's own restore.
+schemaGuard.check();

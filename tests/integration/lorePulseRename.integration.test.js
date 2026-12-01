@@ -14,6 +14,16 @@ const shouldSkip =
   process.env.DATABASE_URL?.includes('amazonaws.com') ||
   !process.env.DATABASE_URL?.includes('episode_metadata_test');
 
+// #3966: these suites drop tables. The table set is snapshotted here, before
+// anything runs, and checked at the very bottom of the file, after the
+// suite's own restore — so an incomplete rollback fails in THIS file instead
+// of in whichever later file happens to read the missing table first.
+// Declaration order matters: Jest runs beforeAll and afterAll in the order
+// they are declared, so this call must stay first and `check()` last.
+const { tableSetGuard } = require('../helpers/migrationDatabase');
+const schemaGuard = tableSetGuard({ label: 'lorePulseRename.integration' });
+schemaGuard.snapshot();
+
 const q = (sql, replacements = {}) => sequelize.query(sql, { replacements, type: sequelize.QueryTypes.SELECT });
 const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
 const TAG = 'Lore Pulse rename test';
@@ -47,7 +57,17 @@ const LAW_AFTER = 'The Pulse has a memory. Her opinion reshapes The Pulse. Pulse
   afterAll(async () => {
     await run('DELETE FROM franchise_knowledge WHERE title LIKE :tag', { tag: `${TAG}%` });
     await run('DELETE FROM story_calendar_events WHERE title LIKE :tag', { tag: `${TAG}%` });
-    await run('DROP TABLE IF EXISTS lore_pulse_rename_backups');
+    // #3966: this suite's last test is the rollback, and the migration's own
+    // `down` ends by removing its working table lore_pulse_rename_backups —
+    // correct for a rollback, but it left the database one table short of
+    // the schema the migration chain produces, for every suite that ran
+    // after it. That went unnoticed until tableSetGuard below began checking.
+    // So the migration goes back up, the way voiceStudio's rollback test
+    // already restores what it took down. The fixture rows are deleted first,
+    // so `up` only re-renames what the chain had already renamed, and `up` is
+    // idempotent — "changes nothing on a second run" is one of the tests above.
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    await migration.up(sequelize.getQueryInterface(), require('sequelize'));
   });
 
   it('renames the phrases in the lore and the system calendar; look-alikes and other rows stay', async () => {
@@ -84,3 +104,6 @@ const LAW_AFTER = 'The Pulse has a memory. Her opinion reshapes The Pulse. Pulse
     expect(reg).toBeNull();
   });
 });
+
+// #3966: declared last, so it runs after the suite's own restore.
+schemaGuard.check();
