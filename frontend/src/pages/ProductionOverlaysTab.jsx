@@ -13,10 +13,15 @@
  * Same backend as the Phone Hub (/api/v1/ui-overlays/), category
  * 'production'.
  *
- * The stats panel (Task 3164; Evoni, 2026-10-14): any overlay with a
- * picture can be the panel's art; "Use as stats panel" opens its editor
- * (components/StatsPanel), where her numbers get their boxes and icons. The
- * audience sees it, never Lala's Phone; an episode downloads its PNG.
+ * The stats panel (Task 3164; Evoni, 2026-10-14, and the setup section of
+ * 2026-12-01): the show's panel is set up in the Stats panel section of this
+ * page, not from an overlay card. The producer chooses its artwork from this
+ * show's existing overlay library and places the number boxes on it in the
+ * existing StatsPanelEditor (components/StatsPanel); clearing the
+ * designation asks first, and the picture stays in the library. Every
+ * episode's panel is then drawn from that one designated master, so the
+ * setup is done once for the show. It is an audience-facing graphic: it is
+ * never part of Lala's in-game Phone, and an episode downloads its PNG.
  *
  * New overlay starts from a picture (Evoni, 2026-10-07: "i need to be able
  * to upload pictures in producer mode overlays"): upload one, or describe
