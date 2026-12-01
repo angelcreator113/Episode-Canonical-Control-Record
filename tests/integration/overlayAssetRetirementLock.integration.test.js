@@ -29,6 +29,7 @@ const {
   OVERLAY_IN_USE, LOCK_TIMEOUT,
 } = require('../../src/utils/overlayAssetLock');
 const { isLockConflict } = require('../../src/utils/episodeLocks');
+const { deleteShowFixtures, assertShowFixturesGone } = require('../helpers/showFixtureCleanup');
 
 const { sequelize } = models;
 
@@ -48,9 +49,15 @@ const settle = (p) => p.then(
   const open = [];
   const rows = async (sql, replacements, transaction) => (await sequelize.query(sql, { replacements, transaction }))[0];
 
+  // #3998: every show this suite builds, so the teardown below can remove
+  // exactly its own rows and nothing else. Measured alone against a clean
+  // database, this suite used to leave 92 rows across seven tables.
+  const createdShows = [];
+
   /** A show, an episode and one UI_OVERLAY picture of the given type. */
   async function fixture({ overlayType = 'map', episodeId: forEpisode = null } = {}) {
     const showId = randomUUID();
+    createdShows.push(showId);
     const episodeId = randomUUID();
     const assetId = randomUUID();
     const tag = showId.slice(0, 8);
@@ -128,7 +135,27 @@ const settle = (p) => p.then(
       await open.pop()().catch(() => {});
     }
   });
-  afterAll(async () => { await sequelize.close(); });
+  // #3998: this suite owns its fixtures and now removes them. The locks it
+  // holds are released by the afterEach above, so by here nothing of this
+  // suite's is holding a row; the deletes cannot block on its own locks.
+  //
+  // The connection is closed whether or not the cleanup succeeds -- leaving
+  // it open would hang the worker -- and a cleanup failure is then raised
+  // after the close, so it is reported alongside any test failure rather
+  // than in place of it (Jest reports an afterAll error in addition to test
+  // errors; measured in tests/unit/guards/schemaGuardReporting.test.js).
+  afterAll(async () => {
+    let failure = null;
+    try {
+      await deleteShowFixtures(sequelize, createdShows);
+      await assertShowFixturesGone(sequelize, createdShows, { label: 'overlayAssetRetirementLock' });
+    } catch (err) {
+      failure = err;
+      console.error(`overlayAssetRetirementLock: fixture cleanup failed: ${err.message}`);
+    }
+    await sequelize.close();
+    if (failure) throw failure;
+  }, 60000);
 
   // ── What holds a picture ──────────────────────────────────────────────
 
