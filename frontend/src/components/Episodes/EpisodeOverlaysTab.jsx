@@ -231,13 +231,25 @@ const scrollToId = (id) => {
  */
 function NextTask({ next, partial, phoneHubPath }) {
   if (!next) return null;
-  const { action, beat, name, kind, key } = next;
+  const { action, beat, name, kind, key, needs_generated_panel: needsPanel } = next;
 
   // Where this kind of thing is actually made or placed. Only routes that
   // resolve: `scripts` and `edit` are real tab keys (utils/episodeTabs), and
   // the two world paths are the ones NewOverlayMenu already uses.
   let where = null;
-  if (action === USAGE.NOT_PLACED) {
+  // A stats panel whose boxes have not been checked is confirmed in the
+  // panel's own section, not on the Script tab (Evoni, 2026-12-01). Tested
+  // first because the generic NEEDS_REVIEW route below would send the
+  // producer somewhere there is nothing to do. This combination cannot occur
+  // on main today -- nothing sets NEEDS_REVIEW on a generated-panel row --
+  // so this adds a route rather than changing one.
+  if (needsPanel && action === READINESS.NEEDS_REVIEW) {
+    where = (
+      <button type="button" className="eot-next-go is-jump" onClick={() => scrollToId('eot-stats-panel')}>
+        Confirm the number positions below
+      </button>
+    );
+  } else if (action === USAGE.NOT_PLACED) {
     where = <Link className="eot-next-go" to="?tab=edit">Place it in the Video Editor</Link>;
   } else if (action === READINESS.NEEDS_REVIEW) {
     where = <Link className="eot-next-go" to="?tab=scripts">Fix the cue on the Script tab</Link>;
@@ -269,7 +281,8 @@ function NextTask({ next, partial, phoneHubPath }) {
     <p className="eot-next" data-testid="eot-next-task">
       <span className="eot-next-label">Next:</span>{' '}
       <span className="eot-next-what" data-testid="eot-next-what">
-        {NEXT_WORDS[action]} <strong>{name}</strong> (beat {beat})
+        {needsPanel && action === READINESS.NEEDS_REVIEW
+          ? 'confirm the number positions on' : NEXT_WORDS[action]} <strong>{name}</strong> (beat {beat})
       </span>
       {' '}— {where}
       {partial && (

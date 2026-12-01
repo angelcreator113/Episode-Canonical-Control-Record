@@ -7,7 +7,7 @@
  */
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Download, Loader2 } from 'lucide-react';
+import { AlertTriangle, Download, Loader2 } from 'lucide-react';
 import api from '../../services/api';
 import StatsPanelPreview from './StatsPanelPreview';
 import StatsPanelState from './StatsPanelState';
@@ -75,6 +75,18 @@ export default function EpisodeStatsPanel({ showId, episode }) {
         <>
           <StatsPanelPreview url={data.panel?.url} spots={data.spots} iconUrls={iconUrls} label={`Stats panel for Episode ${episode?.episode_number ?? ''}: ${data.spots.map((s) => s.text).join(', ')}`} />
           <p className="eot-note">Lala&apos;s numbers going into this episode, then with its changes. The audience sees this panel; Lala doesn&apos;t.</p>
+          {/* The art was replaced under the boxes (#3983): their positions
+              were kept, not checked. Said here because the boxes are
+              percentages of the master, so new art of any size can put a
+              number over the wrong part of the picture. Saving the boxes
+              again on the Overlays page clears this. */}
+          {data.panel?.needs_position_review && (
+            <p className="spx-warn" role="status" data-testid="eot-stats-review">
+              <AlertTriangle size={13} aria-hidden="true" /> The panel art was replaced after these number boxes were placed,
+              so their positions have not been checked against the new picture. Open the panel in
+              {' '}<Link to={libraryPath}>Overlays</Link> and save the boxes to confirm them.
+            </p>
+          )}
           {/* Stress reads the other way (Evoni, 2026-10-25): lower is better. */}
           {data.spots.some((s) => s.stat === 'stress') && (
             <p className="eot-note" data-testid="eot-stats-stress-note">

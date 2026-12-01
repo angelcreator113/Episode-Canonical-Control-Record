@@ -225,6 +225,12 @@ export default function EpisodeOverlayReadiness({ episode, showId, onSummary = n
         name: next.row.resolved?.name || next.row.target,
         kind: next.row.resolved?.kind || null,
         key: next.row.resolved?.key || null,
+        // This row is answered by the episode's generated stats panel, which
+        // is made in its own section rather than on the Script tab (Evoni,
+        // 2026-12-01). Carried so the page can route the task there; no
+        // reachable row has had this and NEEDS_REVIEW together before, so
+        // nothing that routes today changes.
+        needs_generated_panel: Boolean(next.row.needs_generated_panel),
       } : null,
     };
   }, [episodeId, onScreen, rows.length, totals, next, contextFailed, sources.state]);
