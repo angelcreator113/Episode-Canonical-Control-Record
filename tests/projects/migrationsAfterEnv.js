@@ -3,11 +3,18 @@
 /**
  * The `migrations` Jest project's own setup (#3966; Evoni, 2026-12-01).
  *
- * Eight test files roll real migrations back and drop tables. Until now they
+ * THREE test files roll real migrations back and drop tables. Until now they
  * did that in the same database every other integration suite was using, so
  * one refused rollback left the schema short of tables and the rest of the
- * run failed for reasons that looked like product bugs. These eight now run
- * against a disposable database of their own.
+ * run failed for reasons that looked like product bugs. Those three now run
+ * against a disposable database of their own, and this file is what points
+ * them at it.
+ *
+ * Three, not eight: eight were suspected, all eight were read, and five
+ * cannot damage a shared database -- four drive the migration through a
+ * recorder standing in for queryInterface with no connection at all, and
+ * activityLogsMigration creates and drops a scratch database of its own.
+ * jest.config.js lists all eight with the reason for each.
  *
  * This file is the LAST entry in the project's `setupFilesAfterEnv`, after
  * tests/setup.js -- which is the file that maps TEST_DATABASE_URL onto

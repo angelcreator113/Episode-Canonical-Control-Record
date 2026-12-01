@@ -8,10 +8,14 @@
  *   node scripts/provision-migration-test-db.js              # create if absent, then migrate
  *   node scripts/provision-migration-test-db.js --recreate   # drop it first
  *
- * Why a separate database at all: eight test files roll real migrations back
+ * Why a separate database at all: three test files roll real migrations back
  * and drop tables. Run against the database every other integration suite is
  * using, one refused rollback left the schema short of tables and the rest of
- * the run failed for reasons that looked like product bugs.
+ * the run failed for reasons that looked like product bugs. Those three --
+ * voiceStudio, lorePulseRename and episodeWardrobeMigration -- are the whole
+ * `migrations` Jest project, alongside its self-test. Five further files were
+ * examined and excluded because they cannot damage a shared database;
+ * jest.config.js names all eight and gives the reason for each.
  *
  * Two different safety questions, deliberately kept apart:
  *

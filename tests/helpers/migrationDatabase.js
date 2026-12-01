@@ -4,13 +4,17 @@
  * The disposable database the destructive migration suites use, and the
  * guards around it (#3966; Evoni, 2026-12-01).
  *
- * Eight test files roll a migration back AND drop tables. Before this they
- * did it in the database every other integration suite was using, so a
- * rollback that refused halfway -- as the edit-tables migration rightly does
- * while a protected table holds rows -- left tables dropped and never
- * recreated, and every later file in the run failed for reasons that looked
- * like product bugs. The fix is isolation: those eight run against a
- * database of their own.
+ * THREE test files roll a migration back AND drop tables in the database
+ * every other integration suite is using, so a rollback that refused halfway
+ * -- as the edit-tables migration rightly does while a protected table holds
+ * rows -- left tables dropped and never recreated, and every later file in
+ * the run failed for reasons that looked like product bugs. The fix is
+ * isolation: those three run against a database of their own.
+ *
+ * Three, not eight. Eight files were suspected and all eight were read
+ * (2026-12-01); five cannot damage a shared database and were deliberately
+ * left where they are. jest.config.js names each of the eight and says which
+ * group it is in and why, so the boundary is not re-derived from a filename.
  *
  * Nothing here relaxes a guard. The migration's own refusal to drop a
  * populated protected table is untouched; this only changes WHICH database
