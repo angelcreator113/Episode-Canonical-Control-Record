@@ -51,7 +51,7 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
     { id, show, episode, name, objectives: JSON.stringify(objectives), rewards: JSON.stringify(rewards) });
 
   beforeAll(async () => {
-    token = TokenService.generateTokenPair({ id: 'test-round1', email: 'r@round.dev', name: 'Round', groups: ['USER', 'EDITOR'], role: 'USER' }).accessToken;
+    token = TokenService.generateTokenPair({ id: 'test-round1', email: 'r@round.dev', name: 'Round', groups: ['USER', 'ADMIN'], role: 'ADMIN' }).accessToken;
     await run(`INSERT INTO shows (id, name, slug, created_at, updated_at) VALUES (:show, :n, :n, NOW(), NOW())`, { show, n: `round1-${show.slice(0, 8)}` });
     await run(`INSERT INTO episodes (id, show_id, episode_number, title, created_at, updated_at) VALUES (:episode, :show, 1, 'Round one', NOW(), NOW())`, { episode, show });
     await type(homeType, 'home', 'Home', true);

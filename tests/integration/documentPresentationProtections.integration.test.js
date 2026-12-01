@@ -83,12 +83,12 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
   });
 
   const ROUTES = [
-    ['PUT /ui-overlays/:showId/category/:assetId', 'editor', (id) => request(app).put(`/api/v1/ui-overlays/${show}/category/${id}`).send({ category: 'phone', name: 'Renamed' })],
-    ['PUT /ui-overlays/:showId/image-fit/:assetId', 'editor', (id) => request(app).put(`/api/v1/ui-overlays/${show}/image-fit/${id}`).send({ image_fit: { mode: 'cover' } })],
-    ['PUT /ui-overlays/:showId/screen-links/:assetId', 'editor', (id) => request(app).put(`/api/v1/ui-overlays/${show}/screen-links/${id}`).send({ screen_links: [] })],
-    ['POST /ui-overlays/:showId/screen-links/:assetId/icon', 'editor', (id) => request(app).post(`/api/v1/ui-overlays/${show}/screen-links/${id}/icon`).send({ link_id: 'a' })],
-    ['PUT /ui-overlays/:showId/content-zones/:assetId', 'editor', (id) => request(app).put(`/api/v1/ui-overlays/${show}/content-zones/${id}`).send({ content_zones: [] })],
-    ['DELETE /ui-overlays/:showId/asset/:assetId', 'editor', (id) => request(app).delete(`/api/v1/ui-overlays/${show}/asset/${id}`)],
+    ['PUT /ui-overlays/:showId/category/:assetId', 'admin', (id) => request(app).put(`/api/v1/ui-overlays/${show}/category/${id}`).send({ category: 'phone', name: 'Renamed' })],
+    ['PUT /ui-overlays/:showId/image-fit/:assetId', 'admin', (id) => request(app).put(`/api/v1/ui-overlays/${show}/image-fit/${id}`).send({ image_fit: { mode: 'cover' } })],
+    ['PUT /ui-overlays/:showId/screen-links/:assetId', 'admin', (id) => request(app).put(`/api/v1/ui-overlays/${show}/screen-links/${id}`).send({ screen_links: [] })],
+    ['POST /ui-overlays/:showId/screen-links/:assetId/icon', 'admin', (id) => request(app).post(`/api/v1/ui-overlays/${show}/screen-links/${id}/icon`).send({ link_id: 'a' })],
+    ['PUT /ui-overlays/:showId/content-zones/:assetId', 'admin', (id) => request(app).put(`/api/v1/ui-overlays/${show}/content-zones/${id}`).send({ content_zones: [] })],
+    ['DELETE /ui-overlays/:showId/asset/:assetId', 'admin', (id) => request(app).delete(`/api/v1/ui-overlays/${show}/asset/${id}`)],
     ['POST …/reject-overlay', 'editor', (id) => request(app).post(`/api/v1/world/${show}/events/${event}/reject-overlay`).send({ assetId: id })],
     ['POST /roles/bulk-assign', 'admin', (id) => request(app).post('/api/v1/roles/bulk-assign').send({ assignments: [{ assetId: overlay, roleKey: 'BG.MAIN' }, { assetId: id, roleKey: 'BG.MAIN' }] })],
     ['DELETE /episodes/:id/assets/:assetId', 'admin', (id) => request(app).delete(`/api/v1/episodes/${episode}/assets/${id}`)],
@@ -181,7 +181,7 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
 
   describe('ordinary assets, as before', () => {
     it("the phone's own overlay is recategorised, and rejected through reject-overlay", async () => {
-      const moved = await as('editor', request(app).put(`/api/v1/ui-overlays/${show}/category/${overlay}`)).send({ category: 'phone' });
+      const moved = await as('admin', request(app).put(`/api/v1/ui-overlays/${show}/category/${overlay}`)).send({ category: 'phone' });
       expect(moved.status).toBe(200);
       const rejected = await as('editor', request(app).post(`/api/v1/world/${show}/events/${event}/reject-overlay`)).send({ assetId: overlay });
       expect(rejected.status).toBe(200);

@@ -16,7 +16,7 @@ const mockQuery = jest.fn();
 jest.mock('../../../src/models', () => ({ sequelize: { query: (...args) => mockQuery(...args) } }));
 jest.mock('../../../src/middleware/auth', () => {
   const actual = jest.requireActual('../../../src/middleware/auth');
-  return { ...actual, requireAuth: (req, _res, next) => { req.user = { id: 'u1' }; next(); } };
+  return { ...actual, requireAuth: (req, _res, next) => { req.user = { id: 'u1', groups: ['ADMIN'] }; next(); } };
 });
 
 const router = require('../../../src/routes/uiOverlayRoutes');
