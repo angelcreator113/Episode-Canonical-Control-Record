@@ -93,6 +93,57 @@ describe('the five states', () => {
   });
 });
 
+// Requirement 3 (Evoni, 2026-12-01): "current" is the state a producer reads
+// as "this one is done", so it is exactly where an unchecked layout has to be
+// said out loud.
+describe('positions that have not been checked (#3983)', () => {
+  test('current + needs review: it still says current, AND says the positions are unchecked', async () => {
+    statsPanelApi.state.mockResolvedValue({ state: 'current', current: true, positions_reviewed: false, panel, reason: null });
+    mount();
+    const warn = await screen.findByTestId('spx-state-review');
+    expect(warn.textContent).toMatch(/number positions on this panel have not been\s+checked/i);
+    expect(warn.getAttribute('role')).toBe('status');
+    // The freshness answer is unchanged: both facts, side by side.
+    expect(screen.getByTestId('spx-state-current')).toBeTruthy();
+    // Nothing is blocked -- no generate button appears or disappears over this.
+    expect(screen.queryByTestId('spx-state-make')).toBeNull();
+  });
+
+  test('current + confirmed: no such warning', async () => {
+    statsPanelApi.state.mockResolvedValue({ state: 'current', current: true, positions_reviewed: true, panel, reason: null });
+    mount();
+    await screen.findByTestId('spx-state-current');
+    expect(screen.queryByTestId('spx-state-review')).toBeNull();
+  });
+
+  test('outdated + needs review: both are said, neither hides the other', async () => {
+    statsPanelApi.state.mockResolvedValue({
+      state: 'outdated', current: false, positions_reviewed: false, panel, reason: 'The panel art changed.',
+    });
+    mount();
+    expect(await screen.findByTestId('spx-state-review')).toBeTruthy();
+    expect(screen.getByTestId('spx-state-outdated').textContent).toMatch(/out of date/i);
+  });
+
+  test('outdated + confirmed: only the outdated warning', async () => {
+    statsPanelApi.state.mockResolvedValue({
+      state: 'outdated', current: false, positions_reviewed: true, panel, reason: 'The panel art changed.',
+    });
+    mount();
+    await screen.findByTestId('spx-state-outdated');
+    expect(screen.queryByTestId('spx-state-review')).toBeNull();
+  });
+
+  test('a reply from before this field existed shows no warning', async () => {
+    // Absent is not false: an older server must not make every panel look
+    // unchecked.
+    statsPanelApi.state.mockResolvedValue({ state: 'current', current: true, panel, reason: null });
+    mount();
+    await screen.findByTestId('spx-state-current');
+    expect(screen.queryByTestId('spx-state-review')).toBeNull();
+  });
+});
+
 describe('what it must never do', () => {
   test('it never generates on its own: only a click does that', async () => {
     statsPanelApi.state.mockResolvedValue({ state: 'outdated', current: false, panel, reason: 'The art changed.' });

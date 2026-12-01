@@ -287,13 +287,30 @@ export function requirementRows(scriptText, {
             if (!generatedPanel) {
               row.readiness = READINESS.UNVERIFIABLE;
               row.readiness_reason = 'Whether this episode\'s stats panel has been made could not be checked.';
+            } else if (generatedPanel.state === 'current' && generatedPanel.positions_reviewed === false) {
+              // Source-data freshness is not production approval (Evoni,
+              // 2026-12-01, Decision 1 requirements 3 and 5). The sources
+              // would draw exactly this panel, so `state` is rightly
+              // 'current' -- but the number boxes have not been checked
+              // against the artwork now under them, so the row must not read
+              // Ready. NEEDS_REVIEW is the existing value for "a producer has
+              // to look at this before it counts", and it already ranks as
+              // actionable in ACTION_BY_READINESS.
+              row.readiness = READINESS.NEEDS_REVIEW;
+              row.readiness_reason = 'The panel art was replaced after the number boxes were placed, so their positions have not been checked against the new picture. Open the panel in the show\'s Overlays and save the boxes to confirm them.';
             } else if (generatedPanel.state === 'current') {
               row.readiness = READINESS.READY;
               row.readiness_reason = null;
             } else if (generatedPanel.state === 'outdated') {
+              // Outdated is the stronger claim and wins the readiness value:
+              // the panel has to be made again either way. Unreviewed
+              // positions are still named, because remaking it from boxes
+              // nobody has checked would just produce a fresh wrong panel.
               row.readiness = READINESS.OUTDATED;
-              row.readiness_reason = generatedPanel.reason
-                || 'The panel art, an icon or the numbers have changed since this episode\'s panel was made.';
+              row.readiness_reason = (generatedPanel.reason
+                || 'The panel art, an icon or the numbers have changed since this episode\'s panel was made.')
+                + (generatedPanel.positions_reviewed === false
+                  ? ' The number boxes have not been checked against the new panel art either: confirm them before making it again.' : '');
             } else if (generatedPanel.state === 'missing') {
               row.readiness = READINESS.MISSING;
               row.readiness_reason = 'The show has the panel art, but this episode\'s panel has not been made yet. Make it in the Stats panel section below.';
