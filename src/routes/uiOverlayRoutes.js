@@ -75,8 +75,13 @@ router.get('/:showId', requireAuth, async (req, res) => {
     // The show's overlays (services/phoneOverlays.js; the Script tab's
     // writer reads the same list).
     let status;
+    // Plan B2 (Evoni, 2026-12-01): the designation inventory rides along in
+    // `collect`, derived from the rows the list already loaded -- no second
+    // query, and the array this returns keeps its shape for every existing
+    // consumer.
+    const collect = {};
     try {
-      status = await require('../services/phoneOverlays').overlayStatusForShow(models, showId, episodeId);
+      status = await require('../services/phoneOverlays').overlayStatusForShow(models, showId, episodeId, collect);
     } catch (listErr) {
       // A failed read of the images or the screens: logged where thrown.
       if (listErr.code === 'PHONE_IMAGES_READ' || listErr.code === 'PHONE_TYPES_READ') return res.status(500).json({ success: false, error: listErr.message });
@@ -91,6 +96,12 @@ router.get('/:showId', requireAuth, async (req, res) => {
       generated_count: status.filter(s => s.generated).length,
       total: status.length,
       generation_status: genStatus,
+      // Every live show-level stats panel designation, newest first. One
+      // entry normally, none before setup, and more than one only in legacy
+      // data -- which the setup section reports as a conflict rather than
+      // resolving (Plan B2 requirement 4). Additive: no existing field
+      // changes, and a client that ignores it behaves as before.
+      stats_panel_designations: collect.stats_panel_designations || [],
     });
   } catch (err) {
     console.error('[UIOverlay] GET /:showId failed:', err);

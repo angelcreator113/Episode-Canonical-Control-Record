@@ -9,7 +9,53 @@
  * (utils/phonePaths.js). Throws an error with code PHONE_IMAGES_READ when the
  * pictures can't be read (a failed read is not a phone with no images).
  */
-async function overlayStatusForShow(models, showId, episodeId = null) {
+/**
+ * Every live show-level designation, from rows already loaded (#3983, Plan
+ * B2; Evoni 2026-12-01).
+ *
+ * Deliberately over the ASSETS, not the overlay types. The per-type
+ * `stats_panel` field below reports only each type's PRIMARY asset, so it
+ * cannot see a designation sitting on a variant, and it cannot see one on an
+ * asset whose `overlay_type` matches no registry row at all -- the two cases
+ * a legacy conflict is actually made of. This reads the rows themselves, so
+ * it reports all of them.
+ *
+ * Show-level only: `saveSpots` designates an asset with `episode_id IS NULL`,
+ * so an episode override can never hold a designation and must not appear
+ * here. The rows are already scoped to this show and to UI_OVERLAY by the
+ * query that loaded them, so nothing unrelated can enter.
+ *
+ * Ordered newest-first by `updated_at`, which is the order findPanel resolves
+ * in -- so the first entry is the one episode generation would use today.
+ * That is reported, not acted on: nothing here chooses.
+ */
+function statsPanelDesignations(rows) {
+  return (rows || [])
+    .filter((r) => r && !r.episode_id && r.metadata && r.metadata.stats_panel)
+    .map((r) => {
+      const panel = r.metadata.stats_panel || {};
+      const spots = Array.isArray(panel.spots) ? panel.spots : [];
+      return {
+        asset_id: r.id,
+        overlay_type: r.overlay_type || null,
+        name: r.name || null,
+        url: r.url || null,
+        spots: spots.length,
+        needs_position_review: panel.needs_position_review === true,
+        updated_at: r.updated_at || null,
+      };
+    })
+    .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+}
+
+/**
+ * `collect`, when given, is filled with extras the route wants beside the
+ * array this returns: today only `stats_panel_designations`. An optional
+ * out-parameter rather than a changed return type, so the two existing
+ * callers (this route and groundedScriptGeneratorService) are untouched
+ * and no second query is needed for the inventory.
+ */
+async function overlayStatusForShow(models, showId, episodeId = null, collect = null) {
   const { getAllOverlayTypes } = require('./uiOverlayService');
   // All overlay types come from the DB
   const allTypes = await getAllOverlayTypes(showId, models);
@@ -20,7 +66,7 @@ async function overlayStatusForShow(models, showId, episodeId = null) {
   try {
     const baseSelect = `SELECT id, name, asset_type, asset_role,
                                s3_url_processed, s3_url_raw,
-                               episode_id,
+                               episode_id, updated_at,
                                metadata::text as metadata_text
                         FROM assets
                         WHERE asset_type = 'UI_OVERLAY' AND show_id = :showId AND deleted_at IS NULL`;
@@ -48,9 +94,12 @@ async function overlayStatusForShow(models, showId, episodeId = null) {
         bg_removed: meta.bg_removed || false,
         custom_prompt: meta.custom_prompt || null,
         episode_id: r.episode_id || null,
+        updated_at: r.updated_at ? String(r.updated_at) : null,
         is_episode_override: !!(episodeId && r.episode_id === episodeId),
       };
     });
+    // The designation inventory, from every row just loaded (Plan B2).
+    if (collect) collect.stats_panel_designations = statsPanelDesignations(all);
     // Merge show-level + episode-level: episode override wins on
     // matching `name`. Order is preserved by inserting overrides
     // before defaults so the consumer sees the active version first.
@@ -168,4 +217,4 @@ async function overlayStatusForShow(models, showId, episodeId = null) {
   return status;
 }
 
-module.exports = { overlayStatusForShow };
+module.exports = { overlayStatusForShow, statsPanelDesignations };

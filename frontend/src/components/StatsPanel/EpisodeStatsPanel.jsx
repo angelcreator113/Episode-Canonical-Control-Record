@@ -67,7 +67,9 @@ export default function EpisodeStatsPanel({ showId, episode }) {
       <h3 id="eot-stats-title" className="eot-look-title">Stats panel</h3>
       {missing && (
         <p className="eot-note" data-testid="eot-stats-none">
-          No stats panel yet. In <Link to={libraryPath}>Overlays</Link>, upload the panel art (1920 × 220, transparent) and choose &ldquo;Use as stats panel&rdquo;.
+          No stats panel yet. Set one up once for the whole show: in{' '}
+          <Link to={libraryPath}>Overlays</Link>, the <strong>Stats panel</strong> section is where you choose the
+          artwork (1920 × 220, transparent) and place the number boxes on it.
         </p>
       )}
       {!data && !missing && !error && <p className="eot-note">Loading the stats panel…</p>}
@@ -84,7 +86,8 @@ export default function EpisodeStatsPanel({ showId, episode }) {
             <p className="spx-warn" role="status" data-testid="eot-stats-review">
               <AlertTriangle size={13} aria-hidden="true" /> The panel art was replaced after these number boxes were placed,
               so their positions have not been checked against the new picture. Open the panel in
-              {' '}<Link to={libraryPath}>Overlays</Link> and save the boxes to confirm them.
+              {' '}<Link to={libraryPath}>Overlays</Link>, under <strong>Stats panel</strong>, and save the boxes to
+              confirm them.
             </p>
           )}
           {/* Stress reads the other way (Evoni, 2026-10-25): lower is better. */}
