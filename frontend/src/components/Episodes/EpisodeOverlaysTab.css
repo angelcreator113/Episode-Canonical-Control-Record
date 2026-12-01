@@ -576,3 +576,38 @@
   .eor-lib-name { margin-right: 0; }
   .eor-lib-count { display: block; }
 }
+
+/* Plan A (Evoni, 2026-11-30): the informational sections fold, in the same
+   clothes as the readiness board's Show library so the page reads the same
+   way all the way down. A section with work in it wears the warning border,
+   because the fold must never make work look optional. */
+.eot-fold {
+  margin-top: 18px; border: 1px solid var(--lala-lavender-line); border-radius: 12px;
+  background: var(--surface-bg); overflow: hidden;
+}
+.eot-fold.has-work { border-color: var(--warning-border); }
+.eot-fold-h { margin: 0; font-size: inherit; font-weight: inherit; }
+.eot-fold-head {
+  display: flex; align-items: center; gap: 8px; width: 100%; padding: 10px 12px;
+  background: none; border: 0; cursor: pointer; text-align: left;
+  font-family: var(--font-ui); font-size: 13px; color: var(--lala-ink);
+}
+.eot-fold-head:hover { background: var(--lala-lavender-soft); }
+.eot-fold-title { font-weight: 700; font-size: 15px; color: var(--text-primary); }
+.eot-fold-count { color: var(--lala-lavender-text); font-size: 12px; }
+.eot-fold-flag {
+  font-family: var(--font-ui); font-size: 11px; line-height: 1.6;
+  padding: 1px 7px; border-radius: 999px; white-space: nowrap;
+  border: 1px solid var(--warning-border); color: var(--warning-text); background: var(--warning-bg);
+}
+.eot-fold-chev { margin-left: auto; transition: transform 120ms ease; flex: 0 0 auto; }
+.eot-fold.is-open .eot-fold-chev { transform: rotate(180deg); }
+.eot-fold-body { padding: 0 12px 12px; }
+/* On a phone the count and the flag drop under the title rather than
+   squeezing it, and the body loses its side padding so a document card keeps
+   the full width it had before the fold (tested at 375px). */
+@media (max-width: 480px) {
+  .eot-fold-head { flex-wrap: wrap; gap: 4px 8px; }
+  .eot-fold-chev { margin-left: auto; }
+  .eot-fold-body { padding: 0 6px 10px; }
+}

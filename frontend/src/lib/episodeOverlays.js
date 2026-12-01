@@ -94,3 +94,75 @@ export function previewPiece(pieces = [], chosenKey = null) {
     || list.find((p) => p.image_url)
     || null;
 }
+
+/**
+ * Does a piece ask the producer for something? (Plan A, Evoni 2026-11-30,
+ * approved behaviours 3 and 4.)
+ *
+ * The two cases are deliberately different, because "not made" and "out of
+ * date" are not the same claim on the producer's attention:
+ *
+ *   outdated         always asks. Someone made this and the episode moved
+ *                    past it; that is real work waiting, whether the piece
+ *                    was required or chosen. It is also why an optional
+ *                    outdated piece still counts in the inventory above.
+ *   not made         asks only if the piece is required. A card nobody made
+ *                    is not a gap (pieceCounts says the same), so it must
+ *                    never pull a section open -- behaviour 4.
+ *   not_applicable   never asks: the episode cannot have it.
+ *
+ * A piece with no `requirement` is treated as required, matching pieceCounts.
+ */
+export function pieceAttention(piece) {
+  if (!piece || piece.requirement === 'not_applicable') return false;
+  if (piece.status === 'outdated') return true;
+  if (piece.status === 'approved') return false;
+  // Not made, or a status this client does not know.
+  return piece.requirement !== 'optional';
+}
+
+/** The episode's document pieces, in the pieces' own order. */
+export function documentPieces(pieces = []) {
+  return (pieces || []).filter((p) => p && DOCUMENT_KEYS.includes(p.key));
+}
+
+/**
+ * Should the documents section be open on its own account? True when any
+ * document piece asks for something. An episode with no event has no
+ * document pieces at all and no work to do here, so it stays closed and its
+ * own note says why.
+ */
+export function documentsAttention(pieces = []) {
+  return documentPieces(pieces).some(pieceAttention);
+}
+
+/**
+ * Should Lala's look be open on its own account? The look is informational --
+ * nothing here is made or approved on this tab -- so it asks for attention
+ * only when it is incomplete: no approved pieces yet (the producer has not
+ * locked the look), or a piece whose Producer Mode image has not been made,
+ * which is the one thing that would leave the Script tab with nothing to put
+ * on screen.
+ */
+export function lookAttention(wardrobe = []) {
+  const list = (wardrobe || []).filter(Boolean);
+  if (!list.length) return true;
+  return list.some((w) => !w.image_url);
+}
+
+/**
+ * What a section's automatic state depends on, as one string (behaviour 5).
+ *
+ * The producer's manual collapse is kept while this is unchanged and dropped
+ * when it moves, which is what "unless the underlying requirement materially
+ * changes" means in practice: closing the documents section and then having
+ * an invitation go out of date re-opens it, while closing it and switching
+ * size, re-reading the page or watching an unrelated count tick does not.
+ * Only the facts the rules above read are in it -- a piece's label, preview
+ * URL or cost moving is not a change in what is being asked for.
+ */
+export function sectionSignature(pieces = [], wardrobe = []) {
+  const docs = documentPieces(pieces).map((p) => `${p.key}:${p.status || '?'}:${p.requirement || '?'}`);
+  const look = (wardrobe || []).filter(Boolean).map((w) => `${w.key}:${w.image_url ? 'img' : 'none'}`);
+  return JSON.stringify({ docs, look });
+}
