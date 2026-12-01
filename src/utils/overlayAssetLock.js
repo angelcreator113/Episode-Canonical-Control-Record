@@ -54,6 +54,8 @@ const { RetryableConflictError, isLockConflict } = require('./episodeLocks');
 /** How long a retirement waits for the pictures it means to retire. */
 const LOCK_TIMEOUT = '10s';
 const OVERLAY_IN_USE = 'OVERLAY_IN_USE';
+/** The show's stats panel master cannot be retired while it holds the designation (#3983, Plan B1). */
+const PANEL_MASTER_DESIGNATED = 'PANEL_MASTER_DESIGNATED';
 
 /** Editing work still draws this picture: nothing was retired, and no option forces it. */
 class OverlayAssetInUseError extends Error {
@@ -65,6 +67,30 @@ class OverlayAssetInUseError extends Error {
     this.code = OVERLAY_IN_USE;
     this.blocked_by = blockedBy;
   }
+}
+
+/**
+ * The refusal when a retirement would take the show's stats panel master
+ * with it (Plan B1, Evoni 2026-12-01). Shaped like OverlayAssetInUseError so
+ * a route answers both the same way: a 409 with a code and the rows that
+ * blocked it.
+ */
+class PanelMasterDesignatedError extends Error {
+  constructor(message, blockedBy = []) {
+    super(message);
+    this.name = 'PanelMasterDesignatedError';
+    this.status = 409;
+    this.statusCode = 409;
+    this.code = PANEL_MASTER_DESIGNATED;
+    this.blocked_by = blockedBy;
+  }
+}
+
+/** jsonb arrives as an object; a `metadata::text` select arrives as a string. */
+function parseMetadata(metadata) {
+  if (!metadata) return null;
+  if (typeof metadata === 'object') return metadata;
+  try { return JSON.parse(metadata); } catch { return null; }
 }
 
 /**
@@ -136,13 +162,71 @@ async function refuseUsedOverlayAssets(sequelize, assetIds, transaction, { what 
   return [];
 }
 
+/**
+ * Refuses a retirement that would take the show's stats panel master with it
+ * (Plan B1, Evoni 2026-12-01; the hole #3983 recorded).
+ *
+ * `refuseUsedOverlayAssets` beside this one asks who *draws* a picture -- a
+ * live overlay item, a saved version. That question has nothing to say about
+ * a master nobody has placed yet, so a designated master that had never been
+ * put on a timeline could be deleted outright, and so could its overlay
+ * type, taking the designation and every configured number box with it.
+ *
+ * Deliberately NOT a query. It reads the rows `lockOverlayAssets` has
+ * already returned, which that helper selected FOR UPDATE in ascending id
+ * inside this transaction. So the designated state is read under the same
+ * lock the write will take, and a designation committed while this
+ * transaction waited for the lock is visible (READ COMMITTED, which
+ * lockOverlayAssets insists on). There is no second read to race with the
+ * first, no new lock to order against the existing one, and no new file for
+ * the lock-order guard to learn.
+ *
+ * EVERY designated row is reported, not the newest: `findPanel` resolves one
+ * master by `updated_at DESC`, but legacy data could hold more than one live
+ * designation, and protecting only the one `findPanel` happens to pick would
+ * leave the others deletable (requirement 10).
+ *
+ * Clearing the designation first -- "No longer the stats panel", which is
+ * itself an ADMIN's write -- is the way through, and the message says so.
+ *
+ * @param {Array<{id: string, metadata: *}>} lockedRows rows from lockOverlayAssets
+ * @param {{ what?: string }} opts
+ * @returns {Array} the rows that blocked it (empty when nothing did)
+ */
+function refuseDesignatedPanelAssets(lockedRows, { what = 'This picture' } = {}) {
+  const designated = (lockedRows || []).filter((row) => {
+    const meta = parseMetadata(row && row.metadata);
+    return Boolean(meta && meta.stats_panel);
+  }).map((row) => {
+    const meta = parseMetadata(row.metadata) || {};
+    const spots = Array.isArray(meta.stats_panel && meta.stats_panel.spots) ? meta.stats_panel.spots : [];
+    return { kind: 'stats_panel_master', asset_id: String(row.id), spots: spots.length };
+  });
+  if (!designated.length) return [];
+  const boxes = designated.reduce((n, d) => n + d.spots, 0);
+  throw new PanelMasterDesignatedError(
+    `${what} is the show's stats panel art${boxes ? `, with ${boxes} number box${boxes === 1 ? '' : 'es'} placed on it` : ''}. `
+    + 'Open it in the show\'s Overlays and choose "No longer the stats panel" first, then delete it. Nothing was changed.',
+    designated);
+}
+
 /** True for the refusal this module raises. */
 const isOverlayInUse = (err) => err instanceof OverlayAssetInUseError || err?.code === OVERLAY_IN_USE;
+
+/** True for the stats panel refusal. */
+const isPanelMasterDesignated = (err) => err instanceof PanelMasterDesignatedError
+  || err?.code === PANEL_MASTER_DESIGNATED;
 
 /**
  * A retirement path's error as the route should answer it: the refusal
  * itself (409 OVERLAY_IN_USE), a lost lock race as the house's retryable
  * 409, or the error unchanged.
+ *
+ * PANEL_MASTER_DESIGNATED needs no branch of its own: it is not a lock
+ * conflict, so it falls to `return err` and reaches the route with its own
+ * status and code intact, which is exactly what answerRetirementRefusal
+ * wants. A branch for it was tried and removed -- no test could tell it
+ * from its absence, because it changed nothing.
  */
 function asOverlayRetirementError(err) {
   if (isOverlayInUse(err)) return err;
@@ -153,11 +237,15 @@ function asOverlayRetirementError(err) {
 module.exports = {
   LOCK_TIMEOUT,
   OVERLAY_IN_USE,
+  PANEL_MASTER_DESIGNATED,
   OverlayAssetInUseError,
+  PanelMasterDesignatedError,
   requireReadCommitted,
   lockOverlayAssets,
   refuseUsedOverlayAssets,
+  refuseDesignatedPanelAssets,
   isOverlayInUse,
+  isPanelMasterDesignated,
   asOverlayRetirementError,
   labelFor,
 };
