@@ -33,7 +33,7 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
   let token;
 
   beforeAll(async () => {
-    token = TokenService.generateTokenPair({ id: 'test-honest', email: 'h@honest.dev', name: 'Honest', groups: ['USER', 'EDITOR'], role: 'USER' }).accessToken;
+    token = TokenService.generateTokenPair({ id: 'test-honest', email: 'h@honest.dev', name: 'Honest', groups: ['USER', 'ADMIN'], role: 'ADMIN' }).accessToken;
     await run(`INSERT INTO shows (id, name, slug, created_at, updated_at) VALUES (:show, :n, :n, NOW(), NOW())`, { show, n: `honest-${show.slice(0, 8)}` });
     const type = (id, key, name, isHome) => run(
       `INSERT INTO ui_overlay_types (id, show_id, type_key, name, category, beat, description, prompt, sort_order, is_home, created_at, updated_at)

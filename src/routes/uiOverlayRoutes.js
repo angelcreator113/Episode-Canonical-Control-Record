@@ -131,7 +131,7 @@ router.get('/:showId/usage', requireAuth, async (req, res) => {
 });
 
 // POST /api/v1/ui-overlays/:showId/generate-all — start generating all missing overlays (async)
-router.post('/:showId/generate-all', requireAuth, async (req, res) => {
+router.post('/:showId/generate-all', requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const models = require('../models');
     const { generateAllOverlays } = require('../services/uiOverlayService');
@@ -263,7 +263,7 @@ router.get('/:showId/debug', requireAuth, authorize(['ADMIN']), async (req, res)
 });
 
 // POST /api/v1/ui-overlays/:showId/generate/:overlayType — generate (or regenerate) single overlay
-router.post('/:showId/generate/:overlayType', requireAuth, async (req, res) => {
+router.post('/:showId/generate/:overlayType', requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const models = require('../models');
     const { generateOverlay, getAllOverlayTypes } = require('../services/uiOverlayService');
@@ -339,7 +339,7 @@ router.post('/:showId/remove-bg/:assetId', requireAuth, authorize(['ADMIN']), as
 // Replaces the type's main image. Variants (a variant_label body field) were
 // removed (Evoni, 2026-10-07, Lala's Phone step 2): the field is ignored, and
 // variant images uploaded before stay as they are.
-router.post('/:showId/upload/:overlayType', requireAuth, upload.single('image'), async (req, res) => {
+router.post('/:showId/upload/:overlayType', requireAuth, authorize(['ADMIN']), upload.single('image'), async (req, res) => {
   try {
     const models = require('../models');
     const { getAllOverlayTypes, uploadOverlayToS3 } = require('../services/uiOverlayService');
@@ -389,7 +389,7 @@ router.post('/:showId/upload/:overlayType', requireAuth, upload.single('image'),
 // ── PHONE FRAME (custom device frame image) ────────────────────────────────
 
 // POST /api/v1/ui-overlays/:showId/frame — upload a custom phone frame image
-router.post('/:showId/frame', requireAuth, upload.single('frame'), async (req, res) => {
+router.post('/:showId/frame', requireAuth, authorize(['ADMIN']), upload.single('frame'), async (req, res) => {
   try {
     const models = require('../models');
     const { uploadOverlayToS3 } = require('../services/uiOverlayService');
@@ -445,7 +445,7 @@ router.get('/:showId/frame', requireAuth, async (req, res) => {
 });
 
 // DELETE /api/v1/ui-overlays/:showId/frame — remove custom phone frame, revert to built-in
-router.delete('/:showId/frame', requireAuth, async (req, res) => {
+router.delete('/:showId/frame', requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const models = require('../models');
     const showId = req.params.showId;
@@ -463,7 +463,7 @@ router.delete('/:showId/frame', requireAuth, async (req, res) => {
 });
 
 // PUT /api/v1/ui-overlays/:showId/global-fit — save global image fit settings for all screens
-router.put('/:showId/global-fit', requireAuth, async (req, res) => {
+router.put('/:showId/global-fit', requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const models = require('../models');
     const showId = req.params.showId;
@@ -488,7 +488,7 @@ router.put('/:showId/global-fit', requireAuth, async (req, res) => {
 // show, so Producer Mode and the Episode preview show the same device (Task #1964).
 // Unlike /global-fit, a missing PageContent model is an error, never a silent success.
 const PHONE_SKIN_PATTERN = /^[a-z0-9_-]{1,32}$/;
-router.put('/:showId/phone-skin', requireAuth, async (req, res) => {
+router.put('/:showId/phone-skin', requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const models = require('../models');
     const showId = req.params.showId;
@@ -532,7 +532,7 @@ router.get('/:showId/style-prefix', requireAuth, async (req, res) => {
 });
 
 // PUT /api/v1/ui-overlays/:showId/style-prefix — set show's style prefix
-router.put('/:showId/style-prefix', requireAuth, async (req, res) => {
+router.put('/:showId/style-prefix', requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const models = require('../models');
     const { style_prefix } = req.body;
@@ -558,7 +558,7 @@ router.put('/:showId/style-prefix', requireAuth, async (req, res) => {
 const NO_LIVE_IMAGE = "That image was replaced or removed. Reload Lala's Phone and try again.";
 const updatedNothing = (meta) => meta && typeof meta.rowCount === 'number' && meta.rowCount === 0;
 
-router.put('/:showId/category/:assetId', requireAuth, presentationByAssetId, async (req, res) => {
+router.put('/:showId/category/:assetId', requireAuth, authorize(['ADMIN']), presentationByAssetId, async (req, res) => {
   try {
     const models = require('../models');
     const { category, name } = req.body;
@@ -595,7 +595,7 @@ router.put('/:showId/category/:assetId', requireAuth, presentationByAssetId, asy
 // ── IMAGE FIT (resize/position settings) ────────────────────────────────
 
 // PUT /api/v1/ui-overlays/:showId/image-fit/:assetId — save image fit settings
-router.put('/:showId/image-fit/:assetId', requireAuth, presentationByAssetId, async (req, res) => {
+router.put('/:showId/image-fit/:assetId', requireAuth, authorize(['ADMIN']), presentationByAssetId, async (req, res) => {
   try {
     const models = require('../models');
     const { image_fit } = req.body;
@@ -628,7 +628,7 @@ router.put('/:showId/image-fit/:assetId', requireAuth, presentationByAssetId, as
 // ── SCREEN LINKS (tap zones with icon overlays) ───────────────────────────
 
 // PUT /api/v1/ui-overlays/:showId/screen-links/:assetId — save screen links for an overlay
-router.put('/:showId/screen-links/:assetId', requireAuth, presentationByAssetId, async (req, res) => {
+router.put('/:showId/screen-links/:assetId', requireAuth, authorize(['ADMIN']), presentationByAssetId, async (req, res) => {
   try {
     const models = require('../models');
     const { validateScreenLinks } = require('../services/phoneConditionSchema');
@@ -692,7 +692,7 @@ router.get('/:showId/screen-links/:assetId', requireAuth, async (req, res) => {
 });
 
 // POST /api/v1/ui-overlays/:showId/screen-links/:assetId/icon — upload icon image for a link zone
-router.post('/:showId/screen-links/:assetId/icon', requireAuth, presentationByAssetId, upload.single('icon'), async (req, res) => {
+router.post('/:showId/screen-links/:assetId/icon', requireAuth, authorize(['ADMIN']), presentationByAssetId, upload.single('icon'), async (req, res) => {
   try {
     const models = require('../models');
     const { uploadOverlayToS3 } = require('../services/uiOverlayService');
@@ -779,7 +779,7 @@ function contentZonesProblem(zones) {
 }
 
 // PUT /api/v1/ui-overlays/:showId/content-zones/:assetId — save content zones for an overlay
-router.put('/:showId/content-zones/:assetId', requireAuth, presentationByAssetId, async (req, res) => {
+router.put('/:showId/content-zones/:assetId', requireAuth, authorize(['ADMIN']), presentationByAssetId, async (req, res) => {
   try {
     const models = require('../models');
     const { content_zones } = req.body;
@@ -851,7 +851,7 @@ router.get('/:showId/types/suggest-links/:iconName', requireAuth, async (req, re
 // ── OVERLAY TYPE CRUD ─────────────────────────────────────────────────────
 
 // POST /api/v1/ui-overlays/:showId/types — create an overlay type
-router.post('/:showId/types', requireAuth, async (req, res) => {
+router.post('/:showId/types', requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const models = require('../models');
     const { v4: uuidv4 } = require('uuid');
@@ -931,7 +931,7 @@ router.post('/:showId/types', requireAuth, async (req, res) => {
 });
 
 // PUT /api/v1/ui-overlays/:showId/types/:typeId — update a custom overlay type
-router.put('/:showId/types/:typeId', requireAuth, async (req, res) => {
+router.put('/:showId/types/:typeId', requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const models = require('../models');
     const { name, category, beat, description, prompt, sort_order, opens_screen, is_home } = req.body;
@@ -996,7 +996,7 @@ router.put('/:showId/types/:typeId', requireAuth, async (req, res) => {
 });
 
 // DELETE /api/v1/ui-overlays/:showId/types/:typeId — soft-delete a custom overlay type
-router.delete('/:showId/types/:typeId', requireAuth, async (req, res) => {
+router.delete('/:showId/types/:typeId', requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const models = require('../models');
     const showId = req.params.showId;
@@ -1134,7 +1134,7 @@ router.delete('/:showId/types/:typeId', requireAuth, async (req, res) => {
 });
 
 // DELETE /api/v1/ui-overlays/:showId/asset/:assetId — soft-delete an overlay asset
-router.delete('/:showId/asset/:assetId', requireAuth, presentationByAssetId, async (req, res) => {
+router.delete('/:showId/asset/:assetId', requireAuth, authorize(['ADMIN']), presentationByAssetId, async (req, res) => {
   try {
     const models = require('../models');
     const { showId, assetId } = req.params;
@@ -1190,7 +1190,7 @@ function sendStatsPanelError(res, err, where) {
 }
 
 // PUT /api/v1/ui-overlays/:showId/stats-panel/:assetId — save the panel's number boxes on its art
-router.put('/:showId/stats-panel/:assetId', requireAuth, async (req, res) => {
+router.put('/:showId/stats-panel/:assetId', requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const { saveSpots } = require('../services/statsPanelService');
     const data = await saveSpots(require('../models'), req.params.showId, req.params.assetId, req.body?.spots);
@@ -1239,7 +1239,7 @@ router.get('/:showId/stats-panel/episode/:episodeId/state', requireAuth, async (
 // POST /api/v1/ui-overlays/:showId/stats-panel/episode/:episodeId/generate?size=1080p|4k
 // — make the episode's stats panel and point the episode at it. Idempotent:
 // asking again with nothing changed returns the same panel and writes nothing.
-router.post('/:showId/stats-panel/episode/:episodeId/generate', requireAuth, async (req, res) => {
+router.post('/:showId/stats-panel/episode/:episodeId/generate', requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const { generatePanel } = require('../services/statsPanelService');
     const data = await generatePanel(require('../models'), {

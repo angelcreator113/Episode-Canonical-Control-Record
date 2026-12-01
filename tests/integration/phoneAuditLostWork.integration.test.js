@@ -35,7 +35,7 @@ const metaOf = async (id) => {
   let token;
 
   beforeAll(async () => {
-    token = TokenService.generateTokenPair({ id: 'test-lost', email: 'l@lost.dev', name: 'Lost', groups: ['USER', 'EDITOR'], role: 'USER' }).accessToken;
+    token = TokenService.generateTokenPair({ id: 'test-lost', email: 'l@lost.dev', name: 'Lost', groups: ['USER', 'ADMIN'], role: 'ADMIN' }).accessToken;
     await run(`INSERT INTO shows (id, name, slug, created_at, updated_at) VALUES (:show, :n, :n, NOW(), NOW())`, { show, n: `lost-${show.slice(0, 8)}` });
     await run(`INSERT INTO episodes (id, show_id, title, episode_number, status, created_at, updated_at)
                VALUES (:ep, :show, 'Gala', 1, 'draft', NOW(), NOW())`, { ep, show });

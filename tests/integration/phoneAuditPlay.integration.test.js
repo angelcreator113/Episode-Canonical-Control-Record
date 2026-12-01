@@ -69,6 +69,9 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
   });
 
   const auth = (r) => r.set('Authorization', `Bearer ${token}`);
+  const asAdmin = (r) => r.set('Authorization', `Bearer ${TokenService.generateTokenPair(
+    { id: `${userId}-admin-upload`, email: 'admin@audit.dev', name: 'Admin', groups: ['ADMIN'], role: 'ADMIN' },
+  ).accessToken}`);
   const missions = `/api/v1/ui-overlays/${show}/missions`;
   const phoneState = `/api/v1/episodes/${ep}/phone-state`;
   const reset = () => auth(request(app).post(`${phoneState}/reset`));
@@ -147,7 +150,10 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
   });
 
   test('an upload that is not an image is refused with the reason', async () => {
-    const res = await auth(request(app).post(`/api/v1/ui-overlays/${show}/upload/mail_panel`))
+    // #3986 made the upload an ADMIN's. The suite's own token is an editor
+    // on purpose (the remove-bg test above proves a non-ADMIN is refused
+    // before the show is looked at), so this one request carries an ADMIN.
+    const res = await asAdmin(request(app).post(`/api/v1/ui-overlays/${show}/upload/mail_panel`))
       .attach('image', Buffer.from('<script>alert(1)</script>'), { filename: 'x.html', contentType: 'text/html' });
     expect(res.status).toBe(400);
     expect(res.body.error).toBe('Only PNG, JPEG, WebP or GIF images can be uploaded.');

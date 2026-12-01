@@ -40,7 +40,7 @@ const q = (sql, replacements = {}) => sequelize.query(sql, { replacements, type:
   const FIT = { mode: 'cover', x: 50, y: 40, scale: 1.1 };
 
   beforeAll(async () => {
-    token = TokenService.generateTokenPair({ id: 'test-phone', email: 'p@phone.dev', name: 'Phone', groups: ['USER', 'EDITOR'], role: 'USER' }).accessToken;
+    token = TokenService.generateTokenPair({ id: 'test-phone', email: 'p@phone.dev', name: 'Phone', groups: ['USER', 'ADMIN'], role: 'ADMIN' }).accessToken;
     await run(`INSERT INTO shows (id, name, slug, created_at, updated_at) VALUES (:show, :n, :n, NOW(), NOW())`, { show, n: `phone-${show.slice(0, 8)}` });
     await run(`INSERT INTO ui_overlay_types (id, show_id, type_key, name, category, prompt, created_at, updated_at)
                VALUES (:id, :show, 'scr_home', 'Home', 'phone', 'A phone home screen', NOW(), NOW())`, { id: uuid(), show });

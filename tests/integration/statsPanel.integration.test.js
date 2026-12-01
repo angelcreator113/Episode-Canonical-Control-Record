@@ -42,7 +42,7 @@ function pngDataUrl(width, height, fill) {
   let token;
 
   beforeAll(async () => {
-    token = TokenService.generateTokenPair({ id: 'test-user-stats-panel', email: 'ed@stats-panel.dev', name: 'Ed', groups: ['USER', 'EDITOR'], role: 'USER' }).accessToken;
+    token = TokenService.generateTokenPair({ id: 'test-user-stats-panel', email: 'ed@stats-panel.dev', name: 'Ed', groups: ['USER', 'ADMIN'], role: 'ADMIN' }).accessToken;
     for (const [id, name] of [[ids.show, 'Panel'], [ids.bare, 'NoPanel']]) {
       await run('INSERT INTO shows (id, name, slug, created_at, updated_at) VALUES (:id, :name, :slug, NOW(), NOW())',
         { id, name: `${name} ${tag}`, slug: `${name.toLowerCase()}-${tag}` });
