@@ -10,7 +10,7 @@ const { protectDocumentPresentations } = require('../utils/documentPresentationA
 // presentation is kept by its document and is not one of the phone's (V2-2a).
 const presentationByAssetId = protectDocumentPresentations((req) => req.params.assetId);
 const { isBudgetError } = require('../services/imageCostService');
-const { lockOverlayAssets, refuseUsedOverlayAssets, asOverlayRetirementError } = require('../utils/overlayAssetLock');
+const { lockOverlayAssets, refuseUsedOverlayAssets, refuseDesignatedPanelAssets, asOverlayRetirementError } = require('../utils/overlayAssetLock');
 
 /**
  * S1a (Evoni, 2026-11-28): a retirement refused because editing work still
@@ -1031,6 +1031,18 @@ router.delete('/:showId/types/:typeId', requireAuth, authorize(['ADMIN']), async
       const lockedAssets = await lockOverlayAssets(models.sequelize, { where: assetWhere, replacements: assetReplacements }, transaction);
       await refuseUsedOverlayAssets(models.sequelize, lockedAssets.map((r) => r.id), transaction,
         { what: `The "${deletedKey}" screen` });
+      // Plan B1 (Evoni, 2026-12-01): and refused outright if one of those
+      // images is the show's stats panel art. Read from the rows the lock
+      // above already returned, so it is the same lock and the same
+      // transaction -- see refuseDesignatedPanelAssets.
+      //
+      // What keeps the type, its images, the icons' opens_screen and every
+      // zone as they were is the TRANSACTION, not this line's position: the
+      // throw rolls back whatever had been written. The position is here so
+      // that a refused delete does no work it will only undo -- a mutation
+      // moving it after the writes was caught by the statement test in
+      // statsPanelMasterProtection, not by any data assertion.
+      refuseDesignatedPanelAssets(lockedAssets, { what: `The "${deletedKey}" screen` });
       await models.sequelize.query(
         `UPDATE assets SET deleted_at = NOW(), updated_at = NOW() WHERE ${assetWhere}`,
         { replacements: assetReplacements, transaction }
@@ -1150,6 +1162,11 @@ router.delete('/:showId/asset/:assetId', requireAuth, authorize(['ADMIN']), pres
       const locked = await lockOverlayAssets(models.sequelize, { where, replacements }, transaction);
       if (!locked.length) return [];
       await refuseUsedOverlayAssets(models.sequelize, locked.map((r) => r.id), transaction, { what: 'This picture' });
+      // Plan B1: a designated stats panel master is not deleted, whether or
+      // not any edit draws it (the hole #3983 recorded). Before the UPDATE
+      // for the same reason as the type path above: the rollback is the
+      // transaction's, the ordering only avoids needless work.
+      refuseDesignatedPanelAssets(locked, { what: 'This picture' });
       const [updated] = await models.sequelize.query(
         `UPDATE assets SET deleted_at = NOW(), updated_at = NOW() WHERE ${where} RETURNING id`,
         { replacements, transaction }
