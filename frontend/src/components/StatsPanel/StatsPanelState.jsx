@@ -134,6 +134,18 @@ export default function StatsPanelState({ showId, episode, editorPath }) {
         </p>
       )}
 
+      {/* Source freshness is not approval (Evoni, 2026-12-01, requirement 3):
+          the kept panel can be exactly what the sources would draw while the
+          boxes on it have never been checked against the artwork underneath.
+          Said on 'current' as well as 'outdated', because 'current' is the
+          state a producer reads as "this one is done". */}
+      {state?.positions_reviewed === false && (
+        <p className="spx-warn" role="status" data-testid="spx-state-review">
+          <AlertTriangle size={13} aria-hidden="true" /> The number positions on this panel have not been
+          checked against the panel art that is under them now. Confirm them in the show&apos;s Overlays,
+          then make the panel again if you move any.
+        </p>
+      )}
       {kind === 'outdated' && (
         <>
           <p className="spx-warn" role="status" data-testid="spx-state-outdated">

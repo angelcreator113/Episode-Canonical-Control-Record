@@ -87,8 +87,16 @@ export function statsPanelGraphics(state) {
   const panel = state && state.panel;
   if (!panel || !panel.asset_id || !panel.url) return [];
   const outdated = state.state === 'outdated';
+  // The catalogue is where a panel gets picked up and placed, so it must not
+  // offer source freshness as approval (Evoni, 2026-12-01, requirement 5).
+  // An unreviewed panel is still listed and still placeable -- nothing is
+  // blocked -- but it says what it is.
+  const unreviewed = state.positions_reviewed === false;
+  const note = outdated ? 'Episode · stats panel · outdated'
+    : unreviewed ? 'Episode · stats panel · number positions not checked'
+      : 'Episode · stats panel';
   return [entry(panel.asset_id, panel.url, 'Stats panel',
-    outdated ? 'Episode · stats panel · outdated' : 'Episode · stats panel')];
+    outdated && unreviewed ? `${note} · number positions not checked` : note)];
 }
 
 /**

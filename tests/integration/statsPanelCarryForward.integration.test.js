@@ -285,4 +285,84 @@ const SPOTS = [
     // Whereas carriedFrom now carries it.
     expect(carriedFrom(JSON.stringify(oldMeta)).stats_panel).toBeTruthy();
   });
+  // ── requirement 4 · freshness and position review, kept apart ──────────
+  describe('panelState: source freshness and position review are separate', () => {
+    const SIZE = '1080p';
+
+    /** A show with a designated panel and the numbers it needs to draw. */
+    const ready = async () => {
+      const show = await freshShow();
+      const master = await panelWithSpots(show, 'stats_art');
+      const [ep] = await rows(
+        `INSERT INTO episodes (id, show_id, episode_number, title, created_at, updated_at)
+         VALUES (:id, :show, 1, 'Ep', NOW(), NOW()) RETURNING id`,
+        { id: uuid(), show });
+      return { show, master, episodeId: ep.id };
+    };
+
+    test('a designated master nobody has replaced reports positions_reviewed true', async () => {
+      const { show, episodeId } = await ready();
+      const st = await stats.panelState(models, show, episodeId, SIZE);
+      expect(st.positions_reviewed).toBe(true);
+      // `state` is about the sources, and says nothing about review.
+      expect(st.state).toBe('missing');          // no panel made for the episode yet
+      expect(st.fingerprint).toEqual(expect.any(String));
+    });
+
+    test('after the art is replaced it reports positions_reviewed false, and `state` keeps its own meaning', async () => {
+      const { show, episodeId } = await ready();
+      const before = await stats.panelState(models, show, episodeId, SIZE);
+
+      await replace(show, 'stats_art', 'https://example.invalid/new-art.png');
+
+      const after = await stats.panelState(models, show, episodeId, SIZE);
+      expect(after.positions_reviewed).toBe(false);
+      // Requirement 1: `state` still answers source freshness only. Nothing
+      // about it changed because of the review flag.
+      expect(after.state).toBe(before.state);
+      // And the sources DID move -- it is a different master -- so the
+      // fingerprint moved with them. The two facts are independent, and both
+      // are reported.
+      expect(after.fingerprint).not.toBe(before.fingerprint);
+    });
+
+    test('the producer confirming the boxes flips it back, with no regeneration', async () => {
+      const { show, episodeId } = await ready();
+      await replace(show, 'stats_art', 'https://example.invalid/new-art2.png');
+      const unreviewed = await stats.panelState(models, show, episodeId, SIZE);
+      expect(unreviewed.positions_reviewed).toBe(false);
+
+      // The existing confirmation workflow, unchanged: save the boxes again.
+      const current = await live(show, 'stats_art');
+      await stats.saveSpots(models, show, current.id, SPOTS);
+
+      const confirmed = await stats.panelState(models, show, episodeId, SIZE);
+      expect(confirmed.positions_reviewed).toBe(true);
+      // Requirement 8: confirming boxes that did not move changes nothing a
+      // panel would be drawn from, so the fingerprint is identical and no
+      // episode needs making again.
+      expect(confirmed.fingerprint).toBe(unreviewed.fingerprint);
+      expect(confirmed.state).toBe(unreviewed.state);
+    });
+
+    test('a replacement that moves the boxes is outdated AND unreviewed, by the existing path', async () => {
+      const { show, episodeId } = await ready();
+      await replace(show, 'stats_art', 'https://example.invalid/new-art3.png');
+      const a = await stats.panelState(models, show, episodeId, SIZE);
+      // Now the producer moves a box on review: the sources change too.
+      const current = await live(show, 'stats_art');
+      await stats.saveSpots(models, show, current.id, [{ ...SPOTS[0], x: 55 }, SPOTS[1]]);
+      const b = await stats.panelState(models, show, episodeId, SIZE);
+      expect(b.positions_reviewed).toBe(true);
+      expect(b.fingerprint).not.toBe(a.fingerprint);   // a panel made before would read outdated
+    });
+
+    test('the flag is per show: replacing one show\'s art does not mark another\'s', async () => {
+      const mine = await ready();
+      const theirs = await ready();
+      await replace(mine.show, 'stats_art', 'https://example.invalid/mine.png');
+      expect((await stats.panelState(models, mine.show, mine.episodeId, SIZE)).positions_reviewed).toBe(false);
+      expect((await stats.panelState(models, theirs.show, theirs.episodeId, SIZE)).positions_reviewed).toBe(true);
+    });
+  });
 });

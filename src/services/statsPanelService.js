@@ -605,11 +605,34 @@ async function panelState(models, showId, episodeId, size = '1080p') {
   const sources = await captureSources(models, showId, episodeId, size);
   const fingerprint = sourceFingerprint(sources);
   const kept = await currentPanel(models.sequelize, showId, episodeId);
-  if (!kept) return { state: 'missing', current: false, fingerprint, panel: null, reason: 'No stats panel has been made for this episode yet.' };
+  // Two independent questions, deliberately not folded into one (Evoni,
+  // 2026-12-01, Decision 1 requirements 1 and 2).
+  //
+  //   `state`              source-data freshness, and nothing else: would
+  //                        the sources as they stand now draw the panel the
+  //                        episode is pointing at? Its meaning is unchanged.
+  //   positions_reviewed   has a producer confirmed where the number boxes
+  //                        sit on the artwork that is under them now? False
+  //                        after the master's art was replaced beneath saved
+  //                        boxes (#3983) and until the producer saves them
+  //                        again.
+  //
+  // The second is read from the MASTER, not from the kept panel's own record,
+  // and that is the substantive decision here. Confirming boxes that have not
+  // moved leaves every spot value identical, so the fingerprint does not move
+  // and the drawing is byte for byte what a confirmed generation would have
+  // produced: a panel made before the confirmation needs no regeneration once
+  // it happens. If the producer DOES move a box on review, the spots change,
+  // the fingerprint changes and the kept panel reads 'outdated' through the
+  // existing path. So one flag on the master answers it for every consumer,
+  // with nothing new persisted and no episode rewritten.
+  const positionsReviewed = sources.panel.needs_position_review !== true;
+  const base = { fingerprint, positions_reviewed: positionsReviewed };
+  if (!kept) return { ...base, state: 'missing', current: false, panel: null, reason: 'No stats panel has been made for this episode yet.' };
   if (kept.fingerprint !== fingerprint) {
-    return { state: 'outdated', current: false, fingerprint, panel: kept, reason: 'The panel art, an icon or the numbers have changed since this panel was made.' };
+    return { ...base, state: 'outdated', current: false, panel: kept, reason: 'The panel art, an icon or the numbers have changed since this panel was made.' };
   }
-  return { state: 'current', current: true, fingerprint, panel: kept, reason: null };
+  return { ...base, state: 'current', current: true, panel: kept, reason: null };
 }
 
 /**
@@ -751,6 +774,11 @@ async function generatePanel(models, { showId, episodeId, size = '1080p' }) {
             // database comparison and not in place of it (Decision 1).
             panel_sha256: stored.sha256,
             master_sha256: inputs.master ? inputs.master.sha256 : null,
+            // Whether the boxes had been confirmed against this artwork when
+            // this panel was drawn (#3983). Recorded for the asset's own
+            // history; readiness is answered from the master's current flag,
+            // not from this, so an older asset is never reinterpreted.
+            positions_reviewed: inputs.panel.needs_position_review !== true,
             icon_sha256: Object.fromEntries(Object.entries(inputs.iconBytes).map(([k, v]) => [k, v.sha256])),
             drawn_at: new Date().toISOString(),
           },
