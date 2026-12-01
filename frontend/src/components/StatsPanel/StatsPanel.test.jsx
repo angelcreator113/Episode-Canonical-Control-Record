@@ -112,7 +112,12 @@ describe('EpisodeStatsPanel', () => {
       ? Promise.reject(Object.assign(new Error('no'), { response: { data: { code: 'NO_PANEL', error: 'Set up the stats panel first' } } }))
       : Promise.resolve({ data: { data: [] } })));
     renderPanel();
-    expect((await screen.findByTestId('eot-stats-none')).textContent).toMatch(/Use as stats panel/);
+    // Plan B2: setup is a section on the show's Overlays page, not a card
+    // action, so the empty state points there by name.
+    const none = await screen.findByTestId('eot-stats-none');
+    expect(none.textContent).toMatch(/Stats panel/);
+    expect(none.textContent).toMatch(/choose the\s+artwork/);
+    expect(none.textContent).not.toMatch(/Use as stats panel/);
     expect(screen.queryByTestId('eot-stats-download-1080p')).toBeNull();
   });
   // #3983: the art can be regenerated or re-uploaded under the boxes. The

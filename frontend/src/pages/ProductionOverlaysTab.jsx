@@ -27,6 +27,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { Sparkles, Loader2, Upload, Trash2, Download, X, Plus, ImageOff, Ruler, Gauge } from 'lucide-react';
 import api from '../services/api';
 import StatsPanelEditor from '../components/StatsPanel/StatsPanelEditor';
+import StatsPanelSetup from '../components/StatsPanel/StatsPanelSetup';
 import { episodesUsing, usageLine, libraryTiles, overlayState } from '../lib/showOverlays';
 import './ProductionOverlaysTab.css';
 
@@ -61,10 +62,11 @@ export default function ProductionOverlaysTab({ showId: propShowId }) {
   const [sizesOpen, setSizesOpen] = useState(false);
   // The overlay whose stats panel boxes are being edited (Task 3164).
   const [panelFor, setPanelFor] = useState(null);
-  // The one overlay that holds the show's stats panel designation, if any.
-  // A show has one master, so the "Use as stats panel" action belongs to
-  // that card, and to every card only while no master is set at all.
-  const panelHolder = overlays.find((o) => o && o.stats_panel) || null;
+  const [designations, setDesignations] = useState([]);
+  // Every live stats panel designation, as the list endpoint reports them
+  // (Plan B2). The authoritative answer, re-read after every save and clear:
+  // the per-overlay `stats_panel` field below sees only each type's primary
+  // asset, so it cannot see a legacy conflict at all.
   const fileInputRef = useRef(null);
   const uploadTarget = useRef(null);
 
@@ -84,15 +86,24 @@ export default function ProductionOverlaysTab({ showId: propShowId }) {
   }, [propShowId]);
 
   const load = useCallback((withSpinner) => {
-    if (!showId) return;
+    if (!showId) return undefined;
     if (withSpinner) setLoading(true);
-    api.get(`/api/v1/ui-overlays/${showId}`)
-      .then((r) => setOverlays((r.data?.data || []).filter((o) => o.category === 'production')))
-      .catch((err) => { console.error('[ShowOverlays] load failed:', err); setOverlays([]); })
+    // Returned so a save or a clear can await the re-read and never leave a
+    // stale designation on screen (Plan B2 requirement 6).
+    const overlaysRead = api.get(`/api/v1/ui-overlays/${showId}`)
+      .then((r) => {
+        setOverlays((r.data?.data || []).filter((o) => o.category === 'production'));
+        // The inventory is deliberately NOT filtered by category: a legacy
+        // designation can sit on artwork of any category, and hiding it
+        // would hide the conflict this exists to surface.
+        setDesignations(Array.isArray(r.data?.stats_panel_designations) ? r.data.stats_panel_designations : []);
+      })
+      .catch((err) => { console.error('[ShowOverlays] load failed:', err); setOverlays([]); setDesignations([]); })
       .finally(() => setLoading(false));
     api.get(`/api/v1/ui-overlays/${showId}/usage`)
       .then((r) => setUsage(r.data?.data || {}))
       .catch((err) => { console.error('[ShowOverlays] usage load failed:', err); setUsage({}); });
+    return overlaysRead;
   }, [showId]);
 
   useEffect(() => { load(true); }, [load]);
@@ -236,6 +247,27 @@ export default function ProductionOverlaysTab({ showId: propShowId }) {
         </div>
       </header>
 
+      {showId && !loading && (
+        <StatsPanelSetup
+          showId={showId}
+          overlays={overlays}
+          designations={designations}
+          editableAssetIds={overlays.filter((o) => o.asset_id).map((o) => o.asset_id)}
+          flash={flash}
+          onEdit={(assetId) => {
+            // The editor edits an overlay row, because that row carries the
+            // real spots. The inventory carries only a COUNT, so opening the
+            // editor from it would hand the editor an empty spot list and the
+            // next save would wipe the boxes. So only a designation whose
+            // asset is in the list is editable here, and StatsPanelSetup
+            // offers the action only for those (`editable`).
+            const found = overlays.find((o) => o.asset_id === assetId);
+            if (found) setPanelFor(found);
+          }}
+          onChanged={() => load(false)}
+        />
+      )}
+
       {sizesOpen && (
         <section className="sol-sizes" data-testid="sol-sizes">
           <strong>Upload sizes</strong>
@@ -287,21 +319,15 @@ export default function ProductionOverlaysTab({ showId: propShowId }) {
                     <button type="button" className="sol-btn" onClick={() => pickUpload(o)} disabled={!!busy} data-testid={`sol-upload-${o.id}`}>
                       {isBusy('upload') ? <Loader2 size={14} className="sol-spin" aria-hidden="true" /> : <Upload size={14} aria-hidden="true" />} Upload
                     </button>
-                    {/* The stats panel's art (Evaluated per card; Evoni,
-                        2026-11-30). This used to appear on EVERY overlay with
-                        a picture -- the Start button, the cursors, the Login
-                        screen -- because the original rule was "any overlay
-                        with a picture can be the panel's art". A show has one
-                        master, so once it is set the action belongs to that
-                        card alone: elsewhere it was only ever a way to take
-                        the designation by mis-click. Before one is set it
-                        stays offered, so a show can still be configured.
-                        The server enforces the same single designation. */}
-                    {o.url && (o.stats_panel || !panelHolder) && (
-                      <button type="button" className={`sol-btn${o.stats_panel ? ' is-panel' : ''}`} onClick={() => setPanelFor(o)} disabled={!!busy} data-testid={`sol-panel-${o.id}`}>
-                        <Gauge size={14} aria-hidden="true" /> {o.stats_panel ? 'Stats panel' : 'Use as stats panel'}
-                      </button>
-                    )}
+                    {/* The stats panel designation is NOT a card action any
+                        more (Plan B2, Evoni 2026-12-01). It lived here, on
+                        every overlay with a picture, which made the show's
+                        panel something a producer took by mis-click and
+                        discovered by clicking around; the 2026-11-30 narrowing cut it to
+                        one card, and this removes it. Choosing the artwork,
+                        placing the numbers and clearing the mark all happen
+                        in the Stats panel section above, where clearing asks
+                        first. */}
                     {o.url && (
                       <button type="button" className="sol-icon" onClick={() => download(o)} aria-label={`Download ${o.name}`}>
                         <Download size={15} />
@@ -329,8 +355,12 @@ export default function ProductionOverlaysTab({ showId: propShowId }) {
           overlays={overlays}
           onClose={() => setPanelFor(null)}
           onSaved={(o, spots) => {
-            setOverlays((list) => list.map((x) => (x.id === o.id ? { ...x, stats_panel: spots ? { spots } : null } : x)));
             flash(spots ? 'Stats panel saved' : 'No longer the stats panel');
+            // Requirement 6: re-read rather than patch. The local copy cannot
+            // know whether the save created the show's first designation or
+            // changed one of several, and the setup section above is driven by
+            // the server's inventory.
+            load(false);
           }}
         />
       )}

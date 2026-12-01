@@ -1,109 +1,364 @@
 /**
- * Assets → Overlays and the stats panel (Task 3164): an overlay with a
- * picture can be the panel's art; its card opens the panel editor, and a
- * saved panel is marked on its card. The Sizes help gives the panel's size.
+ * Assets → Overlays and the stats panel (Task 3164, and Plan B2: Evoni,
+ * 2026-12-01).
+ *
+ * The designation used to be a card action. It appeared on every overlay
+ * with a picture, so the show's panel was something a producer took by
+ * mis-click and discovered by clicking around; the 2026-11-30 narrowing cut
+ * it to one card, and Plan B2 removes it entirely. Choosing the artwork,
+ * placing the numbers and clearing the mark now happen in one Stats panel
+ * setup section, driven by the authoritative `stats_panel_designations`
+ * inventory the list endpoint reports.
+ *
+ * These are the same guarantees the card-action tests held -- the panel can
+ * be configured, an unrelated overlay cannot take the designation, and a
+ * configured master stays editable -- restated against the section, plus
+ * what the section adds: the picker, the empty library, the confirmation
+ * before clearing, and the legacy conflict.
  */
 import { vi, beforeEach, test, expect } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 
 vi.mock('../services/api', () => ({
   default: { get: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn() },
 }));
 
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
 import api from '../services/api';
 import ProductionOverlaysTab from './ProductionOverlaysTab';
 
-const OVERLAYS = [
-  { id: 'stats_art', name: 'Stats Art', category: 'production', generated: true, url: 'https://x/art.png', asset_id: 'a-art', stats_panel: null },
-  { id: 'coin_icon', name: 'Coin icon', category: 'production', generated: true, url: 'https://x/coin.png', asset_id: 'a-coin', stats_panel: null },
-  { id: 'lower_third', name: 'Lower Third', category: 'production', generated: false, url: null, asset_id: null },
+const art = (id, name, over = {}) => ({
+  id, name, category: 'production', generated: true,
+  url: `https://x/${id}.png`, asset_id: `a-${id}`, stats_panel: null, ...over,
+});
+const SPOTS = [{ id: 's1', stat: 'coins', x: 10, y: 20, w: 20, h: 50 }];
+const designation = (assetId, over = {}) => ({
+  asset_id: assetId, overlay_type: 'stats_art', name: 'UI Overlay: Stats Art',
+  url: 'https://x/stats_art.png', spots: 1, needs_position_review: false,
+  updated_at: '2026-12-01T10:00:00.000Z', ...over,
+});
+
+/** The library and the inventory the page reads. */
+const serve = ({ overlays = [], designations = [] } = {}) => {
+  vi.mocked(api.get).mockImplementation(async (url) => {
+    if (url === '/api/v1/ui-overlays/show-1') {
+      return { data: { success: true, data: overlays, stats_panel_designations: designations } };
+    }
+    return { data: { success: true, data: {} } };
+  });
+};
+
+const LIBRARY = [
+  art('stats_art', 'Stats Art'),
+  art('coin_icon', 'Coin icon'),
+  art('lower_third', 'Lower Third', { generated: false, url: null, asset_id: null }),
 ];
 
 beforeEach(() => {
   Object.values(api).forEach((fn) => fn.mockReset());
-  vi.mocked(api.get).mockImplementation(async (url) => {
-    if (url === '/api/v1/ui-overlays/show-1') return { data: { success: true, data: OVERLAYS } };
-    return { data: { success: true, data: {} } };
-  });
-  vi.mocked(api.put).mockImplementation(async (url, body) => ({ data: { success: true, data: { asset_id: 'a-art', spots: body.spots } } }));
+  serve({ overlays: LIBRARY });
+  vi.mocked(api.put).mockImplementation(async (url, body) => ({ data: { success: true, data: { asset_id: 'a-stats_art', spots: body.spots } } }));
 });
 
-test('"Use as stats panel" opens the editor; a saved panel is marked on its card', async () => {
+// ── the designation is no longer a card action ──────────────────────────
+test('no overlay card offers the designation any more, on any card', async () => {
+  serve({ overlays: LIBRARY });
   render(<ProductionOverlaysTab showId="show-1" />);
-  const button = await screen.findByTestId('sol-panel-stats_art');
-  expect(button.textContent).toContain('Use as stats panel');
-  expect(screen.queryByTestId('sol-panel-lower_third')).toBeNull();   // no picture, no panel
-  fireEvent.click(button);
+  await screen.findByTestId('sps');
+  for (const key of ['stats_art', 'coin_icon', 'lower_third']) {
+    expect(screen.queryByTestId(`sol-panel-${key}`)).toBeNull();
+  }
+  expect(screen.queryByText(/Use as stats panel/i)).toBeNull();
+  // The cards keep everything else.
+  expect(screen.getByTestId('sol-upload-stats_art')).toBeTruthy();
+});
+
+test('and it is absent from a card even when that card holds the designation', async () => {
+  serve({ overlays: [art('stats_art', 'Stats Art', { stats_panel: { spots: SPOTS } }), art('start_button', 'Start button')],
+    designations: [designation('a-stats_art')] });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  await screen.findByTestId('sps');
+  expect(screen.queryByTestId('sol-panel-stats_art')).toBeNull();
+  expect(screen.queryByTestId('sol-panel-start_button')).toBeNull();
+});
+
+// ── first-time setup, as a local draft ─────────────────────────────────
+test('with nothing designated: the picker offers the show artwork, and nothing is saved until Save', async () => {
+  serve({ overlays: LIBRARY });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  expect((await screen.findByTestId('sps')).getAttribute('data-state')).toBe('none');
+  expect(screen.getByTestId('sps-none')).toBeTruthy();
+
+  fireEvent.click(screen.getByTestId('sps-choose'));
+  const picker = screen.getByTestId('sps-picker');
+  // Artwork with a picture, and never the one without.
+  expect(within(picker).getByTestId('sps-pick-stats_art')).toBeTruthy();
+  expect(within(picker).getByTestId('sps-pick-coin_icon')).toBeTruthy();
+  expect(within(picker).queryByTestId('sps-pick-lower_third')).toBeNull();
+
+  // Picking opens the editor and writes NOTHING yet.
+  fireEvent.click(within(picker).getByTestId('sps-pick-stats_art'));
   expect(screen.getByTestId('stats-panel-editor')).toBeTruthy();
+  expect(api.put).not.toHaveBeenCalled();
+
+  // Only Save designates, and it carries the boxes in the same call.
   fireEvent.click(screen.getByTestId('stats-panel-add'));
   fireEvent.click(screen.getByTestId('stats-panel-save'));
-  await waitFor(() => expect(api.put).toHaveBeenCalledWith('/api/v1/ui-overlays/show-1/stats-panel/a-art', { spots: [expect.objectContaining({ stat: 'coins' })] }));
-  await waitFor(() => expect(screen.queryByTestId('stats-panel-editor')).toBeNull());
-  expect(screen.getByTestId('sol-panel-stats_art').textContent).toContain('Stats panel');
-  expect(screen.getByTestId('sol-panel-stats_art').className).toContain('is-panel');
+  await waitFor(() => expect(api.put).toHaveBeenCalledWith(
+    '/api/v1/ui-overlays/show-1/stats-panel/a-stats_art',
+    { spots: [expect.objectContaining({ stat: 'coins' })] },
+  ));
 });
 
-test('the Sizes help gives the stats panel master', async () => {
+test('cancelling the picker, and closing the editor, leave the show untouched', async () => {
+  serve({ overlays: LIBRARY });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  await screen.findByTestId('sps');
+  fireEvent.click(screen.getByTestId('sps-choose'));
+  fireEvent.click(screen.getByTestId('sps-pick-cancel'));
+  expect(screen.queryByTestId('sps-picker')).toBeNull();
+  expect(api.put).not.toHaveBeenCalled();
+
+  // And opening the editor then closing it writes nothing either.
+  fireEvent.click(screen.getByTestId('sps-choose'));
+  fireEvent.click(screen.getByTestId('sps-pick-stats_art'));
+  fireEvent.keyDown(document, { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByTestId('stats-panel-editor')).toBeNull());
+  expect(api.put).not.toHaveBeenCalled();
+});
+
+test('an empty library says so and points at New overlay instead of a picker', async () => {
+  serve({ overlays: [art('lower_third', 'Lower Third', { generated: false, url: null, asset_id: null })] });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  await screen.findByTestId('sps');
+  expect(screen.getByTestId('sps-empty-library').textContent).toMatch(/New overlay/);
+  expect(screen.queryByTestId('sps-choose')).toBeNull();
+});
+
+// ── one configured master ──────────────────────────────────────────────
+test('a configured master shows its preview, its box count and its editor', async () => {
+  serve({ overlays: [art('stats_art', 'Stats Art', { stats_panel: { spots: SPOTS } })],
+    designations: [designation('a-stats_art', { spots: 1 })] });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  expect((await screen.findByTestId('sps')).getAttribute('data-state')).toBe('configured');
+  const row = screen.getByTestId('sps-master-a-stats_art');
+  expect(within(row).getByTestId('sps-spots-a-stats_art').textContent).toBe('1 number box');
+  expect(within(row).getByRole('img').getAttribute('src')).toBe('https://x/stats_art.png');
+  expect(screen.queryByTestId('sps-conflict')).toBeNull();
+
+  fireEvent.click(screen.getByTestId('sps-edit-a-stats_art'));
+  expect(screen.getByTestId('stats-panel-editor')).toBeTruthy();
+});
+
+test('a master needing position review says so on its row', async () => {
+  serve({ overlays: [art('stats_art', 'Stats Art', { stats_panel: { spots: SPOTS, needs_position_review: true } })],
+    designations: [designation('a-stats_art', { needs_position_review: true })] });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  await screen.findByTestId('sps');
+  expect(screen.getByTestId('sps-review-a-stats_art').textContent).toMatch(/art was replaced after these boxes/);
+});
+
+// ── clearing, with a confirmation ──────────────────────────────────────
+test('clearing asks first, says what goes, and only then writes', async () => {
+  serve({ overlays: [art('stats_art', 'Stats Art', { stats_panel: { spots: SPOTS } })],
+    designations: [designation('a-stats_art', { spots: 1 })] });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  await screen.findByTestId('sps');
+
+  fireEvent.click(screen.getByTestId('sps-clear-a-stats_art'));
+  const confirm = screen.getByTestId('sps-confirm');
+  expect(confirm.getAttribute('role')).toBe('alertdialog');
+  expect(screen.getByTestId('sps-confirm-what').textContent).toMatch(/1 number box will be removed/);
+  expect(screen.getByTestId('sps-confirm-what').textContent).toMatch(/picture itself stays in the library/);
+  expect(api.put).not.toHaveBeenCalled();
+
+  // Declining writes nothing.
+  fireEvent.click(screen.getByTestId('sps-confirm-no'));
+  expect(screen.queryByTestId('sps-confirm')).toBeNull();
+  expect(api.put).not.toHaveBeenCalled();
+
+  // Confirming clears through the existing API, with spots null.
+  fireEvent.click(screen.getByTestId('sps-clear-a-stats_art'));
+  fireEvent.click(screen.getByTestId('sps-confirm-yes'));
+  await waitFor(() => expect(api.put).toHaveBeenCalledWith('/api/v1/ui-overlays/show-1/stats-panel/a-stats_art', { spots: null }));
+});
+
+test('after clearing, the inventory is re-read rather than patched locally', async () => {
+  serve({ overlays: [art('stats_art', 'Stats Art', { stats_panel: { spots: SPOTS } })],
+    designations: [designation('a-stats_art')] });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  await screen.findByTestId('sps');
+  const before = vi.mocked(api.get).mock.calls.filter((c) => c[0] === '/api/v1/ui-overlays/show-1').length;
+
+  // The server now reports no designation.
+  vi.mocked(api.put).mockResolvedValue({ data: { success: true, data: { asset_id: 'a-stats_art', spots: null } } });
+  fireEvent.click(screen.getByTestId('sps-clear-a-stats_art'));
+  fireEvent.click(screen.getByTestId('sps-confirm-yes'));
+  await waitFor(() => expect(api.put).toHaveBeenCalled());
+  serve({ overlays: [art('stats_art', 'Stats Art')] });
+
+  await waitFor(() => {
+    const after = vi.mocked(api.get).mock.calls.filter((c) => c[0] === '/api/v1/ui-overlays/show-1').length;
+    expect(after).toBeGreaterThan(before);
+  });
+});
+
+// ── the legacy conflict ────────────────────────────────────────────────
+test('two live designations: both shown, the effective one named, nothing chosen', async () => {
+  serve({
+    overlays: [art('stats_art', 'Stats Art', { stats_panel: { spots: SPOTS } })],
+    designations: [
+      designation('a-new', { name: 'UI Overlay: Newer art', updated_at: '2026-12-01T12:00:00.000Z', spots: 2 }),
+      designation('a-old', { name: 'UI Overlay: Older art', updated_at: '2026-11-01T09:00:00.000Z', spots: 3 }),
+    ],
+  });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  expect((await screen.findByTestId('sps')).getAttribute('data-state')).toBe('conflict');
+  expect(screen.getByTestId('sps-conflict').textContent).toMatch(/2 pictures marked as the\s+stats panel/);
+  // Both rows, with their own box counts preserved.
+  expect(screen.getByTestId('sps-spots-a-new').textContent).toBe('2 number boxes');
+  expect(screen.getByTestId('sps-spots-a-old').textContent).toBe('3 number boxes');
+  // The one the backend would resolve to is named -- and only that one.
+  expect(screen.getByTestId('sps-conflict-note').textContent).toMatch(/Newer art/);
+  expect(screen.getByTestId('sps-effective-a-new')).toBeTruthy();
+  expect(screen.queryByTestId('sps-effective-a-old')).toBeNull();
+  // Nothing was chosen, cleared or replaced on its own.
+  expect(api.put).not.toHaveBeenCalled();
+  // And no new setup action is offered that would add a third.
+  expect(screen.queryByTestId('sps-choose')).toBeNull();
+  expect(screen.queryByTestId('sps-picker')).toBeNull();
+});
+
+test('a timestamp tie says the effective master cannot be told, rather than guessing', async () => {
+  const same = '2026-12-01T12:00:00.000Z';
+  serve({
+    overlays: [],
+    designations: [
+      designation('a-one', { name: 'UI Overlay: One', updated_at: same }),
+      designation('a-two', { name: 'UI Overlay: Two', updated_at: same }),
+    ],
+  });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  await screen.findByTestId('sps');
+  expect(screen.getByTestId('sps-ambiguous').textContent).toMatch(/cannot be told from here/);
+  expect(screen.queryByTestId('sps-conflict-note')).toBeNull();
+  // Neither row is claimed as the effective one.
+  expect(screen.queryByTestId('sps-effective-a-one')).toBeNull();
+  expect(screen.queryByTestId('sps-effective-a-two')).toBeNull();
+});
+
+test('a conflicting designation whose asset is not in the library can be cleared but not edited', async () => {
+  serve({
+    overlays: [art('stats_art', 'Stats Art', { stats_panel: { spots: SPOTS } })],
+    designations: [
+      designation('a-stats_art', { updated_at: '2026-12-01T12:00:00.000Z' }),
+      designation('a-orphan', { name: 'UI Overlay: legacy_panel_art', updated_at: '2026-11-01T09:00:00.000Z', spots: 4 }),
+    ],
+  });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  await screen.findByTestId('sps');
+  // The orphan's boxes are reported, and it can be cleared.
+  expect(screen.getByTestId('sps-spots-a-orphan').textContent).toBe('4 number boxes');
+  expect(screen.getByTestId('sps-clear-a-orphan')).toBeTruthy();
+  // But not edited here: the inventory carries a count, not the boxes, so
+  // opening the editor on it would save an empty list and wipe them.
+  expect(screen.queryByTestId('sps-edit-a-orphan')).toBeNull();
+  expect(screen.getByTestId('sps-not-editable-a-orphan')).toBeTruthy();
+  // The one that IS in the library stays editable.
+  expect(screen.getByTestId('sps-edit-a-stats_art')).toBeTruthy();
+});
+
+test('requirement 4: a missing library card and a missing picture read as different things', async () => {
+  serve({
+    overlays: [art('stats_art', 'Stats Art', { stats_panel: { spots: SPOTS } })],
+    designations: [
+      // In the library, with a picture: neither note.
+      designation('a-stats_art', { updated_at: '2026-12-01T12:00:00.000Z' }),
+      // Not a library card, but its picture is fine.
+      designation('a-orphan', { name: 'UI Overlay: legacy', url: 'https://x/legacy.png', updated_at: '2026-11-02T09:00:00.000Z' }),
+      // A library card is missing AND the picture cannot be drawn.
+      designation('a-broken', { name: 'UI Overlay: broken', url: null, updated_at: '2026-11-01T09:00:00.000Z' }),
+    ],
+  });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  await screen.findByTestId('sps');
+
+  // The healthy one says neither thing.
+  expect(screen.queryByTestId('sps-not-editable-a-stats_art')).toBeNull();
+  expect(screen.queryByTestId('sps-no-image-a-stats_art')).toBeNull();
+
+  // Absent from the library: that note only.
+  expect(screen.getByTestId('sps-not-editable-a-orphan').textContent).toMatch(/not one of the library cards/);
+  expect(screen.queryByTestId('sps-no-image-a-orphan')).toBeNull();
+
+  // No usable picture: its own note, in different words, and both at once.
+  expect(screen.getByTestId('sps-no-image-a-broken').textContent).toMatch(/no usable picture/);
+  expect(screen.getByTestId('sps-not-editable-a-broken')).toBeTruthy();
+
+  // Requirement 5: neither note tells the producer to clear anything, and
+  // both say the configuration is kept.
+  for (const id of ['a-orphan', 'a-broken']) {
+    const note = screen.getByTestId(`sps-not-editable-${id}`).textContent;
+    expect(note).toMatch(/still the show's panel/);
+    expect(note).toMatch(/kept exactly as they are/);
+    // Neither an instruction to clear, nor a destination that does not
+    // exist: StatsPanelEditor is reachable only from this page, so no
+    // Assets screen can edit these boxes (verified, 2026-12-01).
+    expect(note).not.toMatch(/clear/i);
+    expect(note).not.toMatch(/Assets/);
+    expect(note).toMatch(/nowhere else in the app/);
+  }
+  expect(screen.getByTestId('sps-no-image-a-broken').textContent).toMatch(/number boxes are kept/);
+  expect(screen.getByTestId('sps-no-image-a-broken').textContent).not.toMatch(/clear/i);
+
+  // Requirement 3: none of them is cleared, replaced or called invalid.
+  expect(api.put).not.toHaveBeenCalled();
+  for (const id of ['a-stats_art', 'a-orphan', 'a-broken']) {
+    expect(screen.getByTestId(`sps-master-${id}`)).toBeTruthy();
+    expect(screen.getByTestId(`sps-clear-${id}`)).toBeTruthy();
+  }
+});
+
+test('the Sizes help still gives the stats panel master', async () => {
   render(<ProductionOverlaysTab showId="show-1" />);
   fireEvent.click(await screen.findByTestId('sol-sizes-toggle'));
   expect(screen.getByTestId('sol-sizes').textContent).toMatch(/Stats panel: 1920 × 220 px, transparent, the 1600 × 180 design centred/);
 });
 
-// ── 11 · the action is absent for unrelated artwork (Evoni, 2026-11-30) ─────
-//
-// The reported problem: with the show's Stats Panel already set up, "Use as
-// stats panel" still appeared on the Start button, the Login screen, the
-// cursors, the Show Main Title and the Exit button. A show has one master,
-// so once it is set the action belongs to that card alone; elsewhere it was
-// only ever a way to take the designation by mis-click. The server enforces
-// the same rule (PANEL_ALREADY_SET), so this is not the only guard.
-const SHOW_WITH_MASTER = [
-  { id: 'stats_art', name: 'Stats panel', category: 'production', generated: true, url: 'https://x/art.png', asset_id: 'a-art', stats_panel: { spots: [{ id: 's1', stat: 'coins', x: 10, y: 20, w: 20, h: 50 }] } },
-  { id: 'start_button', name: 'Start button', category: 'production', generated: true, url: 'https://x/start.png', asset_id: 'a-start', stats_panel: null },
-  { id: 'show_main_title', name: 'Show Main Title', category: 'production', generated: true, url: 'https://x/title.png', asset_id: 'a-title', stats_panel: null },
-  { id: 'login_screen', name: 'Login screen', category: 'production', generated: true, url: 'https://x/login.png', asset_id: 'a-login', stats_panel: null },
-  { id: 'mouse_cursor', name: 'Mouse Cursor', category: 'production', generated: true, url: 'https://x/cur.png', asset_id: 'a-cur', stats_panel: null },
-  { id: 'grabbing_hand', name: 'Grabbing Hand cursor', category: 'production', generated: true, url: 'https://x/grab.png', asset_id: 'a-grab', stats_panel: null },
-  { id: 'exit_button', name: 'Exit button', category: 'production', generated: true, url: 'https://x/exit.png', asset_id: 'a-exit', stats_panel: null },
-];
+// ── requirement 8: the section on a phone (tested at 375px, the house width) ──
+describe('the setup section at 375px', () => {
+  const css = readFileSync(resolve(__dirname, 'ProductionOverlaysTab.css'), 'utf8');
+  const sps = css.slice(css.indexOf('.sps {'));
 
-const withMaster = () => {
-  vi.mocked(api.get).mockImplementation(async (url) => {
-    if (url === '/api/v1/ui-overlays/show-1') return { data: { success: true, data: SHOW_WITH_MASTER } };
-    return { data: { success: true, data: {} } };
+  test('a designation row stacks, so a long name never pushes a button off the edge', () => {
+    expect(sps).toMatch(/@media \(max-width: 560px\)[\s\S]*\.sps-row \{ flex-direction: column; \}/);
+    expect(sps).toMatch(/\.sps-thumb \{ width: 100%;/);
   });
-};
 
-test('with the panel art set, the action is absent from every unrelated overlay', async () => {
-  withMaster();
-  render(<ProductionOverlaysTab showId="show-1" />);
-  // It stays on the card that holds the designation, and reads as held.
-  const held = await screen.findByTestId('sol-panel-stats_art');
-  expect(held.textContent).toContain('Stats panel');
-  expect(held.textContent).not.toContain('Use as stats panel');
-  // And is gone from each of the overlays Evoni named.
-  for (const key of ['start_button', 'show_main_title', 'login_screen', 'mouse_cursor', 'grabbing_hand', 'exit_button']) {
-    expect(screen.queryByTestId(`sol-panel-${key}`)).toBeNull();
-  }
-  // Those cards are still there with their other actions: nothing else hidden.
-  expect(screen.getByTestId('sol-upload-start_button')).toBeTruthy();
-});
+  test('the picker and the confirmation keep their controls reachable', () => {
+    const phone = sps.slice(sps.indexOf('@media (max-width: 560px)'));
+    expect(phone).toMatch(/\.sps-row-actions \{ flex-direction: row; flex-wrap: wrap; width: 100%; \}/);
+    expect(phone).toMatch(/\.sps-pick \{ width: 100%; \}/);
+    // The confirm buttons wrap at every width rather than only on a phone.
+    expect(sps).toMatch(/\.sps-confirm-actions \{[^}]*flex-wrap: wrap/);
+  });
 
-test('legitimate configuration still works: the holder opens its editor and saves', async () => {
-  withMaster();
-  render(<ProductionOverlaysTab showId="show-1" />);
-  fireEvent.click(await screen.findByTestId('sol-panel-stats_art'));
-  expect(screen.getByTestId('stats-panel-editor')).toBeTruthy();
-  fireEvent.click(screen.getByTestId('stats-panel-add'));
-  fireEvent.click(screen.getByTestId('stats-panel-save'));
-  await waitFor(() => expect(api.put).toHaveBeenCalledWith('/api/v1/ui-overlays/show-1/stats-panel/a-art', expect.objectContaining({ spots: expect.any(Array) })));
-});
+  test('nothing in the section sets a fixed width that could overflow a 375px page', () => {
+    const upToMedia = sps.slice(0, sps.indexOf('@media'));
+    // The one fixed width is the preview tile, and the phone rule above
+    // replaces it with 100%.
+    const widths = [...upToMedia.matchAll(/(?:^|[^-\w])width: ([^;]+);/g)].map((m) => m[1].trim());
+    expect(widths).toEqual(['92px']);
+    // `min-width: 0` is the opposite of a risk -- it is what lets a flex
+    // child shrink instead of forcing the row wider than the page. What
+    // would overflow is a non-zero floor, so only that is forbidden.
+    const floors = [...upToMedia.matchAll(/min-width: ([^;]+);/g)].map((m) => m[1].trim());
+    expect(floors.filter((v) => v !== '0')).toEqual([]);
+  });
 
-test('with NO master set, the action is still offered so a show can be configured', async () => {
-  // The existing fixture: nothing holds it, so every card with a picture may.
-  render(<ProductionOverlaysTab showId="show-1" />);
-  expect(await screen.findByTestId('sol-panel-stats_art')).toBeTruthy();
-  expect(screen.getByTestId('sol-panel-coin_icon')).toBeTruthy();
-  // Still never on artwork with no picture.
-  expect(screen.queryByTestId('sol-panel-lower_third')).toBeNull();
+  test('the warning text wraps rather than truncating', () => {
+    expect(sps).toMatch(/\.sps-warn \{[\s\S]*?align-items: flex-start/);
+    expect(sps).not.toMatch(/\.sps-warn \{[^}]*white-space: nowrap/);
+  });
 });
