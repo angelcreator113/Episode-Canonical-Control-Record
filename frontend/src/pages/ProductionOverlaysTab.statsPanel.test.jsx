@@ -230,22 +230,53 @@ test('two live designations: both shown, the effective one named, nothing chosen
   expect(screen.queryByTestId('sps-picker')).toBeNull();
 });
 
-test('a timestamp tie says the effective master cannot be told, rather than guessing', async () => {
+test('an exact timestamp tie is settled by asset id, the way the backend settles it', async () => {
+  // #3992: findPanel is now ORDER BY updated_at DESC, id DESC, so a tie has a
+  // determined winner. Before the tiebreaker this said the master could not
+  // be told from here, which was true then and would be false now.
   const same = '2026-12-01T12:00:00.000Z';
   serve({
     overlays: [],
     designations: [
-      designation('a-one', { name: 'UI Overlay: One', updated_at: same }),
+      // Served in the order the inventory produces: id descending on a tie.
       designation('a-two', { name: 'UI Overlay: Two', updated_at: same }),
+      designation('a-one', { name: 'UI Overlay: One', updated_at: same }),
     ],
   });
   render(<ProductionOverlaysTab showId="show-1" />);
   await screen.findByTestId('sps');
-  expect(screen.getByTestId('sps-ambiguous').textContent).toMatch(/cannot be told from here/);
-  expect(screen.queryByTestId('sps-conflict-note')).toBeNull();
-  // Neither row is claimed as the effective one.
+  // Named, not hedged, and it is the higher asset id.
+  expect(screen.getByTestId('sps-conflict-note').textContent).toMatch(/Two/);
+  expect(screen.getByTestId('sps-effective-a-two')).toBeTruthy();
   expect(screen.queryByTestId('sps-effective-a-one')).toBeNull();
-  expect(screen.queryByTestId('sps-effective-a-two')).toBeNull();
+  // The old hedge is gone.
+  expect(screen.queryByTestId('sps-ambiguous')).toBeNull();
+  // Still a conflict, and still nothing cleared for the producer.
+  expect(screen.getByTestId('sps').getAttribute('data-state')).toBe('conflict');
+  expect(screen.getByTestId('sps-conflict').textContent).toMatch(/2 pictures marked as the\s+stats panel/);
+  expect(api.put).not.toHaveBeenCalled();
+});
+
+test('Producer Mode names the master the backend resolves, for every ordering case', async () => {
+  // The inventory arrives already sorted the way findPanel resolves
+  // (updated_at DESC, id DESC). effectiveMaster takes the first entry, so
+  // these cases pin the agreement rather than re-deriving the order here.
+  const { effectiveMaster } = await import('../components/StatsPanel/StatsPanelSetup');
+  const d = (asset_id, updated_at) => ({ asset_id, updated_at, name: asset_id, url: 'u', spots: 1 });
+
+  // The Sunday/Monday counterexample that String(Date) sorting got wrong.
+  expect(effectiveMaster([d('a-mon', '2026-12-07T10:00:00.000Z'), d('a-sun', '2026-12-06T10:00:00.000Z')]).master.asset_id)
+    .toBe('a-mon');
+  // 800 ms apart: the millisecond that String(Date) threw away.
+  expect(effectiveMaster([d('a-late', '2026-12-01T10:00:00.900Z'), d('a-early', '2026-12-01T10:00:00.100Z')]).master.asset_id)
+    .toBe('a-late');
+  // An exact tie: settled, not hedged.
+  const same = '2026-12-01T10:00:00.000Z';
+  expect(effectiveMaster([d('a-zzz', same), d('a-aaa', same)]).master.asset_id).toBe('a-zzz');
+  // One designation, and none.
+  expect(effectiveMaster([d('a-only', same)]).master.asset_id).toBe('a-only');
+  expect(effectiveMaster([]).master).toBeNull();
+  expect(effectiveMaster().master).toBeNull();
 });
 
 test('a conflicting designation whose asset is not in the library can be cleared but not edited', async () => {

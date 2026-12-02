@@ -29,6 +29,31 @@
  * in -- so the first entry is the one episode generation would use today.
  * That is reported, not acted on: nothing here chooses.
  */
+/**
+ * A timestamp that sorts chronologically as a string, to the millisecond.
+ *
+ * A raw Sequelize query returns a JS Date for `timestamptz`, and
+ * `String(date)` yields "Mon Nov 30 2026 21:22:00 GMT+0000 (...)" -- which
+ * compares WEEKDAY NAME first and has one-second granularity. Sorting that
+ * lexicographically is not chronological (measured: "Sun Dec 06" sorts above
+ * "Mon Dec 07", so the older designation was named as the effective master
+ * while findPanel resolved to the newer one), and two rows 800 ms apart
+ * stringify identically, which read as a tie that does not exist (#3992).
+ *
+ * ISO-8601 fixes both: it is chronological as a string and keeps the
+ * milliseconds. Scoped to the designation inventory on purpose -- the
+ * overlay cards do not carry `updated_at` at all, and no other consumer
+ * reads it from this service, so nothing else moves.
+ */
+function isoTimestamp(value) {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  // Already a string (or anything else): keep a valid date, reject nonsense
+  // rather than passing a value that cannot be ordered.
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? String(value) : d.toISOString();
+}
+
 function statsPanelDesignations(rows) {
   return (rows || [])
     .filter((r) => r && !r.episode_id && r.metadata && r.metadata.stats_panel)
@@ -42,10 +67,19 @@ function statsPanelDesignations(rows) {
         url: r.url || null,
         spots: spots.length,
         needs_position_review: panel.needs_position_review === true,
-        updated_at: r.updated_at || null,
+        // `updated_at_raw` is the Date this service loaded; `updated_at` is
+        // whatever a caller passed (the pure-function tests pass strings).
+        updated_at: isoTimestamp(r.updated_at_raw !== undefined ? r.updated_at_raw : r.updated_at),
       };
     })
-    .sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+    // The same order the backend resolves in: findPanel is
+    // `ORDER BY updated_at DESC, id DESC`, so the first entry here is the
+    // master an episode would be generated from, ties included (#3992).
+    .sort((a, b) => {
+      const t = String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
+      if (t !== 0) return t;
+      return String(b.asset_id || '').localeCompare(String(a.asset_id || ''));
+    });
 }
 
 /**
@@ -95,6 +129,11 @@ async function overlayStatusForShow(models, showId, episodeId = null, collect = 
         custom_prompt: meta.custom_prompt || null,
         episode_id: r.episode_id || null,
         updated_at: r.updated_at ? String(r.updated_at) : null,
+        // The loaded value itself, for the designation inventory's ordering.
+        // `updated_at` above is left exactly as it was: findPanel's copy of
+        // it is hashed into sourceFingerprint, and the overlay cards built
+        // below carry no timestamp at all, so neither is disturbed (#3992).
+        updated_at_raw: r.updated_at || null,
         is_episode_override: !!(episodeId && r.episode_id === episodeId),
       };
     });
@@ -217,4 +256,4 @@ async function overlayStatusForShow(models, showId, episodeId = null, collect = 
   return status;
 }
 
-module.exports = { overlayStatusForShow, statsPanelDesignations };
+module.exports = { overlayStatusForShow, statsPanelDesignations, isoTimestamp };
