@@ -24,6 +24,13 @@
  *   conflict      more than one live designation, which only legacy data can
  *                 be in. Every one is shown, the one episodes actually use is
  *                 marked, and nothing is cleared for the producer.
+ *
+ * Every designation can have its number boxes edited, including one on a
+ * variant or on artwork whose overlay_type is in no registry row (#3993).
+ * Those are not among the page's overlay cards, so their row is read on
+ * demand from GET /stats-panel/:assetId and the SAME editor opens with the
+ * saved boxes. No second editor, and the inventory entry itself never opens
+ * one.
  */
 import { useState } from 'react';
 import { AlertTriangle, Gauge, ImageOff, Loader2, Plus, Trash2 } from 'lucide-react';
@@ -71,20 +78,57 @@ const nameOf = (o) => String(o?.name || o?.id || '').replace(/^UI Overlay:\s*/i,
 export default function StatsPanelSetup({
   showId, overlays = [], designations = [], editableAssetIds = [], onEdit, onChanged, flash,
 }) {
-  // Which designations can have their boxes edited here: the ones whose asset
-  // is in the show's overlay list, because that row carries the actual spots.
-  // The inventory reports only a COUNT, so a designation sitting on a variant
-  // or on artwork whose type is in no registry row has no spots to hand the
-  // editor -- opening it would save an empty list and wipe the boxes. Such a
-  // row is shown and can be cleared, and says why it cannot be edited here.
+  // Which designations already have a row in hand, not which ones may be
+  // edited (#3993): every designation can be edited now.
+  //
+  // A designation whose asset is one of the show's overlay CARDS can open the
+  // editor straight away, because that card row carries the real spot array.
+  // One that is not -- a variant, or artwork whose overlay_type matches no
+  // registry row -- has its own row read first, on demand, from
+  // GET /stats-panel/:assetId. Either way the same editor opens with the same
+  // saved boxes; only the number of requests differs.
+  //
+  // What must never open the editor is the designation INVENTORY entry
+  // itself: its `spots` is a count, so the editor would start from [] and the
+  // next save would wipe the configuration. That is refused in two places --
+  // openOffList below checks the fetched row, and ProductionOverlaysTab's
+  // onEdit refuses an inventory-shaped object.
   const editable = new Set(editableAssetIds);
   const [picking, setPicking] = useState(false);
   const [clearing, setClearing] = useState(null);   // the designation awaiting confirmation
   const [busy, setBusy] = useState(false);
+  const [loadingEdit, setLoadingEdit] = useState(null);   // asset_id being fetched
 
   const { master } = effectiveMaster(designations);
   const conflict = designations.length > 1;
   const pickable = pickableArtwork(overlays);
+
+  /**
+   * Open the editor for a designation that is not one of the cards (#3993):
+   * a variant, or artwork whose overlay_type matches no registry row.
+   *
+   * The inventory entry cannot open the editor -- its `spots` is a count, and
+   * StatsPanelEditor would start from [] and erase the real boxes on save. So
+   * the asset's own row is read first, and the editor is handed THAT. If the
+   * read fails, the producer is told; the editor is never opened empty.
+   */
+  const openOffList = async (d) => {
+    setLoadingEdit(d.asset_id);
+    try {
+      const row = await statsPanelApi.asset(showId, d.asset_id);
+      if (!row || !Array.isArray(row?.stats_panel?.spots)) {
+        // A reply without the real array is a failure, not something to open:
+        // saving from it would wipe the configuration.
+        throw new Error('The saved number boxes could not be read');
+      }
+      onEdit?.(row);
+    } catch (err) {
+      console.error('[StatsPanelSetup] could not load the designation for editing:', err);
+      flash?.(err?.response?.data?.error || err?.message || 'Could not open the number positions', 'error');
+    } finally {
+      setLoadingEdit(null);
+    }
+  };
 
   /** Clear one designation. The artwork itself is untouched. */
   const clear = async (d) => {
@@ -145,11 +189,16 @@ export default function StatsPanelSetup({
             <Gauge size={14} aria-hidden="true" /> Number positions
           </button>
         ) : (
-          <span className="sps-row-meta" data-testid={`sps-not-editable-${d.asset_id}`}>
-            this picture is not one of the library cards above, so its number boxes cannot be changed on this screen.
-            They are kept exactly as they are, and it is still the show&apos;s panel. There is nowhere else in the app
-            that edits them today (noted as a follow-up); nothing needs doing unless you want to change them.
-          </span>
+          /* Not one of the cards -- a variant, or a type the registry does
+             not list. Its boxes are read on demand and the same editor
+             opens (#3993); nothing about the artwork changes. */
+          <button type="button" className="sol-btn" onClick={() => openOffList(d)}
+            disabled={busy || loadingEdit === d.asset_id}
+            data-testid={`sps-edit-offlist-${d.asset_id}`}>
+            {loadingEdit === d.asset_id
+              ? <><Loader2 size={14} className="sol-spin" aria-hidden="true" /> Opening…</>
+              : <><Gauge size={14} aria-hidden="true" /> Number positions</>}
+          </button>
         )}
         <button type="button" className="sol-btn is-quiet" onClick={() => setClearing(d)} disabled={busy}
           data-testid={`sps-clear-${d.asset_id}`}>

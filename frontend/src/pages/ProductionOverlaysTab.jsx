@@ -259,15 +259,40 @@ export default function ProductionOverlaysTab({ showId: propShowId }) {
           designations={designations}
           editableAssetIds={overlays.filter((o) => o.asset_id).map((o) => o.asset_id)}
           flash={flash}
-          onEdit={(assetId) => {
-            // The editor edits an overlay row, because that row carries the
-            // real spots. The inventory carries only a COUNT, so opening the
-            // editor from it would hand the editor an empty spot list and the
-            // next save would wipe the boxes. So only a designation whose
-            // asset is in the list is editable here, and StatsPanelSetup
-            // offers the action only for those (`editable`).
-            const found = overlays.find((o) => o.asset_id === assetId);
-            if (found) setPanelFor(found);
+          onEdit={(target) => {
+            // The editor edits a row that carries the real spot array. Two
+            // kinds of row qualify, and nothing else may open it:
+            //
+            //   an overlay CARD, found here by asset id (the card list path,
+            //   unchanged); or
+            //   a row StatsPanelSetup has already read from
+            //   GET /stats-panel/:assetId for a designation that is not one
+            //   of the cards -- a variant, or an unregistered type
+            //   (issue 3993; written without the hash because the page's
+            //   colour-literal ratchet reads a four-digit issue number as a
+            //   hex literal).
+            //
+            // The designation INVENTORY is neither: it carries `spots` as a
+            // COUNT at the top level and no `stats_panel` at all, so handing
+            // it to the editor would start from an empty list and the next
+            // save would wipe the configuration.
+            //
+            // The guard tests for that shape exactly -- a numeric `spots` at
+            // the top level -- and nothing more. It must NOT also require a
+            // stats_panel, because the picker opens this editor on artwork
+            // that deliberately has none yet: that is how a master is first
+            // configured, and requiring one broke it.
+            //
+            // Card rows carry `stats_panel` (an object or null) and never a
+            // numeric `spots`; a row from GET /stats-panel/:assetId carries
+            // `stats_panel.spots` as an array. Only the inventory entry has
+            // `spots` as a count, so only it is refused. openOffList checks
+            // the fetched row independently, so the two guards do not rely on
+            // each other.
+            const row = typeof target === 'string'
+              ? overlays.find((o) => o.asset_id === target)
+              : target;
+            if (row && typeof row.spots !== 'number') setPanelFor(row);
           }}
           onChanged={() => load(false)}
         />

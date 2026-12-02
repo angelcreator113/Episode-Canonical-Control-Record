@@ -1281,4 +1281,36 @@ router.post('/:showId/stats-panel/episode/:episodeId/generate', requireAuth, aut
   }
 });
 
+// GET /api/v1/ui-overlays/:showId/stats-panel/:assetId — one designated
+// master, with its real spot array, for the existing editor to open (#3993).
+//
+// Registered LAST in this block on purpose. Express matches in registration
+// order, and `/:assetId` would otherwise swallow
+// `/stats-panel/episode/:episodeId`; the uuid guard below is the second line
+// of defence, so "episode" could never be read as an asset id even if the
+// order were changed.
+//
+// ADMIN, like the PUT it pairs with at the same path: this opens a
+// configuration surface, not a public catalogue read. It is the sibling of
+// GET /:showId/screen-links/:assetId and GET /:showId/content-zones/:assetId,
+// which are the same shape for the same reason.
+//
+// The uuid test is strict rather than the shared validateUUIDParam, which
+// also accepts integers: assets.id is a uuid column, so an integer would
+// reach Postgres and fail as a 500 instead of a 400.
+const UUID_PARAM = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+router.get('/:showId/stats-panel/:assetId', requireAuth, authorize(['ADMIN']), async (req, res) => {
+  try {
+    if (!UUID_PARAM.test(String(req.params.assetId || ''))) {
+      return res.status(400).json({ success: false, error: 'assetId must be a UUID', code: 'BAD_ASSET_ID' });
+    }
+    const { panelAsset } = require('../services/statsPanelService');
+    const models = require('../models');
+    const data = await panelAsset(models.sequelize, req.params.showId, req.params.assetId);
+    return res.json({ success: true, data });
+  } catch (err) {
+    return sendStatsPanelError(res, err, 'GET stats-panel asset');
+  }
+});
+
 module.exports = router;

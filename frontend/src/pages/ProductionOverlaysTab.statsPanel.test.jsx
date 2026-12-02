@@ -39,15 +39,39 @@ const designation = (assetId, over = {}) => ({
   updated_at: '2026-12-01T10:00:00.000Z', ...over,
 });
 
-/** The library and the inventory the page reads. */
-const serve = ({ overlays = [], designations = [] } = {}) => {
+/**
+ * The library, the inventory, and the per-asset read the setup section uses
+ * for a designation that is not one of the cards (#3993).
+ *
+ * `assets` maps an asset id to what GET /stats-panel/:assetId answers, so a
+ * test can serve the authoritative row, an unusable one, or an error.
+ */
+const serve = ({ overlays = [], designations = [], assets = {} } = {}) => {
   vi.mocked(api.get).mockImplementation(async (url) => {
     if (url === '/api/v1/ui-overlays/show-1') {
       return { data: { success: true, data: overlays, stats_panel_designations: designations } };
     }
+    const m = url.match(/^\/api\/v1\/ui-overlays\/show-1\/stats-panel\/([^/?]+)$/);
+    if (m) {
+      const answer = assets[m[1]];
+      if (!answer) {
+        const err = new Error('not found');
+        err.response = { status: 404, data: { success: false, error: 'That picture is not the stats panel.' } };
+        throw err;
+      }
+      if (answer instanceof Error) throw answer;
+      return { data: { success: true, data: answer } };
+    }
     return { data: { success: true, data: {} } };
   });
 };
+
+/** What the new endpoint returns for one designated master. */
+const panelRow = (assetId, over = {}) => ({
+  id: assetId, asset_id: assetId, name: 'UI Overlay: Legacy panel art',
+  url: 'https://x/legacy.png', overlay_type: 'legacy_panel_art', variant_label: null,
+  stats_panel: { spots: SPOTS }, needs_position_review: false, ...over,
+});
 
 const LIBRARY = [
   art('stats_art', 'Stats Art'),
@@ -279,73 +303,175 @@ test('Producer Mode names the master the backend resolves, for every ordering ca
   expect(effectiveMaster().master).toBeNull();
 });
 
-test('a conflicting designation whose asset is not in the library can be cleared but not edited', async () => {
+test('a designation that is not a library card opens the SAME editor, with its saved boxes', async () => {
+  // #3993. Before this, the row said its boxes could not be changed anywhere.
   serve({
     overlays: [art('stats_art', 'Stats Art', { stats_panel: { spots: SPOTS } })],
     designations: [
       designation('a-stats_art', { updated_at: '2026-12-01T12:00:00.000Z' }),
       designation('a-orphan', { name: 'UI Overlay: legacy_panel_art', updated_at: '2026-11-01T09:00:00.000Z', spots: 4 }),
     ],
+    assets: { 'a-orphan': panelRow('a-orphan', { stats_panel: { spots: [...SPOTS, { id: 's2', stat: 'reputation', x: 40, y: 20, w: 20, h: 50 }] } }) },
   });
   render(<ProductionOverlaysTab showId="show-1" />);
   await screen.findByTestId('sps');
-  // The orphan's boxes are reported, and it can be cleared.
-  expect(screen.getByTestId('sps-spots-a-orphan').textContent).toBe('4 number boxes');
-  expect(screen.getByTestId('sps-clear-a-orphan')).toBeTruthy();
-  // But not edited here: the inventory carries a count, not the boxes, so
-  // opening the editor on it would save an empty list and wipe them.
-  expect(screen.queryByTestId('sps-edit-a-orphan')).toBeNull();
-  expect(screen.getByTestId('sps-not-editable-a-orphan')).toBeTruthy();
-  // The one that IS in the library stays editable.
-  expect(screen.getByTestId('sps-edit-a-stats_art')).toBeTruthy();
+
+  // The old dead end is gone, and nothing says the boxes cannot be changed.
+  expect(screen.queryByTestId('sps-not-editable-a-orphan')).toBeNull();
+  expect(screen.getByTestId('sps').textContent).not.toMatch(/cannot be changed on this screen/);
+
+  fireEvent.click(screen.getByTestId('sps-edit-offlist-a-orphan'));
+
+  // The one existing editor, with the real boxes -- not an empty list.
+  await waitFor(() => expect(screen.getByTestId('stats-panel-editor')).toBeTruthy());
+  expect(screen.getAllByTestId('stats-panel-row')).toHaveLength(2);
+  expect(api.get).toHaveBeenCalledWith('/api/v1/ui-overlays/show-1/stats-panel/a-orphan');
+  // Opening edits nothing.
+  expect(api.put).not.toHaveBeenCalled();
 });
 
-test('requirement 4: a missing library card and a missing picture read as different things', async () => {
+test('a designation on a VARIANT opens the same way', async () => {
+  serve({
+    overlays: [art('stats_art', 'Stats Art')],          // the primary, undesignated
+    designations: [designation('a-variant', { name: 'UI Overlay: Stats Art alt', spots: 1 })],
+    assets: { 'a-variant': panelRow('a-variant', { variant_label: 'alt', overlay_type: 'stats_art' }) },
+  });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  await screen.findByTestId('sps');
+  fireEvent.click(screen.getByTestId('sps-edit-offlist-a-variant'));
+  await waitFor(() => expect(screen.getByTestId('stats-panel-editor')).toBeTruthy());
+  expect(screen.getAllByTestId('stats-panel-row')).toHaveLength(SPOTS.length);
+  expect(api.put).not.toHaveBeenCalled();
+});
+
+test('a load failure says so and does NOT open an empty editor', async () => {
+  const boom = new Error('nope');
+  boom.response = { status: 500, data: { success: false, error: 'Could not read that picture' } };
+  serve({
+    overlays: [],
+    designations: [designation('a-orphan', { name: 'UI Overlay: legacy', spots: 4 })],
+    assets: { 'a-orphan': boom },
+  });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  await screen.findByTestId('sps');
+  fireEvent.click(screen.getByTestId('sps-edit-offlist-a-orphan'));
+  // The producer is told, and the editor never mounts: an empty editor would
+  // wipe the four boxes on its first save.
+  // The flash is the page's toast (role=status), not a testid.
+  await waitFor(() => expect(screen.getByRole('status').textContent).toMatch(/Could not read that picture/));
+  expect(screen.queryByTestId('stats-panel-editor')).toBeNull();
+  expect(api.put).not.toHaveBeenCalled();
+  // The designation is still there, untouched.
+  expect(screen.getByTestId('sps-spots-a-orphan').textContent).toBe('4 number boxes');
+});
+
+test('regression: a reply carrying only a spot COUNT cannot initialise the editor', async () => {
+  // The data-loss guard. An inventory entry has `spots` as a number and no
+  // `stats_panel` at all; if that ever reached the editor it would start from
+  // [] and the next save would erase the configuration.
+  serve({
+    overlays: [],
+    designations: [designation('a-orphan', { name: 'UI Overlay: legacy', spots: 4 })],
+    // Deliberately the inventory shape, as if the wrong thing were served.
+    assets: { 'a-orphan': { asset_id: 'a-orphan', name: 'UI Overlay: legacy', url: 'https://x/l.png', spots: 4 } },
+  });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  await screen.findByTestId('sps');
+  fireEvent.click(screen.getByTestId('sps-edit-offlist-a-orphan'));
+  await waitFor(() => expect(screen.getByRole('status').textContent).toMatch(/could not be read|Could not open/i));
+  expect(screen.queryByTestId('stats-panel-editor')).toBeNull();
+  expect(api.put).not.toHaveBeenCalled();
+});
+
+test('malformed saved boxes: the editor stays shut and nothing is written', async () => {
+  // Evoni, 2026-12-02. The server now refuses a designated row whose saved
+  // spots are not a list (422 PANEL_SPOTS_UNREADABLE) instead of handing back
+  // []. Were it to hand back [], this editor would open on an empty
+  // configuration it could not read and the first save would overwrite the
+  // stored one.
+  const unreadable = new Error('unreadable');
+  unreadable.response = {
+    status: 422,
+    data: {
+      success: false,
+      code: 'PANEL_SPOTS_UNREADABLE',
+      error: 'The saved number boxes on this picture could not be read, so it cannot be opened for editing. '
+        + 'The stored configuration has been left exactly as it is.',
+    },
+  };
+  serve({
+    overlays: [],
+    designations: [designation('a-orphan', { name: 'UI Overlay: legacy', spots: 4 })],
+    assets: { 'a-orphan': unreadable },
+  });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  await screen.findByTestId('sps');
+  fireEvent.click(screen.getByTestId('sps-edit-offlist-a-orphan'));
+
+  await waitFor(() => expect(screen.getByRole('status').textContent).toMatch(/could not be read/));
+  expect(screen.getByRole('status').textContent).toMatch(/left exactly as it is/);
+  // The two things that matter: no editor, and no write.
+  expect(screen.queryByTestId('stats-panel-editor')).toBeNull();
+  expect(api.put).not.toHaveBeenCalled();
+  // The designation and its reported box count are untouched.
+  expect(screen.getByTestId('sps-spots-a-orphan').textContent).toBe('4 number boxes');
+  expect(screen.getByTestId('sps-clear-a-orphan')).toBeTruthy();
+});
+
+test('a genuinely empty saved configuration DOES open, with no rows', async () => {
+  // The other half of the same distinction: [] is a valid saved state, so it
+  // must still open -- refusing it would make a legitimate master
+  // uneditable.
+  serve({
+    overlays: [],
+    designations: [designation('a-orphan', { name: 'UI Overlay: legacy', spots: 0 })],
+    assets: { 'a-orphan': panelRow('a-orphan', { stats_panel: { spots: [] } }) },
+  });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  await screen.findByTestId('sps');
+  fireEvent.click(screen.getByTestId('sps-edit-offlist-a-orphan'));
+  await waitFor(() => expect(screen.getByTestId('stats-panel-editor')).toBeTruthy());
+  expect(screen.queryAllByTestId('stats-panel-row')).toHaveLength(0);
+  // Opening it wrote nothing; a save is the producer's deliberate act.
+  expect(api.put).not.toHaveBeenCalled();
+});
+
+test('the picker still opens undesignated artwork, which has no stats_panel at all', async () => {
+  // Requirement 4. The picker is the card path and does not go through the
+  // per-asset read; it must keep working for artwork that is not yet a
+  // master, which is how the first configuration is ever placed.
+  serve({ overlays: [art('stats_art', 'Stats Art'), art('coin_icon', 'Coin icon')], designations: [] });
+  render(<ProductionOverlaysTab showId="show-1" />);
+  await screen.findByTestId('sps');
+  fireEvent.click(screen.getByTestId('sps-choose'));
+  fireEvent.click(screen.getByTestId('sps-pick-stats_art'));
+  await waitFor(() => expect(screen.getByTestId('stats-panel-editor')).toBeTruthy());
+  expect(screen.queryAllByTestId('stats-panel-row')).toHaveLength(0);
+  // No per-asset read was needed, and nothing was saved by opening.
+  expect(api.get).not.toHaveBeenCalledWith('/api/v1/ui-overlays/show-1/stats-panel/a-stats_art');
+  expect(api.put).not.toHaveBeenCalled();
+});
+
+test('a designation with no usable picture still says so, and still opens', async () => {
   serve({
     overlays: [art('stats_art', 'Stats Art', { stats_panel: { spots: SPOTS } })],
     designations: [
-      // In the library, with a picture: neither note.
       designation('a-stats_art', { updated_at: '2026-12-01T12:00:00.000Z' }),
-      // Not a library card, but its picture is fine.
-      designation('a-orphan', { name: 'UI Overlay: legacy', url: 'https://x/legacy.png', updated_at: '2026-11-02T09:00:00.000Z' }),
-      // A library card is missing AND the picture cannot be drawn.
       designation('a-broken', { name: 'UI Overlay: broken', url: null, updated_at: '2026-11-01T09:00:00.000Z' }),
     ],
+    assets: { 'a-broken': panelRow('a-broken', { url: null }) },
   });
   render(<ProductionOverlaysTab showId="show-1" />);
   await screen.findByTestId('sps');
-
-  // The healthy one says neither thing.
-  expect(screen.queryByTestId('sps-not-editable-a-stats_art')).toBeNull();
-  expect(screen.queryByTestId('sps-no-image-a-stats_art')).toBeNull();
-
-  // Absent from the library: that note only.
-  expect(screen.getByTestId('sps-not-editable-a-orphan').textContent).toMatch(/not one of the library cards/);
-  expect(screen.queryByTestId('sps-no-image-a-orphan')).toBeNull();
-
-  // No usable picture: its own note, in different words, and both at once.
+  // The picture note is unchanged, and does not tell the producer to clear.
   expect(screen.getByTestId('sps-no-image-a-broken').textContent).toMatch(/no usable picture/);
-  expect(screen.getByTestId('sps-not-editable-a-broken')).toBeTruthy();
-
-  // Requirement 5: neither note tells the producer to clear anything, and
-  // both say the configuration is kept.
-  for (const id of ['a-orphan', 'a-broken']) {
-    const note = screen.getByTestId(`sps-not-editable-${id}`).textContent;
-    expect(note).toMatch(/still the show's panel/);
-    expect(note).toMatch(/kept exactly as they are/);
-    // Neither an instruction to clear, nor a destination that does not
-    // exist: StatsPanelEditor is reachable only from this page, so no
-    // Assets screen can edit these boxes (verified, 2026-12-01).
-    expect(note).not.toMatch(/clear/i);
-    expect(note).not.toMatch(/Assets/);
-    expect(note).toMatch(/nowhere else in the app/);
-  }
   expect(screen.getByTestId('sps-no-image-a-broken').textContent).toMatch(/number boxes are kept/);
   expect(screen.getByTestId('sps-no-image-a-broken').textContent).not.toMatch(/clear/i);
-
-  // Requirement 3: none of them is cleared, replaced or called invalid.
+  // The healthy card one is still editable by the card path.
+  expect(screen.getByTestId('sps-edit-a-stats_art')).toBeTruthy();
+  // Nothing was cleared or replaced.
   expect(api.put).not.toHaveBeenCalled();
-  for (const id of ['a-stats_art', 'a-orphan', 'a-broken']) {
+  for (const id of ['a-stats_art', 'a-broken']) {
     expect(screen.getByTestId(`sps-master-${id}`)).toBeTruthy();
     expect(screen.getByTestId(`sps-clear-${id}`)).toBeTruthy();
   }

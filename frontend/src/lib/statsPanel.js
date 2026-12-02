@@ -49,6 +49,17 @@ const base = (showId) => `/api/v1/ui-overlays/${showId}/stats-panel`;
 
 export const statsPanelApi = {
   save: (showId, assetId, spots) => api.put(`${base(showId)}/${assetId}`, { spots }).then((r) => r.data?.data),
+  /**
+   * One designated master, with its real spot array, for the editor (#3993).
+   *
+   * The designation inventory on GET /ui-overlays/:showId reports `spots` as
+   * a COUNT, so it cannot open the editor: StatsPanelEditor reads
+   * `stats_panel.spots` and falls back to [], and saving replaces the whole
+   * `stats_panel`, so an inventory entry would erase the boxes. This is read
+   * on demand, only for the designation the producer asked to edit, and
+   * pairs with `save` above at the same path.
+   */
+  asset: (showId, assetId) => api.get(`${base(showId)}/${assetId}`).then((r) => r.data?.data),
   episode: (showId, episodeId) => api.get(`${base(showId)}/episode/${episodeId}`).then((r) => r.data?.data),
   /**
    * Is the episode's kept panel still the one its sources would draw?
