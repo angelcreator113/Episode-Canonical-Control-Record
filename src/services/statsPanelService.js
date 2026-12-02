@@ -859,6 +859,23 @@ async function generatePanel(models, { showId, episodeId, size = '1080p' }) {
             // database comparison and not in place of it (Decision 1).
             panel_sha256: stored.sha256,
             master_sha256: inputs.master ? inputs.master.sha256 : null,
+            // WHICH master artwork drew this panel (#3992 part D). The bytes
+            // were already recorded above; the identity was not, and it is
+            // not recoverable from source_fingerprint, which only hashes it.
+            // So after the designation moved there was no way to tell from
+            // stored data which one produced an existing panel, and
+            // panelState's 'outdated' reason read as "the art changed" when
+            // nothing had.
+            //
+            // This is the MASTER's asset id -- the show-level row findPanel
+            // resolved -- not this generated panel's. The generated asset is
+            // `assetId` below, and that is what episodes.stats_panel_asset_id
+            // points at; the two are never the same row.
+            //
+            // Taken from the captured inputs, so it is the master the drawing
+            // was actually made from, not whichever one would be resolved
+            // when this is later read.
+            master_asset_id: inputs.panel.asset_id,
             // Whether the boxes had been confirmed against this artwork when
             // this panel was drawn (#3983). Recorded for the asset's own
             // history; readiness is answered from the master's current flag,

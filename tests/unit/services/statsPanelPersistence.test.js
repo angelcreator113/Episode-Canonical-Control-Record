@@ -1032,3 +1032,148 @@ describe('storePanelPng', () => {
       .rejects.toMatchObject({ code: 'STORAGE_NOT_CONFIGURED' });
   });
 });
+
+// ── Part D: which master drew this panel (#3992) ────────────────────────────
+//
+// `master_sha256` recorded the master's BYTES; its identity was recorded
+// nowhere. It is inside `source_fingerprint`, but only as a hash, so after
+// the designation moved there was no way to tell from stored data which
+// designation produced an existing panel -- and panelState's 'outdated'
+// reason read as "the art changed" when nothing had.
+//
+// The four ids this touches are deliberately distinct, and these tests pin
+// the relationships rather than restating them:
+//
+//   episodePanel.panel.asset_id                  the master resolved NOW
+//   panelState.panel.asset_id                    the KEPT generated panel
+//   episodes.stats_panel_asset_id                the KEPT generated panel
+//   provenance.master_asset_id                   the master that DREW it
+describe('Part D: the generated panel records which master drew it', () => {
+  const provOf = (state, assetId) => JSON.parse(state.assets.get(assetId).metadata).stats_panel_provenance;
+
+  test('a new panel names the master, and that is not the generated panel', async () => {
+    const { db, state } = fakeDb();
+    const out = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const prov = provOf(state, out.panel.asset_id);
+
+    // The master that drew it, taken from the captured inputs.
+    expect(prov.master_asset_id).toBe(state.master.id);
+    expect(prov.master_asset_id).toBe('asset-master');
+
+    // Not the generated asset, and not the episode's pointer -- which are
+    // each other, and neither is the master.
+    expect(prov.master_asset_id).not.toBe(out.panel.asset_id);
+    expect(state.pointer.asset_id).toBe(out.panel.asset_id);
+    expect(prov.master_asset_id).not.toBe(state.pointer.asset_id);
+
+    // And the master's bytes are still recorded beside its identity: the two
+    // answer different questions.
+    expect(prov.master_sha256).toEqual(expect.any(String));
+    expect(prov.master_asset_id).not.toBe(prov.master_sha256);
+  });
+
+  test('the four ids line up the way the system defines them', async () => {
+    const { db, state } = fakeDb();
+    const out = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const resolved = await svc.episodePanel(db, 'show-1', 'ep-1');
+    const kept = await svc.panelState(db, 'show-1', 'ep-1', '1080p');
+
+    // episodePanel reports the master resolved now.
+    expect(resolved.panel.asset_id).toBe(state.master.id);
+    // panelState reports the kept GENERATED panel, which is the pointer.
+    expect(kept.panel.asset_id).toBe(out.panel.asset_id);
+    expect(kept.panel.asset_id).toBe(state.pointer.asset_id);
+    // With nothing moved, the master that drew it is the master resolved now.
+    expect(provOf(state, out.panel.asset_id).master_asset_id).toBe(resolved.panel.asset_id);
+    // The two families never collide.
+    expect(resolved.panel.asset_id).not.toBe(kept.panel.asset_id);
+  });
+
+  test('a panel drawn from master A keeps pointing at A after the master becomes B', async () => {
+    const a = fakeDb();
+    const out = await svc.generatePanel(a.db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    expect(provOf(a.state, out.panel.asset_id).master_asset_id).toBe('asset-master');
+
+    // The designation moves to different artwork, as legacy data can.
+    a.state.master = { id: 'asset-master-B', url: MASTER_B, file_hash: null, updated_at: '2026-12-01T00:00:00.000Z', spots: SPOTS };
+
+    // What is resolved now is B...
+    const resolvedNow = await svc.episodePanel(a.db, 'show-1', 'ep-1');
+    expect(resolvedNow.panel.asset_id).toBe('asset-master-B');
+    // ...and the kept panel still records that A drew it. This is the whole
+    // point: the record is of what happened, not of what would happen now.
+    expect(provOf(a.state, out.panel.asset_id).master_asset_id).toBe('asset-master');
+
+    // And the kept panel reads 'outdated', because the sources really did
+    // change -- unchanged behaviour, now explicable from stored data.
+    const st = await svc.panelState(a.db, 'show-1', 'ep-1', '1080p');
+    expect(st.state).toBe('outdated');
+  });
+
+  test('provenance written before this field is still readable', async () => {
+    const { db, state } = fakeDb();
+    const out = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+
+    // Strip the field, as a historical panel has it: no backfill, no
+    // regeneration, and nothing may require it to be there.
+    const row = state.assets.get(out.panel.asset_id);
+    const meta = JSON.parse(row.metadata);
+    delete meta.stats_panel_provenance.master_asset_id;
+    row.metadata = JSON.stringify(meta);
+
+    const st = await svc.panelState(db, 'show-1', 'ep-1', '1080p');
+    expect(st.state).toBe('current');
+    expect(st.panel.provenance.master_asset_id).toBeUndefined();
+    // Every other field still reads.
+    expect(st.panel.provenance.panel_sha256).toEqual(expect.any(String));
+    expect(st.panel.provenance.source_fingerprint).toBe(st.fingerprint);
+    expect(st.panel.provenance.positions_reviewed).toBe(true);
+  });
+
+  test('an unchanged request reuses the panel and does NOT add the field retroactively', async () => {
+    const { db, state } = fakeDb();
+    const first = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+
+    // Make it look historical, then ask again with nothing changed.
+    const row = state.assets.get(first.panel.asset_id);
+    const meta = JSON.parse(row.metadata);
+    delete meta.stats_panel_provenance.master_asset_id;
+    row.metadata = JSON.stringify(meta);
+    const metadataBefore = row.metadata;
+    s3.__sent.length = 0;
+
+    const again = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+
+    // The idempotent path: the same panel, no new asset, nothing drawn or put.
+    expect(again.panel.asset_id).toBe(first.panel.asset_id);
+    expect(again.created).toBe(false);
+    expect(s3.__sent.filter((c) => c.kind === 'put')).toEqual([]);
+    // And the stored metadata is byte-identical: reuse writes nothing, so a
+    // historical panel does not quietly gain the field.
+    expect(state.assets.get(first.panel.asset_id).metadata).toBe(metadataBefore);
+  });
+
+  test('the fingerprint, the drawn bytes and every existing field are unchanged', async () => {
+    const { db, state } = fakeDb();
+    const inputs = await svc.captureInputs(db, 'show-1', 'ep-1', '1080p');
+    const out = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const prov = provOf(state, out.panel.asset_id);
+
+    // The fingerprint is the sources', computed before anything was drawn,
+    // and the new field is not one of its inputs.
+    expect(prov.source_fingerprint).toBe(inputs.source_fingerprint);
+    expect(state.pointer.fingerprint).toBe(inputs.source_fingerprint);
+    // The drawn file is still its own sha256.
+    expect(state.assets.get(out.panel.asset_id).file_hash).toBe(prov.panel_sha256);
+    expect(prov.panel_sha256).not.toBe(prov.source_fingerprint);
+    // Every field that existed before still carries its own meaning.
+    expect(Object.keys(prov).sort()).toEqual([
+      'drawn_at', 'icon_sha256', 'master_asset_id', 'master_sha256',
+      'panel_sha256', 'positions_reviewed', 'size', 'source_fingerprint',
+    ]);
+    expect(prov.size).toBe('1080p');
+    expect(prov.positions_reviewed).toBe(true);
+    expect(prov.icon_sha256.coin_icon).toEqual(expect.any(String));
+    expect(prov.drawn_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+  });
+});
