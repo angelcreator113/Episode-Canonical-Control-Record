@@ -29,6 +29,7 @@ const {
   OVERLAY_IN_USE, LOCK_TIMEOUT,
 } = require('../../src/utils/overlayAssetLock');
 const { isLockConflict } = require('../../src/utils/episodeLocks');
+const { showIdRecorder, teardownShowFixtures } = require('../helpers/showFixtureCleanup');
 
 const { sequelize } = models;
 
@@ -48,9 +49,15 @@ const settle = (p) => p.then(
   const open = [];
   const rows = async (sql, replacements, transaction) => (await sequelize.query(sql, { replacements, transaction }))[0];
 
+  // #3998: the recorder mints every show id this suite uses and records it
+  // in the same call, so the teardown below removes exactly its own rows and
+  // there is no separate registration step to forget. Measured alone against
+  // a clean database, this suite used to leave 92 rows across seven tables.
+  const shows = showIdRecorder();
+
   /** A show, an episode and one UI_OVERLAY picture of the given type. */
   async function fixture({ overlayType = 'map', episodeId: forEpisode = null } = {}) {
-    const showId = randomUUID();
+    const showId = shows.next();
     const episodeId = randomUUID();
     const assetId = randomUUID();
     const tag = showId.slice(0, 8);
@@ -128,7 +135,13 @@ const settle = (p) => p.then(
       await open.pop()().catch(() => {});
     }
   });
-  afterAll(async () => { await sequelize.close(); });
+  // #3998: this suite owns its fixtures and now removes them. The locks it
+  // holds are released by the afterEach above, so by here nothing of this
+  // suite's is holding a row and the deletes cannot block on its own locks.
+  // teardownShowFixtures refuses an empty recording, deletes only these
+  // shows' rows, asserts none survive, and closes the connection whatever
+  // happened without letting a close failure replace a cleanup failure.
+  afterAll(() => teardownShowFixtures(sequelize, shows, { label: 'overlayAssetRetirementLock' }), 60000);
 
   // ── What holds a picture ──────────────────────────────────────────────
 
