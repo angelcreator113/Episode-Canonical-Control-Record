@@ -27,6 +27,20 @@ const shouldSkip =
 
 const uuid = () => crypto.randomUUID();
 const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
+// A real 1920x220 PNG as a data: URL. fetchImageBuffer decodes `data:`
+// without a network call, so the REAL renderer runs on real bytes -- the
+// point is to TEST the PNG route during a conflict, not to tolerate its
+// failure. The unreachable https://example.invalid fixtures elsewhere in
+// this suite are fine for reads that never draw.
+const drawableBand = () => {
+  const { createCanvas } = require('canvas');
+  const c = createCanvas(1920, 220);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#102030';
+  ctx.fillRect(160, 20, 1600, 180);
+  return `data:image/png;base64,${c.toBuffer('image/png').toString('base64')}`;
+};
+
 const SPOTS = [
   { id: 'c', stat: 'coins', x: 10, y: 20, w: 25, h: 60, icon: null, color: null },
   { id: 'r', stat: 'reputation', x: 45, y: 20, w: 20, h: 60, icon: null, color: null },
@@ -154,7 +168,7 @@ describe('statsPanelDesignations', () => {
   let episodeId;
   let guardWas;
 
-  const asset = async (type, { designate = false, variant = null, episode = null, spots = SPOTS } = {}) => {
+  const asset = async (type, { designate = false, variant = null, episode = null, spots = SPOTS, url = null } = {}) => {
     const id = uuid();
     const meta = { overlay_type: type, overlay_category: 'production' };
     if (variant) meta.variant_label = variant;
@@ -163,7 +177,7 @@ describe('statsPanelDesignations', () => {
       `INSERT INTO assets (id, name, asset_type, show_id, episode_id, s3_url_processed, metadata, created_at, updated_at)
        VALUES (:id, :name, 'UI_OVERLAY', :show, :episode, :url, CAST(:meta AS jsonb), NOW(), NOW())`,
       { id, name: `UI Overlay: ${type}${variant ? ` ${variant}` : ''}`, show, episode,
-        url: `https://example.invalid/${type}.png`, meta: JSON.stringify(meta) });
+        url: url || `https://example.invalid/${type}.png`, meta: JSON.stringify(meta) });
     return id;
   };
   const type = (key) => run(
@@ -667,26 +681,83 @@ describe('statsPanelDesignations', () => {
       expect(st.state).toBe('missing');          // no panel made yet, as before
     });
 
-    test('all four episode routes still answer during a conflict', async () => {
+    test('reads and PNG rendering are unaffected by a conflict', async () => {
+      // Evoni, 2026-12-02: the first version of this accepted 500 for the
+      // PNG, which tolerates the very failure it was meant to rule out. The
+      // masters here are real drawable PNGs as data: URLs, so renderPng
+      // genuinely draws and a 200 means the renderer ran during a conflict.
+      const art = drawableBand();
       await type('stats_art');
-      await asset('stats_art', { designate: true });
-      await asset('stats_art', { designate: true, variant: 'alt' });
+      const a = await asset('stats_art', { designate: true, url: art });
+      const b = await asset('stats_art', { designate: true, variant: 'alt', url: art });
+      const expected = (await findPanel(sequelize, show)).asset_id;
+      expect([a, b]).toContain(expected);
+
       const auth = (p) => request(app).get(p).set('Authorization', `Bearer ${token}`);
       const base = `/api/v1/ui-overlays/${show}/stats-panel/episode/${episodeId}`;
 
       const read = await auth(base);
       expect(read.status).toBe(200);
       expect(read.body.data.designation_conflict).toBe(true);
+      expect(read.body.data.designation_count).toBe(2);
 
       const state = await auth(`${base}/state`);
       expect(state.status).toBe(200);
       expect(state.body.data.designation_count).toBe(2);
+      expect(state.body.data.effective_master_asset_id).toBe(expected);
 
-      // The PNG and generate paths run through the same resolution; neither
-      // may start failing because of a conflict.
+      // The PNG really renders: not 409, not 500 -- a PNG, by its signature.
       const png = await auth(`${base}/png?size=1080p`);
-      expect([200, 500]).toContain(png.status);      // 500 only if drawing is unavailable here
-      expect(png.status).not.toBe(409);
+      expect(png.status).toBe(200);
+      expect(png.headers['content-type']).toMatch(/image\/png/);
+      expect(png.body.length).toBeGreaterThan(1000);
+      expect(Buffer.from(png.body).slice(0, 8))
+        .toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    });
+
+    test('the same PNG route renders with ONE designation, so the conflict is not the variable', async () => {
+      // The control for the test above. If a conflict broke rendering these
+      // two would differ; if rendering were broken regardless, both would
+      // fail and the test above would prove nothing.
+      const art = drawableBand();
+      await type('stats_art');
+      await asset('stats_art', { designate: true, url: art });
+      const one = await request(app)
+        .get(`/api/v1/ui-overlays/${show}/stats-panel/episode/${episodeId}/png?size=1080p`)
+        .set('Authorization', `Bearer ${token}`);
+      expect(one.status).toBe(200);
+      expect(one.headers['content-type']).toMatch(/image\/png/);
+      expect(one.body.length).toBeGreaterThan(1000);
+    });
+
+    test('POST generate: whatever stops it here is storage, never the conflict', async () => {
+      // The infrastructure limitation, separated from the behaviour under
+      // test. generatePanel writes the PNG to S3, which this suite does not
+      // stand in for, so a successful generation cannot be proven here. What
+      // CAN be proven is that nothing conflict-related refuses it.
+      //
+      // Successful generation DURING a conflict is proven at the service
+      // level, where the S3 stub already exists:
+      // tests/unit/services/statsPanelPersistence.test.js, "a conflict does
+      // not stop a panel being generated".
+      const art = drawableBand();
+      await type('stats_art');
+      await asset('stats_art', { designate: true, url: art });
+      await asset('stats_art', { designate: true, variant: 'alt', url: art });
+      const res = await request(app)
+        .post(`/api/v1/ui-overlays/${show}/stats-panel/episode/${episodeId}/generate?size=1080p`)
+        .set('Authorization', `Bearer ${token}`);
+      expect(res.status).not.toBe(409);
+      expect(res.body.code).not.toBe('PANEL_ALREADY_SET');
+      if (res.status !== 200) {
+        // Named by its CODE, not by keyword-matching the sentence. The real
+        // message here is "No storage is configured for stats panels.", which
+        // a blacklist of the words "stats panel" wrongly flagged -- my first
+        // version of this assertion did exactly that. The code is the fact:
+        // the generation stopped at storage, which this suite does not stand
+        // in for, and not at anything to do with the designation.
+        expect(res.body.code).toBe('STORAGE_NOT_CONFIGURED');
+      }
     });
 
     test('zero designations keeps NO_PANEL, not a conflict reply', async () => {
@@ -765,23 +836,66 @@ describe('statsPanelDesignations', () => {
       }
     });
 
-    test('the 409 points at the control that exists, with the status and code unchanged', async () => {
+    /** Every asset row in the show, for proving a refusal wrote nothing. */
+    const assetRows = () => sequelize.query(
+      'SELECT id, metadata::text AS meta, s3_url_processed, s3_url_raw, deleted_at FROM assets WHERE show_id = :show ORDER BY id',
+      { replacements: { show }, type: sequelize.QueryTypes.SELECT });
+
+    test('the 409 is accurate with ONE existing master, which is the ordinary case', async () => {
+      // Evoni, 2026-12-02. This guard fires whenever any OTHER asset holds a
+      // designation, so the common case is a show with exactly one master and
+      // a producer designating a second. A message asserting the show already
+      // has several would be false here -- which an earlier rewording of mine
+      // was.
       await type('stats_art');
-      await asset('stats_art', { designate: true });
+      const held = await asset('stats_art', { designate: true });
       const second = await asset('stats_art', { variant: 'alt' });
+      expect((await list()).stats_panel_designations).toHaveLength(1);   // exactly one, before
+      const before = await assetRows();
+
       const res = await request(app)
         .put(`/api/v1/ui-overlays/${show}/stats-panel/${second}`)
         .set('Authorization', `Bearer ${token}`)
         .send({ spots: SPOTS });
+
       expect(res.status).toBe(409);
       expect(res.body.code).toBe('PANEL_ALREADY_SET');
+      // True when there is one: "another picture", not "more than one".
+      expect(res.body.error).toMatch(/Another picture is already marked as the stats panel/);
+      expect(res.body.error).not.toMatch(/more than one/i);
       // It names the control the producer can actually see, and says the
-      // configuration is kept.
+      // configuration survives.
       expect(res.body.error).toMatch(/No longer the stats panel/);
       expect(res.body.error).toMatch(/Overlays page/);
-      expect(res.body.error).toMatch(/number boxes are kept/);
+      expect(res.body.error).toMatch(/keeps the pictures and their number boxes/);
       // And it no longer tells them to open the other one first.
       expect(res.body.error).not.toMatch(/Open that one/);
+
+      // Nothing moved: not the held designation, not the refused asset.
+      expect(await assetRows()).toEqual(before);
+      expect((await list()).stats_panel_designations.map((d) => d.asset_id)).toEqual([held]);
+    });
+
+    test('the same 409 reads correctly in a legacy conflict, and still writes nothing', async () => {
+      await type('stats_art');
+      const a = await asset('stats_art', { designate: true });
+      const b = await asset('stats_art', { designate: true, variant: 'alt' });
+      const third = await asset('stats_art', { variant: 'another' });
+      expect((await list()).stats_panel_designations).toHaveLength(2);
+      const before = await assetRows();
+
+      const res = await request(app)
+        .put(`/api/v1/ui-overlays/${show}/stats-panel/${third}`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ spots: SPOTS });
+
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe('PANEL_ALREADY_SET');
+      // "picture or pictures" covers this case without claiming a count.
+      expect(res.body.error).toMatch(/the other designated picture or pictures/);
+      // Both existing designations survive, and so does the refused asset.
+      expect(await assetRows()).toEqual(before);
+      expect((await list()).stats_panel_designations.map((d) => d.asset_id).sort()).toEqual([a, b].sort());
     });
 
     test('reporting a conflict writes nothing: no artwork, boxes or designation moves', async () => {

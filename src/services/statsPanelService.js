@@ -342,18 +342,25 @@ async function saveSpots(models, showId, assetId, spots) {
       { replacements: { showId, assetId } });
     if (held) {
       throw new StatsPanelError(
-        // Reworded for where the control actually is (#3992 part C). The old
-        // text said "Open that one and choose ... first, then set this one",
-        // which described a journey that no longer exists: since Plan B2 the
-        // Stats panel section on the show's Overlays page lists every
-        // designation with its own "No longer the stats panel" button, so
-        // nothing has to be opened. It also read as though the producer had
-        // tried to designate something, when they may have been editing the
-        // boxes of a master that is already designated. The status, the code
-        // and the rule itself are unchanged.
-        'This show has more than one picture marked as the stats panel, so none of them can be saved until that is '
-        + 'settled. On the show\'s Overlays page, under "Stats panel", choose "No longer the stats panel" on the ones '
-        + 'you do not want. The pictures and their number boxes are kept.',
+        // Accurate for BOTH cases this guard fires in (Evoni, 2026-12-02).
+        //
+        // It fires whenever ANY other asset holds a designation, so the
+        // ordinary case is a show with exactly ONE master and a producer
+        // trying to designate a second. An earlier rewording of mine said
+        // "this show has more than one picture marked as the stats panel",
+        // which is false there: it has one, and the save is refused because a
+        // second was being added. "Another picture ... the other designated
+        // picture or pictures" is true of one and of several alike.
+        //
+        // It also points at the control that exists. The text before that
+        // said "Open that one and choose ... first, then set this one",
+        // describing a journey that stopped existing when Plan B2 put a
+        // "No longer the stats panel" button on every designation row of the
+        // Stats panel section. The status, the code and the rule itself are
+        // unchanged.
+        'Another picture is already marked as the stats panel. On the show\'s Overlays page, under "Stats panel", '
+        + 'choose "No longer the stats panel" on the other designated picture or pictures before saving this one. '
+        + 'Clearing the designation keeps the pictures and their number boxes.',
         409, 'PANEL_ALREADY_SET',
       );
     }

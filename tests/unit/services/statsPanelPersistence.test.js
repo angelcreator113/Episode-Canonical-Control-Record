@@ -122,10 +122,15 @@ function fakeDb(overrides = {}) {
       if (!state.master) return [[], {}];
       return [[{
         id: state.master.id,
+        name: state.master.name || 'UI Overlay: Stats Art',
         metadata_text: JSON.stringify({ overlay_type: 'stats_panel', stats_panel: { spots: state.master.spots } }),
         file_hash: state.master.file_hash,
         updated_at: state.master.updated_at,
         url: state.master.url,
+        // What count(*) OVER () returns on the real query (#3992 part C):
+        // how many live designations the show has. One unless a fixture says
+        // otherwise, which is every existing test here.
+        designation_count: state.master.designation_count || 1,
       }], {}];
     }
     if (s.includes("metadata->>'overlay_type' AS key")) {
@@ -1175,5 +1180,80 @@ describe('Part D: the generated panel records which master drew it', () => {
     expect(prov.positions_reviewed).toBe(true);
     expect(prov.icon_sha256.coin_icon).toEqual(expect.any(String));
     expect(prov.drawn_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+  });
+});
+
+// ── Part C: a conflict is reported, and stops nothing (#3992) ──────────────
+//
+// The integration suite cannot prove a successful generation, because
+// generatePanel writes the PNG to S3 and that suite does not stand S3 in.
+// Here it does, and the real captureInputs, renderFrom and generatePanel run
+// on real bytes -- so this is where "a conflict does not stop a panel being
+// generated" can actually be shown rather than inferred.
+describe('Part C: generation during a legacy designation conflict', () => {
+  test('a conflict does not stop a panel being generated', async () => {
+    const { db, state } = fakeDb();
+    state.master.designation_count = 2;          // two live designations
+
+    const out = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+
+    // It was made, drawn and stored: the conflict refused nothing.
+    expect(out.created).toBe(true);
+    expect(out.panel.asset_id).toBeTruthy();
+    expect(out.panel.url).toBeTruthy();
+    expect(s3.__sent.some((c) => c.kind === 'put')).toBe(true);
+    const row = state.assets.get(out.panel.asset_id);
+    expect(row.file_hash).toEqual(expect.any(String));
+    // And the episode now points at it, as it would with one designation.
+    expect(state.pointer.asset_id).toBe(out.panel.asset_id);
+  });
+
+  test('the conflict is reported by every read, and the effective master is the resolved one', async () => {
+    const { db, state } = fakeDb();
+    state.master.designation_count = 3;
+
+    const ep = await svc.episodePanel(db, 'show-1', 'ep-1');
+    expect(ep.designation_count).toBe(3);
+    expect(ep.designation_conflict).toBe(true);
+    expect(ep.effective_master_asset_id).toBe(state.master.id);
+
+    const out = await svc.generatePanel(db, { showId: 'show-1', episodeId: 'ep-1', size: '1080p' });
+    const st = await svc.panelState(db, 'show-1', 'ep-1', '1080p');
+    expect(st.designation_count).toBe(3);
+    expect(st.designation_conflict).toBe(true);
+    // The three identities stay distinct: the effective MASTER, the kept
+    // GENERATED panel, and the master that drew it.
+    expect(st.effective_master_asset_id).toBe(state.master.id);
+    expect(st.panel.asset_id).toBe(out.panel.asset_id);
+    expect(st.effective_master_asset_id).not.toBe(st.panel.asset_id);
+    expect(st.panel.provenance.master_asset_id).toBe(state.master.id);
+    // Freshness is unaffected by the conflict.
+    expect(st.state).toBe('current');
+  });
+
+  test('one designation reports no conflict, and the PNG still renders', async () => {
+    // The control: the same paths with a single designation, so a passing
+    // conflict test cannot be passing for an unrelated reason.
+    const { db, state } = fakeDb();
+    expect(state.master.designation_count).toBeUndefined();   // defaults to 1
+
+    const ep = await svc.episodePanel(db, 'show-1', 'ep-1');
+    expect(ep.designation_count).toBe(1);
+    expect(ep.designation_conflict).toBe(false);
+
+    const png = await svc.renderPng(db, 'show-1', 'ep-1', '1080p');
+    expect(png.buffer.slice(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  });
+
+  test('the PNG renders during a conflict too, from the same bytes', async () => {
+    const one = fakeDb();
+    const a = await svc.renderPng(one.db, 'show-1', 'ep-1', '1080p');
+
+    const two = fakeDb();
+    two.state.master.designation_count = 2;
+    const b = await svc.renderPng(two.db, 'show-1', 'ep-1', '1080p');
+
+    // Byte for byte the same drawing: the count is reported, never drawn.
+    expect(b.buffer.equals(a.buffer)).toBe(true);
   });
 });
