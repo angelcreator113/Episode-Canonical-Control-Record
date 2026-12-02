@@ -18,7 +18,7 @@ Solo-operator "franchise OS" for the LalaVerse: the show *Styling Adventures wit
 
 ## Stack (measured at `433b1f22`)
 
-- Backend: Node 20, Express 5, Sequelize 6, PostgreSQL 15 on **AWS RDS** (canon instance is misleadingly named `episode-control-dev`; not Neon). `src/app.js` composes everything. PM2 on EC2, nginx.
+- Backend: Node 20, Express 5, Sequelize 6, **PostgreSQL 17** on **AWS RDS** (canon instance is misleadingly named `episode-control-dev`; not Neon). `src/app.js` composes everything. PM2 on EC2, nginx. CI runs two majors on purpose: the main `Tests` job uses **PostgreSQL 15**, and the `A2 constraints (PostgreSQL 17)` job uses **PostgreSQL 17** so the season-slot rules and their migration are proven on production's major as well (Evoni, 2026-11-10). The major is taken from the register's filed RDS evidence, not from a fresh read of the instance.
 - Frontend: React 18 + Vite 7 (`frontend/`), dev port **5174**, proxies `/api` to `127.0.0.1:3002`. Vanilla CSS per page plus a thin Tailwind v4 import; `--lala-*` tokens (parchment `#FAF7F0`, gold `#B8962E`, ink `#2C2C2C`; Lora prose, DM Mono UI); lucide-react for new icons.
 - AI: `@anthropic-ai/sdk`; primary `claude-sonnet-4-6`, Haiku 4.5 for side calls; every call is logged and budget-gated by `src/services/aiCostTracker.js`.
 

@@ -1,3 +1,18 @@
+> **STATUS BANNER 1 — THE SEC 3 FREEZE RULES WERE LIFTED 2026-09-20
+> (added 2026-12-02, additive).**
+>
+> **Banners on this document are read newest-first.** This banner points and
+> carries nothing. Evoni's ruling is in
+> `docs/audit/F-Deploy-1_Fix_Plan_v1.53.md` §1 (2026-09-20, her words
+> verbatim: "lift it"), which lifted this document's Sec 3 freeze rules
+> entire. What the repository says is in
+> `docs/audit/F-Deploy-1_PROD_SplitBrain_FreezeLifted_Banner_2026-12-02.md`,
+> filed with this banner and discharging the owed item named at v1.53 §5.
+>
+> **The body below is not edited.** It remains the historical record of the
+> split-brain condition as found on 2026-05-30, including its FREEZE
+> paragraph, which that ruling superseded.
+
 # [STOP] PROD SPLIT-BRAIN HAZARD -- DO NOT RESTART `episode-backend`
 
 > **FREEZE.** Do **not** `pm2 restart`/`pm2 reload`, reboot, deploy to, or edit

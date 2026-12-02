@@ -275,7 +275,7 @@ Sessions may do production work you ask for (§0). These are the parts that stay
 
 ### 7.1 Manual deploy: check for pending migrations before the restart
 
-**Until the Deploy workflow takes over.** This manual path stays in force until Evoni approves the first Deploy workflow run (`CLAUDE.md`, "Deploys and migrations"). After that, migrations and deploys go through the workflow (`docs/runbooks/deploy-workflow.md`).
+**The by-hand fallback.** The Deploy workflow took over at Deploy #21 (2026-10-10; `docs/runbooks/deploy-workflow.md`, `docs/audit/F-Deploy-1_Rule7_DeployWorkflow_Ruling_2026-10-10.md`), and migrations and deploys normally go through it, because it snapshots the database before it migrates. This manual path is the documented fallback: for a range the workflow's plan phase refuses — a lockfile or other dependency-bearing package change, or a modified existing migration — and for recovery, per §4 and §6 of that runbook. Every safeguard below still applies on this path, and it takes no snapshot of its own, so take one first (`docs/runbooks/prod-db-snapshot.md`).
 
 The manual deploy is Evoni's own action on the box: fast-forward the working tree to `origin/main`, then `pm2 restart`. A fast-forward runs no migration, so add one read-only step between the two:
 
