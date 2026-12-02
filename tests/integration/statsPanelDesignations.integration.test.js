@@ -80,6 +80,70 @@ describe('statsPanelDesignations', () => {
     // the UI can say which one generation would use, not acted on.
     expect(out.map((d) => d.updated_at)).toEqual([newer.updated_at, older.updated_at]);
   });
+
+  // ── #3992: the ordering defect, with the values Postgres actually gives ──
+  //
+  // These cases pass `updated_at_raw` as a Date, because that is what a raw
+  // Sequelize query returns for timestamptz and what overlayStatusForShow
+  // hands this function. The tests above use ISO strings, which is precisely
+  // why they could not catch the defect: String(isoString) is already
+  // chronological, so the fixtures hid the bug in the production path.
+  const atRaw = (iso, id) => row({ id, updated_at: undefined, updated_at_raw: new Date(iso) });
+
+  test('Sunday/Monday: ordering is chronological, not by weekday name', () => {
+    // String(new Date('2026-12-06')) is "Sun Dec 06 2026 ..." and
+    // String(new Date('2026-12-07')) is "Mon Dec 07 2026 ...". Compared as
+    // text, "Sun" sorts above "Mon", so the OLDER row came first and the UI
+    // named it as the master while findPanel resolved to the newer one.
+    const sun = atRaw('2026-12-06T10:00:00.000Z', 'aaaaaaaa-0000-4000-8000-00000000su');
+    const mon = atRaw('2026-12-07T10:00:00.000Z', 'aaaaaaaa-0000-4000-8000-00000000mo');
+    const out = statsPanelDesignations([sun, mon]);
+    expect(out.map((d) => d.asset_id)).toEqual([mon.id, sun.id]);
+    expect(out[0].updated_at).toBe('2026-12-07T10:00:00.000Z');
+  });
+
+  test('800 ms apart keeps its true order and is not collapsed into a tie', () => {
+    // String(Date) has one-second granularity, so these two stringified
+    // identically and read as a tie that does not exist.
+    const early = atRaw('2026-12-01T10:00:00.100Z', 'aaaaaaaa-0000-4000-8000-0000000ear');
+    const late = atRaw('2026-12-01T10:00:00.900Z', 'aaaaaaaa-0000-4000-8000-0000000lat');
+    const out = statsPanelDesignations([early, late]);
+    expect(out.map((d) => d.asset_id)).toEqual([late.id, early.id]);
+    expect(out[0].updated_at).not.toBe(out[1].updated_at);
+    expect(out.map((d) => d.updated_at))
+      .toEqual(['2026-12-01T10:00:00.900Z', '2026-12-01T10:00:00.100Z']);
+  });
+
+  test('an exact tie is settled by asset id descending, as findPanel settles it', () => {
+    const same = '2026-12-01T10:00:00.000Z';
+    const low = atRaw(same, 'aaaaaaaa-0000-4000-8000-00000000aa');
+    const high = atRaw(same, 'aaaaaaaa-0000-4000-8000-00000000zz');
+    // Both input orders give the same answer: the order is a property of the
+    // rows, not of how they arrived.
+    expect(statsPanelDesignations([low, high]).map((d) => d.asset_id)).toEqual([high.id, low.id]);
+    expect(statsPanelDesignations([high, low]).map((d) => d.asset_id)).toEqual([high.id, low.id]);
+  });
+
+  test('timestamps are emitted as ISO-8601 with milliseconds', () => {
+    const out = statsPanelDesignations([atRaw('2026-12-01T10:00:00.123Z', uuid())]);
+    expect(out[0].updated_at).toBe('2026-12-01T10:00:00.123Z');
+    expect(out[0].updated_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  });
+
+  test('a single designation is unchanged by any of this', () => {
+    const only = atRaw('2026-12-01T10:00:00.000Z', uuid());
+    const out = statsPanelDesignations([only]);
+    expect(out).toHaveLength(1);
+    expect(out[0].asset_id).toBe(only.id);
+    expect(out[0].spots).toBe(SPOTS.length);
+    expect(out[0].needs_position_review).toBe(false);
+  });
+
+  test('a missing or unreadable timestamp is reported, not crashed on', () => {
+    expect(statsPanelDesignations([row({ updated_at: null, updated_at_raw: null })])[0].updated_at).toBeNull();
+    expect(statsPanelDesignations([row({ updated_at: 'not a date', updated_at_raw: undefined })])[0].updated_at)
+      .toBe('not a date');
+  });
 });
 
 // ── through the route, against Postgres ─────────────────────────────────
@@ -137,6 +201,99 @@ describe('statsPanelDesignations', () => {
     await run('DELETE FROM episodes WHERE show_id = :show', { show });
     await run('DELETE FROM shows WHERE id = :show', { show });
     await sequelize.close();
+  });
+
+  // ── #3992: the route's order is the order findPanel resolves in ────────
+  test('the inventory names the master findPanel resolves, including on an exact tie', async () => {
+    const { findPanel } = require('../../src/services/statsPanelService');
+    await type('stats_art');
+    const a = await asset('stats_art', { designate: true });
+    const b = await asset('stats_art', { designate: true, variant: 'alt' });
+
+    // Different timestamps: the newer one, whichever row that is.
+    await run('UPDATE assets SET updated_at = :t WHERE id = :id',
+      { id: a, t: '2026-12-06T10:00:00.000Z' });     // a Sunday
+    await run('UPDATE assets SET updated_at = :t WHERE id = :id',
+      { id: b, t: '2026-12-07T10:00:00.000Z' });     // the Monday after
+    let body = await list();
+    let resolved = await findPanel(sequelize, show);
+    expect(body.stats_panel_designations[0].asset_id).toBe(b);
+    expect(resolved.asset_id).toBe(b);
+    expect(body.stats_panel_designations[0].asset_id).toBe(resolved.asset_id);
+
+    // 800 ms apart: still agreed, and not reported as the same moment.
+    await run('UPDATE assets SET updated_at = :t WHERE id = :id',
+      { id: a, t: '2026-12-01T10:00:00.100Z' });
+    await run('UPDATE assets SET updated_at = :t WHERE id = :id',
+      { id: b, t: '2026-12-01T10:00:00.900Z' });
+    body = await list();
+    resolved = await findPanel(sequelize, show);
+    expect(body.stats_panel_designations[0].asset_id).toBe(b);
+    expect(resolved.asset_id).toBe(b);
+    expect(body.stats_panel_designations[0].updated_at)
+      .not.toBe(body.stats_panel_designations[1].updated_at);
+
+    // The exact tie: determined by id, agreed by both, and stable across
+    // repeated calls -- which is what the tiebreaker exists for.
+    const same = '2026-12-01T10:00:00.000Z';
+    await run('UPDATE assets SET updated_at = :t WHERE show_id = :show', { show, t: same });
+    const expected = [a, b].sort().reverse()[0];     // id DESC
+    body = await list();
+    expect(body.stats_panel_designations[0].asset_id).toBe(expected);
+    for (let i = 0; i < 5; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const again = await findPanel(sequelize, show);
+      expect(again.asset_id).toBe(expected);
+    }
+    expect(body.stats_panel_designations[0].updated_at)
+      .toBe(body.stats_panel_designations[1].updated_at);
+  });
+
+  test('findPanel still serializes updated_at the old way, so no kept panel goes stale', async () => {
+    // The guard for the one risk in this change. sourceFingerprint hashes
+    // findPanel's `updated_at` (master: [asset_id, url, updated_at]), so
+    // converting THAT to ISO as well would move every fingerprint and make
+    // every existing generated panel read 'outdated' once. Only the
+    // designation inventory's copy was changed. Measured alongside this:
+    // panelState's fingerprint for identical data is byte-identical before
+    // and after the change.
+    await type('stats_art');
+    const master = await asset('stats_art', { designate: true });
+    await run('UPDATE assets SET updated_at = :t WHERE id = :id', { id: master, t: '2026-12-06T10:00:00.000Z' });
+    const { findPanel } = require('../../src/services/statsPanelService');
+    const resolved = await findPanel(sequelize, show);
+    // Date.prototype.toString(), not ISO: "Sun Dec 06 2026 10:00:00 GMT+0000 (...)".
+    expect(resolved.updated_at).toMatch(/^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{2} \d{4} /);
+    expect(resolved.updated_at).not.toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    // While the inventory's copy of the same row IS ISO.
+    const body = await list();
+    expect(body.stats_panel_designations[0].updated_at).toBe('2026-12-06T10:00:00.000Z');
+  });
+
+  test('a single designation resolves to itself, timestamps notwithstanding', async () => {
+    await type('stats_art');
+    const only = await asset('stats_art', { designate: true });
+    await run('UPDATE assets SET updated_at = :t WHERE id = :id', { id: only, t: '2026-12-06T10:00:00.000Z' });
+    const { findPanel } = require('../../src/services/statsPanelService');
+    const body = await list();
+    expect(body.stats_panel_designations.map((d) => d.asset_id)).toEqual([only]);
+    expect((await findPanel(sequelize, show)).asset_id).toBe(only);
+  });
+
+  test('the number boxes and the artwork are untouched by the ordering fix', async () => {
+    await type('stats_art');
+    const master = await asset('stats_art', { designate: true });
+    const before = await sequelize.query(
+      "SELECT metadata->'stats_panel' AS panel, s3_url_processed FROM assets WHERE id = :id",
+      { replacements: { id: master }, type: sequelize.QueryTypes.SELECT });
+    await list();
+    const { findPanel } = require('../../src/services/statsPanelService');
+    const resolved = await findPanel(sequelize, show);
+    const after = await sequelize.query(
+      "SELECT metadata->'stats_panel' AS panel, s3_url_processed FROM assets WHERE id = :id",
+      { replacements: { id: master }, type: sequelize.QueryTypes.SELECT });
+    expect(after).toEqual(before);
+    expect(resolved.spots).toEqual(SPOTS);
   });
 
   test('a show with no designation reports an empty array, not a missing field', async () => {

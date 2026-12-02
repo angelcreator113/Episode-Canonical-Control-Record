@@ -22,28 +22,31 @@
  *   empty library nothing to pick: points at the page's own New overlay.
  *   needs review  the art was replaced under the boxes (issue 3983).
  *   conflict      more than one live designation, which only legacy data can
- *                 be in. Every one is shown; none is chosen.
+ *                 be in. Every one is shown, the one episodes actually use is
+ *                 marked, and nothing is cleared for the producer.
  */
 import { useState } from 'react';
 import { AlertTriangle, Gauge, ImageOff, Loader2, Plus, Trash2 } from 'lucide-react';
 import { statsPanelApi } from '../../lib/statsPanel';
 
 /**
- * Which designation the backend would resolve to, and whether that can be
- * said at all.
+ * Which designation the backend would resolve to.
  *
- * findPanel orders by `updated_at DESC LIMIT 1` with no tiebreaker
- * (statsPanelService, traced in issue 3992), so two designations sharing an
- * `updated_at` are ordered arbitrarily by PostgreSQL: the winner is not
- * determined, not merely hard to guess. On a tie this says so instead of
- * naming one, because naming one would be a guess presented as a fact.
+ * findPanel is `ORDER BY updated_at DESC, id DESC LIMIT 1`
+ * (statsPanelService, #3992), and `stats_panel_designations` arrives sorted
+ * the same way, so the first entry IS the master an episode is generated
+ * from -- including when two timestamps are exactly equal, because the id
+ * settles it on both sides.
+ *
+ * There is no ambiguous case left to report. Before #3992 the backend had no
+ * tiebreaker, so a tie genuinely could not be resolved from here and this
+ * said so; now it can, and saying "undeterminable" would be false. The
+ * conflict itself is still shown: more than one live designation is still
+ * something the producer should settle, and nothing clears one for them.
  */
 export function effectiveMaster(designations = []) {
   const list = (designations || []).filter(Boolean);
-  if (!list.length) return { master: null, ambiguous: false };
-  if (list.length === 1) return { master: list[0], ambiguous: false };
-  const tie = String(list[0].updated_at || '') === String(list[1].updated_at || '');
-  return { master: tie ? null : list[0], ambiguous: tie };
+  return { master: list.length ? list[0] : null };
 }
 
 /**
@@ -79,7 +82,7 @@ export default function StatsPanelSetup({
   const [clearing, setClearing] = useState(null);   // the designation awaiting confirmation
   const [busy, setBusy] = useState(false);
 
-  const { master, ambiguous } = effectiveMaster(designations);
+  const { master } = effectiveMaster(designations);
   const conflict = designations.length > 1;
   const pickable = pickableArtwork(overlays);
 
@@ -174,17 +177,9 @@ export default function StatsPanelSetup({
             <AlertTriangle size={14} aria-hidden="true" /> This show has {designations.length} pictures marked as the
             stats panel. Only one can be used, and nothing here has chosen for you.
           </p>
-          {ambiguous ? (
-            <p className="sps-warn" data-testid="sps-ambiguous">
-              Both were last changed at the same moment, so which one an episode uses cannot be told from here. Clear
-              the ones you do not want; the one left is the one that will be used.
-            </p>
-          ) : (
-            <p className="sps-conflict-note" data-testid="sps-conflict-note">
-              Episodes currently use <strong>{nameOf(master)}</strong>, the most recently changed. Clear the others to
-              settle it.
-            </p>
-          )}
+          <p className="sps-conflict-note" data-testid="sps-conflict-note">
+            Episodes currently use <strong>{nameOf(master)}</strong>. Clear the others to settle it.
+          </p>
           <p className="sps-conflict-note">
             Clearing only removes the mark. The picture stays in the library, and so do its number boxes until you
             change them.
@@ -195,7 +190,7 @@ export default function StatsPanelSetup({
       {/* ── the designations themselves ───────────────────────────────── */}
       {designations.length > 0 && (
         <ul className="sps-list">
-          {designations.map((d) => row(d, { isEffective: !ambiguous && master?.asset_id === d.asset_id }))}
+          {designations.map((d) => row(d, { isEffective: master?.asset_id === d.asset_id }))}
         </ul>
       )}
 

@@ -139,7 +139,14 @@ async function findPanel(sequelize, showId, transaction = undefined) {
        FROM assets
       WHERE asset_type = 'UI_OVERLAY' AND show_id = :showId AND episode_id IS NULL AND deleted_at IS NULL
         AND jsonb_exists(metadata, 'stats_panel')
-      ORDER BY updated_at DESC
+      -- id DESC is the tiebreaker, not decoration (#3992): without it two
+      -- designations sharing an exact updated_at are returned in whatever
+      -- order PostgreSQL happens to produce, so which master an episode is
+      -- generated from is undetermined rather than merely hard to predict.
+      -- It changes nothing when the timestamps differ, which is every show
+      -- with one designation. Producer Mode's inventory sorts the same way,
+      -- so the master it names is the one resolved here.
+      ORDER BY updated_at DESC, id DESC
       LIMIT 1`,
     { replacements: { showId }, transaction });
   const row = rows?.[0];
