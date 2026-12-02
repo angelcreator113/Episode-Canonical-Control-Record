@@ -267,7 +267,10 @@ export default function ProductionOverlaysTab({ showId: propShowId }) {
             //   unchanged); or
             //   a row StatsPanelSetup has already read from
             //   GET /stats-panel/:assetId for a designation that is not one
-            //   of the cards -- a variant, or an unregistered type (#3993).
+            //   of the cards -- a variant, or an unregistered type
+            //   (issue 3993; written without the hash because the page's
+            //   colour-literal ratchet reads a four-digit issue number as a
+            //   hex literal).
             //
             // The designation INVENTORY is neither: it carries `spots` as a
             // COUNT at the top level and no `stats_panel` at all, so handing
