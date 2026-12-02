@@ -169,6 +169,60 @@ async function findPanel(sequelize, showId, transaction = undefined) {
   };
 }
 
+/**
+ * One designated master, by asset id, for the editor to open (#3993).
+ *
+ * The designation inventory on GET /ui-overlays/:showId reports `spots` as a
+ * COUNT, not the array, so it cannot initialise StatsPanelEditor: the editor
+ * reads `overlay.stats_panel.spots` and falls back to [], and saveSpots
+ * replaces `metadata.stats_panel` wholesale -- so opening it from an
+ * inventory entry would erase the configured boxes on the first save. That is
+ * why the setup section could only offer editing for masters that appear as
+ * an overlay CARD, whose row carries the real array.
+ *
+ * Cards are built by mapping ui_overlay_types, taking each type's primary
+ * asset, so two designations never get one: a designation on a variant (the
+ * match carrying metadata.variant_label) and one on an asset whose
+ * overlay_type matches no registry row. For those, this returns the asset's
+ * own authoritative row, on demand, for that one asset.
+ *
+ * It is a read of exactly the fields the existing editor needs, scoped to the
+ * show, and it designates nothing: the row must ALREADY carry
+ * metadata.stats_panel, or this is a 404. Reading an undesignated overlay
+ * through here is not a way to start editing one.
+ */
+async function panelAsset(sequelize, showId, assetId, transaction = undefined) {
+  const [[row]] = await sequelize.query(
+    `SELECT id, name, metadata::text AS metadata_text, updated_at,
+            COALESCE(s3_url_processed, s3_url_raw) AS url
+       FROM assets
+      WHERE id = :assetId AND show_id = :showId AND asset_type = 'UI_OVERLAY'
+        AND episode_id IS NULL AND deleted_at IS NULL`,
+    { replacements: { assetId, showId }, transaction });
+  if (!row) throw new StatsPanelError('That overlay image is not in this show, or was removed.', 404, 'NO_IMAGE');
+  const meta = parse(row.metadata_text);
+  if (!meta || !meta.stats_panel) {
+    // Deliberately the same 404 shape: this endpoint opens a master that
+    // exists, it does not offer to make one.
+    throw new StatsPanelError('That picture is not the stats panel.', 404, 'NOT_A_PANEL');
+  }
+  const spots = Array.isArray(meta.stats_panel.spots) ? meta.stats_panel.spots : [];
+  return {
+    // `id` and `asset_id` are both the asset's id: the editor uses `id` to
+    // leave the master out of its own icon list and `asset_id` as the PUT
+    // target, and an overlay card row carries both. Returning the same shape
+    // means the editor opens unchanged.
+    id: row.id,
+    asset_id: row.id,
+    name: row.name || null,
+    url: row.url || null,
+    overlay_type: meta.overlay_type || null,
+    variant_label: meta.variant_label || null,
+    stats_panel: { spots },
+    needs_position_review: meta.stats_panel.needs_position_review === true,
+  };
+}
+
 /** Each icon key's current image (the show's overlay of that key), so a new picture shows at once. */
 async function iconUrls(sequelize, showId, keys, transaction = undefined) {
   const wanted = [...new Set((keys || []).filter(Boolean))];
@@ -468,6 +522,7 @@ async function renderPng(models, showId, episodeId, size = '1080p') {
 }
 
 module.exports = {
+  panelAsset,
   STATS, SIZES, SPOTS_MAX, StatsPanelError, LOWER_IS_BETTER, TREND_COLORS,
   spotsProblem, valueText, trendOf, spotTexts, episodeStats, findPanel, iconUrls, iconRows, saveSpots, episodePanel,
   captureSources, sourceFingerprint, captureInputs, renderFrom, renderPng,

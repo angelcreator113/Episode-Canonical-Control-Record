@@ -376,6 +376,215 @@ describe('statsPanelDesignations', () => {
     expect((await list()).stats_panel_designations).toEqual([]);
   });
 
+  // ── #3993: GET /:showId/stats-panel/:assetId, for the editor ──────────
+  //
+  // The inventory reports `spots` as a COUNT, so it cannot open
+  // StatsPanelEditor: the editor reads stats_panel.spots, falls back to [],
+  // and saveSpots replaces metadata.stats_panel wholesale -- so opening it
+  // from an inventory entry would erase the boxes. This endpoint is the one
+  // asset's authoritative row, read on demand, and pairs with the PUT already
+  // at the same path.
+  describe('the per-asset read the editor opens from', () => {
+    const getAsset = (assetId, bearer = token) => request(app)
+      .get(`/api/v1/ui-overlays/${show}/stats-panel/${assetId}`)
+      .set('Authorization', `Bearer ${bearer}`);
+
+    const EDITOR_FIELDS = ['id', 'asset_id', 'name', 'url', 'stats_panel', 'needs_position_review'];
+
+    test('a designated PRIMARY master returns everything the editor needs', async () => {
+      await type('stats_art');
+      const master = await asset('stats_art', { designate: true });
+      const res = await getAsset(master);
+      expect(res.status).toBe(200);
+      const d = res.body.data;
+      for (const f of EDITOR_FIELDS) expect(Object.keys(d)).toContain(f);
+      // The complete saved array, not a count.
+      expect(d.stats_panel.spots).toEqual(SPOTS);
+      expect(Array.isArray(d.stats_panel.spots)).toBe(true);
+      // Both ids, because the editor uses `id` to leave the master out of its
+      // own icon list and `asset_id` as the PUT target.
+      expect(d.id).toBe(master);
+      expect(d.asset_id).toBe(master);
+      expect(d.url).toContain('stats_art.png');
+      expect(d.needs_position_review).toBe(false);
+    });
+
+    test('a designated VARIANT returns its own saved boxes', async () => {
+      await type('stats_art');
+      await asset('stats_art');                                     // primary, undesignated
+      const variant = await asset('stats_art', { designate: true, variant: 'alt' });
+      const res = await getAsset(variant);
+      expect(res.status).toBe(200);
+      expect(res.body.data.asset_id).toBe(variant);
+      expect(res.body.data.stats_panel.spots).toEqual(SPOTS);
+      expect(res.body.data.variant_label).toBe('alt');
+      // And the per-type field still cannot see it, which is why this exists.
+      const card = (await list()).data.find((o) => o.id === 'stats_art');
+      expect(card.stats_panel).toBeNull();
+    });
+
+    test('an ORPHANED-type designated master returns its own saved boxes', async () => {
+      // No ui_overlay_types row for this key, so it is on no card at all.
+      const orphan = await asset('legacy_panel_art', { designate: true });
+      expect((await list()).data.find((o) => o.id === 'legacy_panel_art')).toBeUndefined();
+      const res = await getAsset(orphan);
+      expect(res.status).toBe(200);
+      expect(res.body.data.asset_id).toBe(orphan);
+      expect(res.body.data.stats_panel.spots).toEqual(SPOTS);
+      expect(res.body.data.overlay_type).toBe('legacy_panel_art');
+    });
+
+    test('an overlay that is NOT the stats panel is refused, so this cannot start one', async () => {
+      await type('start_button');
+      const plain = await asset('start_button');
+      const res = await getAsset(plain);
+      expect(res.status).toBe(404);
+      expect(res.body.code).toBe('NOT_A_PANEL');
+      // And nothing was written to it.
+      const [[row]] = await sequelize.query("SELECT metadata ? 'stats_panel' AS designated FROM assets WHERE id = :id",
+        { replacements: { id: plain } });
+      expect(row.designated).toBe(false);
+    });
+
+    test('another show\'s asset, a retired one and an episode-level one are all 404', async () => {
+      const other = uuid();
+      await run('INSERT INTO shows (id, name, slug, created_at, updated_at) VALUES (:id, :n, :n, NOW(), NOW())',
+        { id: other, n: `b3-other-${tag}` });
+      try {
+        const [[foreign]] = await sequelize.query(
+          `INSERT INTO assets (id, name, asset_type, show_id, s3_url_processed, metadata, created_at, updated_at)
+           VALUES (gen_random_uuid(), 'UI Overlay: stats_art', 'UI_OVERLAY', :other, 'https://x/o.png', CAST(:meta AS jsonb), NOW(), NOW())
+           RETURNING id`,
+          { replacements: { other, meta: JSON.stringify({ overlay_type: 'stats_art', stats_panel: { spots: SPOTS } }) } });
+        expect((await getAsset(foreign.id)).status).toBe(404);
+      } finally {
+        await run('DELETE FROM assets WHERE show_id = :id', { id: other });
+        await run('DELETE FROM shows WHERE id = :id', { id: other });
+      }
+
+      await type('stats_art');
+      const retired = await asset('stats_art', { designate: true });
+      await run('UPDATE assets SET deleted_at = NOW() WHERE id = :id', { id: retired });
+      expect((await getAsset(retired)).status).toBe(404);
+
+      const perEpisode = await asset('stats_art', { designate: true, episode: episodeId });
+      expect((await getAsset(perEpisode)).status).toBe(404);
+    });
+
+    test('a non-uuid asset id is a 400, not a database error', async () => {
+      const res = await getAsset('not-a-uuid');
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe('BAD_ASSET_ID');
+    });
+
+    test('the episode routes are not shadowed by this one', async () => {
+      // `/:assetId` is registered last, and "episode" is not a uuid, so
+      // /stats-panel/episode/:episodeId still reaches episodePanel. Without a
+      // designation that is a NO_PANEL 404 -- which is episodePanel speaking,
+      // not this route.
+      const res = await request(app)
+        .get(`/api/v1/ui-overlays/${show}/stats-panel/episode/${episodeId}`)
+        .set('Authorization', `Bearer ${token}`);
+      expect(res.status).toBe(404);
+      expect(res.body.code).toBe('NO_PANEL');
+    });
+
+    test('a non-ADMIN is refused', async () => {
+      const viewer = TokenService.generateTokenPair({
+        id: `b3-viewer-${tag}`, email: 'v@b3.dev', name: 'V', groups: ['VIEWER'], role: 'VIEWER',
+      }).accessToken;
+      await type('stats_art');
+      const master = await asset('stats_art', { designate: true });
+      expect((await getAsset(master, viewer)).status).toBe(403);
+      // Unauthenticated too.
+      const anon = await request(app).get(`/api/v1/ui-overlays/${show}/stats-panel/${master}`);
+      expect([401, 403]).toContain(anon.status);
+    });
+
+    test('reading it changes nothing: not the boxes, not the artwork, not another designation', async () => {
+      await type('stats_art');
+      const master = await asset('stats_art', { designate: true });
+      const orphan = await asset('legacy_panel_art', { designate: true });
+      const snapshot = async () => sequelize.query(
+        `SELECT id, metadata::text AS meta, s3_url_processed, s3_url_raw, deleted_at
+           FROM assets WHERE show_id = :show ORDER BY id`,
+        { replacements: { show }, type: sequelize.QueryTypes.SELECT });
+      const before = await snapshot();
+      expect((await getAsset(master)).status).toBe(200);
+      expect((await getAsset(orphan)).status).toBe(200);
+      expect(await snapshot()).toEqual(before);
+      // Still two designations: reading one did not clear or move the other.
+      expect((await list()).stats_panel_designations.map((d) => d.asset_id).sort())
+        .toEqual([master, orphan].sort());
+    });
+
+    test('an off-list master that is the show\'s ONLY designation opens, edits and saves', async () => {
+      // The ordinary legacy case: one designation, on artwork that is not a
+      // card. Open it, move a box, save it to that asset.
+      const orphan = await asset('legacy_panel_art', { designate: true });
+      const opened = (await getAsset(orphan)).body.data;
+      expect(opened.stats_panel.spots).toEqual(SPOTS);
+
+      const moved = opened.stats_panel.spots.map((sp) => ({ ...sp, x: sp.x + 5 }));
+      const put = await request(app)
+        .put(`/api/v1/ui-overlays/${show}/stats-panel/${orphan}`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ spots: moved });
+      expect(put.status).toBe(200);
+      expect((await getAsset(orphan)).body.data.stats_panel.spots).toEqual(moved);
+
+      // The artwork itself is untouched, and it is still the one designation.
+      const [[row]] = await sequelize.query(
+        'SELECT s3_url_processed, s3_url_raw, deleted_at FROM assets WHERE id = :id', { replacements: { id: orphan } });
+      expect(row).toEqual({ s3_url_processed: 'https://example.invalid/legacy_panel_art.png', s3_url_raw: null, deleted_at: null });
+      expect((await list()).stats_panel_designations.map((d) => d.asset_id)).toEqual([orphan]);
+    });
+
+    test('in a legacy CONFLICT, opening works but saving is still refused by the existing rule', async () => {
+      // Found by a test of mine that assumed otherwise. saveSpots refuses
+      // when any OTHER asset in the show holds a designation (#3982), so
+      // while a show has two, neither can be saved -- including through this
+      // new path. That is requirement 9 holding, not a gap in it: the
+      // producer is told to clear the one they do not want first, and the
+      // existing message says exactly that.
+      await type('stats_art');
+      const onCard = await asset('stats_art', { designate: true });
+      const orphan = await asset('legacy_panel_art', { designate: true });
+
+      // Both open and report their own real boxes.
+      expect((await getAsset(onCard)).body.data.stats_panel.spots).toEqual(SPOTS);
+      const opened = (await getAsset(orphan)).body.data;
+      expect(opened.stats_panel.spots).toEqual(SPOTS);
+
+      const moved = opened.stats_panel.spots.map((sp) => ({ ...sp, x: sp.x + 5 }));
+      const refused = await request(app)
+        .put(`/api/v1/ui-overlays/${show}/stats-panel/${orphan}`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ spots: moved });
+      expect(refused.status).toBe(409);
+      expect(refused.body.code).toBe('PANEL_ALREADY_SET');
+      expect(refused.body.error).toMatch(/No longer the stats panel/);
+
+      // Nothing moved, on either of them.
+      expect((await getAsset(orphan)).body.data.stats_panel.spots).toEqual(SPOTS);
+      expect((await getAsset(onCard)).body.data.stats_panel.spots).toEqual(SPOTS);
+
+      // Clear the other, and the same save now goes through: the rule is
+      // about how many are live, not about which asset is being edited.
+      const cleared = await request(app)
+        .put(`/api/v1/ui-overlays/${show}/stats-panel/${onCard}`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ spots: null });
+      expect(cleared.status).toBe(200);
+      const put = await request(app)
+        .put(`/api/v1/ui-overlays/${show}/stats-panel/${orphan}`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ spots: moved });
+      expect(put.status).toBe(200);
+      expect((await getAsset(orphan)).body.data.stats_panel.spots).toEqual(moved);
+    });
+  });
+
   test('the existing response is unchanged beside it', async () => {
     await type('start_button');
     await asset('start_button');
