@@ -434,6 +434,47 @@ describe('statsPanelDesignations', () => {
       expect(res.body.data.overlay_type).toBe('legacy_panel_art');
     });
 
+    test('a genuinely saved EMPTY array is returned as itself: it is a valid state', async () => {
+      // spotsProblem([]) passes, so a master can legitimately be designated
+      // with no boxes placed yet. That must read as an empty configuration,
+      // not as unreadable data.
+      await type('stats_art');
+      const master = await asset('stats_art', { designate: true, spots: [] });
+      const res = await getAsset(master);
+      expect(res.status).toBe(200);
+      expect(res.body.data.stats_panel.spots).toEqual([]);
+      expect(Array.isArray(res.body.data.stats_panel.spots)).toBe(true);
+    });
+
+    test.each([
+      ['the spots key is missing', '{"overlay_type":"stats_art","stats_panel":{}}'],
+      ['spots is null', '{"overlay_type":"stats_art","stats_panel":{"spots":null}}'],
+      ['spots is a string', '{"overlay_type":"stats_art","stats_panel":{"spots":"two"}}'],
+      ['spots is a number', '{"overlay_type":"stats_art","stats_panel":{"spots":4}}'],
+      ['spots is an object', '{"overlay_type":"stats_art","stats_panel":{"spots":{"0":{}}}}'],
+      ['stats_panel is true', '{"overlay_type":"stats_art","stats_panel":true}'],
+    ])('malformed saved spots are refused, not read as empty: %s', async (_label, metaText) => {
+      // The data-loss path Evoni found. Substituting [] here would let the
+      // editor open on a configuration it could not actually read, and the
+      // first save would write [] over whatever is stored. Only a
+      // hand-written or corrupted row can be in this state: saveSpots
+      // validates through spotsProblem, which rejects a non-list.
+      await type('stats_art');
+      const master = await asset('stats_art', { designate: true });
+      await run('UPDATE assets SET metadata = CAST(:meta AS jsonb) WHERE id = :id',
+        { id: master, meta: metaText });
+
+      const res = await getAsset(master);
+      expect(res.status).toBe(422);
+      expect(res.body.code).toBe('PANEL_SPOTS_UNREADABLE');
+      expect(res.body.error).toMatch(/left exactly as it is/);
+
+      // And the stored row is untouched by the attempt.
+      const [[row]] = await sequelize.query('SELECT metadata::text AS meta FROM assets WHERE id = :id',
+        { replacements: { id: master } });
+      expect(JSON.parse(row.meta)).toEqual(JSON.parse(metaText));
+    });
+
     test('an overlay that is NOT the stats panel is refused, so this cannot start one', async () => {
       await type('start_button');
       const plain = await asset('start_button');

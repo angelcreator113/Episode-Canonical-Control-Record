@@ -206,7 +206,30 @@ async function panelAsset(sequelize, showId, assetId, transaction = undefined) {
     // exists, it does not offer to make one.
     throw new StatsPanelError('That picture is not the stats panel.', 404, 'NOT_A_PANEL');
   }
-  const spots = Array.isArray(meta.stats_panel.spots) ? meta.stats_panel.spots : [];
+  /**
+   * A designated row whose saved spots are NOT a list is refused, not
+   * coerced (Evoni, 2026-12-02).
+   *
+   * This used to substitute [] for a missing or malformed array. That was a
+   * data-loss path: an empty list is a VALID saved state -- spotsProblem([])
+   * passes, so a master can legitimately be designated with no boxes yet --
+   * so the editor could not tell "no boxes were ever placed" from "the saved
+   * boxes could not be read", opened empty either way, and the first save
+   * would write [] over whatever was actually stored.
+   *
+   * So the two cases are now separated at the source. A real [] is returned
+   * as itself; anything else is an error the editor refuses to open on. Only
+   * a hand-written or corrupted row can be in that state: saveSpots
+   * validates through spotsProblem, which rejects a non-list outright.
+   */
+  if (!Array.isArray(meta.stats_panel.spots)) {
+    throw new StatsPanelError(
+      'The saved number boxes on this picture could not be read, so it cannot be opened for editing. '
+      + 'The stored configuration has been left exactly as it is.',
+      422, 'PANEL_SPOTS_UNREADABLE',
+    );
+  }
+  const spots = meta.stats_panel.spots;
   return {
     // `id` and `asset_id` are both the asset's id: the editor uses `id` to
     // leave the master out of its own icon list and `asset_id` as the PUT
