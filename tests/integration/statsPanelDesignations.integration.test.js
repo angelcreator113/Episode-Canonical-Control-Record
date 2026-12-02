@@ -27,6 +27,20 @@ const shouldSkip =
 
 const uuid = () => crypto.randomUUID();
 const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
+// A real 1920x220 PNG as a data: URL. fetchImageBuffer decodes `data:`
+// without a network call, so the REAL renderer runs on real bytes -- the
+// point is to TEST the PNG route during a conflict, not to tolerate its
+// failure. The unreachable https://example.invalid fixtures elsewhere in
+// this suite are fine for reads that never draw.
+const drawableBand = () => {
+  const { createCanvas } = require('canvas');
+  const c = createCanvas(1920, 220);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#102030';
+  ctx.fillRect(160, 20, 1600, 180);
+  return `data:image/png;base64,${c.toBuffer('image/png').toString('base64')}`;
+};
+
 const SPOTS = [
   { id: 'c', stat: 'coins', x: 10, y: 20, w: 25, h: 60, icon: null, color: null },
   { id: 'r', stat: 'reputation', x: 45, y: 20, w: 20, h: 60, icon: null, color: null },
@@ -154,7 +168,7 @@ describe('statsPanelDesignations', () => {
   let episodeId;
   let guardWas;
 
-  const asset = async (type, { designate = false, variant = null, episode = null, spots = SPOTS } = {}) => {
+  const asset = async (type, { designate = false, variant = null, episode = null, spots = SPOTS, url = null } = {}) => {
     const id = uuid();
     const meta = { overlay_type: type, overlay_category: 'production' };
     if (variant) meta.variant_label = variant;
@@ -163,7 +177,7 @@ describe('statsPanelDesignations', () => {
       `INSERT INTO assets (id, name, asset_type, show_id, episode_id, s3_url_processed, metadata, created_at, updated_at)
        VALUES (:id, :name, 'UI_OVERLAY', :show, :episode, :url, CAST(:meta AS jsonb), NOW(), NOW())`,
       { id, name: `UI Overlay: ${type}${variant ? ` ${variant}` : ''}`, show, episode,
-        url: `https://example.invalid/${type}.png`, meta: JSON.stringify(meta) });
+        url: url || `https://example.invalid/${type}.png`, meta: JSON.stringify(meta) });
     return id;
   };
   const type = (key) => run(
@@ -623,6 +637,279 @@ describe('statsPanelDesignations', () => {
         .send({ spots: moved });
       expect(put.status).toBe(200);
       expect((await getAsset(orphan)).body.data.stats_panel.spots).toEqual(moved);
+    });
+  });
+
+  // ── #3992 part C: the conflict, reported and never refused ────────────
+  describe('conflict reporting on the episode replies', () => {
+    const { episodePanel, panelState, findPanel } = require('../../src/services/statsPanelService');
+    const models = require('../../src/models');
+
+    test('one designation: count 1, conflict false, and the effective master named', async () => {
+      await type('stats_art');
+      const master = await asset('stats_art', { designate: true });
+      const ep = await episodePanel(models, show, episodeId);
+      expect(ep.designation_count).toBe(1);
+      expect(ep.designation_conflict).toBe(false);
+      expect(ep.effective_master_asset_id).toBe(master);
+      // panelState says the same, from the same resolution.
+      const st = await panelState(models, show, episodeId, '1080p');
+      expect(st.designation_count).toBe(1);
+      expect(st.designation_conflict).toBe(false);
+      expect(st.effective_master_asset_id).toBe(master);
+    });
+
+    test('two designations: count 2, conflict true, and the episode still reads', async () => {
+      await type('stats_art');
+      const a = await asset('stats_art', { designate: true });
+      const b = await asset('stats_art', { designate: true, variant: 'alt' });
+      const expected = (await findPanel(sequelize, show)).asset_id;
+      expect([a, b]).toContain(expected);
+
+      const ep = await episodePanel(models, show, episodeId);
+      expect(ep.designation_count).toBe(2);
+      expect(ep.designation_conflict).toBe(true);
+      expect(ep.effective_master_asset_id).toBe(expected);
+      // The episode is STILL returned: reporting, not refusing.
+      expect(ep.panel.url).toBeTruthy();
+      expect(ep.spots).toHaveLength(SPOTS.length);
+
+      const st = await panelState(models, show, episodeId, '1080p');
+      expect(st.designation_count).toBe(2);
+      expect(st.designation_conflict).toBe(true);
+      expect(st.effective_master_asset_id).toBe(expected);
+      expect(st.state).toBe('missing');          // no panel made yet, as before
+    });
+
+    test('reads and PNG rendering are unaffected by a conflict', async () => {
+      // Evoni, 2026-12-02: the first version of this accepted 500 for the
+      // PNG, which tolerates the very failure it was meant to rule out. The
+      // masters here are real drawable PNGs as data: URLs, so renderPng
+      // genuinely draws and a 200 means the renderer ran during a conflict.
+      const art = drawableBand();
+      await type('stats_art');
+      const a = await asset('stats_art', { designate: true, url: art });
+      const b = await asset('stats_art', { designate: true, variant: 'alt', url: art });
+      const expected = (await findPanel(sequelize, show)).asset_id;
+      expect([a, b]).toContain(expected);
+
+      const auth = (p) => request(app).get(p).set('Authorization', `Bearer ${token}`);
+      const base = `/api/v1/ui-overlays/${show}/stats-panel/episode/${episodeId}`;
+
+      const read = await auth(base);
+      expect(read.status).toBe(200);
+      expect(read.body.data.designation_conflict).toBe(true);
+      expect(read.body.data.designation_count).toBe(2);
+
+      const state = await auth(`${base}/state`);
+      expect(state.status).toBe(200);
+      expect(state.body.data.designation_count).toBe(2);
+      expect(state.body.data.effective_master_asset_id).toBe(expected);
+
+      // The PNG really renders: not 409, not 500 -- a PNG, by its signature.
+      const png = await auth(`${base}/png?size=1080p`);
+      expect(png.status).toBe(200);
+      expect(png.headers['content-type']).toMatch(/image\/png/);
+      expect(png.body.length).toBeGreaterThan(1000);
+      expect(Buffer.from(png.body).slice(0, 8))
+        .toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    });
+
+    test('the same PNG route renders with ONE designation, so the conflict is not the variable', async () => {
+      // The control for the test above. If a conflict broke rendering these
+      // two would differ; if rendering were broken regardless, both would
+      // fail and the test above would prove nothing.
+      const art = drawableBand();
+      await type('stats_art');
+      await asset('stats_art', { designate: true, url: art });
+      const one = await request(app)
+        .get(`/api/v1/ui-overlays/${show}/stats-panel/episode/${episodeId}/png?size=1080p`)
+        .set('Authorization', `Bearer ${token}`);
+      expect(one.status).toBe(200);
+      expect(one.headers['content-type']).toMatch(/image\/png/);
+      expect(one.body.length).toBeGreaterThan(1000);
+    });
+
+    test('POST generate: whatever stops it here is storage, never the conflict', async () => {
+      // The infrastructure limitation, separated from the behaviour under
+      // test. generatePanel writes the PNG to S3, which this suite does not
+      // stand in for, so a successful generation cannot be proven here. What
+      // CAN be proven is that nothing conflict-related refuses it.
+      //
+      // Successful generation DURING a conflict is proven at the service
+      // level, where the S3 stub already exists:
+      // tests/unit/services/statsPanelPersistence.test.js, "a conflict does
+      // not stop a panel being generated".
+      const art = drawableBand();
+      await type('stats_art');
+      await asset('stats_art', { designate: true, url: art });
+      await asset('stats_art', { designate: true, variant: 'alt', url: art });
+      const res = await request(app)
+        .post(`/api/v1/ui-overlays/${show}/stats-panel/episode/${episodeId}/generate?size=1080p`)
+        .set('Authorization', `Bearer ${token}`);
+      expect(res.status).not.toBe(409);
+      expect(res.body.code).not.toBe('PANEL_ALREADY_SET');
+      if (res.status !== 200) {
+        // Named by its CODE, not by keyword-matching the sentence. The real
+        // message here is "No storage is configured for stats panels.", which
+        // a blacklist of the words "stats panel" wrongly flagged -- my first
+        // version of this assertion did exactly that. The code is the fact:
+        // the generation stopped at storage, which this suite does not stand
+        // in for, and not at anything to do with the designation.
+        expect(res.body.code).toBe('STORAGE_NOT_CONFIGURED');
+      }
+    });
+
+    test('zero designations keeps NO_PANEL, not a conflict reply', async () => {
+      await type('stats_art');
+      await asset('stats_art');                      // present, undesignated
+      await expect(episodePanel(models, show, episodeId)).rejects.toMatchObject({ code: 'NO_PANEL', status: 404 });
+      await expect(panelState(models, show, episodeId, '1080p')).rejects.toMatchObject({ code: 'NO_PANEL' });
+      const res = await request(app)
+        .get(`/api/v1/ui-overlays/${show}/stats-panel/episode/${episodeId}`)
+        .set('Authorization', `Bearer ${token}`);
+      expect(res.status).toBe(404);
+      expect(res.body.code).toBe('NO_PANEL');
+    });
+
+    test('retired and episode-level designations are not counted', async () => {
+      await type('stats_art');
+      const live = await asset('stats_art', { designate: true });
+      const retired = await asset('stats_art', { designate: true, variant: 'gone' });
+      await run('UPDATE assets SET deleted_at = NOW() WHERE id = :id', { id: retired });
+      await asset('stats_art', { designate: true, episode: episodeId });   // episode-level
+
+      const ep = await episodePanel(models, show, episodeId);
+      expect(ep.designation_count).toBe(1);
+      expect(ep.designation_conflict).toBe(false);
+      expect(ep.effective_master_asset_id).toBe(live);
+      // The count matches the inventory, which uses the same predicate.
+      expect((await list()).stats_panel_designations).toHaveLength(1);
+    });
+
+    test('another show\'s designations are not counted', async () => {
+      await type('stats_art');
+      const mine = await asset('stats_art', { designate: true });
+      const other = uuid();
+      await run('INSERT INTO shows (id, name, slug, created_at, updated_at) VALUES (:id, :n, :n, NOW(), NOW())',
+        { id: other, n: `pc-other-${tag}` });
+      try {
+        await run(
+          `INSERT INTO assets (id, name, asset_type, show_id, s3_url_processed, metadata, created_at, updated_at)
+           VALUES (gen_random_uuid(), 'UI Overlay: stats_art', 'UI_OVERLAY', :other, 'https://x/o.png', CAST(:meta AS jsonb), NOW(), NOW())`,
+          { other, meta: JSON.stringify({ overlay_type: 'stats_art', stats_panel: { spots: SPOTS } }) });
+        const ep = await episodePanel(models, show, episodeId);
+        expect(ep.designation_count).toBe(1);
+        expect(ep.effective_master_asset_id).toBe(mine);
+      } finally {
+        await run('DELETE FROM assets WHERE show_id = :id', { id: other });
+        await run('DELETE FROM shows WHERE id = :id', { id: other });
+      }
+    });
+
+    test('the effective master is the resolved MASTER, never the generated panel', async () => {
+      // The identity distinction, pinned. effective_master_asset_id comes
+      // from findPanel; panelState.panel.asset_id is the kept generated
+      // panel; provenance.master_asset_id is the master that drew it.
+      await type('stats_art');
+      const master = await asset('stats_art', { designate: true });
+      const gen = await asset('stats_panel_generated', { episode: episodeId });
+      await run('UPDATE episodes SET stats_panel_asset_id = :gen WHERE id = :ep', { gen, ep: episodeId });
+
+      const st = await panelState(models, show, episodeId, '1080p');
+      expect(st.effective_master_asset_id).toBe(master);
+      expect(st.panel?.asset_id).toBe(gen);
+      expect(st.effective_master_asset_id).not.toBe(st.panel?.asset_id);
+    });
+
+    test('the count rides on ONE query: findPanel still issues a single statement', async () => {
+      await type('stats_art');
+      await asset('stats_art', { designate: true });
+      await asset('stats_art', { designate: true, variant: 'alt' });
+      const spy = jest.spyOn(sequelize, 'query');
+      try {
+        const panel = await findPanel(sequelize, show);
+        expect(panel.designation_count).toBe(2);
+        expect(spy).toHaveBeenCalledTimes(1);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    /** Every asset row in the show, for proving a refusal wrote nothing. */
+    const assetRows = () => sequelize.query(
+      'SELECT id, metadata::text AS meta, s3_url_processed, s3_url_raw, deleted_at FROM assets WHERE show_id = :show ORDER BY id',
+      { replacements: { show }, type: sequelize.QueryTypes.SELECT });
+
+    test('the 409 is accurate with ONE existing master, which is the ordinary case', async () => {
+      // Evoni, 2026-12-02. This guard fires whenever any OTHER asset holds a
+      // designation, so the common case is a show with exactly one master and
+      // a producer designating a second. A message asserting the show already
+      // has several would be false here -- which an earlier rewording of mine
+      // was.
+      await type('stats_art');
+      const held = await asset('stats_art', { designate: true });
+      const second = await asset('stats_art', { variant: 'alt' });
+      expect((await list()).stats_panel_designations).toHaveLength(1);   // exactly one, before
+      const before = await assetRows();
+
+      const res = await request(app)
+        .put(`/api/v1/ui-overlays/${show}/stats-panel/${second}`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ spots: SPOTS });
+
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe('PANEL_ALREADY_SET');
+      // True when there is one: "another picture", not "more than one".
+      expect(res.body.error).toMatch(/Another picture is already marked as the stats panel/);
+      expect(res.body.error).not.toMatch(/more than one/i);
+      // It names the control the producer can actually see, and says the
+      // configuration survives.
+      expect(res.body.error).toMatch(/No longer the stats panel/);
+      expect(res.body.error).toMatch(/Overlays page/);
+      expect(res.body.error).toMatch(/keeps the pictures and their number boxes/);
+      // And it no longer tells them to open the other one first.
+      expect(res.body.error).not.toMatch(/Open that one/);
+
+      // Nothing moved: not the held designation, not the refused asset.
+      expect(await assetRows()).toEqual(before);
+      expect((await list()).stats_panel_designations.map((d) => d.asset_id)).toEqual([held]);
+    });
+
+    test('the same 409 reads correctly in a legacy conflict, and still writes nothing', async () => {
+      await type('stats_art');
+      const a = await asset('stats_art', { designate: true });
+      const b = await asset('stats_art', { designate: true, variant: 'alt' });
+      const third = await asset('stats_art', { variant: 'another' });
+      expect((await list()).stats_panel_designations).toHaveLength(2);
+      const before = await assetRows();
+
+      const res = await request(app)
+        .put(`/api/v1/ui-overlays/${show}/stats-panel/${third}`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({ spots: SPOTS });
+
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe('PANEL_ALREADY_SET');
+      // "picture or pictures" covers this case without claiming a count.
+      expect(res.body.error).toMatch(/the other designated picture or pictures/);
+      // Both existing designations survive, and so does the refused asset.
+      expect(await assetRows()).toEqual(before);
+      expect((await list()).stats_panel_designations.map((d) => d.asset_id).sort()).toEqual([a, b].sort());
+    });
+
+    test('reporting a conflict writes nothing: no artwork, boxes or designation moves', async () => {
+      await type('stats_art');
+      await asset('stats_art', { designate: true });
+      await asset('stats_art', { designate: true, variant: 'alt' });
+      const snapshot = async () => sequelize.query(
+        `SELECT id, metadata::text AS meta, s3_url_processed, s3_url_raw, deleted_at
+           FROM assets WHERE show_id = :show ORDER BY id`,
+        { replacements: { show }, type: sequelize.QueryTypes.SELECT });
+      const before = await snapshot();
+      await episodePanel(models, show, episodeId);
+      await panelState(models, show, episodeId, '1080p');
+      expect(await snapshot()).toEqual(before);
     });
   });
 

@@ -140,6 +140,61 @@ describe('EpisodeStatsPanel', () => {
     expect(screen.getByTestId('eot-stats-download-1080p')).toBeTruthy();
   });
 
+  // ── #3992 part C: more than one picture marked as the stats panel ──────
+  test('a conflict says how many, which one is used, and where to settle it', async () => {
+    vi.mocked(api.get).mockImplementation((url) => (url.includes('/stats-panel/episode/')
+      ? Promise.resolve({ data: { data: {
+        panel: { url: 'https://x/art.png', name: 'UI Overlay: Stats Art' },
+        spots: [{ ...SPOT, text: '700 \u2192 600' }],
+        designation_count: 2,
+        designation_conflict: true,
+        effective_master_asset_id: 'asset-1',
+      } } })
+      : Promise.resolve({ data: { data: [] } })));
+    renderPanel();
+    const note = await screen.findByTestId('eot-stats-conflict');
+    expect(note.getAttribute('role')).toBe('status');
+    expect(note.textContent).toMatch(/2 pictures marked as\s+the stats panel/);
+    // Which artwork this episode actually used.
+    expect(note.textContent).toMatch(/UI Overlay: Stats Art/);
+    // Where to settle it, by the control's real name.
+    expect(note.textContent).toMatch(/No longer the stats panel/);
+    expect(within(note).getByRole('link', { name: 'Overlays' }).getAttribute('href'))
+      .toBe('/shows/show-1/world?tab=production-overlays');
+    // The configuration is kept, and nothing asks the producer to redo work.
+    expect(note.textContent).toMatch(/number boxes are kept/);
+    // A caution, not a block: the panel is still drawn and downloadable.
+    expect(screen.getByTestId('stats-panel-spot-c')).toBeTruthy();
+    expect(screen.getByTestId('eot-stats-download-1080p')).toBeTruthy();
+  });
+
+  test('no conflict, no warning — and the review note is a separate thing', async () => {
+    vi.mocked(api.get).mockImplementation((url) => (url.includes('/stats-panel/episode/')
+      ? Promise.resolve({ data: { data: {
+        panel: { url: 'https://x/art.png', name: 'UI Overlay: Stats Art', needs_position_review: false },
+        spots: [{ ...SPOT, text: '700 \u2192 600' }],
+        designation_count: 1,
+        designation_conflict: false,
+        effective_master_asset_id: 'asset-1',
+      } } })
+      : Promise.resolve({ data: { data: [] } })));
+    renderPanel();
+    await screen.findByTestId('stats-panel-spot-c');
+    expect(screen.queryByTestId('eot-stats-conflict')).toBeNull();
+    expect(screen.queryByTestId('eot-stats-review')).toBeNull();
+  });
+
+  test('a reply without the conflict fields shows no warning', async () => {
+    // Every existing caller and any older response: absent must read as "no
+    // conflict", never as one.
+    vi.mocked(api.get).mockImplementation((url) => (url.includes('/stats-panel/episode/')
+      ? Promise.resolve({ data: { data: { panel: { url: 'https://x/art.png' }, spots: [{ ...SPOT, text: '700 \u2192 600' }] } } })
+      : Promise.resolve({ data: { data: [] } })));
+    renderPanel();
+    await screen.findByTestId('stats-panel-spot-c');
+    expect(screen.queryByTestId('eot-stats-conflict')).toBeNull();
+  });
+
   test('a panel whose boxes have been confirmed shows no such notice', async () => {
     vi.mocked(api.get).mockImplementation((url) => (url.includes('/stats-panel/episode/')
       ? Promise.resolve({ data: { data: { panel: { url: 'https://x/art.png', needs_position_review: false }, spots: [{ ...SPOT, text: '700 \u2192 600' }] } } })

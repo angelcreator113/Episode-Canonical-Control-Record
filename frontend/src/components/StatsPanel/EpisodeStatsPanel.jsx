@@ -90,6 +90,21 @@ export default function EpisodeStatsPanel({ showId, episode }) {
               confirm them.
             </p>
           )}
+          {/* More than one picture is marked as the stats panel (#3992 part
+              C). Only legacy data can be in that state, and the episode is
+              still drawn and still downloadable -- this says WHICH picture it
+              used, and where to settle it. Same presentation as the review
+              note above: no second management screen. */}
+          {data.designation_conflict && (
+            <p className="spx-warn" role="status" data-testid="eot-stats-conflict">
+              <AlertTriangle size={13} aria-hidden="true" /> This show has {data.designation_count} pictures marked as
+              the stats panel. This episode uses{' '}
+              <strong>{data.panel?.name || 'the most recently changed one'}</strong>. To settle it, open
+              {' '}<Link to={libraryPath}>Overlays</Link>, under <strong>Stats panel</strong>, and choose
+              {' '}<strong>No longer the stats panel</strong> on the ones you do not want. The pictures and their
+              number boxes are kept.
+            </p>
+          )}
           {/* Stress reads the other way (Evoni, 2026-10-25): lower is better. */}
           {data.spots.some((s) => s.stat === 'stress') && (
             <p className="eot-note" data-testid="eot-stats-stress-note">

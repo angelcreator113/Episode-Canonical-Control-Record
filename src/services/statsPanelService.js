@@ -134,8 +134,14 @@ const parse = (text) => {
 /** The show's stats panel: its master image and spots, or null when none is set up. */
 async function findPanel(sequelize, showId, transaction = undefined) {
   const [rows] = await sequelize.query(
-    `SELECT id, metadata::text AS metadata_text, file_hash, updated_at,
-            COALESCE(s3_url_processed, s3_url_raw) AS url
+    `SELECT id, name, metadata::text AS metadata_text, file_hash, updated_at,
+            COALESCE(s3_url_processed, s3_url_raw) AS url,
+            -- How many live show-level designations this show has, from the
+            -- SAME query (#3992 part C). A window function is evaluated
+            -- before LIMIT, so this is the full count of rows the predicate
+            -- below matches, not 1. One round trip, same predicate, same
+            -- order, same row wins -- the count rides along.
+            count(*) OVER () AS designation_count
        FROM assets
       WHERE asset_type = 'UI_OVERLAY' AND show_id = :showId AND episode_id IS NULL AND deleted_at IS NULL
         AND jsonb_exists(metadata, 'stats_panel')
@@ -154,6 +160,11 @@ async function findPanel(sequelize, showId, transaction = undefined) {
   const meta = parse(row.metadata_text);
   return {
     asset_id: row.id,
+    // The artwork's own name, so a conflict warning can say WHICH picture an
+    // episode is using instead of an asset id (#3992 part C). One more
+    // column on the same query; sourceFingerprint picks its master fields by
+    // name (asset_id, url, updated_at), so this is not one of its inputs.
+    name: row.name || null,
     overlay_type: meta.overlay_type || null,
     url: row.url,
     // The row's own identity of the file, for Phase 2's revalidation: it
@@ -166,6 +177,13 @@ async function findPanel(sequelize, showId, transaction = undefined) {
     // the new picture. Reported so the producer is asked rather than told the
     // layout is fine; saving the spots again clears it.
     needs_position_review: meta.stats_panel?.needs_position_review === true,
+    // Reported, never acted on. Only legacy data can hold more than one
+    // (saveSpots has refused a second since #3982), and refusing the read
+    // would punish the producer for data they did not create -- it would
+    // break the episode page and the Video Editor catalogue for an affected
+    // show. So this says how many there are and lets every existing path
+    // carry on exactly as before.
+    designation_count: Number(row.designation_count) || 1,
   };
 }
 
@@ -324,7 +342,25 @@ async function saveSpots(models, showId, assetId, spots) {
       { replacements: { showId, assetId } });
     if (held) {
       throw new StatsPanelError(
-        'This show already has stats panel art. Open that one and choose "No longer the stats panel" first, then set this one.',
+        // Accurate for BOTH cases this guard fires in (Evoni, 2026-12-02).
+        //
+        // It fires whenever ANY other asset holds a designation, so the
+        // ordinary case is a show with exactly ONE master and a producer
+        // trying to designate a second. An earlier rewording of mine said
+        // "this show has more than one picture marked as the stats panel",
+        // which is false there: it has one, and the save is refused because a
+        // second was being added. "Another picture ... the other designated
+        // picture or pictures" is true of one and of several alike.
+        //
+        // It also points at the control that exists. The text before that
+        // said "Open that one and choose ... first, then set this one",
+        // describing a journey that stopped existing when Plan B2 put a
+        // "No longer the stats panel" button on every designation row of the
+        // Stats panel section. The status, the code and the rule itself are
+        // unchanged.
+        'Another picture is already marked as the stats panel. On the show\'s Overlays page, under "Stats panel", '
+        + 'choose "No longer the stats panel" on the other designated picture or pictures before saving this one. '
+        + 'Clearing the designation keeps the pictures and their number boxes.',
         409, 'PANEL_ALREADY_SET',
       );
     }
@@ -350,7 +386,36 @@ async function episodePanel(models, showId, episodeId, transaction = undefined) 
   const panel = await findPanel(sequelize, showId, transaction);
   if (!panel) throw new StatsPanelError('Set up the stats panel first: in Assets → Overlays, open your panel art and add its numbers.', 404, 'NO_PANEL');
   const { before, after } = await episodeStats(models, showId, ep.episode_number, transaction);
-  return { panel, episode: { id: ep.id, episode_number: ep.episode_number }, before, after, spots: spotTexts(panel.spots, before, after) };
+  return {
+    panel,
+    episode: { id: ep.id, episode_number: ep.episode_number },
+    before,
+    after,
+    spots: spotTexts(panel.spots, before, after),
+    ...conflictFields(panel),
+  };
+}
+
+/**
+ * The three conflict fields both episode replies carry (#3992 part C).
+ *
+ * `effective_master_asset_id` is the MASTER findPanel resolved -- the picture
+ * the episode is drawn from. It is deliberately a separate name from
+ * panelState's `panel.asset_id`, which is the kept GENERATED panel, and from
+ * `stats_panel_provenance.master_asset_id`, which is the master that drew an
+ * existing panel and may differ from the one resolved now. Three different
+ * questions; three different fields.
+ *
+ * Purely additive: no existing field changes meaning, no status code moves,
+ * and a conflict is reported rather than refused.
+ */
+function conflictFields(panel) {
+  const count = Number(panel?.designation_count) || (panel ? 1 : 0);
+  return {
+    designation_count: count,
+    designation_conflict: count > 1,
+    effective_master_asset_id: panel ? panel.asset_id : null,
+  };
 }
 
 /** A url's bytes. The one place this service reaches the network. */
@@ -712,7 +777,10 @@ async function panelState(models, showId, episodeId, size = '1080p') {
   // existing path. So one flag on the master answers it for every consumer,
   // with nothing new persisted and no episode rewritten.
   const positionsReviewed = sources.panel.needs_position_review !== true;
-  const base = { fingerprint, positions_reviewed: positionsReviewed };
+  // conflictFields reads the RESOLVED master (sources.panel), never `kept`:
+  // `kept` is the generated panel, and its asset id answers a different
+  // question. Mixing them is the mistake this naming exists to prevent.
+  const base = { fingerprint, positions_reviewed: positionsReviewed, ...conflictFields(sources.panel) };
   if (!kept) return { ...base, state: 'missing', current: false, panel: null, reason: 'No stats panel has been made for this episode yet.' };
   if (kept.fingerprint !== fingerprint) {
     return { ...base, state: 'outdated', current: false, panel: kept, reason: 'The panel art, an icon or the numbers have changed since this panel was made.' };
