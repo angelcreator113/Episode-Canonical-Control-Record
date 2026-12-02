@@ -126,6 +126,77 @@ die() {
   exit 1
 }
 
+# >>> scripts-only package exemption (do not remove these sentinels: tested) >>>
+# Install/pack lifecycle hooks. A change to any of these is refused even
+# though it lives in "scripts", so the exemption can never depend on the
+# claim that the box does not run npm install.
+PKG_LIFECYCLE_KEYS=(preinstall install postinstall prepublish preprepare prepare postprepare prepack postpack prepublishOnly)
+
+# A root package.json that differs ONLY in non-lifecycle "scripts" entries
+# needs no npm ci: no dependency, override, engine, workspace or any other
+# field moved, and no lockfile changed. Production never runs an npm script
+# either (pm2 starts src/server.js with node, per ecosystem.config.js; the
+# migrate phase calls sequelize-cli directly; no deploy script runs npm), so
+# such a diff cannot change what runs here.
+#
+# Deliberately narrow, and FAILS CLOSED. Any lockfile or frontend package
+# file, any other top-level field, any lifecycle-hook change, an unreadable
+# or unparseable file, or a missing node all return non-zero, and the caller
+# stops the phase with the message it has always used. The comparison is
+# deny-by-default: "scripts" is deleted and the WHOLE remainder compared, so
+# a field npm invents later is covered without being named here.
+#
+# $1 = baseline SHA (the box's HEAD for plan, the live tree for migrate)
+# $2 = the newline-separated changed-file list from git diff --name-only
+scripts_only_package_change() {
+  local base="$1" changed="$2" a b rc
+  # Exactly one changed path, and it is the root package.json. A list with a
+  # lockfile or frontend/package.json in it is not a single line equal to this.
+  [ "$changed" = "package.json" ] || return 1
+  [ -n "$base" ] && [ -n "${TARGET:-}" ] || return 1
+  command -v node >/dev/null 2>&1 || return 1
+  a="$(mktemp)" || return 1
+  b="$(mktemp)" || { rm -f "$a"; return 1; }
+  if ! git show "$base:package.json" >"$a" 2>/dev/null \
+    || ! git show "$TARGET:package.json" >"$b" 2>/dev/null; then
+    rm -f "$a" "$b"; return 1
+  fi
+  LIFECYCLE="${PKG_LIFECYCLE_KEYS[*]}" node -e '
+    const fs = require("fs");
+    const life = new Set(String(process.env.LIFECYCLE || "").split(/\s+/).filter(Boolean));
+    const canon = (v) => Array.isArray(v) ? v.map(canon)
+      : (v && typeof v === "object")
+        ? Object.keys(v).sort().reduce((o, k) => (o[k] = canon(v[k]), o), {})
+        : v;
+    try {
+      const A = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      const B = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+      if (!A || typeof A !== "object" || Array.isArray(A)) process.exit(1);
+      if (!B || typeof B !== "object" || Array.isArray(B)) process.exit(1);
+      // 1. Everything except "scripts" must be identical (key order ignored).
+      const strip = (o) => { const c = { ...o }; delete c.scripts; return JSON.stringify(canon(c)); };
+      if (strip(A) !== strip(B)) process.exit(1);
+      // 2. "scripts" must be a plain object of strings on both sides.
+      const sa = A.scripts, sb = B.scripts;
+      const plain = (s) => s === undefined
+        || (s && typeof s === "object" && !Array.isArray(s)
+            && Object.values(s).every((v) => typeof v === "string"));
+      if (!plain(sa) || !plain(sb)) process.exit(1);
+      // 3. No install/pack lifecycle hook added, removed or changed.
+      for (const k of life) {
+        const x = sa ? sa[k] : undefined;
+        const y = sb ? sb[k] : undefined;
+        if (x !== y) process.exit(1);
+      }
+      process.exit(0);
+    } catch (e) { process.exit(1); }
+  ' "$a" "$b"
+  rc=$?
+  rm -f "$a" "$b"
+  return "$rc"
+}
+# <<< scripts-only package exemption <<<
+
 # Removes IP addresses and AWS-style host names (as scripts/deploy-prod.sh does).
 redact() {
   sed -E \
@@ -630,7 +701,10 @@ phase_plan() {
 
   local packages migrations
   packages="$(git diff --name-only "$old" "$TARGET" -- package.json package-lock.json frontend/package.json frontend/package-lock.json)"
-  if [ -n "$packages" ]; then
+  if [ -n "$packages" ] && scripts_only_package_change "$old" "$packages"; then
+    echo "PLAN_PACKAGE_SCRIPTS_ONLY=1"
+    echo "package.json differs only in its scripts block, with no lifecycle hook changed; no npm ci is needed."
+  elif [ -n "$packages" ]; then
     # shellcheck disable=SC2086
     die "package files change in this range:" $packages \
       "npm ci is needed, and this workflow does not run it (Evoni's ruling for #2837)." \
@@ -756,7 +830,9 @@ phase_migrate() {
       die "$TARGET is not a fast-forward of the live tree's $live." "No migration was run; nothing was changed."
     fi
     packages="$(git diff --name-only "$live" "$TARGET" -- package.json package-lock.json frontend/package.json frontend/package-lock.json)"
-    if [ -n "$packages" ]; then
+    if [ -n "$packages" ] && scripts_only_package_change "$live" "$packages"; then
+      echo "package.json differs only in its scripts block; the staged release can share the live node_modules."
+    elif [ -n "$packages" ]; then
       # shellcheck disable=SC2086
       die "package files change between the live tree and $TARGET:" $packages \
         "The staged release shares the live node_modules, so it cannot migrate this range." \
