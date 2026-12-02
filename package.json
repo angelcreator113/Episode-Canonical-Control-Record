@@ -41,8 +41,8 @@
     "docker:build": "docker build -t episode-metadata-api:latest .",
     "docker:run": "docker run -p 3000:3000 --env-file .env episode-metadata-api:latest",
     "docker:compose:dev": "docker-compose -f docker-compose.yml up",
-    "deploy:production": "node -e \"console.error('Production is FROZEN. Deploys are Evoni-only, outside any Claude session. See docs/audit/F-Deploy-1_PROD_SplitBrain_HAZARD.md and DEVELOPMENT_WORKFLOW.md §7.'); process.exit(1)\"",
-    "health:production": "node -e \"console.error('Production is FROZEN. Health checks against it are Evoni-only, outside any Claude session. See docs/audit/F-Deploy-1_PROD_SplitBrain_HAZARD.md and DEVELOPMENT_WORKFLOW.md §7.'); process.exit(1)\"",
+    "deploy:production": "node -e \"console.error('Not from here. Deploys run through the Deploy workflow, after Evoni approves the run (.github/workflows/deploy.yml; docs/runbooks/deploy-workflow.md). The by-hand fallback is DEVELOPMENT_WORKFLOW.md §7.1. The 2026-09 production freeze was lifted by docs/audit/F-Deploy-1_Fix_Plan_v1.53.md §1; the historical hazard record is F-Deploy-1_PROD_SplitBrain_HAZARD.md at the repository root.'); process.exit(1)\"",
+    "health:production": "node -e \"console.error('Not from here. Use the public health URL the Deploy workflow checks, or the box\\u0027s own /health (DEVELOPMENT_WORKFLOW.md §7.1).'); process.exit(1)\"",
     "backfill:wardrobe-bg": "node scripts/backfill-wardrobe-bg.js"
   },
   "keywords": [
