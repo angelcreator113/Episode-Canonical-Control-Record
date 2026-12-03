@@ -24,11 +24,14 @@
  *      save number (decisions 1 and 2, 2026-10-27): under the row lock, so
  *      it only goes up and no two saves share one. A lock-only save leaves it.
  *
- * A filmed episode's script (Evoni, 2026-11-12). Filmed is the snapshot
- * freeze's definition (utils/snapshotFreeze: any raw clip, removed or not),
- * read under the row lock; a take's upload holds the episode row FOR SHARE
- * (rawClipsService), so a first take and a save take turns. Once an episode
- * is filmed and has a script:
+ * A filmed episode's script (Evoni, 2026-11-12; "filmed" redefined by her
+ * 2026-12-03). For the script, filmed means the episode has footage that is
+ * not removed: a raw clip with deleted_at IS NULL. Removing every take makes
+ * the script unfilmed again, so a generator may replace it. This is narrower
+ * than the snapshot freeze (utils/snapshotFreeze: any raw clip, removed or
+ * not), which is permanent and unchanged. Read under the row lock; a take's
+ * upload holds the episode row FOR SHARE (rawClipsService), so a first take
+ * and a save take turns. Once an episode is filmed and has a script:
  *   - a generator (source 'generate') is refused, FILMED_SCRIPT_PROTECTED.
  *     No flag lifts it: confirmOverwrite answers a different question;
  *   - a person's own write that changes the text (Save, Approve with text,
@@ -44,7 +47,6 @@
 
 const { scriptRevision, isRevision } = require('../utils/scriptRevision');
 const { scriptOverwriteBlocked, scriptOverwriteRefusalBody } = require('../utils/scriptOverwriteGuard');
-const { peekFrozen } = require('../utils/snapshotFreeze');
 
 // A1c R1: line identities are computed for the log only, never stored. R3
 // turns this on for every writer at once (design R4.4).
@@ -81,11 +83,18 @@ const hasScript = (text) => typeof text === 'string' && text.trim().length > 0;
 /** The request body's answer to "this episode is filmed; save the edit?": the episode's id, or null. */
 const filmedConfirmOf = (body) => (body && typeof body.confirm_filmed_edit === 'string' ? body.confirm_filmed_edit : null);
 
-/** When filming began for an episode that also has a script; null otherwise. */
+const FILMED_SINCE_SQL = 'SELECT MIN(created_at) AS filmed_at FROM episode_raw_clips WHERE episode_id = :episodeId AND deleted_at IS NULL';
+
+/**
+ * The earliest take still on an episode that also has a script; null when it
+ * has no script or every take has been removed.
+ */
 async function filmedScriptSince(sequelize, row, transaction = null) {
   if (!row || !hasScript(row.script_content)) return null;
-  const { frozen_at: filmedAt } = await peekFrozen(sequelize, row.id, { transaction });
-  return filmedAt || null;
+  const [[found]] = await sequelize.query(FILMED_SINCE_SQL, { replacements: { episodeId: row.id }, transaction });
+  const at = found && found.filmed_at;
+  if (!at) return null;
+  return at instanceof Date ? at.toISOString() : new Date(at).toISOString();
 }
 
 /**
