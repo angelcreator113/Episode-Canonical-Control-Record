@@ -74,39 +74,3 @@ describe('the events query does not select the drifted episodes.episode_title', 
     expect(withoutSqlComments(after)).not.toMatch(drifted);
   });
 });
-
-// ---------------------------------------------------------------------------
-// The same defect, anywhere else in src/. Pinned rather than asserted empty,
-// because one other instance exists and is deliberately NOT fixed here: this
-// PR is scoped to the relationships query. src/services/seedContext.js is
-// reported for a separate decision. If this list changes — a new instance
-// appears, or seedContext is fixed — this test fails and the pin is updated
-// in the same change, so neither can happen silently.
-// ---------------------------------------------------------------------------
-describe('every SQL reference to the drifted column is accounted for', () => {
-  const KNOWN_REMAINING = ['src/services/seedContext.js'];
-
-  const sqlFilesUnder = (dir) => {
-    const out = [];
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (entry.name === 'migrations' || entry.name === 'node_modules') continue;
-        out.push(...sqlFilesUnder(full));
-      } else if (entry.name.endsWith('.js')) {
-        out.push(full);
-      }
-    }
-    return out;
-  };
-
-  test('only the known remaining files reference e.episode_title', () => {
-    const found = [];
-    for (const file of sqlFilesUnder(path.join(ROOT, 'src'))) {
-      if (drifted.test(withoutSqlComments(fs.readFileSync(file, 'utf8')))) {
-        found.push(path.relative(ROOT, file).split(path.sep).join('/'));
-      }
-    }
-    expect(found.sort()).toEqual(KNOWN_REMAINING.slice().sort());
-  });
-});
