@@ -966,7 +966,8 @@ const SCHEMA = `a1c_r1_${crypto.randomUUID().slice(0, 8)}`;
   // request and stored nowhere.
   describe('a filmed episode\'s script', () => {
     const filmedEpisodes = [];
-    // Filmed as the snapshot freeze defines it: a row in episode_raw_clips.
+    // Filmed for the script: a row in episode_raw_clips that is not removed
+    // (Evoni, 2026-12-03).
     const film = async (ep, { removed = false } = {}) => {
       filmedEpisodes.push(ep);
       const id = uuid();
@@ -1026,11 +1027,22 @@ const SCHEMA = `a1c_r1_${crypto.randomUUID().slice(0, 8)}`;
       }
     });
 
-    test('a removed take still means filmed: the generator is refused', async () => {
+    // Evoni, 2026-12-03: filmed means footage that is not removed.
+    test('every take removed: the script is no longer filmed, and the generator replaces it', async () => {
       const w = WRITERS.find((x) => x.id === 'W10');
       const ctx = await prepare(w);
       await film(ctx.ep, { removed: true });
-      const res = await w.drive(ctx);
+      const res = await w.drive(ctx, { confirmOverwrite: true });
+      expect(res.body.code).toBeUndefined();
+      expect(res.status).toBe(200);
+    });
+
+    test('one take removed and one still there: still filmed, the generator is refused', async () => {
+      const w = WRITERS.find((x) => x.id === 'W10');
+      const ctx = await prepare(w);
+      await film(ctx.ep, { removed: true });
+      await film(ctx.ep);
+      const res = await w.drive(ctx, { confirmOverwrite: true });
       expect(res.status).toBe(409);
       expect(res.body.code).toBe('FILMED_SCRIPT_PROTECTED');
       expect(mockGrounded).not.toHaveBeenCalled();

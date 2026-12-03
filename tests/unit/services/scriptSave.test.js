@@ -56,9 +56,10 @@ function recorder(initial = {}, { versionFails = false, filmedAt = null } = {}) 
     // The queries the save runs itself: whether the episode is filmed (asked
     // only of an episode that has a script), and the save number.
     async query(sql, { replacements, transaction }) {
-      if (sql === 'SELECT MIN(created_at) AS frozen_at FROM episode_raw_clips WHERE episode_id = :episodeId') {
+      // Only takes that are not removed count (Evoni, 2026-12-03).
+      if (sql === 'SELECT MIN(created_at) AS filmed_at FROM episode_raw_clips WHERE episode_id = :episodeId AND deleted_at IS NULL') {
         calls.filmed.push({ id: replacements.episodeId, transaction: transaction || null });
-        return [[{ frozen_at: filmedAt }], 1];
+        return [[{ filmed_at: filmedAt }], 1];
       }
       if (!/^UPDATE episodes SET script_seq = script_seq \+ 1 WHERE id = :episodeId RETURNING script_seq::text AS script_seq$/.test(sql)) throw new Error(`unexpected query: ${sql}`);
       calls.seq.push({ id: replacements.episodeId, transaction });
