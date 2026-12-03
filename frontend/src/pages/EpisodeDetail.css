@@ -3244,6 +3244,11 @@
    episode page, so the browser does not move the scroll while the header
    animates between full and compact (.ed-header-spacer holds its height). */
 .ed-page { overflow-anchor: none; }
+/* Below 1280px <body> scrolls, and it still anchored: when the header shrank
+   the browser pulled the scroll back by the same amount, under the line
+   where the header expands again, and the two chased each other every frame
+   (scroll audit, 2026-12-03: Money, Scenes and Checklist at 800-1024px). */
+html:has(.ed-page), body:has(.ed-page) { overflow-anchor: none; }
 .ed-header-spacer { flex-shrink: 0; }
 @media (min-width: 1025px) { .ed-page { --ed-gutter: 48px; } }
 @media (max-width: 768px) { .ed-page { --ed-gutter: 12px; } }

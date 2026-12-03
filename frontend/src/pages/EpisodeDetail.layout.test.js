@@ -35,4 +35,12 @@ describe('episode page layout at phone width', () => {
     expect(game).toMatch(/slotsPanel: \{ flex: '1 1 250px'/);
     expect(game).toMatch(/browsePanel: \{ flex: '999 1 280px'/);
   });
+
+  // Scroll audit, 2026-12-03, measured in a browser at 375 to 1440px: the
+  // header flipped between full and compact every frame while scrolling.
+  test('the header does not chase the scroll: no anchoring on the page scroller, the full height read at once, the spacer set with the switch', () => {
+    expect(css).toMatch(/html:has\(\.ed-page\), body:has\(\.ed-page\) \{ overflow-anchor: none; \}/);
+    expect(page).toMatch(/let switchedAt = -Infinity;/);
+    expect(page).toMatch(/useLayoutEffect\(\(\) => \{[\s\S]*?spacer\.style\.height = headerCompact \? `\$\{Math\.max\(0, full - headerCompactHRef\.current\)\}px` : '0px';\s*\}, \[headerCompact\]\);/);
+  });
 });
