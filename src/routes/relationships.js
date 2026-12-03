@@ -270,7 +270,15 @@ router.get('/:relId/events', requireAuth, authorize(['ADMIN']), async (req, res)
       `SELECT re.id, re.event_type, re.title, re.description, re.story_date,
               re.tension_before, re.tension_after, re.relationship_stage,
               re.metadata, re.created_at,
-              e.id AS episode_id, e.episode_number, COALESCE(e.episode_title, e.title) AS episode_title
+              -- episodes has no episode_title column in production: the
+              -- migration that declares it (20240101000001-create-episodes)
+              -- was recorded as applied without running, because the table
+              -- was first made by sequelize.sync() (docs/MIGRATION_DRIFT_READ.md
+              -- §61). Selecting it raised "column e.episode_title does not
+              -- exist" and this route answered 500 for every relationship.
+              -- e.title is what every other caller aliases (wardrobe.js,
+              -- wardrobeController.js, bookFromShowRoutes.js, feedPostRoutes.js).
+              e.id AS episode_id, e.episode_number, e.title AS episode_title
          FROM relationship_events re
          LEFT JOIN episodes e
            ON e.id::text = re.metadata->>'episode_id' AND e.deleted_at IS NULL
