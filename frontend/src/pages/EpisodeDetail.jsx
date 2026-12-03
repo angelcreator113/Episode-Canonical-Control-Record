@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
 import useScrolledPast from '../hooks/useScrolledPast';
 import useHeaderScrolledAway from '../hooks/useHeaderScrolledAway';
 import { useParams, useNavigate, useSearchParams, Link } from 'react-router-dom';
@@ -540,7 +540,11 @@ const EpisodeDetail = () => {
     if (!scroller) scroller = document.scrollingElement || document.documentElement;
     let full = 0;
     let wasCompact = headerCompactRef.current;
-    let switchedAt = 0;
+    // No switch yet, so the first reading is settled. With 0 here, a header
+    // that mounted in the page's first 400ms never had its full height
+    // recorded: the phone header never collapsed and the spacer stayed 0
+    // (scroll audit, 2026-12-03).
+    let switchedAt = -Infinity;
     const sync = () => {
       const compact = headerCompactRef.current;
       if (compact !== wasCompact) { wasCompact = compact; switchedAt = performance.now(); }
@@ -566,6 +570,19 @@ const EpisodeDetail = () => {
       scroller.style.scrollPaddingTop = '';
     };
   }, [headerEpisodeId]);
+  // The spacer takes its new height in the same commit as the header's
+  // switch, from the heights already measured, before anything lays the page
+  // out. Left to the ResizeObserver alone, there was one layout with the
+  // compact header and no spacer: the page was that much shorter, and on a
+  // short tab the browser pulled the scroll back to fit, to where the header
+  // expands again (scroll audit, 2026-12-03: Scenes on a phone flipped eight
+  // times in one drag). The observer still corrects it to the pixel.
+  useLayoutEffect(() => {
+    const spacer = spacerRef.current;
+    const full = headerFullRef.current;
+    if (!spacer || !full) return;
+    spacer.style.height = headerCompact ? `${Math.max(0, full - headerCompactHRef.current)}px` : '0px';
+  }, [headerCompact]);
   const [selectedEvent, setSelectedEvent] = useState(null);
   // Only this episode's events, never a list (or a choice) left from the
   // episode shown before; null while this episode's read is in flight.
