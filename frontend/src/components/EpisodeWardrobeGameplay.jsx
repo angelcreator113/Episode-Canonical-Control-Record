@@ -187,29 +187,45 @@ export default function EpisodeWardrobeGameplay({ episodeId, showId, event = {},
   // screen.
   const coinsRef = useRef(localCoins ?? characterState.coins ?? 0);
   coinsRef.current = localCoins ?? characterState.coins ?? 0;
+  // What the pool is asked with, as text, coins aside: the pool reloads when
+  // this changes, not when the page hands over a new object holding the same
+  // values. The episode page builds `characterState` afresh on every render,
+  // and it renders again as the page scrolls past its header's collapse line;
+  // each time, the whole tab went back behind "Opening the closet..." and
+  // asked for the pool again (scroll audit, 2026-12-03: the tab fell from
+  // 1,937px to 234px tall mid-scroll).
+  const poolAsk = {
+    event_name: event.name || '',
+    dress_code: event.dress_code || '',
+    dress_code_keywords: event.dress_code_keywords || [],
+    event_type: event.event_type || '',
+    prestige: event.prestige || 5,
+    strictness: event.strictness || 5,
+    host_brand: event.host_brand || '',
+    character_state: { ...characterState, coins: undefined },
+  };
+  const poolAskKey = JSON.stringify(poolAsk);
+  const poolAskRef = useRef(poolAsk);
+  poolAskRef.current = poolAsk;
   const loadPool = useCallback(async ({ quiet = false } = {}) => {
     if (!showId) return;
     if (!quiet) setLoading(true);
     setError(null);
     try {
+      const ask = poolAskRef.current;
       const res = await api.post('/api/v1/wardrobe/browse-pool', {
         show_id: showId,
         episode_id: episodeId,
-        event_name: event.name || '',
-        dress_code: event.dress_code || '',
-        dress_code_keywords: event.dress_code_keywords || [],
-        event_type: event.event_type || '',
-        prestige: event.prestige || 5,
-        strictness: event.strictness || 5,
-        host_brand: event.host_brand || '',
-        character_state: { ...characterState, coins: coinsRef.current },
+        ...ask,
+        character_state: { ...ask.character_state, coins: coinsRef.current },
       });
       setPool(res.data.pool || []);
       setPoolBreakdown(res.data.pool_breakdown || {});
     } catch (err) {
       setError(err.response?.data?.error || 'Failed to load wardrobe');
     } finally { setLoading(false); }
-  }, [showId, episodeId, event, characterState]);
+    // poolAskKey stands for the event and the character state it is built from.
+  }, [showId, episodeId, poolAskKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => { loadPool(); }, [loadPool]);
   useEffect(() => { if (success) { const t = setTimeout(() => setSuccess(null), 3000); return () => clearTimeout(t); } }, [success]);

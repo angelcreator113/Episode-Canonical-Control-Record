@@ -355,8 +355,18 @@ async function cleanupOrphanedPreviews() {
     if (result?.preview_id) console.log('Cleaned orphaned preview:', result.preview_id);
   } catch (err) { console.warn('[world-studio] preview cleanup error:', err?.message); }
 }
-setTimeout(cleanupOrphanedPreviews, 10_000); // 10s after startup
-setInterval(cleanupOrphanedPreviews, 60 * 60_000); // then hourly
+// Not under test: this file is loaded by every test that builds the app, and
+// the 10-second timer then wrote to the database in the middle of whichever
+// test was running (PR #4006's Tests run, 2026-12-03: a "no writes" assertion
+// in eventEditAdminFields caught this DELETE). Same switch as the schedulers
+// in app.js.
+if (process.env.NODE_ENV !== 'test') {
+  setTimeout(cleanupOrphanedPreviews, 10_000); // 10s after startup
+  setInterval(cleanupOrphanedPreviews, 60 * 60_000); // then hourly
+}
+// For the test that proves the cleanup sends no DDL: it calls this directly
+// now that no timer runs it under test.
+router.cleanupOrphanedPreviews = cleanupOrphanedPreviews;
 
 /**
  * Find (or create) a registry for the given world tag so generated characters

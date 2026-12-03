@@ -1195,3 +1195,52 @@ describe('EpisodeWardrobeGameplay — the look and its shopping list', () => {
     expect(screen.queryByTestId('look-payday')).toBeNull();
   });
 });
+
+// Scroll audit, 2026-12-03: the episode page builds `characterState` afresh on
+// every render, and renders again as the page scrolls past its header's
+// collapse line. Each render reloaded the pool behind "Opening the closet...",
+// so the tab fell from 1,937px to 234px tall mid-scroll and came back.
+describe('EpisodeWardrobeGameplay: the pool reloads when what it is asked with changes, not on every render', () => {
+  const EVENT = { id: 'ev-1', name: 'Garden Gala', event_type: 'gala', prestige: 6, strictness: 5 };
+  const poolCalls = () => api.post.mock.calls.filter(([url]) => url === '/api/v1/wardrobe/browse-pool');
+  const game = (props) => <EpisodeWardrobeGameplay episodeId="ep-1" showId="show-1" event={EVENT} characterState={{ coins: 500, reputation: 3 }} {...props} />;
+
+  beforeEach(() => {
+    Object.values(api).forEach((fn) => fn?.mockReset?.());
+    window.localStorage.clear();
+    mockApi();
+  });
+
+  test('new objects holding the same values: one request, and the game stays on screen', async () => {
+    const { rerender } = render(game());
+    await screen.findByTestId('look-header');
+    expect(poolCalls()).toHaveLength(1);
+    for (let i = 0; i < 3; i++) {
+      rerender(game({ event: { ...EVENT }, characterState: { coins: 500, reputation: 3 } }));
+      expect(screen.queryByText('Opening the closet...')).toBeNull();
+      expect(screen.getByTestId('look-header')).toBeTruthy();
+    }
+    await act(async () => { await Promise.resolve(); });
+    expect(poolCalls()).toHaveLength(1);
+  });
+
+  test('a changed balance alone does not reload it (the coins are read when it loads)', async () => {
+    const { rerender } = render(game());
+    await screen.findByTestId('look-header');
+    rerender(game({ characterState: { coins: 120, reputation: 3 } }));
+    await act(async () => { await Promise.resolve(); });
+    expect(poolCalls()).toHaveLength(1);
+  });
+
+  test('a different event, or a changed character state, does reload it, with the new values', async () => {
+    const { rerender } = render(game());
+    await screen.findByTestId('look-header');
+    rerender(game({ event: { ...EVENT, id: 'ev-2', name: 'Rooftop Launch', prestige: 8 } }));
+    await waitFor(() => expect(poolCalls()).toHaveLength(2));
+    expect(poolCalls()[1][1]).toMatchObject({ event_name: 'Rooftop Launch', prestige: 8, character_state: { coins: 500, reputation: 3 } });
+    await screen.findByTestId('look-header');
+    rerender(game({ event: { ...EVENT, id: 'ev-2', name: 'Rooftop Launch', prestige: 8 }, characterState: { coins: 500, reputation: 7 } }));
+    await waitFor(() => expect(poolCalls()).toHaveLength(3));
+    expect(poolCalls()[2][1].character_state).toEqual({ coins: 500, reputation: 7 });
+  });
+});
