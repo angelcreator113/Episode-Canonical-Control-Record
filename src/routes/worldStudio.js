@@ -364,6 +364,9 @@ if (process.env.NODE_ENV !== 'test') {
   setTimeout(cleanupOrphanedPreviews, 10_000); // 10s after startup
   setInterval(cleanupOrphanedPreviews, 60 * 60_000); // then hourly
 }
+// For the test that proves the cleanup sends no DDL: it calls this directly
+// now that no timer runs it under test.
+router.cleanupOrphanedPreviews = cleanupOrphanedPreviews;
 
 /**
  * Find (or create) a registry for the given world tag so generated characters

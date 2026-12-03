@@ -7,8 +7,9 @@
  * and no CREATE on public, the state the application role is to have once
  * its CREATE is revoked. Every statement any connection sends is captured
  * at the pg driver, which both Sequelize and the raw pool use. Then:
- *   - startup: the app loads, and the World Studio cleanup that ran 10 s
- *     after startup (and hourly) runs;
+ *   - startup: the app loads, and the World Studio cleanup that runs 10 s
+ *     after startup (and hourly) outside tests is called directly (its
+ *     timers do not start under test);
  *   - requests: every route that used to create a table;
  *   - background job: the scene generation worker starts and polls.
  * None may send DDL, and none may fail.
@@ -79,8 +80,8 @@ const ddlSent = () => sent.filter((t) => DDL.test(t));
     }
   });
 
-  it('startup, including the World Studio cleanup 10 s later, sends no DDL', async () => {
-    await new Promise((r) => setTimeout(r, 11500));
+  it('startup and the World Studio cleanup send no DDL', async () => {
+    await require('../../src/routes/worldStudio').cleanupOrphanedPreviews();
     expect(sent.some((t) => /ecosystem_previews/.test(t))).toBe(true); // the cleanup ran
     expect(ddlSent()).toEqual([]);
   }, 30000);
