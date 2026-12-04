@@ -259,6 +259,18 @@ module.exports = (sequelize) => {
       allowNull: true,
     },
 
+    /* ── Speech voice: which provider voice SAYS their lines (PR1, Evoni
+       2026-12-04). Not a writing voice -- voice_signature above and
+       demographic_voice_signature below are writing style. Shape and checks:
+       src/utils/speechVoice.js. Written only by the dedicated ADMIN endpoint
+       (routes/characterRegistry.js PUT /characters/:id/speech-voice), which
+       derives confirmed_by and confirmed_at on the server; deliberately not
+       in the general PUT /characters/:id allow-list. ── */
+    speech_voice: {
+      type: DataTypes.JSONB,
+      allowNull: true,
+    },
+
     /* ── Section 8: Evolution Tracking ── */
     evolution_tracking: {
       type: DataTypes.JSONB,

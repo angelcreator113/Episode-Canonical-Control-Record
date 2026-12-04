@@ -19,6 +19,8 @@ const { Op } = require('sequelize');
 const {
   REGISTRY_CITY_KEYS, REGISTRY_ENUMS, registryCity, registryValue, registryChoices,
 } = require('../utils/registryDemographics');
+// Speech voice (PR1): which provider voice says their lines. Not a writing voice.
+const { buildBinding, readBinding, SpeechVoiceError } = require('../utils/speechVoice');
 let createFollowProfileFromDNA;
 try {
   ({ createFollowProfileFromDNA } = require('../services/characterFollowService'));
@@ -642,6 +644,83 @@ router.delete('/characters/:id/plot-threads/:threadId', requireAuth, authorize([
     return res.json({ success: true, threads: rows[0].threads });
   } catch (err) {
     console.error('[CharacterRegistry] DELETE plot-threads error:', err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/* ------------------------------------------------------------------ */
+/*  Speech voice: which provider voice SAYS their lines                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * GET /characters/:id/speech-voice
+ * The character's stored speech voice identity, or null when they have none.
+ *
+ * Reading only. No provider is contacted here or anywhere in this pair of
+ * routes: the binding is a name Prime Studios keeps, and nothing in PR1
+ * dispatches on it. Writing-style fields (voice_signature,
+ * demographic_voice_signature) are untouched and unrelated.
+ */
+router.get('/characters/:id/speech-voice', requireAuth, authorize(['ADMIN']), async (req, res) => {
+  try {
+    const { RegistryCharacter } = getModels();
+    const character = await RegistryCharacter.findByPk(req.params.id, { attributes: ['id', 'speech_voice'] });
+    if (!character) return res.status(404).json({ success: false, error: 'Character not found' });
+    return res.json({ success: true, speech_voice: readBinding(character.speech_voice) });
+  } catch (err) {
+    console.error('[CharacterRegistry] GET speech-voice error:', err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * PUT /characters/:id/speech-voice
+ * Confirm the character's speech voice. ADMIN only.
+ *
+ * The provider's own voice_id is required: a voice is never chosen by its
+ * display name (Evoni, 2026-12-04). confirmed_by and confirmed_at are taken
+ * from the signed-in administrator and the server clock, never from the
+ * request; a request that sends either is refused rather than quietly
+ * overridden.
+ *
+ * This writes one column on one character row. It does not touch, re-render
+ * or re-approve any audio: existing voice sources, takes, candidate
+ * revisions, approvals and episode history are all independent of it, and a
+ * later change of voice is not retroactive. The row is updated under a row
+ * lock so two administrators confirming at once cannot interleave.
+ */
+router.put('/characters/:id/speech-voice', requireAuth, authorize(['ADMIN']), express.json(), async (req, res) => {
+  try {
+    const actor = req.user?.email || req.user?.id;
+    let binding;
+    try {
+      binding = buildBinding(req.body, { actor });
+    } catch (err) {
+      if (err instanceof SpeechVoiceError) {
+        return res.status(err.code === 'NO_ACTOR' ? 401 : 400).json({ success: false, error: err.message, code: err.code });
+      }
+      throw err;
+    }
+
+    const db = getModels();
+    const { RegistryCharacter } = db;
+    const saved = await db.sequelize.transaction(async (transaction) => {
+      const character = await RegistryCharacter.findByPk(req.params.id, {
+        attributes: ['id'], transaction, lock: transaction.LOCK.UPDATE,
+      });
+      if (!character) return null;
+      await db.sequelize.query(
+        `UPDATE registry_characters SET speech_voice = CAST(:binding AS jsonb), updated_at = NOW()
+          WHERE id = :id AND deleted_at IS NULL`,
+        { replacements: { binding: JSON.stringify(binding), id: character.id }, transaction },
+      );
+      return binding;
+    });
+    if (!saved) return res.status(404).json({ success: false, error: 'Character not found' });
+
+    return res.json({ success: true, speech_voice: saved });
+  } catch (err) {
+    console.error('[CharacterRegistry] PUT speech-voice error:', err);
     return res.status(500).json({ success: false, error: err.message });
   }
 });
