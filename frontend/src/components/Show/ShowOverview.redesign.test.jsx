@@ -181,6 +181,38 @@ describe('ShowOverview, an episode in production', () => {
     expect(within(cast).getAllByRole('listitem')).toHaveLength(3);
   });
 
+  // A real show id (PR-B review). The rest of this file renders with
+  // showId="show-1", which the server would reject outright: GET /registries
+  // answers 400 "show_id must be a show id (UUID)" for anything that is not
+  // a UUID (characterRegistry.js's SHOW_ID_RE). So the tests above prove the
+  // path and the plumbing, and this one proves the request a producer's
+  // browser actually sends. It overrides only showId; every other fixture in
+  // the file is untouched.
+  test('a real show UUID: the exact request goes out, and its supporting character is listed', async () => {
+    const SHOW_UUID = '3f2a9c14-8b7e-4d61-9a05-6c1e2f7b4d83';
+    const asked = [];
+    vi.mocked(api.get).mockImplementation(async (url) => {
+      asked.push(url);
+      if (url.startsWith(REG)) {
+        return { data: { registries: [{ characters: [{ id: 'r9', character_key: 'nova', display_name: 'Nova Reyes', role_type: 'mirror', sort_order: 1 }] }] } };
+      }
+      return routes(url);
+    });
+    renderIt({ showId: SHOW_UUID });
+    const cast = screen.getByTestId('sov-cast');
+    await waitFor(() => expect(cast.textContent).toContain('Nova Reyes'));
+    // The exact request, with the show id encoded as the component sends it.
+    expect(asked.filter((u) => u.startsWith(REG)))
+      .toEqual([`${REG}?show_id=${encodeURIComponent(SHOW_UUID)}`]);
+    // Spelled out as well, so a change to either side is visible here.
+    expect(asked).toContain(`/api/v1/character-registry/registries?show_id=${SHOW_UUID}`);
+    // The character is listed, with the role_type fallback the endpoint's
+    // fields leave it (no role_label), and it is a fourth row beside the
+    // three mainCharacters always returns.
+    expect(cast.textContent).toContain('Mirror');
+    expect(within(cast).getAllByRole('listitem')).toHaveLength(4);
+  });
+
   test('a failed registry read: the request was made and rejected, and the rest of the Overview still works', async () => {
     const asked = [];
     let rejected = 0;
