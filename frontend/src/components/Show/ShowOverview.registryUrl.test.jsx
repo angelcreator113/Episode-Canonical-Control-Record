@@ -64,6 +64,18 @@ describe('ShowOverview asks the mounted registry endpoint', () => {
   });
 });
 
+describe('the endpoint it now asks keeps its authorization', () => {
+  // PR-B review, point 4. This PR changes no backend file; the assertion is
+  // here so that losing the requirement shows up as a failure rather than as
+  // nobody noticing. Read-only: it asserts preservation, never a change.
+  const ROUTE = resolve(SRC, '..', '..', 'src', 'routes', 'characterRegistry.js');
+
+  test("GET /registries is still requireAuth + authorize(['ADMIN'])", () => {
+    const text = readFileSync(ROUTE, 'utf8');
+    expect(text).toContain("router.get('/registries', requireAuth, authorize(['ADMIN'])");
+  });
+});
+
 describe('no frontend source asks the unmounted path', () => {
   const walk = (dir) => {
     const out = [];

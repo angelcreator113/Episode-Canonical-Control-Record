@@ -34,7 +34,13 @@ const routes = (url) => {
   // The real path (routes/characterRegistry.js). This mock named
   // /api/v1/registries, which is not mounted, so it certified the 404 the
   // component actually got instead of catching it.
-  if (url.startsWith('/api/v1/character-registry/registries')) return { data: { registries: [{ characters: [{ id: 'r1', character_key: 'lala', display_name: 'Lala' }, { id: 'r3', character_key: 'sable', display_name: 'Sable', role_type: 'support', role_label: 'Creative Partner' }] }] } };
+  //
+  // The fields are the ones that endpoint really returns: its include lists
+  // id, character_key, status, role_type, display_name, icon, sort_order,
+  // portrait_url and cover_url. role_label is NOT among them, so this
+  // fixture no longer invents it, and the Cast row falls back to the
+  // capitalised role_type, which is what a producer sees.
+  if (url.startsWith('/api/v1/character-registry/registries')) return { data: { registries: [{ characters: [{ id: 'r1', character_key: 'lala', display_name: 'Lala' }, { id: 'r3', character_key: 'sable', display_name: 'Sable', role_type: 'support', sort_order: 1 }] }] } };
   return { data: {} };
 };
 
@@ -128,9 +134,51 @@ describe('ShowOverview, an episode in production', () => {
     renderIt();
     const cast = screen.getByTestId('sov-cast');
     await waitFor(() => expect(cast.textContent).toContain('Sable'));
-    expect(cast.textContent).toContain('Creative Partner');
+    // The endpoint returns no role_label, so the Cast row shows the existing
+    // fallback: role_type with its first letter capitalised. No new
+    // formatter, and the API is unchanged.
+    expect(cast.textContent).toContain('Support');
+    expect(cast.textContent).not.toContain('Creative Partner');
     await waitFor(() => expect(cast.textContent).toContain('Tasha'));
     expect(within(cast).getByRole('link', { name: 'Manage Cast' }).getAttribute('href')).toBe('/character-registry');
+  });
+
+  // The three ways the registry read can land (PR-B review, point 5). Each
+  // one asks the mounted path; only its answer differs.
+  test('an empty registry leaves the Cast section as it is, with no supporting characters', async () => {
+    vi.mocked(api.get).mockImplementation(async (url) => (
+      url.startsWith('/api/v1/character-registry/registries')
+        ? { data: { registries: [] } }
+        : mockGet(url)
+    ));
+    renderIt();
+    const cast = screen.getByTestId('sov-cast');
+    // The section still renders, with its heading and its link; the two
+    // fixed rows and Guests are what mainCharacters always returns.
+    expect(within(cast).getByRole('link', { name: 'Manage Cast' }).getAttribute('href')).toBe('/character-registry');
+    await waitFor(() => expect(cast.textContent).toContain('Guests'));
+    expect(cast.textContent).toContain('Lala');
+    expect(cast.textContent).toContain('JustAWoman');
+    expect(cast.textContent).not.toContain('Sable');
+    // Counted, not substring-matched: the JustAWoman row's own tag is
+    // "Supporting", so looking for "Support" in the text would always hit.
+    // Three rows is mainCharacters' floor — Lala, JustAWoman, Guests — and a
+    // registry character would make a fourth.
+    expect(within(cast).getAllByRole('listitem')).toHaveLength(3);
+  });
+
+  test('a failed registry read does not break the page: the Cast section stays, without supporting characters', async () => {
+    vi.mocked(api.get).mockImplementation(async (url) => {
+      if (url.startsWith('/api/v1/character-registry/registries')) throw new Error('500');
+      return mockGet(url);
+    });
+    renderIt();
+    // The rest of the Overview still renders, which is the point of quietGet.
+    await waitFor(() => expect(screen.getByTestId('sov-cast')).toBeTruthy());
+    const cast = screen.getByTestId('sov-cast');
+    expect(within(cast).getByRole('link', { name: 'Manage Cast' }).getAttribute('href')).toBe('/character-registry');
+    expect(cast.textContent).toContain('Main Characters');
+    expect(cast.textContent).not.toContain('Sable');
   });
 
   test('the money from the linked event\'s forecast', async () => {
