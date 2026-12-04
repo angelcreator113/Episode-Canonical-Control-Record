@@ -144,41 +144,71 @@ describe('ShowOverview, an episode in production', () => {
   });
 
   // The three ways the registry read can land (PR-B review, point 5). Each
-  // one asks the mounted path; only its answer differs.
-  test('an empty registry leaves the Cast section as it is, with no supporting characters', async () => {
-    vi.mocked(api.get).mockImplementation(async (url) => (
-      url.startsWith('/api/v1/character-registry/registries')
-        ? { data: { registries: [] } }
-        : mockGet(url)
-    ));
+  // asks the mounted path through the file's own `routes` fixture, so every
+  // other request still gets its ordinary answer; only the registry's reply
+  // differs. Each test records what was asked, because "the Cast section
+  // looks right" can also be true when a DIFFERENT request failed — the two
+  // earlier versions of these tests called an undefined helper and passed
+  // for exactly that reason.
+  //
+  // 'Tasha' is the proof that the ordinary fixtures are live: the Guests row
+  // comes from /api/v1/episode-clips/ep-1, read by the same component as the
+  // cast, so it can only appear when a non-registry request succeeded.
+  const REG = '/api/v1/character-registry/registries';
+
+  test('an empty registry: the mounted endpoint answered, and no registry character is listed', async () => {
+    const asked = [];
+    vi.mocked(api.get).mockImplementation(async (url) => {
+      asked.push(url);
+      if (url.startsWith(REG)) return { data: { registries: [] } };
+      return routes(url);
+    });
     renderIt();
     const cast = screen.getByTestId('sov-cast');
-    // The section still renders, with its heading and its link; the two
-    // fixed rows and Guests are what mainCharacters always returns.
+    // The ordinary fixtures arrived, so nothing else quietly failed.
+    await waitFor(() => expect(cast.textContent).toContain('Tasha'));
+    // The mounted endpoint is what was asked, with this show.
+    expect(asked.filter((u) => u.startsWith(REG))).toEqual([`${REG}?show_id=show-1`]);
+    expect(asked.some((u) => u === '/api/v1/episode-clips/ep-1')).toBe(true);
+    // The section is unchanged: its heading, its link, and mainCharacters'
+    // floor of three rows — Lala, JustAWoman, Guests. A registry character
+    // would make a fourth. Counted, not substring-matched: the JustAWoman
+    // row's own tag is "Supporting", so looking for "Support" always hits.
     expect(within(cast).getByRole('link', { name: 'Manage Cast' }).getAttribute('href')).toBe('/character-registry');
-    await waitFor(() => expect(cast.textContent).toContain('Guests'));
     expect(cast.textContent).toContain('Lala');
     expect(cast.textContent).toContain('JustAWoman');
     expect(cast.textContent).not.toContain('Sable');
-    // Counted, not substring-matched: the JustAWoman row's own tag is
-    // "Supporting", so looking for "Support" in the text would always hit.
-    // Three rows is mainCharacters' floor — Lala, JustAWoman, Guests — and a
-    // registry character would make a fourth.
     expect(within(cast).getAllByRole('listitem')).toHaveLength(3);
   });
 
-  test('a failed registry read does not break the page: the Cast section stays, without supporting characters', async () => {
+  test('a failed registry read: the request was made and rejected, and the rest of the Overview still works', async () => {
+    const asked = [];
+    let rejected = 0;
     vi.mocked(api.get).mockImplementation(async (url) => {
-      if (url.startsWith('/api/v1/character-registry/registries')) throw new Error('500');
-      return mockGet(url);
+      asked.push(url);
+      if (url.startsWith(REG)) { rejected += 1; throw new Error('500 from the registry'); }
+      return routes(url);
     });
     renderIt();
-    // The rest of the Overview still renders, which is the point of quietGet.
-    await waitFor(() => expect(screen.getByTestId('sov-cast')).toBeTruthy());
     const cast = screen.getByTestId('sov-cast');
+    // The rest of the page keeps working, which is what quietGet is for:
+    // the Guests row and the assets card both come from other requests.
+    await waitFor(() => expect(cast.textContent).toContain('Tasha'));
+    const assets = await screen.findByTestId('sov-assets');
+    // The Scene Sets tab's count comes from /api/v1/episodes/ep-1/scene-sets,
+    // so the label proves that request answered. The set's name itself only
+    // renders once that tab is clicked, which this test has no need to do.
+    await waitFor(() => expect(within(assets).getByRole('tab', { name: 'Scene Sets (1)' })).toBeTruthy());
+    expect(within(assets).getByRole('tab', { name: 'Raw Clips (2)' })).toBeTruthy();
+
+    // The registry request really happened, and really rejected.
+    expect(asked.filter((u) => u.startsWith(REG))).toEqual([`${REG}?show_id=show-1`]);
+    expect(rejected).toBe(1);
+    // And no registry character is listed.
     expect(within(cast).getByRole('link', { name: 'Manage Cast' }).getAttribute('href')).toBe('/character-registry');
     expect(cast.textContent).toContain('Main Characters');
     expect(cast.textContent).not.toContain('Sable');
+    expect(within(cast).getAllByRole('listitem')).toHaveLength(3);
   });
 
   test('the money from the linked event\'s forecast', async () => {
