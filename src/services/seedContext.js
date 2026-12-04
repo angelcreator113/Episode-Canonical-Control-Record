@@ -98,7 +98,14 @@ function records(sequelize, showId) {
     const found = await rows(sequelize,
       `SELECT r.episode_id, r.what_happened,
               to_jsonb(r)->'relationships' AS relationships, r.threads,
-              e.episode_number, COALESCE(e.episode_title, e.title) AS title
+              -- episodes has no episode_title column in production: the
+              -- migration that declares it (20240101000001-create-episodes)
+              -- was recorded as applied without ever running, so the column
+              -- is in the migration tree and not in the database. The
+              -- mechanism is in docs/MIGRATION_DRIFT_READ.md. Selecting it
+              -- raised "column e.episode_title does not exist" and threw
+              -- this read. e.title is the episode's title (#4009).
+              e.episode_number, e.title AS title
          FROM episode_story_records r
          JOIN episodes e ON e.id = r.episode_id AND e.deleted_at IS NULL
         WHERE r.deleted_at IS NULL AND r.status = 'approved'
