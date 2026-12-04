@@ -31,7 +31,10 @@ const routes = (url) => {
   if (url.startsWith('/api/v1/thumbnails/')) throw new Error(`old thumbnail read: ${url}`);
   if (url === '/api/v1/episode-clips/ep-1') return { data: { success: true, data: [{ id: 'c1', label: 'Lala_CamA.mp4', performer: 'lala', thumbnail_url: 'c.jpg', duration_seconds: 45 }, { id: 'c2', label: 'Guest.mov', performer: 'guest', guest_name: 'Tasha' }] } };
   if (url === '/api/v1/episodes/ep-1/scene-sets') return { data: { success: true, data: [{ id: 's1', name: 'Studio Interior' }] } };
-  if (url.startsWith('/api/v1/registries')) return { data: { registries: [{ characters: [{ id: 'r1', character_key: 'lala', display_name: 'Lala' }, { id: 'r3', character_key: 'sable', display_name: 'Sable', role_type: 'support', role_label: 'Creative Partner' }] }] } };
+  // The real path (routes/characterRegistry.js). This mock named
+  // /api/v1/registries, which is not mounted, so it certified the 404 the
+  // component actually got instead of catching it.
+  if (url.startsWith('/api/v1/character-registry/registries')) return { data: { registries: [{ characters: [{ id: 'r1', character_key: 'lala', display_name: 'Lala' }, { id: 'r3', character_key: 'sable', display_name: 'Sable', role_type: 'support', role_label: 'Creative Partner' }] }] } };
   return { data: {} };
 };
 
