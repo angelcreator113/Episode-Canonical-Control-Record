@@ -223,11 +223,11 @@ describe('Rig mode', () => {
  * The dispatch itself is the signal the tests actually want, so the fake
  * transport reports it: no polling and no budget, and the wait cannot finish
  * before the part is genuinely in flight.
+ *
+ * A part that never goes out leaves the await pending, and the case then
+ * fails on Vitest's own test timeout -- a bounded, ordinary failure. There is
+ * deliberately no custom watchdog and no raised ceiling here.
  */
-const NET_MS = 15000;
-/** Above NET_MS, so the net below reports the missing part instead of a bare timeout. */
-const CASE_MS = 20000;
-
 const deferred = () => {
   let resolve;
   const promise = new Promise((r) => { resolve = r; });
@@ -235,29 +235,16 @@ const deferred = () => {
 };
 
 /**
- * Waits for `p`, failing with a plain message if it never settles.
- *
- * This is a safety net, NOT a synchronization budget: the wait ends on the
- * dispatch, whenever that comes. Its only job is that a part which never goes
- * out fails the test by name instead of hanging until the suite times out.
- * So it is set far above anything the dispatch legitimately takes.
+ * Resolves the moment the transport is HANDED part `n` -- before its request
+ * runs, not after it resolves. The tests are about a part being in flight, so
+ * the signal has to be the hand-off itself.
  */
-const within = (ms, what, p) => {
-  let timer;
-  return Promise.race([
-    p.finally(() => clearTimeout(timer)),
-    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} (nothing within ${ms}ms)`)), ms); }),
-  ]);
-};
-
-/** Resolves when the transport is handed part `n`, after its existing behaviour. */
 const dispatchOf = (n) => {
   const d = deferred();
   const put = vi.mocked(api.put).getMockImplementation();
-  vi.mocked(api.put).mockImplementation(async (url, data) => {
-    const r = await put(url, data);
+  vi.mocked(api.put).mockImplementation((url, data) => {
     if (url.endsWith(`/parts/${n}`)) d.resolve();
-    return r;
+    return put(url, data);
   });
   return d.promise;
 };
@@ -285,7 +272,7 @@ describe('Save while you record', () => {
     fireEvent.click(screen.getByTestId('stp-stop'));
     await screen.findByTestId('stp-review');
     // The last (smaller) part goes up while she reviews: 11 MB, two parts.
-    await within(NET_MS, 'part 2 was never dispatched after Stop', part2);
+    await part2;
     await waitFor(() => expect(screen.getByTestId('stp-live-saved').textContent).toBe('Saved while recording: 100%. Save take finishes it.'));
     expect(uploads.parts.map((p) => p.url.split('/').pop())).toEqual(['1', '2']);
     expect(uploads.parts[1].data.size).toBe(3 * MB);
@@ -297,7 +284,7 @@ describe('Save while you record', () => {
     expect(uploads.completes).toHaveLength(1);
     expect(uploads.completes[0].body).toMatchObject({ size: 11 * MB, fields: expect.objectContaining({ beat_number: 2, label: 'Beat 2 · Login Sequence · take 1' }) });
     expect(api.delete).not.toHaveBeenCalled();
-  }, CASE_MS);
+  });
 
   test('Save pressed while parts are still going up waits for them: no part twice', async () => {
     let release;
@@ -315,7 +302,7 @@ describe('Save while you record', () => {
     await waitFor(() => expect(uploads.parts).toHaveLength(1));
     fireEvent.click(screen.getByTestId('stp-stop'));
     await screen.findByTestId('stp-review');
-    await within(NET_MS, 'part 2 was never dispatched after Stop', part2.promise);
+    await part2.promise;
     await waitFor(() => expect(uploads.parts).toHaveLength(2));
     fireEvent.click(screen.getByTestId('stp-save'));
     await new Promise((r) => { setTimeout(r, 30); });
@@ -323,7 +310,7 @@ describe('Save while you record', () => {
     release();
     await waitFor(() => expect(uploads.completes).toHaveLength(1));
     expect(uploads.parts.map((p) => p.url.split('/').pop())).toEqual(['1', '2']);
-  }, CASE_MS);
+  });
 
   test('Discard throws the upload away on the server', async () => {
     const rec = await recordHere();
