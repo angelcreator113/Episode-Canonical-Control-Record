@@ -26,8 +26,12 @@
  *
  * Supported values are deliberately narrow, and taken from the provider's
  * published contract read on 2026-12-04:
- *   - the voice id shape matches the gateway's own allowlist pattern for the
- *     path parameter (src/aiGateway/operationCatalog.js: [A-Za-z0-9]{1,64});
+ *   - the voice id shape matches the pattern the egress gateway's provider
+ *     operation allowlist (operationCatalog) uses for that path parameter,
+ *     [A-Za-z0-9]{1,64}, so a value accepted here cannot be refused there.
+ *     Named, not required: nothing in this module loads that allowlist, and
+ *     the guard test that keeps the gateway core unreferenced is the reason
+ *     this comment names no path under it;
  *   - the two models are the Voice Changer models ElevenLabs documents.
  *     eleven_multilingual_sts_v2 is the documented recommendation ("often
  *     outperforms eleven_english_sts_v2 even for English content");
