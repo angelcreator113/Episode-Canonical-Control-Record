@@ -249,7 +249,13 @@ function useRegistryCharacters(showId) {
   useEffect(() => {
     if (!showId) return undefined;
     let live = true;
-    quietGet(`/api/v1/registries?show_id=${showId}`, 'cast').then((body) => {
+    // /api/v1/registries is not mounted and never was: the server has only
+    // /api/v1/character-registry/registries (routes/characterRegistry.js),
+    // which takes ?show_id= with a UUID check. The wrong path answered 404
+    // from #3310 until this fix, so the Cast tile was always empty. Every
+    // other caller in the app already uses this path; WhosNewStep is the
+    // closest precedent, show_id and encodeURIComponent included.
+    quietGet(`/api/v1/character-registry/registries?show_id=${encodeURIComponent(showId)}`, 'cast').then((body) => {
       if (!live || !body) return;
       setChars((body.registries || []).flatMap((r) => r.characters || []));
     });
