@@ -856,20 +856,47 @@ middleware; **the read does not.**
 | Record a line's audio | `saveClip` → 409 `VOICE_CLIPS_FROZEN`. The studio equivalent is a four-step flow: upload source → create take → associate to the line → approve | **Partially replaced** — the capability exists, the one-step workflow does not |
 | Replace a clip | New take + approve, with supersession and approval invalidation | **Partially replaced** |
 | Remove a clip | `removeClip` → 409. Studio equivalent: remove take / revoke approval | **Partially replaced** |
-| **Record from the microphone, in the page** | **No equivalent.** There is no `getUserMedia` or `MediaRecorder` anywhere under `frontend/src/components/VoiceStudio/` or in `VoiceStudio.jsx`. Voice Studio accepts an **uploaded file** only. Mic capture lives in `TeleprompterReader.jsx` and the Script tab, and both save through `voiceClipsApi` to `script_voice_clips` — which is frozen | **MISSING** |
+| **Record from the microphone, in the page** | **Voice Studio has its own recorder.** `LineDetail` imports `useVoiceRecorder` (`frontend/src/hooks/useVoiceRecorder.js`), renders a **Record** button, and saves with `kind: 'recorded'` through `voiceStudioApi.uploadSource(episodeId, { blob, type }, 'recorded')`; `source_kind` includes `recorded`. | **Fully replaced** |
 | Bring old clips forward | `POST /:episodeId/legacy-import` exists and imports `script_voice_clips` into sources and takes | **Covered** (but needs S3 download + ffprobe) |
 
-**The gap that matters most, and it is a UI gap, not a data one.**
-`VOICE_CLIPS_FROZEN` is **handled nowhere in the frontend** — it appears in no
-component and in no API wrapper. `voiceClipsApi` has exactly one 409 pattern,
-`isNotReady`, and it is keyed to `MIGRATION_PENDING`, which is what makes the
-pages hide recording. Nothing is keyed to the freeze. So with Voice Studio on,
-the Script tab and the Teleprompter **still show their microphones**, a take can
-be recorded, and the save then fails on an unhandled 409. Nothing is corrupted,
-but the recording is lost and the user is told nothing useful.
+### CORRECTION (2026-12-05): the "missing microphone" finding was wrong
 
-This is a pre-existing condition of Voice Studio B1, not of Voice Identity
-Phase 1, and it is a decision for Evoni rather than a defect to fix unasked.
+An earlier version of this audit reported that Voice Studio has no microphone
+capture and that enabling it leaves the Script tab's mics visible over a frozen
+save. **Both halves were wrong, and the finding is withdrawn.** It came from
+searching only `frontend/src/components/VoiceStudio/` and `VoiceStudio.jsx` for
+`getUserMedia`/`MediaRecorder`, while the recorder lives in a shared hook
+outside both directories. What the code actually does:
+
+1. **Voice Studio records.** `LineDetail.jsx` imports `useVoiceRecorder` from
+   `frontend/src/hooks/useVoiceRecorder.js`, renders a **Record** button beside
+   **Upload**, and saves the captured blob as a `recorded` source. The recording
+   transition is already built (B2b), not missing.
+2. **The Script tab hides its own mics when the studio is on.** `EpisodeScriptTab`
+   calls `voiceStudioMode()` and lists the old clips **only** when the mode is
+   `off`; otherwise `voiceReady` stays `null`, and the mic controls are gated on
+   `canVoice = !!voice && voice.ready === true`. Its own comment states the
+   intent: "With Voice Studio on (or its status unknown) the old clips are
+   neither listed, played nor recorded here: lines are recorded in Voice Studio
+   (B2b)." An unknown mode also hides them, so the gate fails safe.
+3. **The 409 is a backstop, not the normal path.** `VOICE_CLIPS_FROZEN` is
+   reachable only when a client acts on a stale cached mode — for instance the
+   flag flips while a page is open. It is still unhandled in the frontend
+   (`voiceClipsApi`'s only 409 pattern, `isNotReady`, is keyed to
+   `MIGRATION_PENDING`), so such a save fails with the server's text and no
+   client mapping.
+
+**What remains is genuinely small, and is not a blocker.** With the studio on,
+the Script tab's mics disappear **with no note explaining where recording went**:
+the `script-voice-off` note renders only for `ready === false`, which is the
+migration-pending case, not this one. So a producer sees the controls vanish
+silently. Two one-line-class improvements would close it — a note pointing to
+Voice Studio when the mode is on, and a client mapping for
+`VOICE_CLIPS_FROZEN`. Neither was implemented, and neither is required before
+activation.
+
+**There is therefore no recording-transition design to propose:** the transition
+exists. The outstanding question is a UX note, not an architecture.
 
 ## 3. Risks
 
@@ -926,3 +953,128 @@ local database wholesale.
 **What this still does not cover:** the real upload path (S3 write denied on
 dev), playback of real audio, performance against a long script on production
 hardware, and anything about production's own gate state.
+
+---
+
+# Controlled dev test plan (prepared, not executed)
+
+Nothing below was performed. No flag changed, no row written, no process
+restarted, on dev or anywhere else.
+
+## Design rule
+
+Catalog rows (shows, registries, characters, episodes with their script) are
+created the way the integration suite already creates them. **Takes,
+associations and approvals go only through the service or the HTTP API**, never
+by hand, so supersession, approval invalidation and the context-hash checks are
+exercised rather than bypassed (requirement 3).
+
+**The one deviation, and why.** `studio.createSource` probes with `ffprobe` and
+uploads to S3, and the dev box role **cannot write** to the `-dev` buckets. So a
+single synthetic `voice_source_assets` row is inserted by SQL. A source asset is
+not an association or an approval; its own invariant ("immutable, probed and
+hashed") is provenance, not an integrity rule that anything downstream rechecks.
+Everything after it — take, association, identity, approval — uses the real code
+paths. This also keeps media uploads and audio playback out of the test
+(requirement 6).
+
+## Fixtures to reuse, verbatim in shape
+
+From `tests/integration/voiceStudioIdentity.integration.test.js`:
+
+- `addRegistry(title, showId)` — one INSERT into `character_registries`.
+- `addCharacter(registryId, key, name, { speechVoice })` — one INSERT into
+  `registry_characters`.
+- `makeEpisode({ showId, script })` — one INSERT into `episodes` carrying
+  `script_content`, so **no script-save API is needed**.
+- Its `SCRIPT` constant, which already contains exactly the cases wanted:
+  beat 6 with `Lala:`, `Guest:`, `Mrs. Dubois:`, `Prime:` and an action line.
+- `studio.episodeState(sequelize, ep).revision` for the script revision.
+- Its `afterAll` block — the FK-safe cleanup order, reused verbatim below.
+
+## Synthetic data (all disposable; no production-copied record touched)
+
+| Row | Purpose |
+| --- | --- |
+| 1 show, `ident-dev-<date>` | The boundary. Nothing outside it can resolve |
+| Registry A "LalaVerse" in that show | The ordinary case |
+| Registry B "The LalaVerse Brands" **in the same show** | Makes **ambiguity** real: two live in-show registries, the production shape |
+| Registry C in a **second** synthetic show | Proves a same-key character elsewhere neither wins nor creates ambiguity |
+| Character `lala` in A, and `lala` in B | The **ambiguous** line |
+| Character `stylist` in B | The **mismatch** case: chosen for a line whose speaker label is different |
+| No character with key `guest` | The **not-found** line |
+| 1 episode with the suite's `SCRIPT` | Supplies all four lines at known positions |
+| 1 `voice_source_assets` row (SQL, synthetic key, never fetched) | The only hand-made row |
+| 2 takes from it, via `POST /:episodeId/candidates` | Per-take independence |
+
+## Dev-only actions required (item 7) — identified, NOT performed
+
+1. On the dev box, add one line to `/home/ubuntu/.config/episode-dev/app.env`
+   (mode 600, owner `ubuntu`): `VOICE_STUDIO=on`.
+   `install-dev-app.sh` folds `app.env` into `dev.env`, which the app's `.env`
+   symlinks to.
+2. `pm2 restart episode-api --update-env` as `ubuntu`, then `pm2 save`.
+3. Verify `/health` on the box still reports `"environment":"production"` — three
+   mechanisms depend on it and `setup-dev-nginx.sh` refuses without it.
+4. Verify the gate is open **on dev only**: `GET /api/v1/voice-studio/status`
+   there returns `200 {"on":true}`. **Production must still answer 404.**
+5. Do **not** set `GENERATION_WORKER_ENABLED`. `episode-voice-worker` does not
+   exist in `ecosystem.dev.config.js`, so there is nothing to stop.
+
+## Browser demonstration of the four cases (item 9)
+
+As ADMIN on `https://dev.primepisodes.com`, Voice Studio → Dialogue Library, on
+the synthetic episode. Each case is read from the **live dev registry tables** by
+the same `studioView` code production runs:
+
+| Case | Line | Expected |
+| --- | --- | --- |
+| **Resolved** | `Mrs. Dubois:` after adding `mrs-dubois` to registry A | The character's name and "This speaker is this character."; the voice-configured badge reflecting `speech_voice` |
+| **Ambiguous** | `Lala:` | "More than one character in this show answers to this name. Choose which one." plus a chooser listing **both** `lala` characters with their registry titles. Nothing resolves itself |
+| **Not found** | `Guest:` | "No character in this show answers to this name." The take still ties |
+| **Mismatch** | `Mrs. Dubois:` with `stylist` chosen | First attempt warns with both keys; confirming records it. Then rename `stylist` and retry a stale confirmation → a fresh warning |
+
+Then, through the UI only: two takes on one line, each with its own actions, one
+confirmed and the other untouched; approve a take and fill its identity, with the
+approval unchanged; re-associate and watch supersession and invalidation; 375px
+wrap. Finally, with the gate open on dev, open the Script tab and observe that
+its mics are **absent with no explanatory note** — the small finding above,
+recorded as evidence rather than tested as a fix.
+
+## Rollback and cleanup (item 8) — dev only
+
+**Data**, in this order (the suite's own order; FKs make any other order fail):
+
+```
+UPDATE line_voice_approvals  SET superseded_by = NULL WHERE episode_id IN (:e);
+DELETE FROM line_voice_approvals            WHERE episode_id IN (:e);
+DELETE FROM line_voice_candidate_revisions  WHERE candidate_id IN (SELECT id FROM line_voice_candidates WHERE episode_id IN (:e));
+UPDATE line_voice_associations SET superseded_by = NULL WHERE episode_id IN (:e);
+DELETE FROM line_voice_associations         WHERE episode_id IN (:e);
+DELETE FROM line_voice_candidates           WHERE episode_id IN (:e);
+DELETE FROM voice_source_assets             WHERE episode_id IN (:e);
+DELETE FROM episodes                        WHERE id IN (:e);
+DELETE FROM registry_characters             WHERE id IN (:c);
+DELETE FROM character_registries            WHERE id IN (:r);
+DELETE FROM shows                           WHERE id IN (:s);
+```
+
+Scoped to the synthetic ids only, on the **local** database. A "Refresh dev data"
+run is the belt-and-braces alternative: it replaces the local database wholesale.
+
+**Flag and process:** remove `VOICE_STUDIO=on` from `app.env`,
+`pm2 restart episode-api --update-env`, `pm2 save`, then confirm
+`GET /api/v1/voice-studio/status` on dev answers **404 `VOICE_STUDIO_OFF`** again
+and that the Script tab's mics return. Leave `episode-worker` as it was (off).
+
+**Production is not touched at any step.** No production database credential
+exists on the box; the only production surfaces are Cognito sign-in and S3
+reads, and neither is written. **No user is created or invited and no
+authentication configuration is changed** — the test signs in with an existing
+production Cognito account (requirement 5).
+
+## What this plan still does not cover
+
+The real upload path (S3 write denied on dev), playback of real audio,
+performance against a long script on production hardware, and production's own
+gate state.
