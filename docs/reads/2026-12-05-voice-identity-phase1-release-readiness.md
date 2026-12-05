@@ -1250,3 +1250,190 @@ identity boundary.
    because "absent" and "`off`" are restored differently.
 2. Everything else in this preflight is settled from the configuration of record
    and the code, and no blocker was found in it.
+
+---
+
+## Dev live baseline: operator procedure (read-only)
+
+Evoni's ruling of 2026-12-05 ("Phase 1B Dev Preflight Ruling"). The architecture
+findings above are accepted; what remains is a live read-only baseline of the dev
+box, taken by Evoni because no agent session can reach it (AWS credentials are
+invalid here, the network policy refuses `dev.primepisodes.com`, and the
+Diagnostics workflow targets the production instance only).
+
+**No new diagnostics infrastructure, no AWS permission change.** This is one
+paste over an access method that already exists: an interactive shell on the box
+(SSH on port 22 from Evoni's IP, or `aws ssm start-session`), both documented in
+`docs/runbooks/dev-environment.md`. Nothing is added to the repository, the box or
+AWS; the script below lives only in this document.
+
+### What it does and does not do
+
+It reads. It runs `curl` against loopback, `git rev-parse`, `pm2 ls`, `ss -ltn`,
+one `SELECT` of server metadata, and `grep` for two named keys in two files.
+It writes no file, changes no flag, restarts nothing, runs no `pm2 save`, inserts
+no row, creates no recording and contacts no provider. The only state it leaves
+behind is two files under `/tmp` that it deletes itself.
+
+**Credentials.** The database login is sourced into a subshell and passed to
+`psql` through `PGPASSWORD`, exactly as `scripts/dev-db/preflight-dev-deploy.sh`
+already does; no value is printed. `/_diag/health` reports `DB_HOST`, `DB_NAME`
+and `DB_SSL` and no secret, and it answers loopback requests only. The only
+environment lines printed are `VOICE_STUDIO=` and `VOICE_FROM_FOOTAGE=`, which
+are named in the `grep` pattern — nothing else from either file is read out.
+
+### The paste
+
+Run it in a shell on the box. It escalates to `ubuntu` itself, so it works
+whether you land as `ubuntu`, `ssm-user` or `root`. Over `AWS-RunShellScript`
+(`aws ssm send-command`) the shell is `sh`, so keep the `bash` wrapper as written.
+
+```bash
+sudo -u ubuntu -H bash -s <<'PREFLIGHT'
+set -uo pipefail
+EXPECT_INSTANCE=i-016395bb5f7a51a0b
+APP=/home/ubuntu/episode-metadata
+CONF=/home/ubuntu/.config/episode-dev
+stop=0
+say() { printf '%s\n' "$*"; }
+stopif() { say "STOP: $*"; stop=1; }
+
+say "=== 1. HOST ==="
+TOK=$(curl -s -m 5 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' || true)
+IID=$(curl -s -m 5 -H "X-aws-ec2-metadata-token: $TOK" http://169.254.169.254/latest/meta-data/instance-id || true)
+say "instance-id: ${IID:-UNREADABLE}   expected: $EXPECT_INSTANCE"
+[ "$IID" = "$EXPECT_INSTANCE" ] || stopif "this is not the dev instance (or the id could not be read). Run nothing further."
+say "hostname: $(hostname)"
+say ".env symlink: $(readlink -f "$APP/.env" 2>/dev/null || echo MISSING)"
+[ "$(readlink -f "$APP/.env" 2>/dev/null)" = "$CONF/dev.env" ] || stopif ".env does not resolve to $CONF/dev.env"
+say "dev-only markers: dev-db=$([ -d /home/ubuntu/dev-db ] && echo yes || echo NO)  nginx-dev-site=$([ -f /etc/nginx/sites-enabled/dev-site-https.conf ] && echo yes || echo NO)"
+
+say ""
+say "=== 2. APPLICATION ==="
+say "dev API SHA: $(git -C "$APP" rev-parse HEAD 2>/dev/null || echo UNREADABLE)"
+say "working tree: $(git -C "$APP" status --porcelain 2>/dev/null | wc -l) modified path(s)"
+say "--- pm2 ---"
+pm2 ls 2>/dev/null || say "pm2 UNREADABLE"
+say "voice worker defined on dev: $(grep -c "episode-voice-worker" "$APP/ecosystem.dev.config.js" 2>/dev/null) occurrence(s) (expected 0)"
+say "--- GET /health (loopback) ---"
+curl -s -m 10 http://127.0.0.1:3002/health; echo
+say "--- GET /_diag/health (loopback only; no credentials in its body) ---"
+DIAG=$(curl -s -m 10 http://127.0.0.1:3002/_diag/health || true)
+printf '%s\n' "$DIAG"
+
+say ""
+say "=== 3. DATABASE ==="
+case "$DIAG" in
+  *rds.amazonaws.com*) stopif "the running process names an RDS host in DB_HOST." ;;
+esac
+case "$DIAG" in
+  *'"DB_HOST":"127.0.0.1"'*) say "process DB_HOST: 127.0.0.1 (as expected)" ;;
+  *) stopif "the running process's DB_HOST is not 127.0.0.1 (see the body above)." ;;
+esac
+case "$DIAG" in
+  *'"DB_NAME":"episode_metadata"'*) say "process DB_NAME: episode_metadata (as expected)" ;;
+  *) stopif "the running process's DB_NAME is not episode_metadata (see the body above)." ;;
+esac
+say "--- server identity, read with the app's own login (never printed) ---"
+PG=$(
+  set -a
+  . "$CONF/local-db.env"
+  set +a
+  case "${LOCAL_DB_HOST:-}" in
+    127.0.0.1|localhost) ;;
+    *) echo "__NOT_LOCAL__"; exit 0 ;;
+  esac
+  PGPASSWORD="${LOCAL_DB_PASSWORD:-}" PGCONNECT_TIMEOUT=10 psql -XAtq \
+    -h "$LOCAL_DB_HOST" -p "${LOCAL_DB_PORT:-5432}" -U "${LOCAL_DB_USER:-}" -d "${LOCAL_DB_NAME:-}" \
+    -c "SELECT current_database() || ' | ' || coalesce(inet_server_addr()::text,'socket') || ':' || inet_server_port() || ' | PostgreSQL ' || current_setting('server_version');" 2>/dev/null \
+    || echo "__UNREADABLE__"
+)
+say "${PG:-__UNREADABLE__}"
+case "$PG" in
+  episode_metadata*127.0.0.1*PostgreSQL\ 17*) say "endpoint, identity and major: as expected" ;;
+  *) stopif "the database is not local PostgreSQL 17 episode_metadata, or could not be read." ;;
+esac
+say "listening sockets on 5432 / 3002 (expect 127.0.0.1 only):"
+ss -ltn | awk 'NR==1 || /:5432|:3002/'
+
+say ""
+say "=== 4. VOICE_STUDIO AS CONFIGURED (these two files only) ==="
+for f in "$CONF/dev.env" "$CONF/app.env"; do
+  for k in VOICE_STUDIO VOICE_FROM_FOOTAGE; do
+    if [ ! -r "$f" ]; then say "$f -> $k: FILE UNREADABLE"; continue; fi
+    line=$(grep -nE "^[[:space:]]*${k}=" "$f" || true)
+    if [ -z "$line" ]; then say "$f -> $k: ABSENT"; else say "$f -> $k: SET  [$line]"; fi
+  done
+done
+
+say ""
+say "=== 5. EFFECTIVE GATE (unauthenticated loopback; the router gate answers before requireAuth) ==="
+VS=$(curl -s -m 10 -o /tmp/vs.$$ -w '%{http_code}' http://127.0.0.1:3002/api/v1/voice-studio/status || echo 000)
+say "GET /api/v1/voice-studio/status -> HTTP $VS  body: $(cat /tmp/vs.$$ 2>/dev/null | head -c 300)"
+VF=$(curl -s -m 10 -o /tmp/vf.$$ -w '%{http_code}' http://127.0.0.1:3002/api/v1/voice-footage/00000000-0000-0000-0000-000000000000/status || echo 000)
+say "GET /api/v1/voice-footage/<zero-uuid>/status -> HTTP $VF  body: $(cat /tmp/vf.$$ 2>/dev/null | head -c 300)"
+rm -f /tmp/vs.$$ /tmp/vf.$$
+case "$VS" in 404) ;; 401) stopif "Voice Studio is ALREADY ON on dev (401 = the gate let the request through to requireAuth)." ;; *) stopif "Voice Studio gate response was $VS, neither 404 nor 401." ;; esac
+case "$VF" in 404) ;; *) stopif "Voice From Footage gate response was $VF, not 404." ;; esac
+
+say ""
+if [ "$stop" -eq 0 ]; then say "=== RESULT: baseline collected, no stop condition. ==="; else say "=== RESULT: STOP — one or more conditions above failed. Change nothing. ==="; fi
+PREFLIGHT
+```
+
+### Reading the result
+
+| Section | What to record | Expected |
+|---|---|---|
+| 1. Host | instance id, `.env` target | `i-016395bb5f7a51a0b`, `/home/ubuntu/.config/episode-dev/dev.env` |
+| 2. Application | dev API SHA, modified-path count, `pm2 ls` table, `/health` body | a SHA on `main`; `episode-api` online; `episode-voice-worker` absent from `pm2 ls` and 0 occurrences in `ecosystem.dev.config.js`; `/health` reporting `"environment":"production"` — the documented safety mode, never an identity (see the preflight above) |
+| 3. Database | the one `psql` line, the socket list | the database `episode_metadata`, the server `127.0.0.1:5432`, and `PostgreSQL 17.x`; `127.0.0.1` only on 5432 and 3002 |
+| 4. Flags | all four lines **verbatim**, `ABSENT` included | `ABSENT` in both files is the expected case |
+| 5. Gate | both HTTP codes and bodies | `404` with `VOICE_STUDIO_OFF`, and `404` with `VOICE_FROM_FOOTAGE_OFF` |
+
+The gate probe needs no login: the router-level gate in
+`src/routes/voiceStudioRoutes.js` answers **before** `requireAuth`, so an
+unauthenticated loopback request returns 404 `VOICE_STUDIO_OFF` while the flag is
+off, and 401 once it is on. A 401 therefore means the flag is already on, which
+is a stop, not a pass.
+
+### 6. Restoration, decided by what section 4 reports
+
+The restoration step is chosen by the **observed** starting state, not assumed.
+The flag would be set in `dev.env` only (`app.env` takes effect only at the next
+install, and `dotenv` is called with `override` on dev, so `dev.env` wins).
+
+| Section 4 reports for `dev.env` | Restoration afterwards | Proof it is restored |
+|---|---|---|
+| `VOICE_STUDIO: ABSENT` | **delete** the line that was added. Never write `VOICE_STUDIO=off` in its place: that is a different starting state | section 4 reports `ABSENT` again, and section 5 reports 404 `VOICE_STUDIO_OFF` |
+| `VOICE_STUDIO: SET [n:VOICE_STUDIO=off]` | restore that exact line, byte for byte | section 4 reports the same line at the same number; section 5 reports 404 `VOICE_STUDIO_OFF` |
+| anything else (`on`, a comment, a duplicate, two files disagreeing) | **stop.** Do not plan the test until the state is understood | — |
+
+In every case the restoration is `dev.env` → `pm2 restart episode-api
+--update-env` → re-run this same paste and compare sections 4 and 5 against the
+baseline, then the FK-safe data cleanup. A dev deploy also clears it by itself,
+because `dev.env` is regenerated from an `app.env` that never mentions the flag.
+
+### 7. Stop conditions
+
+The script prints `STOP:` and ends with `RESULT: STOP` on any of these, and the
+test is not to be planned further until the reason is understood:
+
+1. The instance id is not `i-016395bb5f7a51a0b`, or could not be read.
+2. `.env` does not resolve to `/home/ubuntu/.config/episode-dev/dev.env`.
+3. The running process names an RDS host, or any `DB_HOST` other than
+   `127.0.0.1`, or any `DB_NAME` other than `episode_metadata`.
+4. The database is not local PostgreSQL 17 `episode_metadata`, or the login is
+   not for a local host, or the server could not be read.
+5. Voice Studio answers 401 (already on) or anything other than 404.
+6. Voice From Footage answers anything other than 404.
+
+Two further conditions are for Evoni's eye rather than the script's: an
+`episode-voice-worker` line in `pm2 ls`, and a dirty working tree at the dev SHA.
+Either means the box is not in the state this plan assumes.
+
+### After the baseline
+
+Send the whole output. The GO/NO-GO recommendation for the narrowly scoped
+development-only interactive test follows from it, and nothing in this section
+authorises the test itself.
