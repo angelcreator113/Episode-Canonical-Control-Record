@@ -2436,3 +2436,52 @@ or a new PR.
 Send the whole output, including the step 4 hash line. The GO/NO-GO call follows
 from it against the criteria above, and nothing in this section authorises the
 test itself.
+
+### Post-deploy baseline as measured (2026-12-05, by Evoni on the dev box)
+
+Step 3 matched exactly (`068824f0e2c338a6f56eef60e23a89db153a88bdd241b12ca59449ebb222fad7`,
+123 lines). `RESULT: POST-DEPLOY BASELINE CONFIRMED.`
+
+| Section | Measured | Verdict |
+|---|---|---|
+| A. Instance and SHA | `i-016395bb5f7a51a0b`; live tree **exactly** `b12526fe8586c3cb6b75dad9de7aacca133a0803`; **0** modified paths | PASS |
+| B. Disk, processes, rollback tree | **11800 MiB** free; `.prev` holds **`36163822241c0c6ce5028e1eee58c9b7beec8266`**; pm2 shows `episode-api` and `episode-worker` only, both online, 6m uptime; `episode-(api|worker)` rows **2**; `episode-voice-worker` in `ecosystem.dev.config.js`: **0** | PASS |
+| C. Application and database | `/health` 200 healthy + connected, `environment: production`, uptime 404s; `episode_metadata` on `127.0.0.1/32:5432`, **PostgreSQL 17.11** | PASS |
+| D. Migration inventory | **418** applied rows, **409** files in the live tree, **none unapplied**, excess = the same **9** retired names; both new migrations **`APPLIED (expected)`** | PASS |
+| E. Flags | all four lines **ABSENT**; `dev.env` still `76e3666a…`, `app.env` still `69b3a68e…` | PASS |
+| F. Gates | `404 VOICE_STUDIO_OFF`; `404 VOICE_FROM_FOOTAGE_OFF` | PASS |
+
+**Every item Evoni asked to confirm after a successful deployment:**
+
+| Asked | Measured |
+|---|---|
+| Exact target SHA | `b12526fe8586c3cb6b75dad9de7aacca133a0803`, clean tree |
+| Healthy API, connected local database | `/health` 200 healthy + connected; `episode_metadata` on loopback, PostgreSQL 17.11 |
+| Zero pending migrations | `pending after: 0` and `MIGRATIONS OK` in the run, and independently: 409 live files, none unapplied |
+| Both gates still closed | 404 with `VOICE_STUDIO_OFF` and `VOICE_FROM_FOOTAGE_OFF` |
+| No new workers | two pm2 rows, no voice process, 0 occurrences in `ecosystem.dev.config.js` |
+| Production unchanged | deployments list still at the 18:54:51Z `b12526fe` release; this run created none |
+
+**Two arithmetic closures, both exact.** 409 files + 9 retired = **418** applied,
+with nothing unapplied — the ledger has no unexplained row either side of the
+deploy (416 = 407 + 9 before, 418 = 409 + 9 after, +2 for the two migrations).
+And `dev.env` is **regenerated from `app.env` on every install**, yet it hashes
+to the same `76e3666a…` as the pre-deploy baseline: the deploy changed nothing in
+the effective configuration, flags included. That is a stronger statement than
+"no flag was written" — the whole generated file is byte-identical.
+
+### Phase 1B interactive testing: where this leaves it
+
+The dev box now runs the Voice Identity code with both columns in its local
+database, both gates closed, both workers as they were, and a rollback tree at
+the pre-deploy base. The deployment half of the exception is complete and its
+conditions were met in full.
+
+**What remains unauthorised**, and is therefore not done: setting `VOICE_STUDIO=on`
+in `dev.env`, the `pm2 restart episode-api --update-env` that would make it take
+effect, and the synthetic fixture writes (1 show, 2 registries, 4 characters, 1
+episode with its script, 1 directly-inserted source row, 3 candidates). The
+controlled test plan and its cleanup are recorded earlier in this document; the
+source-row correction found during the safety review applies — `studio.createSource`
+cannot be used on dev, because it ffprobes and uploads to S3.
+
