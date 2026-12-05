@@ -19,6 +19,7 @@ import {
   Quote, Star, TrendingUp, Briefcase, IdCard, Activity, FileText, CirclePlay, Flame,
   Copy, BadgeCheck, Lock, Eye, Smartphone, Plus, ExternalLink, Share2, Search, Images,
   Building2, BookOpen, Radio, Settings as SettingsIcon, AlertTriangle, Archive, RotateCcw, Link as LinkIcon, MessageCircle,
+  AudioLines, UserCheck, Check, CircleDashed,
 } from 'lucide-react';
 import Pager, { usePaged } from '../components/Pager/Pager';
 import CharacterPlacesTab from '../components/CharacterPlaces/CharacterPlacesTab';
@@ -42,9 +43,16 @@ import { API_URL } from '../config/api';
 import InnerLifeWorkspace from '../components/InnerLife/InnerLifeWorkspace';
 import LearnedVoice from '../components/LearnedVoice/LearnedVoice';
 import { voiceKeyOf, HER_KEY } from '../lib/characterVoice';
+// Which provider voice says their lines out loud (PR #4015). Sound, not writing style.
+import {
+  bindingOf, speechRows, provenanceOf, readinessOf, bodyOf, formError,
+  MODELS, MODEL_LABELS, DEFAULT_MODEL, SETTING_ROWS,
+  NOT_RETROACTIVE, FINALIZED_NOTE,
+} from '../lib/speechVoiceDisplay';
 import { dimensionOf as dimension, dimensionText } from '../lib/innerLifeSections';
 import { platformLabel, atHandle, followersOf, aliasList } from './feed/feedConstants';
 import apiClient from '../services/api';
+import { adminOnlyMessage } from '../utils/authGroups';
 import { ROLE_LABELS } from '../constants/characterConstants';
 import { findLala } from '../lib/theCast';
 import { setPageTitle, clearPageTitle } from '../lib/pageTitle';
@@ -62,6 +70,13 @@ export const updateCharacterApi = (id, payload) =>
   apiClient.put(`${API_URL}/character-registry/characters/${id}`, payload);
 export const getCharacterApi = (id) =>
   apiClient.get(`${API_URL}/character-registry/characters/${id}`);
+// The character's speech voice identity (PR #4015). The page's own character
+// read already carries speech_voice, so the card paints from that and the PUT
+// answers with what it stored: neither of these is called on mount.
+export const getSpeechVoiceApi = (id) =>
+  apiClient.get(`${API_URL}/character-registry/characters/${id}/speech-voice`);
+export const putSpeechVoiceApi = (id, body) =>
+  apiClient.put(`${API_URL}/character-registry/characters/${id}/speech-voice`, body);
 // The character's confirmed relationships, each naming the other character (Task #3119).
 export const getCharacterRelationshipsApi = (id) =>
   apiClient.get(`${API_URL}/relationships/character/${id}`, { params: { confirmed: true } });
@@ -194,6 +209,9 @@ export const TABS = [
   { id: 'settings',    label: 'Settings',     icon: SettingsIcon },
 ];
 const tabOf = (value) => (TABS.some((t) => t.id === value) ? value : 'overview');
+
+// What a 403 from the speech voice write says, when the handler sent no sentence of its own.
+const SPEECH_VOICE_ADMIN_ONLY = 'Only an admin can change a speech voice.';
 
 // Something is there: non-empty text, a list with items, or an object with a filled value.
 function hasValue(v) {
@@ -2232,6 +2250,199 @@ const feedProfileLink = (fp) => (fp?.id
   ? `/world-studio?tab=feed&layer=${fp.feed_layer === 'real_world' ? 'real_world' : 'lalaverse'}&profile=${fp.id}`
   : '/pulse');
 
+/**
+ * Speech voice — which provider voice says this character's lines out loud
+ * (Evoni, 2026-12-05: the card belongs first in column one of Voice & Pulse,
+ * not in a new tab or a voice manager of its own).
+ *
+ * Sound, not writing style. The card below this one, Voice profile, is how
+ * they write and speak on the page; this is the provider voice that would
+ * perform it. The two are deliberately adjacent and deliberately separate.
+ *
+ * It paints from character.speech_voice, which the page's own character read
+ * already carries, so there is no request on mount. Saving goes to the
+ * dedicated ADMIN endpoint merged in PR #4015 and takes the binding straight
+ * from its answer; confirmed_by and confirmed_at are the server's and are
+ * never sent. No provider is contacted from here, by design.
+ *
+ * A finalized character may still be changed here. Verified before building
+ * it (ruling 8): the server enforces `finalized` on the two inner-life
+ * writes only, and reverting from finalized is explicitly allowed, so the
+ * page-wide lock the other cards honour is a convention rather than an
+ * invariant. The card says what the exception means instead of refusing.
+ */
+export function SpeechVoice({ character, onSaved }) {
+  const [form, setForm] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState(null);
+  const binding = bindingOf(character);
+  const rows = speechRows(binding);
+  const provenance = provenanceOf(binding);
+  const readiness = readinessOf(binding);
+  const finalized = character.status === 'finalized';
+
+  const open = () => {
+    setNote(null);
+    const settings = (binding && binding.settings) || {};
+    const unit = (key) => (settings[key] === undefined || settings[key] === null ? '' : String(settings[key]));
+    setForm({
+      voice_id: (binding && binding.voice_id) || '',
+      voice_name: (binding && binding.voice_name) || '',
+      model_id: (binding && binding.model_id) || DEFAULT_MODEL,
+      stability: unit('stability'),
+      similarity_boost: unit('similarity_boost'),
+      style: unit('style'),
+      use_speaker_boost: Boolean(settings.use_speaker_boost),
+    });
+  };
+
+  const save = async (e) => {
+    e.preventDefault();
+    // The same refusals the server makes, so a name with no ID never leaves the page.
+    const wrong = formError(form);
+    if (wrong) { setNote({ error: true, text: wrong }); return; }
+    setBusy(true); setNote(null);
+    try {
+      const { data } = await putSpeechVoiceApi(character.id, bodyOf(form));
+      onSaved({ speech_voice: (data && data.speech_voice) || null });
+      setForm(null);
+      setNote({ text: 'Saved.' });
+    } catch (err) {
+      console.error('[CharacterProfilePage] save speech voice failed:', err);
+      setNote({
+        error: true,
+        text: adminOnlyMessage(err, SPEECH_VOICE_ADMIN_ONLY)
+          || err.response?.data?.error
+          || 'Could not save their speech voice.',
+      });
+    } finally { setBusy(false); }
+  };
+
+  const copyId = async () => {
+    try {
+      await navigator.clipboard.writeText(binding.voice_id);
+      setNote({ text: 'Copied.' });
+    } catch (err) {
+      console.error('[CharacterProfilePage] copy voice id failed:', err);
+      setNote({ error: true, text: 'Could not copy it.' });
+    }
+  };
+
+  return (
+    <section className="ch-card" aria-labelledby="ch-sv" data-testid="ch-speech-voice">
+      <div className="ch-card-head">
+        <span className="ch-head-icon" aria-hidden="true"><AudioLines size={20} /></span>
+        <span className="ch-head-text">
+          <h2 id="ch-sv" className="ch-h2">Speech voice</h2>
+          <span className="ch-note">Which provider voice says their lines</span>
+        </span>
+        {!form && (
+          <button type="button" className="ch-pill-btn" onClick={open}>
+            {binding ? 'Change' : 'Set speech voice'}
+          </button>
+        )}
+      </div>
+
+      {finalized && <p className="ch-note" data-testid="ch-sv-finalized">{FINALIZED_NOTE}</p>}
+
+      {form ? (
+        <form className="ch-facts-form" onSubmit={save}>
+          <label>Provider
+            <input value="ElevenLabs" readOnly aria-readonly="true" />
+          </label>
+          <label>Voice ID
+            <input
+              value={form.voice_id}
+              autoComplete="off"
+              spellCheck="false"
+              placeholder="The provider's own voice ID"
+              onChange={(e) => setForm({ ...form, voice_id: e.target.value })}
+            />
+          </label>
+          <span className="ch-note">A voice is chosen by its ID. The name below is a label only.</span>
+          <label>Voice name (optional)
+            <input
+              value={form.voice_name}
+              placeholder="As it reads at the provider"
+              onChange={(e) => setForm({ ...form, voice_name: e.target.value })}
+            />
+          </label>
+          <label>Speech-to-speech model
+            <select value={form.model_id} onChange={(e) => setForm({ ...form, model_id: e.target.value })}>
+              {MODELS.map((m) => <option key={m} value={m}>{MODEL_LABELS[m]}</option>)}
+            </select>
+          </label>
+          {SETTING_ROWS.filter(([, , kind]) => kind === 'unit').map(([key, label]) => (
+            <label key={key}>{label} (optional, 0 to 1)
+              <input
+                type="number" min="0" max="1" step="0.05"
+                value={form[key]}
+                onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+              />
+            </label>
+          ))}
+          <label className="ch-sv-check">
+            <input
+              type="checkbox"
+              checked={form.use_speaker_boost}
+              onChange={(e) => setForm({ ...form, use_speaker_boost: e.target.checked })}
+            />
+            speaker boost
+          </label>
+          <span className="ch-facts-row">
+            <button type="submit" className="ch-btn" disabled={busy}>{busy ? 'Saving…' : 'Save voice'}</button>
+            <button type="button" className="ch-btn-soft" disabled={busy} onClick={() => { setForm(null); setNote(null); }}>Cancel</button>
+          </span>
+        </form>
+      ) : binding ? (
+        <>
+          <ul className="ch-rules-list ch-sv-rows">
+            {rows.map((r) => (
+              <li key={r.key}>
+                <span className="ch-wf-kind">{r.label}</span>{' '}
+                <span className={r.mono ? 'ch-sv-id' : undefined}>{r.text}</span>
+                {r.key === 'voice_id' && (
+                  <button type="button" className="ch-icon-btn" aria-label="Copy the voice ID" onClick={copyId}>
+                    <Copy size={15} aria-hidden />
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+          <p className="ch-sv-prov" data-testid="ch-sv-provenance">
+            <UserCheck size={15} aria-hidden="true" />
+            <strong>{provenance.label}</strong>
+            {provenance.detail ? ` · ${provenance.detail}` : ''}
+          </p>
+          {provenance.note && <p className="ch-note">{provenance.note}</p>}
+        </>
+      ) : (
+        <p className="ch-note" data-testid="ch-sv-empty">No speech voice set. Their lines have no provider voice yet.</p>
+      )}
+
+      {/* Informational only: the state of the work, not a live check of a service. */}
+      <div className="ch-rules" data-testid="ch-sv-readiness">
+        <h3 className="ch-rules-h">Conversion readiness</h3>
+        <ul className="ch-rules-list">
+          {readiness.rows.map((r) => (
+            <li key={r.key} className={r.ok ? '' : 'is-empty'}>
+              <span className="ch-sv-state" aria-hidden="true">
+                {r.ok ? <Check size={14} /> : <CircleDashed size={14} />}
+              </span>
+              <span className="ch-wf-kind">{r.label}</span>{' '}
+              {r.text}
+            </li>
+          ))}
+        </ul>
+        <p className="ch-note">{readiness.note}</p>
+      </div>
+
+      <p className="ch-note" data-testid="ch-sv-forward-only">{NOT_RETROACTIVE}</p>
+      {note && <p className={`ch-note${note.error ? ' is-error' : ''}`} role="status">{note.text}</p>}
+    </section>
+  );
+}
+
 /** The voice signature as rows: how they speak, their words, inside, how they react, what they never say. */
 export function voiceRows(character) {
   const vs = objOf(character?.voice_signature);
@@ -2580,6 +2791,7 @@ function TabVoice({ character, feedProfile, appearances, onSaved, onFeedSaved, p
     <div className="ch-voice-tab">
     <div className="ch-overview ch-voice-grid">
       <div className="ch-col">
+        <SpeechVoice character={character} onSaved={onSaved} />
         <VoiceProfile character={character} feedProfile={feedProfile} onSaved={onSaved} />
         <PublicPrivateVoice character={character} feedProfile={feedProfile} />
       </div>

@@ -1697,3 +1697,17 @@ a.ch-tl-body:hover { background: var(--lala-gold-soft); }
 
 /* Voice & Pulse: the profile's grid, then the learned voice full width (2026-10-25). */
 .ch-voice-tab { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+
+/* ── Speech voice (Evoni, 2026-12-05): the provider voice that says their
+   lines. Borrows the card, the rules list and the form from the cards
+   around it; only the ID, the badge and the readiness marks are new. ── */
+.ch-sv-rows { gap: 6px; }
+.ch-sv-rows li { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.ch-sv-id { font-family: var(--font-mono, 'DM Mono', ui-monospace, monospace); font-size: 12.5px; overflow-wrap: anywhere; }
+.ch-sv-prov { margin: 0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; color: var(--text-primary); }
+.ch-sv-prov svg { color: var(--text-secondary); flex: none; }
+.ch-sv-state { display: inline-flex; align-items: center; }
+.ch-sv-state svg { color: var(--text-secondary); }
+.ch-rules-list li:not(.is-empty) > .ch-sv-state svg { color: var(--success-text); }
+.ch-sv-check { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 700; color: var(--text-secondary); }
+.ch-sv-check input { min-height: 0; width: auto; }
