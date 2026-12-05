@@ -1815,6 +1815,199 @@ Nothing beyond the baseline has been done: no flag changed, no restart, no
 `pm2 save`, no fixture, no deployment dispatched, no production change, no
 provider call.
 
+## Narrow migration safety review (Option 3, Evoni 2026-12-05)
+
+READ-ONLY. Nothing was dispatched, migrated, restarted or written. Scope: dev
+SHA `36163822` → target `b12526fe8586c3cb6b75dad9de7aacca133a0803`, and only the
+dev box. The standing 2026-11-21 rule is quoted, not changed.
+
+### 1. The two pending migrations
+
+| | `20261204120000-add-registry-character-speech-voice.js` | `20261205120000-add-line-voice-association-registry-character.js` |
+|---|---|---|
+| Statement | `ALTER TABLE registry_characters ADD COLUMN IF NOT EXISTS speech_voice JSONB` | `ALTER TABLE line_voice_associations ADD COLUMN IF NOT EXISTS registry_character_id UUID NULL REFERENCES registry_characters(id) ON DELETE RESTRICT` |
+| Nullable / default / backfill | nullable, no default, no backfill | nullable, no default, no backfill |
+| Index | none | none |
+| Foreign key | none | one, in the same `ALTER TABLE` |
+| Transaction | one statement, so atomic in itself | explicit `sequelize.transaction` |
+| Guard | returns early unless `to_regclass('public.registry_characters')` | returns early unless `to_regclass('line_voice_associations')`; logs and returns |
+| Re-runnable | yes (`IF NOT EXISTS`) | yes |
+| `down` | drops that column only | drops that column only |
+| Table rewrite | none: `ADD COLUMN` with no default is catalog-only on PostgreSQL 11+, and dev measured **17.11** | none, same reason |
+
+Migration file count: 407 at the dev SHA, **409** at the target — exactly these
+two. No migration file has been deleted or renamed on `main` since 2026-11-20
+(`git log --diff-filter=DR -- src/migrations/`: empty), so the preflight's
+exact-name comparison has nothing new to refuse, and the nine retired applied
+names it already sets aside are unchanged.
+
+### 2. Can the old application run against the newer schema?
+
+This is the hazard the 2026-11-21 rule exists for: both migrations succeed, the
+new tree then fails `deploy-dev-box.sh`'s verification, and `36163822` is
+restarted against a schema with two extra columns. Measured against the old tree:
+
+- **No model declares either column.** `git show 36163822:src/models/RegistryCharacter.js | grep -c speech_voice` → `0`. No model declares `registry_character_id` on `line_voice_associations` at all, in either tree: the new code reaches it by raw SQL. Sequelize selects declared attributes by name, so neither column is ever named by the old ORM path.
+- **Writes name their columns.** Both `INSERT INTO line_voice_associations` statements in the old service use explicit column lists, and both new columns are nullable with no default, so an old insert is still valid.
+- **The hash chain does not see them.** `lc.associationOf(ctx)` (old `src/utils/voiceLineContext.js:243`) returns an explicit eleven-field object, and `row_hash`/`prev_hash`/`next_hash`/`context_hash` are passed in as named parameters. An added column cannot change a row hash or break chain verification. This was the one failure mode worth worrying about, and the code rules it out.
+- **The one real effect: `SELECT *`.** The old service does read these tables with `SELECT *` (`voiceStudioService.js:173` and `:817` for associations; `worldStudio.js:1592`, `characterSecrets.js:229`, `registryWriteGuard.js:107`, `utils/registryLink.js:30` for characters). Those rows would carry one extra key, always `null`, because nothing in the old tree writes either column. No validator rejects an unknown key on those paths.
+- **No dependency change.** `package.json`, `package-lock.json` and the frontend's are byte-identical across the range, so the staged `npm ci` resolves the same tree the box already has.
+
+**Conclusion:** old-code-on-new-schema is the benign shape — two unread,
+always-null, nullable columns. The runbook's own rollback note already says as
+much of data written by newer code ("older code ignores JSON keys it does not
+know"); here the old code does not even name the columns.
+
+### 3. What *Deploy to Development* actually does
+
+Measured from `.github/workflows/deploy-dev.yml`, `scripts/dev-db/deploy-dev-box.sh`,
+`install-dev-app.sh`, `migrate-local-db.sh` and `preflight-dev-deploy.sh`:
+
+| Order | Step | On failure |
+|---|---|---|
+| 1 | `select-deploy-commit.sh`: full sha, dispatched on `main`, commit on `main`, one green Validate run for exactly it | run stops in its first job; nothing reaches the box |
+| 2 | Build the frontend off the box; upload five files to S3; presign for 30 min (masked) | nothing on the box yet |
+| 3 | SSM `AWS-RunShellScript`: the box fetches the five files and `sha256sum -c -` each | `set -e` stops before `deploy-dev-box.sh` runs |
+| 4 | **Preflight, read-only:** disk ≥ 2048 MiB, RAM+swap ≥ 2800 MiB, and the local ledger not ahead of the commit | exit 1 with **the app still running** and both trees untouched |
+| 5 | `pm2 stop episode-api episode-worker` | — |
+| 6 | Clone the commit into `…​.next`, `npm ci`, unpack `frontend/dist`, write `dev.env`, symlink `.env` | installer exits 1; `deploy-dev-box.sh` restarts the existing tree and fails the run |
+| 7 | **`migrate-local-db.sh` on the staged tree, before the swap.** Refuses unless `DB_HOST` is local; reads the ledger; runs `npx sequelize db:migrate`; reads the ledger again. Exit 0 only if `db:migrate` exited 0 **and** nothing is pending | installer exits 1 **before the swap**; the live tree and the app are as they were; `deploy-dev-box.sh` restarts the existing tree; the run fails |
+| 8 | Swap: `rm -rf .prev`; live → `.prev`; `.next` → live | — |
+| 9 | `pm2 startOrRestart ecosystem.dev.config.js --only episode-api,episode-worker --update-env` | — |
+| 10 | **Verify:** `:3002` bound to `127.0.0.1` only; `/health` 200 with `healthy` + `connected` + `environment: production`; `GET /api/v1/shows` without a token answers 401/403 | **the 2026-11-21 hazard:** stop both, live → `.failed`, `.prev` → live, start, verify again, `pm2 save`; exit 1. **The migration is not undone.** |
+| 11 | `pm2 save`, print the running SHA and free disk | — |
+
+Two things to note. The **migration runs before the swap**, so a failed migration
+can never leave a half-installed tree — the hazard needs a *successful* migration
+and a *failed* verification, step 10 only. And `pm2 save` runs in both the success
+and the restore path, so the saved process list always matches what is running.
+
+**Rollback limitations, precisely.** There are three rollback routes and all
+three are blocked or bounded here:
+
+1. **Automatic** (step 10) restores the *code* and never the schema. That is the hazard, not a fix for it.
+2. **By workflow** — re-dispatching with `commit=36163822` — **is refused.** Once the two migrations are applied, the local ledger has two names that are not files of `36163822`, and `preflight-dev-deploy.sh` treats a database ahead of the code as a refusal ("A database ahead of the code (a rollback across a migration) is refused"). This is the sharpest limitation in the whole review: after a successful migration there is no workflow path back to the old SHA.
+3. **By hand on the box** (needs a shell, which SSM gives): stop both, `mv episode-metadata episode-metadata.bad && mv episode-metadata.prev episode-metadata`, start. This works, and it is the containment path — not a schema rollback either.
+
+**No down-migration is run by any dev path.** Neither migration's `down` is
+reachable through the workflow, and running one by hand is a destructive action
+needing Evoni's explicit yes; §8.4 of this document already rules it out.
+
+### 4. Can the dev refresh recover?
+
+`scripts/dev-db/refresh-dev-db.sh`, read in full:
+
+| Question | Answer |
+|---|---|
+| Does it restore schema as well as data? | **Yes.** `pg_dump -Fc --no-owner --no-acl` from RDS → restore into a fresh `episode_metadata_restore` → drop the old local database → rename. The whole local database is replaced, schema included. |
+| What schema does it bring? | **Production's, which already has both columns** — #4017 is deployed and the column was measured there. So a refresh does not remove them; it resets the database to a known-good state that is *ahead* of the old code. There is no mechanism anywhere on dev that removes a column. |
+| Prerequisites | refuses while `episode-api` or `episode-worker` is online in pm2; needs Secrets Manager `episode-metadata/dev/refresh-readonly` (`dev_refresh_ro`, SELECT only, two connections); needs disk for the dump in a `mktemp -d`. |
+| Data-loss boundary | **every row written locally since the last refresh is erased**, test fixtures included. `data_correction_log` is recreated empty; `teleprompter_remote_sessions` is cleared. Per-table row counts are compared against RDS and a mismatch exits non-zero. |
+| Safety of a failure | the old local `episode_metadata` is dropped **only after** a verified restore; a failure at any earlier step leaves it untouched. |
+| Can it recover from a failed migration? | Nothing to recover: a failed migration leaves the database as it was and installs nothing. |
+| Can it recover from the step-10 hazard? | It resets the data and the schema, and it is also the cleanest **test cleanup**. It does not restore code; the manual swap does that. |
+
+### 5. Other dependencies in the intervening commits
+
+Ten commits, `36163822..origin/main`. Measured:
+
+- **Dependencies:** none changed (`package.json`, `package-lock.json`, `frontend/package.json`, `frontend/package-lock.json` all identical across the range).
+- **Models:** one file, `src/models/RegistryCharacter.js` (it declares `speech_voice`).
+- **Environment:** the range references exactly one new variable, `VOICE_SOURCE_MAX_SECONDS`, and it is optional — `Number(process.env.VOICE_SOURCE_MAX_SECONDS) || 600` (`voiceStudioService.js:60`). Nothing else new. `VOICE_STUDIO` and `VOICE_FROM_FOOTAGE` stay absent, which the baseline measured and which keeps both gates closed after the deploy.
+- **New backend files:** `src/utils/speechVoice.js`, `src/utils/speechVoiceIdentity.js` (pure: "no database, no models, no network, no environment, no clock").
+- **Frontend:** `VoiceStudio.jsx`, `DialogueLibrary.jsx`, `CharacterProfilePage.jsx`, `voiceStudioApi.js`, `voiceStudioView.js`, `speechVoiceDisplay.js` and CSS. Built off the box, as always.
+- **The other seven commits** are fixes to show overview, seed context, relationships, script-filmed state, wardrobe and episode header, plus a teleprompter test. None adds a migration, a dependency or a variable.
+- **One live external dependency remains unreachable on dev and is not needed:** no provider key, so no ElevenLabs call; identity is read with no network, because `rawClipMedia.publicUrl` is pure string interpolation.
+
+### 6. Registry population, and the minimum fixtures
+
+**Dev population is unverified** and cannot be measured from an agent session.
+The nearest evidence is production's, which dev is a restored copy of:
+`registry_characters: 157` (Prime Diagnostics `latest-db-counts.md`). The baseline
+measured `showCount: 1`, `episodeCount: 1` — consistent with one show, so
+characters are likely plentiful and episodes are not. Both figures are a
+historical snapshot and a dev count respectively; neither is a measurement of dev
+registry characters.
+
+From `src/utils/speechVoiceIdentity.js` — exact normalised key matching
+(`trim().toLowerCase()`), the episode's **show** as the boundary, never the first
+match — the minimum synthetic set is:
+
+| Case | What it needs | Note |
+|---|---|---|
+| **resolved** | one character in the show whose `character_key` normalises to the speaker key (`Lala:` → `lala`) | |
+| **ambiguous** | **two** characters with the same normalised key in the same show — which requires **two registries on that show**, because `(registry_id, character_key)` is uniquely indexed twice | the one fixture fact worth planning around |
+| **not_found** | a speaker no character answers to; `Mrs. Dubois:` against a character keyed `mrs-dubois` does it, since the matcher does no slug coercion | |
+| **mismatch** | a fourth character (e.g. `prime`), chosen by an admin for a line whose speaker key is someone else's → `resolved_key_mismatch`, via `identity_mismatch_ack` | the only case that must go through the API |
+
+So: **1 synthetic show, 2 registries, 4 characters, 1 episode carrying its
+script, 1 source row, 3 candidates.** Associations and approvals go through
+`studio.associate` / `studio.approve` so their invariants hold.
+
+**A limitation in my own earlier plan, found here.** The integration fixture's
+`makeTake` calls `studio.createSource`, which **probes with ffprobe and uploads to
+S3** (`voiceStudioService.js:337`). Dev's role is read-only on the five `-dev`
+buckets, so that call fails with `AccessDenied` — the test cannot use it. The
+source row must be inserted directly into `voice_source_assets` (explicit columns,
+a synthetic `s3_key`, no file). That does not bypass an invariant: sources are
+immutable, never deleted, keyed by `sha256`, and carry no approval state. The
+invariants that matter — association supersession, the approval chain, the hash
+chain — stay behind the service. Nothing in the test plays audio.
+
+### 7. Risk matrix
+
+| Failure point | Consequence | Existing recovery | Evidence | Remaining uncertainty |
+|---|---|---|---|---|
+| Preflight refuses (disk, memory, ledger unreadable) | nothing happens; app keeps running | none needed | `deploy-dev-box.sh` runs it before the stop and exits 1 on refusal | dev free disk unmeasured (12 GB on 2026-11-20); the baseline did not read it |
+| Clone / `npm ci` / dist unpack fails | app stopped, nothing installed | `deploy-dev-box.sh` restarts the existing tree, verifies | installer exits before the swap | npm registry reachability from the box, not measured today |
+| `db:migrate` fails on either migration | that migration rolled back; nothing installed | app restarted on the old tree; no recovery needed | `migrate-local-db.sh` exit semantics; both migrations single-statement or explicitly transactional | if migration 1 applies and 2 fails, the ledger holds 1 of 2 and `speech_voice` stays — the same benign shape as §2 |
+| Ledger not clean after a zero exit | nothing installed | same as above | `MIGRATION INCOMPLETE` path | — |
+| **Both migrations apply, then verification fails** | **old code runs against the new schema** | automatic: `.failed` aside, `.prev` restored, started, verified, `pm2 save` | §2: no model names either column; hashes use explicit fields; inserts name their columns; nullable, no default; dependencies unchanged | the extra `null` key on six `SELECT *` paths is reasoned from code, not observed running |
+| Verification fails **and** `.prev` is missing | "no previous tree to restore"; dev app down | manual tree swap, or redeploy | `deploy-dev-box.sh` prints it and exits 1 | whether `.prev` exists right now is unmeasured — **check before dispatch** |
+| Wanting the old SHA back after a successful migration | **no workflow path back** | manual swap over SSM (`mv` live → `.bad`, `.prev` → live, start); or fix forward | `preflight-dev-deploy.sh` refuses a database ahead of the code | none: this is by design |
+| Dev data polluted by fixtures, or any database doubt | test rows linger | *Refresh dev data* — restores production's schema **and** data; needs both pm2 apps stopped | `refresh-dev-db.sh` read in full (§4) | last refresh date unknown; the RDS read-only secret's availability not verified today |
+| Production touched | — | not reachable: no production DB credential on the box, S3 read-only, the workflow carries no secret and targets only the dev instance by tag | `dev-environment.md`; the baseline measured `DATABASE_URL` NOT SET and loopback-only sockets | none |
+| Voice Studio switched on unintentionally | Script-tab clips freeze | both flags are **ABSENT** in both files, and `install-dev-app.sh` copies `app.env` forward, which does not mention them | baseline section 4, and the generator at `install-dev-app.sh:111` | none |
+
+### GO/NO-GO recommendation
+
+**GO on the deployment, conditional — NO-GO on anything beyond it.** The evidence
+supports the narrow exception: both migrations are additive, nullable, no default,
+no backfill, no index, catalog-only on 17.11, re-runnable, and the old tree names
+neither column anywhere, hash chains included; no dependency or variable changes
+ride along; the migration runs before the swap; and the one unrecoverable-by-
+workflow state (schema ahead of code) has a documented manual containment and a
+full database reset in *Refresh dev data*.
+
+**The smallest exception, in full:** a single *Deploy to Development* run,
+dispatched on `main`, `commit = b12526fe8586c3cb6b75dad9de7aacca133a0803`, which
+may apply exactly `20261204120000-add-registry-character-speech-voice.js` and
+`20261205120000-add-line-voice-association-registry-character.js` to the dev
+box's local database. It does not extend to any other commit, any other
+migration, production, or a second attempt without a fresh decision, and it does
+not alter the standing 2026-11-21 rule for any other deployment.
+
+**Four conditions, all checkable before dispatch:**
+
+1. Confirm `/home/ubuntu/episode-metadata.prev` exists and free disk is ≥ 2048 MiB (one read each; the automatic rollback depends on the first).
+2. Accept **fix-forward only**: no down-migration, by workflow or by hand.
+3. If verification fails, the containment is the manual tree swap; afterwards the dev app runs `36163822` against the new schema, and that state is to be reported, not patched.
+4. Re-run the baseline procedure afterwards. The dev SHA must read
+   `b12526fe…`, and **both gates must still be closed** — the deploy must not
+   switch anything on.
+
+**What stays NO-GO:** switching `VOICE_STUDIO` on, writing fixtures, restarting
+anything by hand, provider calls, and any production change. Those need their own
+decision after a clean post-deploy baseline.
+
+**If the exception is declined**, the precise limitation to record is this: *the
+dev box cannot host interactive acceptance of any commit that adds a migration,
+because the rollback path across a migration is refused by design.* The smallest
+change that would lift it — for separate authorisation, not proposed here — is to
+let the dev preflight accept a database ahead of the code when every excess
+applied name is an additive column migration present in the newer commit. That is
+a change to one existing script's refusal rule, not a new system.
+
 ### After the baseline
 
 Send the whole output, including the step 4 hash line. The GO/NO-GO call follows
