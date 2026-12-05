@@ -608,11 +608,24 @@ assumed shut.
 
 ---
 
-# Phase A acceptance record: **PARTIAL**
+# Phase A acceptance record: **ACCEPTED** (dark-deployment scope)
 
-Status as accepted by Evoni, 2026-12-05. Phase A stays **PARTIAL** until the
-authenticated ADMIN browser checks are completed. The next action is that manual
-acceptance, not another implementation phase.
+Accepted by Evoni, 2026-12-05, for Phase A's defined dark-deployment scope: the
+release is live, both features remain switched off, and nothing user-facing
+changed. Evidence below is split by **who observed it**, because that
+distinction is the point of this record — not because anything is outstanding.
+
+- **Independently measured** — observed by an agent session through the approved
+  read-only Diagnostics workflow, with run ids.
+- **User-confirmed** — performed and reported by Evoni in her authenticated
+  ADMIN browser session. No agent session can reach that session, so these are
+  her attestation and are not independently reproducible from here. That is a
+  statement of provenance, not of doubt.
+
+*Provenance note:* these four results reached this session on 2026-12-05 after
+the deployment had completed, so this record carries Evoni's statement that she
+performed them on 2026-12-05 and cannot itself establish their timing relative
+to the production approval.
 
 ## Deployment: successful and verified
 
@@ -634,45 +647,62 @@ on-box and public health both healthy with the database connected.
 | Application health | public 200 in 0.12 s, `"status":"healthy"`, `"database":"connected"` |
 | Workers | `episode-api-prod-hotfix` online; `episode-worker` and `episode-voice-worker` both absent from pm2 — **still stopped** |
 
-## The four distinctions that must not be blurred
+## USER-CONFIRMED (Evoni, authenticated ADMIN browser, 2026-12-05)
 
-1. **Both status probes remain UNVERIFIED.** They are verified only when their
-   **actual HTTP status and gate code are observed** — `404 VOICE_STUDIO_OFF`
-   from `GET /api/v1/voice-studio/status`, and `404 VOICE_FROM_FOOTAGE_OFF` from
-   `GET /api/v1/voice-footage/:episodeId/status`. Nothing else substitutes: not
-   empty tables, not an unchanged schema, not the absence of a worker. No agent
-   session has observed them. The footage gate is the conjunction
-   `VOICE_FROM_FOOTAGE=on AND VOICE_STUDIO=on`, so its 404 names no single
-   variable and is read together with the first probe.
-2. **Script tab: read availability is checkable without making a recording;
-   write availability remains UNTESTED.** Loading the Script tab and listing a
-   clip (`GET /api/v1/script-voice-clips/:episodeId`) needs no write. Whether a
-   write still succeeds — that it does not return 409 `VOICE_CLIPS_FROZEN` — is
-   untested, and testing it means creating or altering a recording, which is not
-   authorized. `script_voice_clips` is unchanged at 15 columns and
-   `scriptVoiceClipRoutes` was not touched by this release; the freeze fires only
-   while Voice Studio is on, so write availability follows from distinction 1
-   rather than being independently shown.
-3. **The Speech Voice panel and Lala's current binding require a live
-   authenticated check.** `registry_characters` is unchanged at 210 columns, so
-   the `speech_voice` column is intact, but an intact column is not a rendered
-   panel, and **Lala's value was not read.** No dispatchable read-only check
-   returns row values. It is not inferred here.
-4. **The foreign key is supported, not directly queried.** The migration adds the
-   column and `REFERENCES registry_characters(id) ON DELETE RESTRICT` in one
-   `ALTER TABLE` inside one transaction, so 22 columns implies the constraint — a
-   failure would have rolled back to 21. The identical statement is proven
-   against PostgreSQL 17 in CI (`confdeltype = 'r'`). **It was not queried in
-   production.** The `pg_constraint` statement in §10 settles it directly.
+Reported by Evoni as completed successfully. Recorded as her confirmation; not
+independently agent-verified, and not reproducible from an agent session.
 
-## Why the incomplete items are incomplete
+| # | Check | Result she reports |
+| --- | --- | --- |
+| 1 | `GET /api/v1/voice-studio/status` | **404 `VOICE_STUDIO_OFF`** — gate closed |
+| 2 | `GET /api/v1/voice-footage/:episodeId/status` | **404 `VOICE_FROM_FOOTAGE_OFF`** — gate closed |
+| 3 | Script tab and existing recording controls | Remained accessible |
+| 4 | Lala's Speech Voice panel | Rendered; her voice remains unconfigured |
 
-One cause for distinctions 1–3: **no authenticated ADMIN session and no network
-route to production** from a cloud agent session. A second, deliberate one for
-the row value in 3 and the constraint in 4: the dispatchable read-only checks
-report counts, names and schema shape — never row values, never constraint
-definitions. Neither is a defect to work around, and no credential, network or
-diagnostics change is proposed.
+Both gates are therefore **confirmed closed**, and §7A's required result is met
+on her observation. Note on reading item 2: the footage gate is the conjunction
+`VOICE_FROM_FOOTAGE=on AND VOICE_STUDIO=on`, so its 404 identifies no single
+variable on its own; taken with item 1 it confirms the footage feature is
+unreachable.
+
+## Limitations that stay explicit
+
+These are not open action items. They are the boundary of what the acceptance
+covers, and the record must not be read as claiming more.
+
+1. **No actual Script-tab recording write was tested.** Item 3 confirms the tab
+   and its controls are accessible — a read. Whether a write succeeds, i.e. that
+   it does not return 409 `VOICE_CLIPS_FROZEN`, was deliberately not exercised:
+   testing it means creating or altering a recording, which was not authorized.
+   Supporting evidence rather than proof: `script_voice_clips` is unchanged at 15
+   columns, `scriptVoiceClipRoutes` was untouched by this release, and its freeze
+   fires only while Voice Studio is on — which item 1 confirms it is not.
+2. **No enabled Voice Studio browser interaction was tested.** Everything this
+   release adds — the Dialogue Library's identity rows, per-take confirmation,
+   the two-step mismatch, the lookup-failure states — is behind the closed gate
+   and has never run in production. It is covered by automated tests only
+   (see the Phase 1B assessment below). This is the intended dark-deployment
+   state, not a gap in acceptance.
+3. **The production foreign key was not directly queried.** The migration adds
+   the column and `REFERENCES registry_characters(id) ON DELETE RESTRICT` in one
+   `ALTER TABLE` inside one transaction, so the measured 22 columns implies the
+   constraint — a failure would have rolled back to 21 — and the identical
+   statement is proven against PostgreSQL 17 in CI (`confdeltype = 'r'`). That is
+   atomic-migration plus CI evidence, **not a production query.** The
+   `pg_constraint` statement in §10 settles it directly whenever wanted.
+4. **Lala's binding is her reading, not a row this session read.** Item 4 is
+   user-confirmed. No dispatchable read-only check returns row values, and none
+   was inferred here.
+
+## Why the split exists
+
+Two causes, neither a defect to work around. **A cloud agent session has no
+authenticated ADMIN session and no network route to production**, so every
+browser-level check is necessarily the owner's. And **the dispatchable read-only
+checks report counts, names and schema shape by design** — never row values,
+never constraint definitions — which is why Lala's binding and the foreign key
+sit outside the measured column. No credential, network or diagnostics change is
+proposed for either.
 
 ## Not done, and not authorized
 
@@ -680,3 +710,89 @@ Voice Studio and Voice From Footage remain switched off and unchanged; no worker
 started; no ElevenLabs voice bound; no conversion; no AI Gateway change; no
 recording created or altered; no further backend or frontend change. This
 document's branch remains unmerged.
+
+**Phase A is closed** for its dark-deployment scope. What remains is not Phase A
+work: it is the evidence question for enabling the feature, assessed next.
+
+---
+
+# Phase 1B evidence assessment
+
+What Phase 1B exercises that Phase A could not: the identity feature **with the
+gate open** — the Dialogue Library's identity rows, per-take confirmation, the
+two-step mismatch, the lookup-failure states, and the server write path under
+real ADMIN use against the real registry. Phase A deliberately proved none of
+that, so the question is what the existing automated coverage already settles
+and what only enabled use can.
+
+## Existing coverage (measured, all green at the deployed SHA)
+
+| Suite | Tests | What it covers |
+| --- | --- | --- |
+| `tests/unit/utils/speechVoiceIdentity.test.js` | 42 (7 describes) | the pure matcher, no I/O |
+| `tests/integration/voiceStudioIdentity.integration.test.js` | 27 | service and route against real PostgreSQL |
+| `tests/integration/voiceStudioIdentityMigration.integration.test.js` | 5 | the migration, on PostgreSQL 15 **and** 17 |
+| `frontend/.../DialogueLibrary.identity.test.jsx` | 17 | the component in jsdom, API mocked |
+| `frontend/src/lib/voiceStudioView.test.js` | 11 | the read-model shaping |
+| **Total** | **102** | `Tests` 1309 suites / 18 268 tests green; PG 17 job 4 suites / 42 tests |
+
+## Settled by existing evidence
+
+1. **The resolution rules.** Show boundary applied before ambiguity; exact
+   normalised keys only; never the first match; the UUID is the identity;
+   identity is independent of voice readiness. A same-key character in another
+   show neither wins nor creates ambiguity; a show-less registry is never in
+   scope; a soft-deleted character is not a candidate.
+2. **No trust in the client.** Every client-supplied character id is
+   revalidated inside the write transaction.
+3. **Approval safety.** An identity-only fill leaves an approval exactly as it
+   was; re-association still supersedes and still invalidates.
+4. **Concurrency.** Two confirmations at once (one wins, nothing overwritten),
+   and a confirmation racing a re-association (one current association,
+   self-consistent).
+5. **Non-blocking under registry failure**, with `lookup_failed` never reported
+   as `not_found` and nothing falsely resolved.
+6. **Acknowledgement binding.** A rename between warning and confirmation warns
+   afresh; an acknowledgement reviewed at one line does not confirm another.
+7. **Per-take independence.** Takes are confirmed one at a time; one failing
+   leaves the others untouched; recorded and unrecorded takes coexist.
+8. **The migration on production's major**, including the catalog-only add and
+   the restricted foreign key.
+
+## Not settled — what only enabled use can establish
+
+- **(a) No real browser has rendered the Dialogue Library.** The 17 component
+  tests are jsdom with a mocked API: they prove the component's logic, not
+  layout, focus order, or that real API payloads match the shapes they assume.
+  The view tests narrow this but do not remove it.
+- **(b) No end-to-end path.** Nothing drives browser → nginx → Express →
+  PostgreSQL. Integration tests call the service and route directly.
+- **(c) Production data has never met the matcher.** This is the largest gap.
+  The show with two live registries, 157 characters and the four historical
+  `character_key` shapes are exactly the conditions ambiguity and mismatch were
+  designed for, and they are proven only on fixtures. It is also the cheapest to
+  close: one read-only `studioView` GET with the gate open shows it, writing
+  nothing.
+- **(d) The Script-tab freeze interaction is untested.** Opening the gate flips
+  `scriptVoiceClipRoutes` to 409 `VOICE_CLIPS_FROZEN`. No test covers an ADMIN
+  meeting that mid-session, and it changes Evoni's own recording workflow. This
+  one needs planning, not just testing.
+- **(e) Performance unmeasured.** `studioView` went from 11 to 12–13 queries;
+  never measured against a real episode's script on production hardware.
+- **(f) No coverage claim is available.** `coverageThreshold.global` in
+  `jest.config.js` is all zeros, so coverage is collected and never enforced.
+- **(g) Lookup failure is simulated by renaming the table**, not by a dropped
+  connection, a statement timeout, or a failure arriving mid-race.
+
+## Suggested 1B sequence, cheapest evidence first
+
+1. **Read-only with the gate open:** load `studioView` for one episode, change
+   nothing. Closes (c), exercises (a) and (b) partially, and is reversible by
+   closing the gate again.
+2. **One write:** confirm one identity on one take on a line that does not
+   matter. Closes the write path end to end.
+3. **Plan for (d) before either:** decide what happens to Script-tab recording
+   while the gate is open, since that is a workflow change rather than a test.
+
+None of this is authorized by the Phase A acceptance, and no part of it was
+performed.
