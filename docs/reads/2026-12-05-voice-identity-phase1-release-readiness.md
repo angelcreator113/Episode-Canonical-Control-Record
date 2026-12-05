@@ -191,6 +191,13 @@ The approved path is the Deploy workflow, started by Evoni with
 `expected_sha = b12526fe8586c3cb6b75dad9de7aacca133a0803` and, optionally,
 `expected_prs = 4017`. Steps in the order the workflow actually runs them:
 
+**Step 0 — before the run (Evoni, by hand, read-only)**
+
+0. The **pre-migration gate probe** of §7A: the two ADMIN status probes against
+   the current release, with their results recorded. Both must answer 404. An
+   enabled answer stops the release; an unreachable one is reported as
+   unverified. No flag is changed either way.
+
 **Build job (runner, nothing touched on production)**
 1. Check out the pinned commit; refuse if `main` has moved.
 2. *Release summary*: resolves production's baseline from the last successful
@@ -314,6 +321,65 @@ already online, and neither is.
 **Landing state after deploy:** the column exists and is unused; the Dialogue
 Library remains unreachable; producers see no change on either the Voice or the
 Script tab.
+
+## 7A. Operational rule: the pre-migration gate probe
+
+Evoni's rule of 2026-12-05, binding on the deploy run. **Before the migration
+step and before any code switching**, the ADMIN status probes of §7 are
+performed against the *current* release, and their results are recorded.
+
+| Probe result | Meaning | What happens next |
+| --- | --- | --- |
+| 404 `VOICE_STUDIO_OFF` **and** 404 `VOICE_FROM_FOOTAGE_OFF` | Both gates are closed | The deploy may proceed on a separate authorization |
+| 200 from `/api/v1/voice-studio/status` | Voice Studio answers as **enabled**, which is not expected | **Stop. Report it.** Do not migrate, do not deploy, do not switch the flag back |
+| Probe unreachable, refused, or any other answer | **Unverified** | Report it as unverified. Do **not** infer a disabled flag from the absence of an answer, and do not proceed on that inference |
+
+Three rules that admit no exception:
+
+1. **Never change a flag to make the preflight pass.** The probe is a
+   measurement, not a step to be satisfied. If the gate is open, the correct
+   response is to stop and tell Evoni, not to close it and carry on; switching
+   `VOICE_STUDIO` off would itself be an unauthorized flag change, and it would
+   unfreeze the Script-tab clips mid-deploy.
+2. **Preserve the Script-tab recording workflow.** `scriptVoiceClipRoutes`
+   freezes the old voice clips with 409 `VOICE_CLIPS_FROZEN` only while Voice
+   Studio is on. Recording, replacing and removing Script-tab clips must keep
+   working across the whole release, and that is checked explicitly in Phase A.
+   Nothing in this release touches that code; the risk would come only from a
+   flag moving.
+3. **An inconclusive probe is not a pass.** It is reported as unverified and
+   carried into the go/no-go decision as an open item.
+
+### Observable gate state is not the environment variable
+
+The probe reports the **gate state**: what the running API does when asked. That
+is what matters operationally, and it is all this session or any browser can see.
+It is *not* a reading of the environment variable, and the two must not be
+conflated in any report:
+
+- **Independently observable (what the probe gives):** whether
+  `/api/v1/voice-studio/*` serves or 404s, and whether
+  `/api/v1/voice-footage/*` serves or 404s, for an authenticated ADMIN, right
+  now, against the running process.
+- **Not observable here (the underlying values):** the literal strings in
+  `VOICE_STUDIO` and `VOICE_FROM_FOOTAGE` in the box's `.env` or in the pm2
+  process environment. Diagnostics never prints them by design, and nothing in
+  this plan asks for them.
+
+Three consequences worth stating, because they are where a conflation would
+mislead:
+
+- The Voice Studio gate is read from `process.env` **per request**, so the gate
+  state reflects the value the *running process* was started with. A value
+  edited in `.env` without a `pm2 restart --update-env` would not show in the
+  probe; equally, a restart could change the gate state without any file
+  changing in the release.
+- The footage gate is a **conjunction** (`VOICE_FROM_FOOTAGE=on AND
+  VOICE_STUDIO=on`), so its 404 identifies no single variable. Only read together
+  with the Voice Studio probe does it narrow anything.
+- A closed gate is therefore evidence that *the feature is not reachable*, which
+  is exactly the property the release needs. It is not a claim about a variable's
+  value, and this report makes no such claim anywhere.
 
 ## 8. Rollback procedure (data-preserving)
 
