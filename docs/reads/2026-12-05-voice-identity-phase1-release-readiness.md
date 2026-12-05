@@ -1730,6 +1730,91 @@ status instead of `git`'s through a pipe, so a failed `git status` would have
 read as clean; and a CRLF or indented `off` would have classified as an
 unexpected value. The script has never been run on the dev box.
 
+### Baseline as measured (2026-12-05, by Evoni on the dev box)
+
+Delivered as the five chunks; step 4 matched exactly
+(`64adc25cc44ff29b1e17605188d60d77e0cf3044d2e362b5f0c0806e0f541b2e`, 196 lines),
+so the script that ran was the validated one. The terminal again echoed stray
+`>` characters, and the hash proves they did not reach the file: the integrity
+step did the job it was added for.
+
+| Section | Measured | Verdict |
+|---|---|---|
+| 1. Host | `i-016395bb5f7a51a0b`; `.env` → `/home/ubuntu/.config/episode-dev/dev.env`; `ip-172-31-19-114`; both dev-only markers present | PASS, `HOST CONFIRMED.` |
+| 2. Application | SHA `36163822241c0c6ce5028e1eee58c9b7beec8266`; 0 modified paths; `episode-api` and `episode-worker` online, 2 days uptime, no voice process; 0 occurrences in `ecosystem.dev.config.js`; `/health` 200 healthy, database connected, `"environment":"production"` | PASS |
+| 3. Database | `episode_metadata`, `127.0.0.1/32:5432`, **PostgreSQL 17.11** (PGDG); `DB_HOST` `127.0.0.1`, `DB_SSL` `false`, `DATABASE_URL` NOT SET; 5432 and 3002 listening on `127.0.0.1` only | PASS — no RDS anywhere on the path |
+| 4. Flags | `VOICE_STUDIO` and `VOICE_FROM_FOOTAGE`: **ABSENT in both `dev.env` and `app.env`**; `dev.env` `76e3666a…`, `app.env` `69b3a68e…` | PASS — 0 explicit declarations |
+| 5. Gate | `404` + `VOICE_STUDIO_OFF`; `404` + `VOICE_FROM_FOOTAGE_OFF` | PASS — both gates closed on status **and** code |
+| Result | `RESULT: BASELINE COLLECTED.` | PASS |
+
+**The restoration procedure is now settled by measurement, not assumption.** Both
+flags are ABSENT, so the test would add `VOICE_STUDIO=on` to `dev.env` only, and
+restoration is to **delete that line** — never to write `VOICE_STUDIO=off`.
+Restoration is provable three ways: `dev.env` hashes back to
+`76e3666aa6ea4de7214fc59ca0dbfb472b72a5c9188e8b44f4bac99598de3ec1`, section 4
+reports `ABSENT` again, and section 5 reports 404 `VOICE_STUDIO_OFF`.
+
+Two incidental facts worth keeping: the dev database holds **1 show and 1
+episode**, so "real dev registry data" is thin and its registry-character
+population is still unmeasured; and `episode-worker` is online but gated off by
+`GENERATION_WORKER_ENABLED`, as designed.
+
+### GO/NO-GO: **NO-GO**, on one blocker the baseline could not show
+
+Every baseline gate passed. The blocker is that **the feature is not on the dev
+box.** Measured against `origin/main`:
+
+- Dev is at `36163822` (2026-12-02, PR #4005), an ancestor of `main`.
+- `main` has **ten** commits after it, including all three Voice Identity
+  commits: `ed59b0c84` (#4015, store a character's speech voice),
+  `5e056ac75` (#4016, show it on the profile) and `b12526fe8` (#4017, the
+  release commit).
+- The range adds **two** migrations:
+  `20261204120000-add-registry-character-speech-voice.js` and
+  `20261205120000-add-line-voice-association-registry-character.js`.
+
+So the dev application has no Voice Studio identity code and the dev database has
+neither column. No browser test of resolved / ambiguous / not-found / mismatch can
+run there as the box stands, whatever the flag is set to.
+
+**And the obvious fix is itself gated.** `docs/runbooks/dev-environment.md`
+records: "a commit that adds a migration is not deployed to dev (Evoni,
+2026-11-21)", because of the known limit that if the new app fails
+`deploy-dev-box.sh`'s verification, the previous tree is put back and started
+against the newer schema, and nothing undoes the migration; the preflight cannot
+foresee it, and a rollback across a migration is refused outright. That rule was
+written pending "its own safety review". Deploying #4017 to dev needs that review
+and Evoni's ruling — it is not something to work around.
+
+**What a safety review would have to weigh, from the two files as measured:**
+both migrations are a single `ALTER TABLE … ADD COLUMN IF NOT EXISTS`, nullable,
+**no default, no backfill, no index** (one adds `speech_voice JSONB`, the other
+`registry_character_id UUID NULL REFERENCES registry_characters(id) ON DELETE
+RESTRICT`). On PostgreSQL 11+ that is catalog-only, and each runs in one
+transaction. If the newer app then failed verification and `36163822` were
+started against that schema, the older code would be running against two extra
+nullable columns it never names — the shape the runbook's own rollback note calls
+harmless ("older code ignores JSON keys it does not know"). The dev data is a
+disposable restored copy with a one-tap refresh, which bounds the downside
+further. That is the argument; the decision is Evoni's.
+
+**Options, for Evoni to choose between:**
+
+1. **Amend the 2026-11-21 rule for this commit** and deploy `b12526fe8` to dev
+   through *Deploy to Development* (dispatched on `main`, `commit` =
+   `b12526fe8586c3cb6b75dad9de7aacca133a0803`), accepting fix-forward only.
+   Then re-run this baseline — the SHA and the gate both move — and proceed to
+   the controlled test.
+2. **Leave dev where it is** and accept the 124 automated tests as the whole of
+   Phase 1B's evidence, with no interactive acceptance.
+3. **Neither yet**: keep Phase 1B's interactive acceptance open until the dev
+   migration hazard has its own review on its own terms, rather than as a
+   side-effect of this test.
+
+Nothing beyond the baseline has been done: no flag changed, no restart, no
+`pm2 save`, no fixture, no deployment dispatched, no production change, no
+provider call.
+
 ### After the baseline
 
 Send the whole output, including the step 4 hash line. The GO/NO-GO call follows
