@@ -1078,3 +1078,175 @@ production Cognito account (requirement 5).
 The real upload path (S3 write denied on dev), playback of real audio,
 performance against a long script on production hardware, and production's own
 gate state.
+
+---
+
+# Dev test preflight (read-only, 2026-12-05)
+
+Nothing performed. The recording-transition blocker is **withdrawn** and no
+recorder will be designed or built: `useVoiceRecorder` + `LineDetail` already
+provide it.
+
+## Blocked: no read-only channel to the dev box from this session
+
+**Items 1 and the live half of 2 cannot be measured here.** Three independent
+reasons, none of which I propose to change:
+
+- AWS is unusable: `aws sts get-caller-identity` → `InvalidClientTokenId`.
+- The network policy refuses both hosts: `primepisodes.com` **and**
+  `dev.primepisodes.com` return `CONNECT tunnel failed, 403`.
+- The Diagnostics workflow targets the **production** instance
+  (`vars.EC2_INSTANCE_ID`) through `PrimeStudios-Diagnostics`. **There is no
+  approved read-only diagnostics path to the dev box at all.**
+
+So the dev API's installed SHA, its live pm2 process list, and **the exact
+current `VOICE_STUDIO` setting** must be read by Evoni on the box before the
+test. The commands, all read-only:
+
+```
+git -C /home/ubuntu/episode-metadata rev-parse HEAD
+pm2 jlist | node -e '…'            # or: pm2 ls
+grep -c '^VOICE_STUDIO=' /home/ubuntu/.config/episode-dev/dev.env   # expect 0
+grep -c '^VOICE_STUDIO=' /home/ubuntu/.config/episode-dev/app.env   # expect 0
+psql -c 'SHOW server_version' -c 'SELECT current_database(), inet_server_addr()'
+curl -s localhost:3002/health
+```
+
+**Record the `VOICE_STUDIO` result verbatim, including "absent".** "Absent" and
+"`off`" restore differently: absent must be restored by **deleting** the line,
+not by writing `off`.
+
+## 2. Database endpoint — configuration of record
+
+Documented and consistent across `install-dev-app.sh`, `ecosystem.dev.config.js`
+and the runbook: local PostgreSQL **17** (PGDG, same major as RDS), cluster
+`17/main`, `listen_addresses = 'localhost'`, database `episode_metadata`, role
+`episode_dev`, credentials in `local-db.env`, `DB_SSL=false`. `ss -ltnp` shows
+`127.0.0.1:5432` only. **The box holds no production database credential**; its
+sole production database access is `episode-metadata/dev/refresh-readonly`
+(`dev_refresh_ro`: SELECT only, read-only sessions, connection limit 2), used by
+the refresh and nothing else. The live confirmation is the `psql` line above.
+
+## 3. The test cannot write to production S3 or any production database
+
+Three layers, and the plan does not rely on the weakest:
+
+1. **IAM:** the box role can `s3:GetObject` / `s3:ListBucket` the five `-dev`
+   buckets and **cannot write or delete**. Bucket names are "not configured" on
+   dev.
+2. **No credential:** there is no production database login on the box.
+3. **Code path:** every S3 *write* in `voiceStudioService` is inside
+   `createSource` (lines 337, 383) and `importLegacy` (`download`, 1179). **The
+   plan calls neither.** The identity path — `createCandidate`, `associate`,
+   `approve`, `studioView` — contains no S3 call at all.
+
+## 4. No worker will start
+
+`ecosystem.dev.config.js` defines exactly two apps, `episode-api` and
+`episode-worker`. **`episode-voice-worker` is not defined on dev**, so it cannot
+start there. `episode-worker` is pinned `NODE_ENV: 'development'` and
+`GENERATION_WORKER_ENABLED: process.env.GENERATION_WORKER_ENABLED === 'true' ?
+'true' : 'false'`; `workerStartup.js` returns `action: 'disabled'` unless the
+value is exactly `"true"`. `pm2 restart episode-api --update-env` restarts that
+one app; **`pm2 save` only persists the current process list — it starts
+nothing.**
+
+## 5. The synthetic source supports identity rendering, with no network call
+
+`studioView` sets `audio_url: take.s3_key ? sourceUrl(take.s3_key) : null`, and
+`sourceUrl` → `rawClipMedia.publicUrl`, which is **pure string interpolation**:
+`https://${BUCKET}.s3.${REGION}.amazonaws.com/${key}`. No SDK call, no signing,
+no request. So:
+
+- Rendering a take **makes no outbound call**, server or client. Audio is
+  fetched only if something is played, and nothing auto-plays.
+- On dev, `BUCKET`/`REGION` are unset, so the string is a nonsense host. Clicking
+  play would fail at DNS. **Do not press play** — it is outside this test
+  anyway.
+- Identity rendering needs `speaker_key`, the script line, and the registry rows.
+  It needs **nothing** from the audio side, which is why the synthetic row is
+  sufficient.
+
+## 6. Cleanup and restoration — corrected
+
+**A correction to the plan's step 1.** The inheritance chain is
+`app.env` → (at install, by `install-dev-app.sh`) → `dev.env` → (at
+`pm2 restart --update-env`) → the process environment, and `.env` is a **symlink
+to `dev.env`**. Editing `app.env` therefore does **nothing** until the next
+install. Worse, on dev `dotenv` is called with `override` when
+`ANTHROPIC_API_KEY` is unset — which is the dev case — so `dev.env` **wins over
+pm2's env**.
+
+So: **add `VOICE_STUDIO=on` to `dev.env` only, and leave `app.env` untouched.**
+That makes the change take effect on restart, inherits nothing forward, and is
+self-clearing: the next dev deploy regenerates `dev.env` from an `app.env` that
+never mentioned the flag.
+
+Restoration, in order:
+
+1. Delete the `VOICE_STUDIO` line from `dev.env` — or restore it to exactly what
+   the preflight recorded, **absent meaning deleted, not `off`**.
+2. `pm2 restart episode-api --update-env`, then `pm2 save`.
+3. **Prove the gate closed again:** `GET /api/v1/voice-studio/status` on dev must
+   answer **404 `VOICE_STUDIO_OFF`**, and the Script tab's mics must return
+   (`canVoice` needs `voiceStudioMode()` to report `off`). Note the frontend
+   caches the mode once per page load, so reload before judging.
+4. Confirm `grep -c '^VOICE_STUDIO=' app.env` is still `0`.
+5. Data: the FK-safe statement order already recorded above, scoped to the
+   synthetic ids — or a "Refresh dev data" run, which replaces the local
+   database wholesale and is the stronger guarantee.
+6. Nothing in any step touches production.
+
+## 7. Cognito: ordinary authentication only
+
+Dev signs in against **production's** user pool and app client (no dev pool;
+Evoni, 2026-11-10). The app client has **no secret**, login is server-side
+`InitiateAuth` with `USER_PASSWORD_AUTH`, and there are no callback URLs to
+register. Self sign-up is off. The plan therefore uses **an existing ADMIN
+account to sign in, and does nothing else**: no account created, no invitation,
+no group change, no pool or client configuration change, no token handling
+beyond the ordinary session. The only side effects of signing in are the
+ordinary ones — a real auth event against the production pool, subject to
+`loginLimiter` / `refreshLimiter`.
+
+## 8. Why dev reports `environment: "production"`, and what still separates it
+
+**Why.** `NODE_ENV` is the switch for safety behaviour, not a label. With any
+other value the app returns **stack traces** in error responses to anyone, skips
+the **login and refresh rate limits**, and sets cookies **without `Secure`**. So
+the dev API is deliberately pinned to `production` three ways: `install-dev-app.sh`
+writes `NODE_ENV=production` into `dev.env` (needed because `dotenv` overrides
+pm2's value when `ANTHROPIC_API_KEY` is unset), `ecosystem.dev.config.js` pins
+it for `episode-api`, and `deploy-dev-box.sh` fails the deploy — and
+`setup-dev-nginx.sh` refuses to run — unless `/health` reports it. **`/health`'s
+`environment` field is a safety-mode indicator, not an identity: it must never be
+used to tell the two deployments apart.**
+
+**What does distinguish them**
+
+| | Production | Dev |
+| --- | --- | --- |
+| Database | RDS PostgreSQL 17 (instance misleadingly named `episode-control-dev`) | **Local** PostgreSQL 17 on `127.0.0.1:5432` |
+| DB credential | Production login | **None**; only a read-only refresh secret |
+| Instance | Production box, tag per Deploy's `EC2_INSTANCE_ID` | Separate box, tag `Name=episode-dev-backend` |
+| API binding | Behind nginx on the production host | `127.0.0.1:3002`, loopback only |
+| Host | `primepisodes.com` | `dev.primepisodes.com`, its own certificate |
+| S3 | Read **and write** | **Read-only** on the five `-dev` buckets |
+| AI / media keys | Present | **None**; AI features return 503 |
+| `JWT_SECRET` | Production value | **Dev-only** value |
+| Workers | `episode-worker`, `episode-voice-worker` defined | **No voice worker defined**; generation worker off by default, pinned `development` |
+| Deploy path | Deploy workflow, protected `production`, reviewer + 5-minute timer | `deploy-dev.yml`, role `episode-gha-deploy-dev` |
+| Pool size | Production setting | `DB_POOL_MAX=10` for the local server's 30 |
+
+**The one shared surface to keep in mind:** Cognito. Dev is not an isolated
+identity boundary.
+
+## Remaining blockers
+
+1. **The preflight's live readings (item 1, and the live confirmation for item 2)
+   must be taken by Evoni on the dev box.** No agent session can reach it: no
+   AWS, no network route, and no dev diagnostics path exists. Until the current
+   `VOICE_STUDIO` value is recorded verbatim, restoration cannot be proven,
+   because "absent" and "`off`" are restored differently.
+2. Everything else in this preflight is settled from the configuration of record
+   and the code, and no blocker was found in it.
