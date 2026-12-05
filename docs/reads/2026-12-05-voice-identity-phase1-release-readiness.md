@@ -2283,6 +2283,138 @@ write `dev.env` → **apply the two migrations before the swap**, expecting
 Watch for `MIGRATIONS OK` and the verify block in the on-box output: those two
 decide which post-run path applies.
 
+### Deployment result (run 47570103606, 2026-12-05)
+
+Dispatched by Evoni on `main` with `commit = b12526fe8586c3cb6b75dad9de7aacca133a0803`.
+**Run 47570103606: success.** Jobs: `select` success, `ci-tests` success, `build`
+success, `test` skipped, `deploy` success. The run history also cross-checks the
+box independently: `36163822` was deployed 2026-12-03 and `c5acd25a` on
+2026-11-30, which is exactly what the pre-dispatch check found in `.prev`.
+
+From the on-box output, in order:
+
+| Phase | Measured |
+|---|---|
+| Transport | all five files `sha256sum -c -` **OK** |
+| Preflight | disk **11798 MiB** (need 2048); memory **2934 MiB** (need 2800); schema **416 applied, 2 of this commit's still to apply**; the **9** retired names set aside by name, ledger not changed; `PREFLIGHT OK` |
+| Stop | `episode-api stopped`, `episode-worker stopped` |
+| Stage | clone `HEAD b12526fe8586…`; `npm ci` **947 packages in 12s**; `node_modules` 550M; `dist` 11M |
+| `dev.env` | 17 keys, no voice flag among them; `DB_HOST=127.0.0.1 DB_NAME=episode_metadata DB_USER=episode_dev` |
+| **Migrate** | `pending before: 2`, both named; `20261204120000… migrated (0.024s)`; `20261205120000… migrated (0.063s)`; `db:migrate exit 0`; `pending after: 0`; **`MIGRATIONS OK`** |
+| Swap | installed at `/home/ubuntu/episode-metadata`; previous tree at `.prev` |
+| Start | pm2 restarted `episode-api` and `episode-worker`, both ✓ |
+| **Verify** | `:3002 bound on: 127.0.0.1:3002`; `/health: healthy | database: connected | environment: production`; `GET /api/v1/shows` without a token → **401** |
+| Save | `pm2 save` ok; `saved: episode-api online`, `saved: episode-worker online`; `running: b12526fe8586c3cb6b75dad9de7aacca133a0803` |
+
+**Both decisive markers are present and in the right order:** `MIGRATIONS OK`
+before the swap, and a complete `verify` block after the start. **The reviewed
+hazard never engaged** — no `.failed` tree, no restore path, no advanced-schema
+state to report. The migration timings (24 ms and 63 ms) are what a catalog-only
+`ADD COLUMN` looks like; a table rewrite could not finish in that time.
+
+**Production unchanged, measured:** the production deployments list is still
+`b12526fe8586` created 2026-12-05T18:54:51Z, from the earlier production
+release. No production deployment was created by this run, which is what the
+workflow's dev-only targeting predicts.
+
+### Post-deploy baseline: the confirmation Evoni asked for
+
+Same proven transport. This script is the pre-dispatch one with the checks turned
+around for the new state: the SHA is pinned to **`b12526fe…`** (fatal), the two
+migrations must now read **APPLIED**, `.prev` must hold **`36163822…`** so
+containment still has somewhere to go, pm2 is listed and counted for new workers,
+and the two flag files must still show the flags **absent** with their baseline
+hashes.
+
+**Step 1** — `aws ssm start-session --target i-016395bb5f7a51a0b`
+
+**Step 2** — paste the blob:
+
+```bash
+cat > /tmp/po.b64 <<'B64'
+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
+B64
+```
+
+**Step 3** — decode and verify:
+
+```bash
+base64 -d /tmp/po.b64 | gunzip -c > /tmp/po.sh && sha256sum /tmp/po.sh && wc -l /tmp/po.sh
+```
+
+Required, exactly:
+
+```
+068824f0e2c338a6f56eef60e23a89db153a88bdd241b12ca59449ebb222fad7  /tmp/po.sh
+123 /tmp/po.sh
+```
+
+**Step 4** — `sudo -u ubuntu -H bash /tmp/po.sh`
+
+**Step 5** — `rm -f /tmp/po.sh /tmp/po.b64`
+
+Expected: live SHA `b12526fe…` with a clean tree; `/health` 200 healthy +
+connected; ledger **418** applied with **no** unapplied file and both new names
+`APPLIED (expected)`; `.prev` at `36163822…`; two pm2 rows and no voice process;
+all four flag lines `ABSENT`, `dev.env` still `76e3666a…` and `app.env` still
+`69b3a68e…`; both gates `404` with their codes; and
+`RESULT: POST-DEPLOY BASELINE CONFIRMED.`
+
 ### After a successful deployment
 
 Re-run the baseline paste (section *Dev live baseline*) and confirm, in its own
