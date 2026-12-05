@@ -22,6 +22,10 @@ const migration = require('../../src/migrations/20261027200000-create-voice-stud
 // first and go back up after: the order a rollback runs in.
 const editMigration = require('../../src/migrations/20261028100000-create-episode-edit-tables');
 const footageMigration = require('../../src/migrations/20261030120000-create-voice-footage-jobs');
+// Phase 1's identity column lives on line_voice_associations, which B1-1 drops
+// and recreates: it goes back on after, or every later associate() in this
+// file writes a column that is no longer there.
+const identityMigration = require('../../src/migrations/20261205120000-add-line-voice-association-registry-character');
 
 const { sequelize } = models;
 
@@ -153,12 +157,16 @@ const SCRIPT = [
     const [{ reg }] = await rows("SELECT to_regclass('public.voice_source_assets') AS reg");
     expect(reg).toBeNull();
     await migration.up(sequelize.getQueryInterface());
+    await identityMigration.up(sequelize.getQueryInterface());
     if (edit) await editMigration.up(sequelize.getQueryInterface());
     if (footage) await footageMigration.up(sequelize.getQueryInterface());
     for (const table of ['voice_source_assets', 'line_voice_candidates', 'line_voice_associations', 'line_voice_candidate_revisions', 'line_voice_approvals', 'line_voice_reconfirmations']) {
       const [{ reg: there }] = await rows('SELECT to_regclass(:name)::text AS reg', { name: `public.${table}` });
       expect(there).toBe(table);
     }
+    const [{ col }] = await rows(`SELECT count(*)::int AS col FROM information_schema.columns
+      WHERE table_schema = current_schema() AND table_name = 'line_voice_associations' AND column_name = 'registry_character_id'`);
+    expect(col).toBe(1);
   });
 
   test('B1-2 upload: bad type and no audio refused before S3; duration from the probe; sha256 stored', async () => {

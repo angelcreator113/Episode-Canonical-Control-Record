@@ -36,9 +36,12 @@ const placeOf = (a) => (a.resolution && a.resolution.status === 'bound' && Numbe
 /**
  * The page's arrangement of a view:
  * { beats: [{ ...beat, lines: [line + { key, approval, inForce, lastClosed,
- *   takes, status }], attention: [approval], review: [approval],
- *   driftedTakes: [take], counts }],
- *   unassigned: [take], totals, speakers }.
+ *   takes, status, identity, recorded }], attention: [approval],
+ *   review: [approval], driftedTakes: [take], counts }],
+ *   unassigned: [take], totals, speakers, showCharacters }.
+ * line.identity: what the server matched this speaker to in the episode's
+ * show, read fresh (resolved | ambiguous | not_found | no_show_scope).
+ * line.recorded: the character each associated take already has recorded.
  * line.status: 'approved' | 'review' | 'outdated' | 'takes' | 'none' | 'prime' | 'action'.
  */
 export function arrange(view) {
@@ -87,7 +90,15 @@ export function arrange(view) {
         const who = line.speaker_written || line.speaker_key;
         if (who) speakers.set(line.speaker_key, who);
       }
-      return { ...line, key, approval, inForce, lastClosed, takes: lineTakes, status };
+      // Who this speaker is (Voice Identity Phase 1). `identity` is the
+      // server's live match for the speaker; `recorded` is what each of the
+      // line's associated takes already has on its association. Both come
+      // from the server on every read; nothing is worked out here.
+      const identity = (view?.identity_by_speaker || {})[line.speaker_key] || null;
+      const recorded = lineTakes
+        .filter((t) => t.speaker_identity)
+        .map((t) => ({ take_id: t.id, label: t.label || null, identity: t.speaker_identity }));
+      return { ...line, key, approval, inForce, lastClosed, takes: lineTakes, status, identity, recorded };
     });
     const attention = mine.filter((a) => ATTENTION.has(a.state));
     const review = mine.filter((a) => a.state === 'needs_review');
@@ -101,7 +112,14 @@ export function arrange(view) {
     };
     return { ...beat, lines, attention, review, driftedTakes, counts };
   });
-  return { beats, unassigned, totals, speakers: [...speakers.entries()].map(([key, name]) => ({ key, name })) };
+  return {
+    beats,
+    unassigned,
+    totals,
+    speakers: [...speakers.entries()].map(([key, name]) => ({ key, name })),
+    // The show's live characters, for choosing one explicitly. Hints only.
+    showCharacters: view?.show_characters || [],
+  };
 }
 
 /** A take's playable range in seconds, and its length. */

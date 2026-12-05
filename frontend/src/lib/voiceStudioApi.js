@@ -61,8 +61,22 @@ export const voiceStudioApi = {
     api.post(`${base(episodeId)}/candidates`, { source_asset_id: sourceId, label }, KEEP).then(data),
   revise: (episodeId, candidateId, settings) =>
     api.post(`${base(episodeId)}/candidates/${candidateId}/revisions`, settings).then(data),
-  tie: (episodeId, candidateId, { scriptRevision, beatNumber, lineIndex }) =>
-    api.post(`${base(episodeId)}/candidates/${candidateId}/associate`, { script_revision: scriptRevision, beat_number: beatNumber, line_index: lineIndex }, KEEP).then(data),
+  /**
+   * Ties a take to a line, and optionally records which Registry Character
+   * the line's speaker is (Voice Identity Phase 1). registryCharacterId is
+   * the character an admin chose; mismatchAck is that same id, sent back
+   * after the server reported the script does not use the character's key,
+   * so an acknowledgement can never apply to a different choice. Omitting
+   * both leaves the server to match the speaker by its exact key.
+   */
+  tie: (episodeId, candidateId, { scriptRevision, beatNumber, lineIndex, registryCharacterId = null, mismatchAck = null }) =>
+    api.post(`${base(episodeId)}/candidates/${candidateId}/associate`, {
+      script_revision: scriptRevision,
+      beat_number: beatNumber,
+      line_index: lineIndex,
+      ...(registryCharacterId ? { registry_character_id: registryCharacterId } : {}),
+      ...(mismatchAck ? { identity_mismatch_ack: mismatchAck } : {}),
+    }, KEEP).then(data),
   approve: (episodeId, candidateId, { revisionId, scriptRevision, expectedApprovalId }) =>
     api.post(`${base(episodeId)}/candidates/${candidateId}/approve`, {
       candidate_revision_id: revisionId, script_revision: scriptRevision, expected_approval_id: expectedApprovalId ?? null,
@@ -101,6 +115,12 @@ const MESSAGES = {
   VOICE_STUDIO_OFF: "Voice Studio isn't switched on here.",
   AUTH_GROUP_REQUIRED: 'Voice Studio is for admins only. Sign in with an admin account to record, review or approve takes.',
   NOT_FOUND: 'That take or approval is no longer there. Reload.',
+  // Who a speaker is (Voice Identity Phase 1).
+  IDENTITY_ALREADY_SET: "This take's speaker is already recorded, so nothing was changed. Reload to see it.",
+  BAD_CHARACTER_ID: 'That is not a character, so nothing was recorded.',
+  CHARACTER_NOT_FOUND: 'That character could not be found, so nothing was recorded. Reload.',
+  CHARACTER_DELETED: 'That character has been deleted, so nothing was recorded.',
+  CHARACTER_OUT_OF_SHOW: "That character is not in this episode's show, so nothing was recorded.",
 };
 
 /**

@@ -157,7 +157,8 @@ export default function VoiceStudio({ episodeId: givenId = null, embedded = fals
 
       {vtab === 'library' ? (
         <div role="tabpanel" id="vs-panel-library" aria-labelledby="vs-tab-library">
-          <DialogueLibrary episodeId={episodeId} arranged={arranged} statusLabel={STATUS_LABEL} audition={audition} onOpenLine={openLine} />
+          <DialogueLibrary episodeId={episodeId} arranged={arranged} statusLabel={STATUS_LABEL} audition={audition} onOpenLine={openLine}
+            scriptRevision={view.script_revision} canEdit={view.can_edit} onChanged={changed} onMessage={setMessage} />
         </div>
       ) : (
         <div role="tabpanel" id="vs-panel-attention" aria-labelledby="vs-tab-attention">

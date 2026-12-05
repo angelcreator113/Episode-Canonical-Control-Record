@@ -81,3 +81,56 @@ describe('arrange', () => {
     expect(formatMs(65200)).toBe('1:05.2');
   });
 });
+
+// Who each line's speaker is (Voice Identity Phase 1; Evoni, 2026-12-05).
+// Nothing here matches a character: arrange only places what the server sent.
+describe('arrange: the speaker identity it places', () => {
+  const identityView = (identityBySpeaker, takes, showCharacters) => ({
+    ...view([], takes),
+    show_id: 'show-1',
+    identity_by_speaker: identityBySpeaker,
+    show_characters: showCharacters,
+  });
+
+  test("each line takes the server's match for its own speaker key, and no other", () => {
+    const a = arrange(identityView({
+      lala: { status: 'resolved', resolved: { registry_character_id: 'c-lala', display_name: 'Lala', voice_configured: false } },
+      guest: { status: 'not_found', reason_text: 'No character in this show uses “guest”.' },
+    }, [], []));
+    const [l0, l1, prime, action] = a.beats[0].lines;
+    expect(l0.identity.resolved.registry_character_id).toBe('c-lala');
+    expect(l1.identity.status).toBe('not_found');
+    // Prime's line and the action line have no speaker to be asked about.
+    expect(prime.identity).toBeNull();
+    expect(action.identity).toBeNull();
+  });
+
+  test('a line with no match for its speaker, and a view from a server that sends none, read as null', () => {
+    const a = arrange(identityView({}, [], []));
+    expect(a.beats[0].lines[0].identity).toBeNull();
+    expect(arrange(view([], [])).beats[0].lines[0].identity).toBeNull();
+    expect(arrange(view([], [])).showCharacters).toEqual([]);
+  });
+
+  test('`recorded` is what each tied take already has, and an untied take brings nothing', () => {
+    const tied = { ...take('t1', 1, 0), speaker_identity: { status: 'resolved', registry_character_id: 'c-lala', display_name: 'Lala' } };
+    const unset = { ...take('t2', 1, 0), speaker_identity: { status: 'unset', registry_character_id: null } };
+    const loose = { ...take('t3', null, null), speaker_identity: null };
+    const a = arrange(identityView({}, [tied, unset, loose], []));
+    const l0 = a.beats[0].lines[0];
+    expect(l0.takes.map((t) => t.id)).toEqual(['t1', 't2']);
+    expect(l0.recorded).toEqual([
+      { take_id: 't1', label: null, identity: { status: 'resolved', registry_character_id: 'c-lala', display_name: 'Lala' } },
+      { take_id: 't2', label: null, identity: { status: 'unset', registry_character_id: null } },
+    ]);
+    expect(a.unassigned.map((t) => t.id)).toEqual(['t3']);
+  });
+
+  test("the show's characters are passed through untouched, for choosing one explicitly", () => {
+    const chars = [
+      { registry_character_id: 'c-lala', character_key: 'lala', display_name: 'Lala', registry_title: 'LalaVerse', voice_configured: false },
+      { registry_character_id: 'c-brand', character_key: 'lala', display_name: 'Lala', registry_title: 'The LalaVerse Brands', voice_configured: true },
+    ];
+    expect(arrange(identityView({}, [], chars)).showCharacters).toEqual(chars);
+  });
+});

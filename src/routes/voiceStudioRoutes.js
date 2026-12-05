@@ -15,7 +15,8 @@
  *   POST   /:episodeId/sources                         upload or recording (multipart `audio`, `kind`)
  *   POST   /:episodeId/candidates                      a take for a source { source_asset_id, label, in_ms, out_ms }
  *   POST   /:episodeId/candidates/:candidateId/revisions    trim, gain, fades { in_ms, out_ms, gain_db, fade_in_ms, fade_out_ms, normalise }
- *   POST   /:episodeId/candidates/:candidateId/associate    tie it to a line { script_revision, beat_number, line_index }
+ *   POST   /:episodeId/candidates/:candidateId/associate    tie it to a line { script_revision, beat_number, line_index,
+ *                                                      registry_character_id?, identity_mismatch_ack? }
  *   POST   /:episodeId/candidates/:candidateId/approve      { candidate_revision_id, script_revision, expected_approval_id }
  *   POST   /:episodeId/approvals/:approvalId/resolve   a moved or ambiguous line confirmed { script_revision, line_index, expected_approval_id }
  *   POST   /:episodeId/approvals/:approvalId/revoke    withdraw an approval (kept as history)
@@ -133,7 +134,14 @@ router.post('/:episodeId/candidates/:candidateId/revisions', ...admin, handle('r
 
 router.post('/:episodeId/candidates/:candidateId/associate', ...admin, handle('associate', (req) => studio.associate(s(), {
   episodeId: req.params.episodeId, candidateId: req.params.candidateId, scriptRevision: req.body?.script_revision,
-  beatNumber: req.body?.beat_number, lineIndex: req.body?.line_index, userId: userOf(req),
+  beatNumber: req.body?.beat_number, lineIndex: req.body?.line_index,
+  // Who the speaker is (Voice Identity Phase 1). Both are optional: without
+  // them the speaker is matched by exact key within the episode's show, and
+  // an unresolved speaker never stops the take being tied to the line. The
+  // acknowledgement is the chosen character's own id, so it cannot be
+  // replayed against a different choice.
+  registryCharacterId: req.body?.registry_character_id, identityMismatchAck: req.body?.identity_mismatch_ack,
+  userId: userOf(req),
 })));
 
 router.post('/:episodeId/candidates/:candidateId/approve', ...admin, handle('approve', (req) => studio.approve(s(), {
