@@ -2008,6 +2008,279 @@ let the dev preflight accept a database ahead of the code when every excess
 applied name is an additive column migration present in the newer commit. That is
 a change to one existing script's refusal rule, not a new system.
 
+## Pre-dispatch checks for the approved exception (Evoni, 2026-12-05)
+
+Her ruling approves the exception's **conditions**, not a dispatch. Seven checks
+come first. Four are settled here from the repository; three need a reading on
+the box, and the ledger half of check 3 does too.
+
+### Settled in the agent session
+
+**Check 3 — the pending inventory is exactly two, by construction.**
+`git diff --name-status 36163822..origin/main -- src/migrations/` returns two
+lines, both `A`, and nothing else: no `M`, no `D`, no `R`. Migration files go
+**407 → 409**. So the target's file set is the live tree's set plus exactly
+`20261204120000-add-registry-character-speech-voice.js` and
+`20261205120000-add-line-voice-association-registry-character.js`. Pending =
+target files − applied, so the two are the whole of it **provided** no live-tree
+file is unapplied and neither new name is already in the ledger. Section D of
+the paste settles both.
+
+**Check 4 — the `.prev` swap, and the recovery target.** Read from
+`install-dev-app.sh` (the swap) and `deploy-dev-box.sh` (the restore):
+
+```
+rm -rf "$PREV"; [ -d "$APP_DIR" ] && mv "$APP_DIR" "$PREV"; mv "$STAGE" "$APP_DIR"
+```
+
+then, if `verify` fails: stop both, `rm -rf $APP_DIR.failed`,
+live → `$APP_DIR.failed`, `$PREV` → live, `start_apps`, `verify` again,
+`pm2 save`.
+
+**This corrects a condition I gave earlier.** I said to confirm `.prev` exists
+before dispatch. It does not matter: the installer **deletes** any existing
+`.prev` and writes the current live tree into it during the swap, which happens
+before the app is started and therefore before `verify` can fail. So the
+automatic recovery target is **the current live tree, `36163822`** — the reviewed
+base — whatever `.prev` holds now. `.prev` matters only if the installer dies
+*between* the two `mv`s, which `deploy-dev-box.sh` handles separately ("moving
+the previous tree back"). The paste still reads `.prev`'s SHA, for the record and
+for disk accounting.
+
+**Check 6 — production is not a target.** `.github/workflows/deploy-dev.yml`
+names, as literals: `INSTANCE_TAG: episode-dev-backend`, `environment: development`,
+`role-to-assume: …role/episode-gha-deploy-dev`, `AWS_REGION: us-east-1`,
+`DEPLOY_BUCKET: episode-metadata-storage-dev`, `DEPLOY_PREFIX: deploys/dev`. A
+case-insensitive search for a production target (`episode-control`, `prod`,
+`rds.amazonaws`, `primepisodes.com`) returns **one** line, and it is prose in the
+run summary ("no production credential on the box"). The transport is SSM
+`AWS-RunShellScript` to the instance found by that tag; the workflow carries no
+secret, and the box holds no production database credential.
+
+**One honest nuance, because the naming is a trap.** `episode-metadata-storage-dev`
+is *also* where production keeps its media. The workflow writes only under
+`deploys/dev/<sha>/`, five files, and a final `if: always()` step removes that
+prefix. It never reads or writes a media key, and the dev box's role is read-only
+on that bucket. So production **data** is untouched, but it is accurate to say
+the artifact staging bucket is shared with production media rather than that
+nothing production-named is involved.
+
+**Check 7 — nothing unexpected rides along.** The whole range is 21 frontend
+files, 15 test files, 4 routes, 3 services, 2 utils, 2 migrations, 1 model and
+1 workflow file.
+
+| Area | Finding |
+|---|---|
+| Dependencies | `package.json`, `package-lock.json`, `frontend/package.json`, `frontend/package-lock.json`: **unchanged** |
+| Deploy-relevant config | `ecosystem.dev.config.js`, `ecosystem.config.js`, `scripts/dev-db/`, `src/config/`, `.env.example`, `.sequelizerc`: **unchanged** |
+| Workflows | one file, `validate.yml`, and it is CI only: it adds `voiceStudioIdentityMigration.integration.test.js` to the PostgreSQL 17 job and raises its suite count 3 → 4. That test runs the column's **up, down and up again** on a scratch database, which is further evidence for the migration and changes nothing about `deploy-dev.yml` |
+| Environment | one new variable, `VOICE_SOURCE_MAX_SECONDS`, optional (`Number(…) || 600`). `VOICE_STUDIO` and `VOICE_FROM_FOOTAGE` are not written by anything in the range, and `install-dev-app.sh` builds `dev.env` from an `app.env` that does not mention them |
+| Models | one file, `RegistryCharacter.js` |
+
+### To be measured on the box: checks 1, 2, 5 and the ledger half of 3
+
+Same delivery as the baseline: three appends, a published hash, one run, then
+removal. Read-only — `curl` on loopback, `git`, `df`, `du`, `ls`, `comm`, and two
+`SELECT`s. It changes nothing and dispatches nothing.
+
+**Step 1** — `aws ssm start-session --target i-016395bb5f7a51a0b`
+
+**Step 2** — `rm -f /tmp/pd.sh && umask 022 && : > /tmp/pd.sh && wc -l /tmp/pd.sh`
+
+**Step 3** — paste these three chunks, in order:
+
+**Chunk 1 of 3** (30 lines)
+
+```bash
+cat >> /tmp/pd.sh <<'Q1'
+set -uo pipefail
+EXPECT_INSTANCE=i-016395bb5f7a51a0b
+EXPECT_BASE=36163822241c0c6ce5028e1eee58c9b7beec8266
+APP=/home/ubuntu/episode-metadata
+PREV=/home/ubuntu/episode-metadata.prev
+CONF=/home/ubuntu/.config/episode-dev
+M1=20261204120000-add-registry-character-speech-voice.js
+M2=20261205120000-add-line-voice-association-registry-character.js
+nogo=0
+say() { printf '%s\n' "$*"; }
+fatal() { say "NO-GO (fatal): $*"; say "=== RESULT: NO-GO. Stopped before any database read. Nothing was changed. ==="; exit 2; }
+nogoif() { say "NO-GO: $*"; nogo=1; }
+
+say "=== A. INSTANCE AND BASE (fatal gate) ==="
+TOK=$(curl -s -m 5 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' || true)
+IID=$(curl -s -m 5 -H "X-aws-ec2-metadata-token: ${TOK:-none}" http://169.254.169.254/latest/meta-data/instance-id || true)
+say "instance-id: $(printf '%s' "${IID:-}" | tr -d '\r\n' | cut -c1-40)   expected: $EXPECT_INSTANCE"
+case "${IID:-}" in i-[0-9a-f][0-9a-f]*) ;; *) fatal "no instance id could be read." ;; esac
+[ "$IID" = "$EXPECT_INSTANCE" ] || fatal "this is not the dev instance."
+[ "$(readlink -f "$APP/.env" 2>/dev/null)" = "$CONF/dev.env" ] || fatal ".env does not resolve to $CONF/dev.env."
+SHA=$(git -C "$APP" rev-parse HEAD 2>/dev/null || true)
+say "live tree SHA: ${SHA:-UNREADABLE}   expected: $EXPECT_BASE"
+[ "${SHA:-}" = "$EXPECT_BASE" ] || fatal "the live tree is not at the reviewed base; the whole review was measured against $EXPECT_BASE."
+GITOUT=$(git -C "$APP" status --porcelain 2>/dev/null); GITRC=$?
+DIRTY=$(printf '%s' "${GITOUT:-}" | grep -c . || true)
+say "working tree: ${DIRTY} modified path(s) (git exit $GITRC)"
+[ "$GITRC" -eq 0 ] && [ "$DIRTY" -eq 0 ] || fatal "the live working tree is dirty or unreadable."
+say "BASE CONFIRMED."
+
+say ""
+Q1
+```
+
+**Chunk 2 of 3** (28 lines)
+
+```bash
+cat >> /tmp/pd.sh <<'Q2'
+say "=== B. DISK, AND THE RECOVERY TREE ==="
+AVAIL=$(df -BM --output=avail / | tail -1 | tr -dc '0-9')
+say "free on /: ${AVAIL:-UNKNOWN} MiB   required: 2048 MiB"
+[ -n "${AVAIL:-}" ] && [ "$AVAIL" -ge 2048 ] || nogoif "free disk is under 2048 MiB, or could not be read; the preflight would refuse."
+if [ -d "$PREV" ]; then say "existing .prev holds: $(git -C "$PREV" rev-parse HEAD 2>/dev/null || echo UNREADABLE)"
+else say "existing .prev: ABSENT (it is deleted and rewritten by this deploy's swap, so this is not a blocker)"; fi
+for d in /home/ubuntu/episode-metadata.next /home/ubuntu/episode-metadata.failed /home/ubuntu/episode-metadata.bad; do
+  [ -d "$d" ] && say "leftover tree present: $d ($(du -sm "$d" 2>/dev/null | cut -f1) MiB)"
+done
+
+say ""
+say "=== C. APPLICATION AND DATABASE ==="
+HC=$(curl -s -m 10 -o /tmp/ph.$$ -w '%{http_code}' http://127.0.0.1:3002/health || echo 000)
+HB=$(cat /tmp/ph.$$ 2>/dev/null || true); rm -f /tmp/ph.$$
+say "GET /health -> HTTP $HC  body: ${HB:-<none>}"
+case "$HC:$HB" in 200:*'"status":"healthy"'*'"database":"connected"'*) say "application: healthy, database connected" ;;
+  *) nogoif "the application is not healthy with its database connected." ;; esac
+PG=$(
+  set -a; . "$CONF/local-db.env"; set +a
+  case "${LOCAL_DB_HOST:-}" in 127.0.0.1|localhost) ;; *) echo "__NOT_LOCAL__"; exit 0 ;; esac
+  PGPASSWORD="${LOCAL_DB_PASSWORD:-}" PGCONNECT_TIMEOUT=10 psql -XAtq \
+    -h "$LOCAL_DB_HOST" -p "${LOCAL_DB_PORT:-5432}" -U "${LOCAL_DB_USER:-}" -d "${LOCAL_DB_NAME:-}" \
+    -c "SELECT current_database() || ' | ' || coalesce(inet_server_addr()::text,'socket') || ':' || inet_server_port() || ' | PostgreSQL ' || current_setting('server_version');" 2>/dev/null || echo "__UNREADABLE__"
+)
+say "${PG:-__UNREADABLE__}"
+case "${PG:-}" in episode_metadata*127.0.0.1*PostgreSQL\ 17*) say "database: local PostgreSQL 17, as expected" ;;
+  *) nogoif "the database is not local PostgreSQL 17 episode_metadata, or could not be read." ;; esac
+
+Q2
+```
+
+**Chunk 3 of 3** (39 lines)
+
+```bash
+cat >> /tmp/pd.sh <<'Q3'
+say ""
+say "=== D. MIGRATION INVENTORY (ledger vs the live tree, and the two expected names) ==="
+LEDGER=$(
+  set -a; . "$CONF/local-db.env"; set +a
+  case "${LOCAL_DB_HOST:-}" in 127.0.0.1|localhost) ;; *) echo "__NOT_LOCAL__"; exit 0 ;; esac
+  PGPASSWORD="${LOCAL_DB_PASSWORD:-}" PGCONNECT_TIMEOUT=10 psql -XAtq \
+    -h "$LOCAL_DB_HOST" -p "${LOCAL_DB_PORT:-5432}" -U "${LOCAL_DB_USER:-}" -d "${LOCAL_DB_NAME:-}" \
+    -c 'SELECT name FROM "SequelizeMeta" ORDER BY name' 2>/dev/null || echo "__UNREADABLE__"
+)
+case "${LEDGER:-}" in *__UNREADABLE__*|*__NOT_LOCAL__*|'') nogoif "the migration ledger could not be read; the pending inventory cannot be established."; LEDGER="" ;; esac
+if [ -n "${LEDGER:-}" ]; then
+  printf '%s\n' "$LEDGER" | sort > /tmp/pa.$$
+  ls -1 "$APP/src/migrations" | grep '\.js$' | sort > /tmp/pf.$$
+  say "applied rows: $(grep -c . /tmp/pa.$$)   files in the live tree: $(grep -c . /tmp/pf.$$)"
+  UNAPPLIED=$(comm -13 /tmp/pa.$$ /tmp/pf.$$)
+  say "live-tree files NOT applied (expected none):"
+  if [ -z "$UNAPPLIED" ]; then say "  (none)"; else printf '%s\n' "$UNAPPLIED" | sed 's/^/  /'; nogoif "the live tree has unapplied migrations, so the target's pending set is larger than the two reviewed."; fi
+  say "applied names with no file in the live tree (expected the 9 retired):"
+  comm -23 /tmp/pa.$$ /tmp/pf.$$ | sed 's/^/  /'
+  for m in "$M1" "$M2"; do
+    if grep -qxF "$m" /tmp/pa.$$; then say "  $m: ALREADY APPLIED"; nogoif "$m is already in the ledger; the reviewed pending set does not match the box."
+    else say "  $m: not applied (expected)"; fi
+  done
+  rm -f /tmp/pa.$$ /tmp/pf.$$
+fi
+
+say ""
+say "=== E. GATES (must still be closed) ==="
+VS=$(curl -s -m 10 -o /tmp/pv.$$ -w '%{http_code}' http://127.0.0.1:3002/api/v1/voice-studio/status || echo 000)
+VSB=$(cat /tmp/pv.$$ 2>/dev/null || true); rm -f /tmp/pv.$$
+say "voice-studio/status -> HTTP $VS  body: ${VSB:-<none>}"
+case "$VS:$VSB" in 404:*'"code":"VOICE_STUDIO_OFF"'*) say "Voice Studio gate: CLOSED" ;; *) nogoif "Voice Studio did not answer 404 VOICE_STUDIO_OFF." ;; esac
+VF=$(curl -s -m 10 -o /tmp/pf2.$$ -w '%{http_code}' http://127.0.0.1:3002/api/v1/voice-footage/00000000-0000-0000-0000-000000000000/status || echo 000)
+VFB=$(cat /tmp/pf2.$$ 2>/dev/null || true); rm -f /tmp/pf2.$$
+say "voice-footage/<zero-uuid>/status -> HTTP $VF  body: ${VFB:-<none>}"
+case "$VF:$VFB" in 404:*'"code":"VOICE_FROM_FOOTAGE_OFF"'*) say "Voice From Footage gate: CLOSED" ;; *) nogoif "Voice From Footage did not answer 404 VOICE_FROM_FOOTAGE_OFF." ;; esac
+
+say ""
+if [ "$nogo" -eq 0 ]; then say "=== RESULT: PRE-DISPATCH CHECKS PASSED. ==="; else say "=== RESULT: NO-GO. Do not dispatch. Change nothing on the box. ==="; fi
+Q3
+```
+
+**Step 4** — `sha256sum /tmp/pd.sh && wc -l /tmp/pd.sh`, which must read exactly:
+
+```
+ee89d72ee30b123c47928499413ca17ad3492603936986cea6ff4793d8ccc8e8  /tmp/pd.sh
+97 /tmp/pd.sh
+```
+
+**Step 5** — `sudo -u ubuntu -H bash /tmp/pd.sh`
+
+**Step 6** — `rm -f /tmp/pd.sh`
+
+### What each section decides
+
+| Section | Check | Pass |
+|---|---|---|
+| A (fatal) | 1 | instance `i-016395bb5f7a51a0b`, `.env` → `dev.env`, live SHA **exactly** `36163822…`, 0 modified paths. A base that is not the reviewed one ends the run: the review was measured against that base |
+| B | 2, 4 | ≥ **2048 MiB** free on `/`; `.prev`'s SHA recorded; any leftover `.next`/`.failed`/`.bad` tree reported with its size |
+| C | 5 | `/health` 200 healthy + connected; `episode_metadata` on `127.0.0.1:5432`, PostgreSQL 17 |
+| D | 3 | applied rows and live file count; **no live-tree file unapplied**; the applied-with-no-file list (expect the nine retired names); and **neither new migration already applied** |
+| E | 5 | `404 VOICE_STUDIO_OFF` and `404 VOICE_FROM_FOOTAGE_OFF` |
+
+Final line `RESULT: PRE-DISPATCH CHECKS PASSED.` plus a matching step-4 hash is
+the GO. Anything else, including a hash mismatch, is NO-GO and no dispatch.
+
+### Execution-ready GO, on the measured evidence
+
+Checks 3 (file half), 4, 6 and 7 **pass as measured above**. Checks 1, 2, 5 and
+the ledger half of 3 are **pending that one paste**. With those four reported
+clean, the dispatch is:
+
+*Actions → Deploy to Development → Run workflow → branch `main`, `commit` =*
+`b12526fe8586c3cb6b75dad9de7aacca133a0803`
+
+The run will: select the commit (on `main`, CI-verified), build the frontend off
+the box, stage five files, run the read-only preflight, stop both pm2 apps,
+stage the tree, **apply the two migrations before the swap**, swap, start,
+verify, `pm2 save`.
+
+### Recovery policy as ruled, restated so it is unambiguous
+
+- **No migration `down`**, by workflow or by hand.
+- **No automatic retry.** One run. A failure is reported, not repeated.
+- The standing 2026-11-21 restriction is unchanged; this exception is one SHA,
+  one instance, two named migrations.
+- **If the migrations succeed and the deployment then fails**, the state to
+  report explicitly is: *the dev database is at the advanced schema (both
+  columns present, ledger +2) while the application tree is back at
+  `36163822`.* There is **no workflow path back** from there — the dev preflight
+  refuses a database ahead of the code — so a redeploy of the base is not
+  available, and that is by design, not a fault to fix.
+- Containment is only what is already documented: the workflow's own automatic
+  `.prev` restore, and failing that the manual tree swap from
+  `docs/runbooks/dev-environment.md` ("Rolling back", route 3). *Refresh dev
+  data* resets the local database to production's schema and data. Anything
+  outside those three needs its own authorisation.
+- **No unapproved fixes during recovery.** If something is broken that these
+  three do not cover, it is reported.
+
+### After a successful deployment
+
+Re-run the baseline paste (section *Dev live baseline*) and confirm, in its own
+output: the dev SHA reads `b12526fe8586c3cb6b75dad9de7aacca133a0803`; `/health`
+200 healthy with the database connected; **zero pending migrations** (the deploy
+log's `MIGRATIONS OK` line, plus section D of the pre-dispatch paste re-run,
+which then shows both names applied and nothing unapplied); both gates still
+`404` with their codes; `pm2 ls` showing only `episode-api` and `episode-worker`,
+no voice process; and production untouched, which needs nothing new — the
+workflow targets the dev instance by tag and the box holds no production
+credential.
+
+**Not part of this deployment:** switching `VOICE_STUDIO` on, any synthetic
+fixture, any production change, ElevenLabs, the AI Gateway, new infrastructure
+or a new PR.
+
 ### After the baseline
 
 Send the whole output, including the step 4 hash line. The GO/NO-GO call follows
