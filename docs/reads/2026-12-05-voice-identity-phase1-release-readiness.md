@@ -1311,6 +1311,9 @@ integrity check prints `sha256sum` hashes, which expose nothing.
 
 ### Delivery
 
+> **Superseded by "Package v2" at the end of this document.** The hashes and procedure
+> below describe package v1, which cannot run on the dev box.
+
 **Attempt 1 (2026-12-05) failed twice over, and nothing ran.** The paste went
 into AWS CloudShell, which has no `ubuntu` user, so `sudo -u ubuntu` ended it
 before the script's first line: `sudo: unknown user ubuntu`. Separately, the
@@ -2707,7 +2710,12 @@ connect to exactly the database the running application is on. Neither prints a 
 they print the host, the database name and the PostgreSQL major, and nothing else from
 the configuration.
 
-### The payload
+### The payload — SUPERSEDED, DO NOT PASTE
+
+> These four chunks carry package **v1**, whose `A-enable.sh` and `D-cleanup.sh` hard-code a
+> configuration directory that does not exist on the dev box. Use the **v2** payload in the
+> section "Package v2" at the end of this document. v1 is kept only so the review above
+> still refers to something real.
 
 #### chunk #0
 
@@ -3230,3 +3238,467 @@ published hashes, so the payload is unaffected.
 9. **Step P** again.
 
 Production Voice Studio activation remains unauthorized and is not part of this.
+
+---
+
+## Package v2 — the configuration path corrected (2026-12-05)
+
+### What was wrong
+
+`A-enable.sh` and `D-cleanup.sh` in v1 both began:
+
+```bash
+CONF='/home/ubuntu/episode-config'
+DEVENV="$CONF/dev.env"
+```
+
+That directory does not exist on the dev box, and never did. Evoni found it with the
+verification step before part A:
+
+```
+ls: cannot access '/home/ubuntu/episode-config': No such file or directory
+/home/ubuntu/episode-metadata
+```
+
+The configuration of record is `/home/ubuntu/.config/episode-dev/`, which both the runbook
+(`docs/runbooks/dev-environment.md:64`) and the installer (`scripts/dev-db/install-dev-app.sh:44`,
+`CONF="${HOME_DIR}/.config/episode-dev"`) state plainly, and which the box itself confirms:
+
+```
+instance: i-016395bb5f7a51a0b
+.env -> /home/ubuntu/.config/episode-dev/dev.env
+HEAD: b12526fe8586c3cb6b75dad9de7aacca133a0803
+```
+
+`app.env` is in that same directory (`install-dev-app.sh:59`, `:111`), so one constant
+accounted for both files. Nothing on the box is wrong and nothing has drifted: the instance,
+the SHA and `episode-metadata.prev` are all as the post-deploy baseline left them. The
+mistake was mine alone — an invented path that no document and no script ever used.
+
+The earlier readings in this document are unaffected: the baseline, pre-dispatch and
+post-deploy procedures all resolved the path from the `.env` symlink rather than naming it,
+which is why they read `dev.env` at `76e3666a…` and `app.env` at `69b3a68e…` without
+trouble. v1 regressed that into a hard-coded guess.
+
+Part A would have stopped safely — section 3's `sha256sum` and hash comparison run before
+the single write, so the worst case was a wasted paste, not a half-changed box. The
+executable-content review did not catch it because it audited what the scripts *do*, against
+the eight conditions, and never asked whether a path they name exists. A review of behaviour
+cannot validate an environmental assumption; only the box can.
+
+### The fix
+
+Both scripts now **derive** the configuration directory from the `.env` symlink — the thing
+the installer itself creates — and then pin it to the documented location, so a genuine
+relocation is a hard stop rather than something silently accepted:
+
+```bash
+[ -L "$APP/.env" ] || fatal "$APP/.env is not a symlink."
+LINK=$(readlink -f "$APP/.env" 2>/dev/null || true)
+[ -n "${LINK:-}" ] || fatal 'the .env symlink does not resolve.'
+[ -f "$LINK" ] || fatal 'the .env symlink does not resolve to a file.'
+[ "$(basename "$LINK")" = 'dev.env' ] || fatal 'the .env symlink does not resolve to a file named dev.env.'
+CONF=$(dirname "$LINK"); DEVENV="$LINK"
+[ "$CONF" = "$EXPECT_CONF" ] || fatal "the configuration directory is $CONF, not $EXPECT_CONF …"
+[ -r "$CONF/app.env" ] || fatal "$CONF/app.env is not readable, so VOICE_STUDIO cannot be classified there."
+```
+
+In part A this is the head of section 3, before the `dev.env` hash check, the flag
+classification and every later use. In part D it is a new step 0b, straight after the
+instance check and before the flag is touched; its failures exit with
+`Nothing was changed.`
+
+Tested against six layouts:
+
+```
+a correct        -> OK: CONF=…/.config/episode-dev DEVENV=…/.config/episode-dev/dev.env
+b wrong name     -> STOP: not a file named dev.env.
+c wrong dir      -> STOP: configuration directory is …, not /home/ubuntu/episode-config
+d broken link    -> STOP: the .env symlink does not resolve.
+e not a symlink  -> STOP: …/.env is not a symlink.
+f no app.env     -> STOP: …/app.env is not readable
+```
+
+### v2 hashes
+
+`B-fixtures.js`, `C-browser.md` and `D-rows.js` are **byte-identical to v1** — they never
+named the configuration directory. Only the two bash scripts changed:
+
+| File | v2 sha256 | |
+|---|---|---|
+| `A-enable.sh` | `31e533200ac090e139a41d172148433f05e29d495e53148aade0a86a2a790254` | changed |
+| `B-fixtures.js` | `e9e2d36f934ec17880fd5d5691bfa90bc27192941834eaf0f31f4adbf207ec42` | unchanged |
+| `C-browser.md` | `11b89af7edcf694642e1f01598a5243e3a0b818a41a3d64ae2583647d239de23` | unchanged |
+| `D-cleanup.sh` | `339bc148f08a3c76850a8bd0ecfb1c4468d82901a48acb28dbceaf5159293537` | changed |
+| `D-rows.js` | `6aab2337b6b5494d8b7f80c8b436093a331e503b001a603cc0812d3ccb6c584c` | unchanged |
+
+Archive: `43f70030b91d4fc1cb9828c09cf31772263c113e769bd8b0fc2dbaa34fda0638`
+
+### Before pasting: confirm the two anchors
+
+Part A refuses unless `dev.env` still hashes to `76e3666a…`, so check that first — one
+read-only command, no secret printed:
+
+```bash
+sha256sum /home/ubuntu/.config/episode-dev/dev.env /home/ubuntu/.config/episode-dev/app.env
+```
+
+Expected, as the post-deploy baseline recorded them:
+
+```
+76e3666aa6ea4de7214fc59ca0dbfb472b72a5c9188e8b44f4bac99598de3ec1  …/dev.env
+69b3a68e…                                                          …/app.env
+```
+
+If `dev.env` differs, stop: something changed the dev configuration since the deployment,
+and that is a finding to report before any test.
+
+### Delivery, v2
+
+```bash
+cd /home/ubuntu/voice-ident-test && rm -f phase1b.b64 phase1b.tgz
+```
+
+Paste the four chunks in order. After each:
+
+```bash
+sha256sum phase1b.b64 | cut -d' ' -f1; wc -l < phase1b.b64
+```
+
+| After chunk | `phase1b.b64` sha256 | lines |
+|---|---|---|
+| #0 | `0cb56bad425605d63b0d187fa6b4385b911e861e13cd42b3803eaeac73ddf87b` | 71 |
+| #1 | `461a2702beae5e6828bee1d08927c255f5209e262b142e680c3471ec43f4508d` | 142 |
+| #2 | `c8d82033ede333587b155f907c2151c5407ec3e4aa45dca0cde900f4360ff929` | 213 |
+| #3 | `2241fec0fa32e0046c965262d9dddf6ebb12e6f22234152079e3af37b4b3a58a` | 281 |
+
+Unpack only once the last line matches:
+
+```bash
+cd /home/ubuntu/voice-ident-test && base64 -d phase1b.b64 > phase1b.tgz && sha256sum phase1b.tgz | cut -d' ' -f1 && tar xzf phase1b.tgz && sha256sum A-enable.sh B-fixtures.js C-browser.md D-cleanup.sh D-rows.js
+```
+
+Expected, exactly:
+
+```
+43f70030b91d4fc1cb9828c09cf31772263c113e769bd8b0fc2dbaa34fda0638
+31e533200ac090e139a41d172148433f05e29d495e53148aade0a86a2a790254  A-enable.sh
+e9e2d36f934ec17880fd5d5691bfa90bc27192941834eaf0f31f4adbf207ec42  B-fixtures.js
+11b89af7edcf694642e1f01598a5243e3a0b818a41a3d64ae2583647d239de23  C-browser.md
+339bc148f08a3c76850a8bd0ecfb1c4468d82901a48acb28dbceaf5159293537  D-cleanup.sh
+6aab2337b6b5494d8b7f80c8b436093a331e503b001a603cc0812d3ccb6c584c  D-rows.js
+```
+
+### The v2 payload
+
+#### v2 chunk #0
+
+```bash
+cat >> /home/ubuntu/voice-ident-test/phase1b.b64 <<'B64'
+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
+B64
+```
+
+#### v2 chunk #1
+
+```bash
+cat >> /home/ubuntu/voice-ident-test/phase1b.b64 <<'B64'
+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
+B64
+```
+
+#### v2 chunk #2
+
+```bash
+cat >> /home/ubuntu/voice-ident-test/phase1b.b64 <<'B64'
+MunJJLxT9xVJLAramFNsc/RHBp9c62Nbd15zvfDIjwjbxpxXSqR5aVIkEXrIDiEGSx0VuBGrJrDA
+b34vFrgAX4pZYC54Lwtc5J71dQzxKLVT+Owo6GvKUqVD3we9NC7ew3nkhc4c8+HgjBU0ExQWno+a
+TYmRiLNIRGTwuSkRjrimlMzYgUs+4CA4eQS3fm3nyYiVZnQZifAngg8npTYdaNgVdxngE2qiVUJ3
+nusUG0jD/Ek0A6Y/BLoYQtaaVNzDKs6sB3YhxaFpdPiDGbQ3KQ72zdvo5vdjYN/kMKfL2XpccT05
+R1CzbGQj/RiemT6yvHigFCf4EffPQyrrmgWFv+P5YjaNZ1a4u5rbgNZTyCihauBvjXSJIsxyS0iH
+7oMjpbKYUtxJYWl0ba+aUqBO76tx8p7WB4Genb4sF7HasHouRE9JauLo07+XwaGYN1l1o1R9Ztb5
+4LlyVC8WA5/Csny4pKLOv4hEu3FsoFiLQLeBjvRHuAH7NVx1FKcEpF+XUOhIYH81MTcmmQFoQ97h
+fKzEVXURDHpJ8ZpaVMjHelpzdJFMb9wUUKIPT3JAcWSeycWK/NtrZmwhlgr5Z3Rsm2+uOEIWqjBw
+z9J41I2naCiXdLxNkptB9rpsc3G+PuGUT2arm3AF2fIB7/jAcbZNZltOCu2izuldhI246rAmhJ8E
+n/pQa1MnaKhRn+QJf2yREePRE41hiIJRIvXjhnTdBrx+UR7UkiimlYrPiZGTibYpNdo6/wJUdzGU
+pLfikCtPtXcKOJlYytedFFUmg5XjfZLBxST7GfxcR/1PqoI1WrAJxgbUzKCaICayf1T0+S9XLnFu
+lWo2YcqoUZgy5f0Yr5A0hb/oTChuRKZkV+e8QJK15aw/gPW7MuJJ/A6A8xEP70MCpyvouaybO7y0
+HnghW+JO6fRmk1JFZPKVvKib+pIoqiCTRL8X12zimnRWm1yHTRAHZpSpF5ALnP2kqA727G7bMJIC
+c7KNKcnLaU6ASU4xf6c4YSle5Ri4go6kphVr/D5M0n++pG16qF7uv9vbckNXdao7SeDfYIRIahHG
+1Xe3f97eVZuvtzf/caiANMgfeoC6m4Tqn8YagEDTYdwwXaU6Uy3Oc1O6q1aqDVYOVCpBKpFIKmvO
+23d7+gIsXgRHhv9pklVSJ+ixpS+pcf88yMyatKCLEJDux4LX1IEdouE6OgpGnjN/xOSH6KqE8KSC
+gUl25oRxRP2nZTSVnkyaF7Bb/mBwW6lk0l9xNg4Ekv17p0BtJPmF/7A27rn/ERFomfyfzeXl5mP+
+zz/jM0P+zy1VGXFiAaQBde6FyceX5xOAbnHcTyzZLLXNNTZpRfVOremkWAExqnU63uuxf0bC5qgH
+h1DWDXOySzDOyJVDAnk0FOcBH+piOcI5MbP2KzV5IvnCkzrnSKfy/rmPm50Ai5kwTkrEfpGc6nKk
+8/3D5U4a4AsptzmJgDAMkRqzTxe8rUR7DWA3F1HssDqgIizsdAa3eqCezXK5c6Z8ZySgvbHJ/h3X
+JEdzLAoTagR8ufAqnKoBHI2lT5yE1NHIWnL1J6a1tJTj21Ja/lslrDw53H33yslayVqx/59TV07I
+VPl7ZKD875MNMpsYUKcFzKX3k+R+JEQf2lkLPg0Re89+N6ORf8vs6OnOnqq0P1VP1/Bc/Ng5mki8
+tFliV4f/Y7cGWHGUFOLbNzq0ly+hu5e8nJyqSl+FJ648fnjLwpLJFri3v7eNLGSzXYBq54wbg75J
+TxJrFRK21CfWDJCrRUmv/lsmg9JRqo2cskRiGiNdQMuPuiLy6/8FWhPtTEl0n/HcsvO8y+NxbNKM
+VquSg3Z6WkfOR2oTO+aC4ZlQtpM4eDa68cBTIrE9epObKtZgXxxgnviE1ndgOYev8gdae1GyAbVs
+ieibdN5nfTntoUh0KjrXQwMkQtgFVhL2qTPcFOUlMllsOO3H/TmKkqMhSU/0HWq4bn+ObIqICzTO
+VJmhSfYahnHHITKG4RAsis4ssyD6OKMLsph6mvJBI5bNvy3OUqZTULXb0KxsHKrwK8aXTV8mN3BK
+alZuuhEav7BUxxztiBFOiW15jWu9j/bV5u72xp56d9Aw/nT63lttxcWkEqZKYiJ4YZjvOAnxBQpz
+kwrK4hpW0CaCMlXuVAdXrGQnnq/M+qxBkTR4iFtXGEvdm/FcbQrK7kCboisVJ7QYR5oxbmvwOz0O
+ZeNKnMizmiSd4lTnDu3AIqdv6fTHOkc+May0ByR6SuMBey/6Aok4SbCjZiaQAj0M+mxnu8HeIewa
+0fyMcIoZptLQODvCYBgnRoeMsjCdg80gj+QySeGPniZYIlhhJ7qmUdrCMQrO72uqMNnSNzYLmMKU
+nhvNFSPfT1N7UpTCSDri5DBSfM6PqtyfUZtPVKRSImGpqE+qzamYMxhkpxd6K6tbc/NQM2KfO6+c
+PtGhifHZuCeLZhuSwNHIPUrUnVqPLBpP/cawE7xnLBUCwjX0rkz6pZ6rFt/ek/SHHi3hkdsPerZq
+SKPesGONgJdy15AfpsXAmFoxN5v9uN40SFejHy034R79doOEqtM38V0SNNjJOx9Oz1YoBPQ+K5ij
+GmdkCKqc4M8Wm5QhcAL0vKl2UgNOyYe1kWROmd5CUm4G+DPZDlzoUjQ+1aYE3jmEZtWipEEsGKRo
+bEZxLGtbvctl9itWK4idJ3drhif3c40D2jb0pTqDq/CYs/OaHOvZzWJ2AJeRNDXH3lVY5zuKEwNx
+gizgZ98dbG0cbRej3OH2Uc6izjlWJk11YqkhQeuDPnVT3Um1rVUeD8f5+9vRjh/iNTGtscQf3pYu
+8pRHwxmS/UAcv7/PRUvlbLsJq+Vu4T9iwTI9mLRms1CS2ZZtptX6lkbcW2ZyjT2EstzflDlss61k
+eJypIA2v6h541XQz6ahWt6HJfIVps1s1ESDCuehWhTs+n9BgckJmG5zCUuUZGGbRdINpPNBiWRa6
+K1Vo5kxSQRkJg/6muTWRvFIix4cC82rOWno88DsBvIKNuukDhCbupKGziTuuoc7HNQXd4YfEk+x+
+jVSbf1lBKHMWRR/xaO4z9+ZOccKKQNSo+Nugs2oTxyMLLVdhLzijzdITA1iqgJGf2ALWgwwsQgLA
+5z1xc8YusbPZjrDBLWM9y9ciscxwSzo5rlF/nF2NRG6AGXyMKyfAiGm1tw8Dcki05Dqxi3FJq47u
+WZEu19FfNN8nbgv6ktq2Edi0sJTcqqK5YBs7BM7SC3l6Gsmwis1x8i4RKmWrZqKH+I5xEbKKhO+U
+3j2l47mBnn0WlsDPRQXMzGgWCun0l1kmUX6cTM2a7cCaSNJmyqXtAJqFZAnHeG9ibQfqTHRpxnTb
+38boyl1yf7UU8PUcdAnpODNEtZZiqms4TfgXHynVWk5YLfCvYDVUJ7jgbJH5yGEOMEl5nog1fV3t
+s6tVg8Z9FcS6YIMNeZVKyNKwzlseVnWODTe3SzTGtH797rk/s3zBHvkdtsRDc8zfsxV+J8z/ZgRP
+43GBV429Lj1ELtgcnsh6Vt3sqaaq4EvK/+Xw172j19tHO5vq7f4vh+rt9pv9n7e3sv4uh/tvtkWp
+uHOoDo92iJ8+oHfbe0f2/tr+eE31Mj4djtfLd9z2N7q7sDrz3UHe5WWaE4s39cR17t9FZI0vPvNQ
+lphRiI+cNvZ63+yb0ljYrGvHqcZl74/xMbjH/2Nx9clq9v7X5uLyo//Hn/H53viIwbnD8aJj1z5V
+WXqyMvxExwUuhYA3aqm0T//jpnnWNvci7bBKMDi2DLdtx3IR/WZ0HvbHkdrYekOnFryQ6/2w4Wq/
+tQ2kND8PW5SoJXUyKTBf3UG/+5FNc32U1/fOyh2G8/PWZUt8ccWptqY9UWsl19sT/oHw10gUndHV
+WCvW+3I5rSb9DRrfMAiRAdNXwwt6U7/p98YX1IWwR/yqzAfPVR9F6LD4SPy0mTSeJ3RyHEWDDqHV
+//2v/6X6B4CjDrer7RKT4IvxeBi3F3AZemOIG51M/vFudGk8HuKFH7cPdg5hzt/Zei6uDaXSqfvw
+lP1QLiSngdGlsgcJqynU6ST/yFMa5dFNlMtTy+4r0IV1R0EQOllrjVuLzaLQHfj9SxrNF7Vviqsv
+Shh95vW/lL7U63X+R4UkIr8/5MSi9H1+Hl2en6c6SbJYjrLBjR6ZrLHz88YSxhID332FowbVM7B9
+Koyjjl5B8BqhM7YJX7IpeXEqhEX8ZwmjgYMSlMSASxsSqST8ON8eRW34kvshnyYXztidgP0zda4B
+THp/DM8ikX7oMb0b10pihdbWUfEFovX4/ns2fMol6+NIrmShmsA0Dh9bxWx/T8PZxWrrP9wp6uLV
+QHtBfVGItYud4ScL4SzIZpNKnk64p+yU3s3Pu2lFaUb+z//mJHLDIKBtJGn0ERT9hTcPZqomnclV
+5OZaaG7y3WfS4htrF4jCVAYHd/n9ML6B+DHWhAe2tYbavIjgg3Vz0afewQLMuJXrmnNFARWo6C1j
+l6w/rkp3l9DdqZexSY/3ogd1kztFGHpD1EtpX2T0kW3EBbPHi78J77JQO7tx0L2+mFnfaGzu8IEb
+Hzdle+Rx1tBU6di/jdN5A6lTdqOLE7PgPfdpfj6N+GY5lzE/7l10p5x6OcmGwfmIVIWL8FXUIPWi
+WyfgNMs8NIa1Alj33mM3oQEMnKg+8ZJXDtTSaTG2MsG0Niba/BJ3jiWQ0MVLtstjIoN47NrYLnCX
+axiVXIgNmp4dJ/0H+/VwU3KY0fFD8yWnqpAAyYEZj/uheNh1AlAA7Z4oNOAX7WfCD0ulOrWxucpA
+kqBLTrcaM/lBczXJHnzFIA06ANeINNPGy+Xe01f20UnEGQnpHJC4Tne8ldRWqan5CXdozFeNhoiD
+O+HmyM028/4NcJ5xkkU0ZGxPLNtR5syfSMZYdiOZ9WCt9tHNF2gGuZQbZIkTzchd8pm1RCr9ro/d
+YvYTnTS3mgikaPq4YJdhQ0nPn2omYGISP/Rus+npbCC889K0cY2WB+cdv3HnGyz95pJ9laokG5M3
+q8nrBHUaYlSw0+kk1sIefNeCwA3Zx5nNQmDoYDyNgFaqPza+BzpMVw/yGQ9SeB7ipIhrwqiI7F1E
+o/5/RiHc5WiKInHwIe7qhpc9SrKCCvmx+xbEhHpwM/KHaemGeD1tw5WDiMDlBgi4tNhItXOFIxv7
+DP64XAdikGAAZyTwaR3hqivJAGKbqxiszJikWX6JuaQxqf+Mokv2puNBNxctUtqwxfhqdM0OGmN3
+NLKBbX58LHjLLHjfBD2Kq8WOGwTZ8ZG0TRAcgwCTo/NKaJIhMJn3vYhSyfTZTU1SGxBYkJOrUQec
+hu5803beoeZJ1CU6yQcCNRDqt3ZaOcY3DIRgoaExPK/GUUnpEPaaHZNscHt0hKY1fd5hBzfSgzYD
+B64
+```
+
+#### v2 chunk #3
+
+```bash
+cat >> /home/ubuntu/voice-ident-test/phase1b.b64 <<'B64'
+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
+PH4eP4+fx8/j5/Hz+Pn3/Pw/K/lsJgDwAAA=
+B64
+```
+
+The operator run order is unchanged from the review section above, with these hashes in
+place of v1's.
