@@ -605,3 +605,78 @@ assumed shut.
   at `c6ec89817183a9107394b99b07069c57d33d68e2` and is not deleted.
 - Not authorized, and not done: production deployment, production migration, any
   feature-flag change, worker activation, ElevenLabs binding, any provider call.
+
+---
+
+# Phase A acceptance record: **PARTIAL**
+
+Status as accepted by Evoni, 2026-12-05. Phase A stays **PARTIAL** until the
+authenticated ADMIN browser checks are completed. The next action is that manual
+acceptance, not another implementation phase.
+
+## Deployment: successful and verified
+
+Deploy run `47556423342`, target `b12526fe8586c3cb6b75dad9de7aacca133a0803`,
+from base `5e056ac7550b8ed9d2abd4781735ac5d4277ace1`. Snapshot
+`deploy-b12526fe8586-47556423342-1` (available 19:04:44 UTC, taken before the
+migration). `MIGRATE_RAN=1`; `20261205120000-add-line-voice-association-registry-character`
+migrated in 0.038 s; `db:migrate exit 0`. API restarted (pm2 restarts 16 → 17);
+on-box and public health both healthy with the database connected.
+`DEPLOY_FROM=5e056ac755…`, `DEPLOY_BACKUP=~/dist-backup-20261205T190457Z-b12526fe8586`.
+
+## Measured after the deploy (Diagnostics runs 47559148248 and 47559266230)
+
+| Item | Result |
+| --- | --- |
+| Deployed SHA | `b12526fe8586c3cb6b75dad9de7aacca133a0803`; 0 commits undeployed, 0 files modified on the box, no unfinished-deploy marker |
+| Migration ledger | 418 applied; 409 files; **0 pending**; latest applied is the new migration by name |
+| New column | `line_voice_associations`: **22 columns** (21 before the deploy); `registry_characters` unchanged at 210; 243 tables, none created |
+| Application health | public 200 in 0.12 s, `"status":"healthy"`, `"database":"connected"` |
+| Workers | `episode-api-prod-hotfix` online; `episode-worker` and `episode-voice-worker` both absent from pm2 — **still stopped** |
+
+## The four distinctions that must not be blurred
+
+1. **Both status probes remain UNVERIFIED.** They are verified only when their
+   **actual HTTP status and gate code are observed** — `404 VOICE_STUDIO_OFF`
+   from `GET /api/v1/voice-studio/status`, and `404 VOICE_FROM_FOOTAGE_OFF` from
+   `GET /api/v1/voice-footage/:episodeId/status`. Nothing else substitutes: not
+   empty tables, not an unchanged schema, not the absence of a worker. No agent
+   session has observed them. The footage gate is the conjunction
+   `VOICE_FROM_FOOTAGE=on AND VOICE_STUDIO=on`, so its 404 names no single
+   variable and is read together with the first probe.
+2. **Script tab: read availability is checkable without making a recording;
+   write availability remains UNTESTED.** Loading the Script tab and listing a
+   clip (`GET /api/v1/script-voice-clips/:episodeId`) needs no write. Whether a
+   write still succeeds — that it does not return 409 `VOICE_CLIPS_FROZEN` — is
+   untested, and testing it means creating or altering a recording, which is not
+   authorized. `script_voice_clips` is unchanged at 15 columns and
+   `scriptVoiceClipRoutes` was not touched by this release; the freeze fires only
+   while Voice Studio is on, so write availability follows from distinction 1
+   rather than being independently shown.
+3. **The Speech Voice panel and Lala's current binding require a live
+   authenticated check.** `registry_characters` is unchanged at 210 columns, so
+   the `speech_voice` column is intact, but an intact column is not a rendered
+   panel, and **Lala's value was not read.** No dispatchable read-only check
+   returns row values. It is not inferred here.
+4. **The foreign key is supported, not directly queried.** The migration adds the
+   column and `REFERENCES registry_characters(id) ON DELETE RESTRICT` in one
+   `ALTER TABLE` inside one transaction, so 22 columns implies the constraint — a
+   failure would have rolled back to 21. The identical statement is proven
+   against PostgreSQL 17 in CI (`confdeltype = 'r'`). **It was not queried in
+   production.** The `pg_constraint` statement in §10 settles it directly.
+
+## Why the incomplete items are incomplete
+
+One cause for distinctions 1–3: **no authenticated ADMIN session and no network
+route to production** from a cloud agent session. A second, deliberate one for
+the row value in 3 and the constraint in 4: the dispatchable read-only checks
+report counts, names and schema shape — never row values, never constraint
+definitions. Neither is a defect to work around, and no credential, network or
+diagnostics change is proposed.
+
+## Not done, and not authorized
+
+Voice Studio and Voice From Footage remain switched off and unchanged; no worker
+started; no ElevenLabs voice bound; no conversion; no AI Gateway change; no
+recording created or altered; no further backend or frontend change. This
+document's branch remains unmerged.
