@@ -3042,3 +3042,191 @@ session runs.
 Production Voice Studio activation is **not** authorized and is not part of this. Nothing
 in this package touches production: the only production contact is an unauthenticated GET
 that reads two gate responses.
+
+---
+
+## Executable-content review of the package (2026-12-05)
+
+Evoni asked for a review of the **decoded** contents, not the transport hashes. The
+payload was extracted from the committed document at `62574b82a` by the heredoc
+boundary — the same bytes her paste produces — decoded, unpacked, and audited.
+
+```
+b64 lines: 273
+b64 sha256: d6b73f425d3f0c55f9b46ca9c3100cc2f3f711cc54057dcf14a22bc7ee25d475
+tgz sha256: f57d9a220fcccf04321f5041b96e5b99d423df13a699ddaf1ed1df5030c8b292
+7b3e53feb3e1116134c959f3a4f49025b8f3205d6999c5b59525aeaba90c7bed  A-enable.sh
+e9e2d36f934ec17880fd5d5691bfa90bc27192941834eaf0f31f4adbf207ec42  B-fixtures.js
+11b89af7edcf694642e1f01598a5243e3a0b818a41a3d64ae2583647d239de23  C-browser.md
+c9ec16e4e71669bf5bbe376469e5623037b4814e34a50e7b1659126b0dec5147  D-cleanup.sh
+6aab2337b6b5494d8b7f80c8b436093a331e503b001a603cc0812d3ccb6c584c  D-rows.js
+
+./  ./D-cleanup.sh  ./B-fixtures.js  ./D-rows.js  ./C-browser.md  ./A-enable.sh
+```
+
+Five files, nothing extra in the archive, every hash as published.
+
+### 1. Entrypoint and scope — CONFIRMED
+
+`A-enable.sh` and `D-cleanup.sh` begin `#!/usr/bin/env bash`; `B-fixtures.js` and
+`D-rows.js` begin `'use strict';` and refuse to start anywhere else:
+
+```
+B-fixtures.js:30  if (process.cwd() !== APP) { … process.exit(1); }
+B-fixtures.js:31  if (process.env.NODE_ENV !== 'production') { … process.exit(1); }
+D-rows.js:24      if (process.cwd() !== APP) { … process.exit(1); }
+D-rows.js:25      if (process.env.NODE_ENV !== 'production') { … process.exit(1); }
+```
+
+No `sudo` appears in any of the four (0 occurrences). The only `git` use is three
+read-only commands — `rev-parse HEAD`, `status --porcelain`, and a `-d .git` test.
+
+### 2. Writes confined to the local development database — CONFIRMED
+
+Both Node scripts refuse a non-loopback host before any statement:
+
+```
+if (!['127.0.0.1', 'localhost', '::1'].includes(String(cfg.host))) fatal('not a local database. Nothing was written.');
+```
+
+`B-fixtures.js` adds three more pre-write refusals: PostgreSQL major must be 17, more
+than five shows is "not the dev database", and a leftover marker show means stop and run
+part D first. `NODE_ENV=production` selects the `DB_*`-only configuration branch — the one
+the API itself uses — so `DATABASE_URL` is not consulted at all.
+
+Part B's **direct** writes are four INSERTs and nothing else: `shows`,
+`character_registries`, `registry_characters`, `episodes`. Candidates, associations,
+revisions and approvals are all created by the real services, so no invariant is bypassed.
+
+### 3. `setMedia()` is process-local — CONFIRMED
+
+```
+src/services/voiceStudioService.js:113  let mediaImpl = null;
+src/services/voiceStudioService.js:114  const media = () => (mediaImpl ||= defaultMedia());
+src/services/voiceStudioService.js:116  function setMedia(m) { mediaImpl = m; }
+```
+
+`mediaImpl` is a module-scope variable in Node's per-process module registry. Part B's
+`node` process gets its own instance and the override dies with the process. The running
+`episode-api` is a separate process whose own instance lazily resolves `defaultMedia()` →
+`./rawClipMedia`, the real S3 layer. Nothing is written to disk, to configuration or to an
+environment variable, so there is no mechanism by which the override could reach the API or
+any production media service. The stub's upload is `uploaded.set(key, size)` — an in-memory
+`Map`, returning a `memory://` string. **No S3 request is made.**
+
+### 4. Part A verifies before it changes anything — CONFIRMED
+
+Sections 1 to 4 run before the single write at lines 134–135:
+
+| | |
+|---|---|
+| 1 | IMDSv2 instance id, shape-checked before it is compared or printed, equal to `i-016395bb5f7a51a0b` |
+| 2 | HEAD equals `b12526fe…`; `git status --porcelain` clean (exit status captured separately from the pipe) |
+| 3 | `.env` is a symlink resolving to `dev.env`; `dev.env` sha256 equals `76e3666a…`; `VOICE_STUDIO` ABSENT in **both** `dev.env` and `app.env` |
+| 4 | `/health` healthy and connected; `/_diag/health` on a loopback `DB_HOST`; no voice worker; **both dev gates** 404 with their exact codes; **both production gates** 404 with their exact codes |
+
+Any failure in these calls `fatal`, which prints `RESULT: STOPPED. No change was made.` and
+exits 1 before the `cp` and the append. `app.env` is only ever read.
+
+### 5. Part D restores regardless of B or C — CONFIRMED
+
+`D-cleanup.sh` reads nothing B produced except `ids.json`, and `D-rows.js` runs without it
+(`ids.json is missing; falling back to the marker slug alone`). Its failure handler records
+and continues:
+
+```
+bad() { printf 'NOT RESTORED: %s\n' "$*"; FAILED=1; }
+```
+
+so a failure in step 3, 4 or 5 does not skip the later steps. Its only hard exits are in
+step 0, when the instance cannot be confirmed or is not the dev box — before any change.
+The ordering matters: the flag is removed and the API restarted in **steps 1–2**, proven in
+step 3, and the rows are removed in **step 6**. A total failure of row cleanup therefore
+still leaves the flag restored and both gates closed.
+
+### 6. Cleanup scope — CONFIRMED, with one deliberate deviation
+
+Every statement is scoped by a bound id list. There is no unscoped `DELETE` or `UPDATE`,
+and no statement touches a table outside the fixture set.
+
+The deviation, stated plainly: **part D does not treat `ids.json` as the authority.** It
+finds the show by its marker slug in the database, derives episodes, registries and
+characters from that show, and uses `ids.json` only as a cross-check —
+
+```
+if (rec.show && rec.show !== show.id) fatal(`ids.json names show … but slug … is …. Stopping; report this.`);
+```
+
+— then refuses outright if it finds more than part B creates:
+
+```
+if (eps.length > 2 || regs.length > 3 || chars.length > 6) fatal('that is more than part B creates …');
+```
+
+This is deliberate. If part B dies between creating a row and writing `ids.json`, a
+file-driven cleanup would leave that row behind for good; deriving from the marker show
+cannot. The two guards above mean it still cannot widen beyond part B's own fixtures. If
+Evoni would rather it delete strictly the file's ids and orphan anything missing from it,
+that is a one-line change — but it trades a complete cleanup for a literal one.
+
+### 7. No production write, provider call, worker start, deployment or stray restart — CONFIRMED
+
+Complete outbound inventory, all four scripts:
+
+| Target | Method | What |
+|---|---|---|
+| `169.254.169.254` | PUT token, GET | IMDSv2 instance id |
+| `127.0.0.1:3002` | GET | `/health`, `/_diag/health`, both gate probes |
+| `primepisodes.com` | GET, unauthenticated | the two production gate probes |
+
+Nothing else. Zero occurrences of `aws`, `s3.`, `elevenlabs`, `nthropic`, `AI_GATEWAY`,
+`npm`, `deploy`, `sequelize-cli`, `db:migrate`, `.sync(`, a destructive DDL keyword, or any
+`curl` carrying a body (`-X POST`, `-d`, `--data` all zero). The only pm2 verbs are `jlist`
+(read) and `restart episode-api --update-env`: no `start`, `save`, `stop` or `delete`, and
+`episode-voice-worker` is not defined on dev in any case.
+
+One thing to expect rather than be surprised by: **part A can restart the dev API twice** —
+once normally, and a second time inside `restore()` if a post-change verification fails.
+Part D restarts it once. No other process is ever restarted, and both scripts fail if the
+pm2 process list changes.
+
+File mutations outside the database are exactly: `dev.env` (one appended line, removed by a
+targeted `sed -i`), a byte copy at `/home/ubuntu/dev.env.before-voice-test` (shredded by
+part D once `dev.env` is proven back at its baseline), and `/tmp/g.$$` for each gate probe.
+Nothing in the application tree is written.
+
+### 8. Failures stop and preserve the restoration — CONFIRMED
+
+Before part A's write, `fatal` exits 1 having changed nothing. After it, every failed
+verification — restart, health, database, either gate, production, the pm2 list — calls
+`restore()` first and then `fatal`. `restore()` deletes the flag line, falls back to the
+byte copy if the hash does not return, restarts, and prints the hash, the classifier and
+the gate. `B-fixtures.js` catches everything and prints where `ids.json` is and that part D
+must be run. `D-rows.js` stops at the first failed statement, prints what is still present,
+and says not to improvise. Restoring ABSENT is always a deletion, never a written `off`.
+
+### Verdict
+
+**GO.** Nothing in the decoded contents exceeds the authorized scope, and the only
+deviation from the eight conditions as worded is the cleanup-scope one in §6, which is
+narrower in effect and stated above for Evoni's call.
+
+One note on my own method, not on the payload: the one-line extraction I used in the last
+commit to prove the document's base64 matched the package was correct when the chunks were
+the end of the file, but it would over-read now that this section follows them. Extracting
+by heredoc boundary — what Evoni's paste actually does — gives `d6b73f42…` and the five
+published hashes, so the payload is unaffected.
+
+### Operator run order
+
+1. **Step P** (part C, bottom) from the laptop — both production gates 404 with their codes.
+2. `mkdir -p /home/ubuntu/voice-ident-test && cd /home/ubuntu/voice-ident-test && rm -f phase1b.b64`
+3. The four chunks, in order, checking the cumulative sha256 and line count after each. A mismatch means delete and paste again — never run.
+4. Unpack, and check the five file hashes.
+5. `cd /home/ubuntu/voice-ident-test && bash A-enable.sh`
+6. `cd /home/ubuntu/episode-metadata && NODE_ENV=production node /home/ubuntu/voice-ident-test/B-fixtures.js`
+7. Part C in the browser at 375px, using the episode id part B prints.
+8. `cd /home/ubuntu/voice-ident-test && bash D-cleanup.sh` — **whatever happened in 5 to 7, including a crash.**
+9. **Step P** again.
+
+Production Voice Studio activation remains unauthorized and is not part of this.
