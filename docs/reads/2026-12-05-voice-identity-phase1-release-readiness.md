@@ -2485,3 +2485,560 @@ controlled test plan and its cleanup are recorded earlier in this document; the
 source-row correction found during the safety review applies — `studio.createSource`
 cannot be used on dev, because it ffprobes and uploads to S3.
 
+
+---
+
+## Controlled development-only identity test: the package (authorized 2026-12-05)
+
+Evoni authorized one controlled development-only interactive acceptance session.
+This section is the material for it. Five files, in four parts:
+
+| Part | File | What it does | Who runs it |
+|---|---|---|---|
+| A | `A-enable.sh` | re-confirms the box, records the `dev.env` hash, adds `VOICE_STUDIO=on` to `dev.env` only, restarts only `episode-api`, proves dev is open while production stays closed | dev box |
+| B | `B-fixtures.js` | inserts the synthetic fixtures and drives takes through the real Voice Studio services | dev box |
+| C | `C-browser.md` | the 375px browser pass, with the exact text the page should show | Evoni's browser |
+| D | `D-cleanup.sh` + `D-rows.js` | restores `VOICE_STUDIO` to ABSENT, restarts the dev API, proves restoration three ways, then removes the synthetic rows in FK-safe order | dev box |
+
+### Two corrections to my own earlier plan
+
+**1. The source asset does not need a direct row insert after all.** The safety review
+recorded that `studio.createSource` cannot be used on dev, because it calls ffprobe and
+uploads to S3, and concluded the `voice_source_assets` row had to be inserted by hand.
+That conclusion was unnecessary. `voiceStudioService` exports `setMedia()`, the seam the
+integration suite already uses (`tests/integration/voiceStudioIdentity.integration.test.js:46`),
+which replaces the media layer **in the calling process only**. Part B injects a stub whose
+`upload` keeps the bytes in a `Map` and whose `probe` reads a JSON file, so nothing reaches
+S3 and ffprobe is never called — and the source still goes through `createSource`, keeping
+its sha256 de-duplication and its immutability. The running API is untouched: it still holds
+the real media layer. This is strictly better than a hand-written row, so part B uses it.
+
+**2. The page shows two different identity claims, and I had them confused.** The first
+dry run failed two of my own expectations. `take.speaker_identity` is what the association
+**recorded** (`storedIdentityState`), so it reads `unset` until a character is recorded —
+it is *not* where ambiguity appears. The live diagnosis is
+`view.identity_by_speaker[speaker_key]` (`matchSpeaker`), and that is where `ambiguous`,
+`not_found`, `no_show_scope` and `lookup_failed` live. Had I not dry-run this, part C would
+have told Evoni to look for "ambiguous" in the one place the UI will never show it, and a
+correct product would have been reported as a defect. Part B now asserts both fields
+separately, and part C states the distinction in a table.
+
+### Validated by dry run, not by assertion
+
+Both scripts were run end to end here, against a real PostgreSQL 16 cluster with the
+**actual migration tree** (all 211 migrations, both Voice Identity migrations included):
+
+```
+== 20261204120000-add-registry-character-speech-voice: migrated (0.006s)
+== 20261205120000-add-line-voice-association-registry-character: migrated (0.006s)
+```
+
+Part B, after the two expectation fixes: **24/24**.
+
+```
+PASS	B1 resolved	833f99b9-2643-4d93-ad1b-30cbaeb6e6b7
+PASS	B1b resolved in the page view	{"status":"resolved","reason_text":"This speaker is this character.",…,"display_name":"Guest (test)",…}
+PASS	B2 ambiguous records nothing	null
+PASS	B2b ambiguous in the page view	status=ambiguous, options=2 (Lala brand voice (test), Lala (test))
+PASS	B2c and the take records nothing yet	unset
+PASS	B3 unmatched records nothing	null
+PASS	B3b unmatched in the page view	status=not_found, options=0
+PASS	B3c and the take records nothing	unset
+PASS	B3d the picker lists the show's characters	4 character(s), available=true
+PASS	B4 independent take identities	833f99b9-… / null / null
+PASS	B5 mismatch refused	409 IDENTITY_KEY_MISMATCH ack={"registry_character_id":"833f99b9-…","character_key":"guest","speaker_key":"mrs. dubois"}
+PASS	B5b nothing was recorded by the refusal	null
+PASS	B5c an acknowledged mismatch is accepted	833f99b9-…, identity_set=true
+PASS	B5d filled in place, not re-associated	1 row(s), superseded_at=
+PASS	B6 the ambiguous take approves	current
+PASS	B6b the admin disambiguates	c4efbfcd-…, identity_set=true
+PASS	B6c the approval row is untouched	identical=true, state=current
+PASS	B6d a different character is refused	409 IDENTITY_ALREADY_SET
+PASS	B6e and it did not overwrite	c4efbfcd-…
+PASS	B7 beat 8 "Lala:" is ambiguous too	null
+PASS	B7b the old association is superseded	superseded_at=set, superseded_by=the new row
+PASS	B7c its approval is invalidated	state=invalid, invalidated_at=set, invalidated_reason=take_reassigned
+PASS	B8 no S3 object was written	4 key(s) held in memory, 0 sent
+PASS	B8b the source rows are stubs	episodes/…/voice/sources/fa86a1fd….wav | …
+
+24/24 passed.
+```
+
+Part D, on that same data, and then again for idempotence:
+
+```
+rows to remove: {"approvals":2,"associations":5,"candidates":4,"sources":4}
+
+ok    un-link superseded approvals  (2 row(s))
+ok    approvals  (2 row(s))
+ok    take revisions  (4 row(s))
+ok    un-link superseded associations  (5 row(s))
+ok    associations  (5 row(s))
+ok    takes  (4 row(s))
+ok    source assets  (4 row(s))
+ok    episodes  (1 row(s))
+ok    characters  (4 row(s))
+ok    registries  (2 row(s))
+ok    the show  (1 row(s))
+
+left behind: {"marker_shows":0,"episodes":0,"characters":0,"registries":0,"takes":0,"approvals":0,"sources":0}
+database now: {"shows":0,"episodes":0,"registry_characters":7,"registries":1,"takes":0,"approvals":0}
+
+RESULT: SYNTHETIC ROWS REMOVED.
+=== and again, idempotence ===
+no show with slug zzident-show: there is nothing of part B's left in this database.
+RESULT: NOTHING TO CLEAN UP.
+```
+
+The `registry_characters: 7, registries: 1` left standing in that last line were **already
+in the dry-run database before part B ran**, and part D did not touch them. That is the
+proof that its scoping holds: it removes what part B made and nothing else.
+
+One real defect was found in part D by the dry run, before Evoni ran anything. The first
+version used `WHERE episode_id = ANY(:e)`, which Sequelize expands as a comma list, not an
+array: `malformed array literal`. It failed on its **first** statement, deleted nothing, and
+printed the "report this rather than improvising recovery" path — the designed behaviour.
+Fixed to `IN (:e)`, with an empty list replaced by a uuid that cannot match.
+
+### The fixtures, and why each case is reachable
+
+One synthetic show (slug `zzident-show`), two registries **on that same show**, four
+characters, one episode carrying its script, four takes.
+
+| Case | How it is reached |
+|---|---|
+| resolved | `Guest:` → speaker key `guest`; exactly one in-show character keyed `guest` |
+| ambiguous | `Lala:` → `lala`; **two** in-show characters keyed `lala`, one per registry. Two registries are required: `registry_characters` is uniquely indexed on `(registry_id, character_key)` twice over, so one registry cannot hold the key twice |
+| not_found | `Mrs. Dubois:` → `mrs. dubois`; the character is keyed `mrs-dubois`. The matcher does no slug coercion, so these do not match |
+| mismatch | the `Mrs. Dubois` line with an explicit choice of the `guest` character → `409 IDENTITY_KEY_MISMATCH`, whose own `extra.acknowledge` block is then sent back, exactly as the contract specifies |
+
+### Isolation, stated plainly
+
+- The flag goes in `dev.env` **only**. `app.env` is not touched, so nothing propagates at
+  the next install.
+- The media layer is replaced in part B's process only. **No S3 write is attempted**, which
+  matters because the box's role is read-only on those buckets anyway.
+- The source asset is a JSON stub. It is **not audio**, and it is never evidence that audio
+  processing, upload, playback, recording or any provider call works. Do not press play:
+  `audio_url` is built by string interpolation from `BUCKET`/`REGION`, which are unset on
+  dev, so it points at a nonsense host.
+- Every DELETE in part D is scoped by an id read back from the database and re-checked
+  against the marker slug. There is no unscoped DELETE, and part D refuses outright if it
+  finds more rows than part B creates.
+- Restoring ABSENT is done by **deleting the line**, never by writing `off`. Proven three
+  ways: the `dev.env` sha256 returns to `76e3666a…`, the classifier reports `ABSENT`, and
+  the gate returns `404 VOICE_STUDIO_OFF`.
+
+### Run order
+
+1. **Step P** (part C, bottom) from Evoni's laptop — production gates closed.
+2. **Part A** on the dev box. It hard-stops before any write if the instance, SHA, working
+   tree, `.env` symlink, `dev.env` hash, flag state, health, local database, pm2 list or
+   either gate is not as expected. After the write, any failed verification restores the
+   flag and restarts before exiting.
+3. **Part B** on the dev box. It prints the episode id for the browser.
+4. **Part C** in the browser, at 375px.
+5. **Part D** on the dev box — **whatever happened in B or C, including a crash.**
+6. **Step P** again.
+
+### Delivery
+
+Pasted scripts have been corrupted by the terminal three times in this workstream, at a
+different place each time. The transport is therefore the one that has worked: gzip +
+base64, whose alphabet `[A-Za-z0-9+/=]` holds no shell metacharacter, so an injected
+character can break the decode or the hash but can never silently change what a script
+does. **Every chunk is hash-checked. A mismatch means delete and paste again — never run.**
+
+Setup:
+
+```bash
+mkdir -p /home/ubuntu/voice-ident-test && cd /home/ubuntu/voice-ident-test && rm -f phase1b.b64
+```
+
+Then paste the four chunks below, in order. After each one:
+
+```bash
+sha256sum phase1b.b64 | cut -d' ' -f1; wc -l < phase1b.b64
+```
+
+| After chunk | `phase1b.b64` sha256 | lines |
+|---|---|---|
+| #0 | `3b9e4435a273a94e776671fbdb53bba9d58c96f0218cb8ff48c2e0d3f1d37a19` | 70 |
+| #1 | `fcf6ccf23586e72811b853a6a7810ee8d0480e4dffe477a67505abbdfce12d11` | 140 |
+| #2 | `b7033f5573c7e458a72f9206cffc23cf168c64449cd5c48668561c78eb7409e7` | 210 |
+| #3 | `d6b73f425d3f0c55f9b46ca9c3100cc2f3f711cc54057dcf14a22bc7ee25d475` | 273 |
+
+Unpack only once the last line matches:
+
+```bash
+cd /home/ubuntu/voice-ident-test && base64 -d phase1b.b64 > phase1b.tgz && sha256sum phase1b.tgz | cut -d' ' -f1 && tar xzf phase1b.tgz && sha256sum A-enable.sh B-fixtures.js C-browser.md D-cleanup.sh D-rows.js
+```
+
+Expected, exactly:
+
+```
+f57d9a220fcccf04321f5041b96e5b99d423df13a699ddaf1ed1df5030c8b292
+7b3e53feb3e1116134c959f3a4f49025b8f3205d6999c5b59525aeaba90c7bed  A-enable.sh
+e9e2d36f934ec17880fd5d5691bfa90bc27192941834eaf0f31f4adbf207ec42  B-fixtures.js
+11b89af7edcf694642e1f01598a5243e3a0b818a41a3d64ae2583647d239de23  C-browser.md
+c9ec16e4e71669bf5bbe376469e5623037b4814e34a50e7b1659126b0dec5147  D-cleanup.sh
+6aab2337b6b5494d8b7f80c8b436093a331e503b001a603cc0812d3ccb6c584c  D-rows.js
+```
+
+Run as:
+
+```bash
+cd /home/ubuntu/voice-ident-test && bash A-enable.sh
+```
+
+```bash
+cd /home/ubuntu/episode-metadata && NODE_ENV=production node /home/ubuntu/voice-ident-test/B-fixtures.js
+```
+
+```bash
+cd /home/ubuntu/voice-ident-test && bash D-cleanup.sh
+```
+
+`B-fixtures.js` and `D-rows.js` must run from `/home/ubuntu/episode-metadata` with
+`NODE_ENV=production`: both refuse otherwise. That is not cosmetic — `dotenv` resolves
+`.env` from the working directory (the symlink to `dev.env`), and `NODE_ENV=production`
+selects the same `DB_*`-only configuration branch the API itself uses, so the scripts
+connect to exactly the database the running application is on. Neither prints a secret:
+they print the host, the database name and the PostgreSQL major, and nothing else from
+the configuration.
+
+### The payload
+
+#### chunk #0
+
+```bash
+cat >> /home/ubuntu/voice-ident-test/phase1b.b64 <<'B64'
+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
+B64
+```
+
+#### chunk #1
+
+```bash
+cat >> /home/ubuntu/voice-ident-test/phase1b.b64 <<'B64'
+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
+B64
+```
+
+#### chunk #2
+
+```bash
+cat >> /home/ubuntu/voice-ident-test/phase1b.b64 <<'B64'
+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
+B64
+```
+
+#### chunk #3
+
+```bash
+cat >> /home/ubuntu/voice-ident-test/phase1b.b64 <<'B64'
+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
+B64
+```
+
+### The acceptance matrix, to be filled with actual results
+
+Part B prints its own rows and writes them to `/home/ubuntu/voice-ident-test/B-results.json`.
+Part C's rows are Evoni's observations. Nothing below is filled in yet: the dry-run
+evidence above was measured on a throwaway PostgreSQL 16 cluster in the agent session, and
+it is **not** a result from the dev box. The dev box's own results replace it when the
+session runs.
+
+| # | Case | Expected | Actual (dev) | |
+|---|---|---|---|---|
+| A | dev gate open, production closed | dev 401, production both 404 with their codes | | |
+| B1–B1b | resolved | the one in-show `guest` character, by UUID | | |
+| B2–B2c | ambiguous | nothing recorded; two options offered | | |
+| B3–B3d | not found | nothing recorded; no options; picker still lists four | | |
+| B4 | independent take identities | three takes, three separate claims | | |
+| B5–B5d | mismatch | refused, then accepted on acknowledgement, filled in place | | |
+| B6–B6e | approval preserved | approval row byte-identical, still `current` | | |
+| B7–B7c | reassociation | old row superseded, approval `invalid` / `take_reassigned` | | |
+| B8–B8b | isolation | no S3 write; the source is a stub | | |
+| C1–C5 | the line chips | the exact text in part C's table | | |
+| C6–C8 | the picker and take chips | two options on the ambiguous line only | | |
+| C9 | 375px | no horizontal scroll; the mismatch sentence readable | | |
+| C10–C11 | approval states on screen | `current` preserved; the moved take `invalid` | | |
+| D | restoration | `dev.env` back to `76e3666a…`, ABSENT, both gates 404 | | |
+| D | rows | every synthetic row gone, nothing else touched | | |
+| P | production | unchanged, before and after | | |
+
+### Standing
+
+Production Voice Studio activation is **not** authorized and is not part of this. Nothing
+in this package touches production: the only production contact is an unauthenticated GET
+that reads two gate responses.
