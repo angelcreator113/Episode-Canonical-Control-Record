@@ -729,12 +729,22 @@ and what only enabled use can.
 
 | Suite | Tests | What it covers |
 | --- | --- | --- |
-| `tests/unit/utils/speechVoiceIdentity.test.js` | 42 (7 describes) | the pure matcher, no I/O |
-| `tests/integration/voiceStudioIdentity.integration.test.js` | 27 | service and route against real PostgreSQL |
-| `tests/integration/voiceStudioIdentityMigration.integration.test.js` | 5 | the migration, on PostgreSQL 15 **and** 17 |
-| `frontend/.../DialogueLibrary.identity.test.jsx` | 17 | the component in jsdom, API mocked |
-| `frontend/src/lib/voiceStudioView.test.js` | 11 | the read-model shaping |
-| **Total** | **102** | `Tests` 1309 suites / 18 268 tests green; PG 17 job 4 suites / 42 tests |
+| `tests/unit/utils/speechVoiceIdentity.test.js` | **64** (runner-reported) | the pure matcher, no I/O |
+| `tests/integration/voiceStudioIdentity.integration.test.js` | 27 (source-counted) | service and route against real PostgreSQL |
+| `tests/integration/voiceStudioIdentityMigration.integration.test.js` | 5 (source-counted) | the migration, on PostgreSQL 15 **and** 17 |
+| `frontend/.../DialogueLibrary.identity.test.jsx` | **17** (runner-reported) | the component in jsdom, API mocked |
+| `frontend/src/lib/voiceStudioView.test.js` | **11** (runner-reported) | the read-model shaping |
+| **Total** | **124** | `Tests` 1309 suites / 18 268 tests green; PG 17 job 4 suites / 42 tests |
+
+*Count provenance (reconciled 2026-12-05).* An earlier draft of this assessment
+put the matcher suite at 42 and the total at 102. **That was wrong**: 42 came
+from a pattern match over the source that missed tests whose declaration does
+not start the line. The runner is authoritative — `npx jest
+tests/unit/utils/speechVoiceIdentity.test.js` reports `Tests: 64 passed, 64
+total`, and `npx vitest run` reports 17 + 11 = 28 for the two frontend suites.
+The two integration figures are still source-counted, because running them needs
+a database; the PG 17 job's `suites 4; tests 42` corroborates the migration
+suite's 5 within its own total. **64 was the original figure and it stands.**
 
 ## Settled by existing evidence
 
@@ -796,3 +806,123 @@ and what only enabled use can.
 
 None of this is authorized by the Phase A acceptance, and no part of it was
 performed.
+
+---
+
+# Phase 1B testing-environment and workflow audit (read-only)
+
+Read-only audit, 2026-12-05. Nothing was created, changed, activated or written.
+The earlier suggestion to open the gate in production for a read-only
+`studioView` request is **withdrawn**: the freeze is a side effect of the flag,
+not of the request, so a read-only request is not a read-only change.
+
+## 1. An isolated environment already exists: the dev box
+
+`docs/runbooks/dev-environment.md`, Tasks #3716 / #3717 / #3781. **Recommendation:
+exercise Voice Studio there, not in production.** What makes it genuinely
+isolated:
+
+| Property | Dev box |
+| --- | --- |
+| Database | **Its own local PostgreSQL 17** (`episode_metadata`, role `episode_dev`), bound to `127.0.0.1` only |
+| Production DB credential | **None on the box** since 2026-11-05. Its only production database access is `episode-metadata/dev/refresh-readonly` (`dev_refresh_ro`: SELECT only, read-only sessions, connection limit 2) used by the refresh |
+| Data | A copy of production, restored by `refresh-dev-db.sh` (`pg_dump` read-only, session/token tables cleared, row counts compared) |
+| App | pm2 `episode-api` on `127.0.0.1:3002`, `NODE_ENV=production` (pinned three ways), nginx serving `https://dev.primepisodes.com` |
+| Workers | `ecosystem.dev.config.js` defines **only** `episode-api` and `episode-worker`. There is no `episode-voice-worker` on dev at all, and the dev worker is **off by default** (`GENERATION_WORKER_ENABLED` unset) |
+| Providers | **No AI or media API key.** AI features return 503. `voiceStudioService` makes no provider call of any kind — no ElevenLabs, no Anthropic |
+| Deploy path | SSM by instance tag, GitHub OIDC, no SSH, no static AWS keys |
+
+So **item 5 is answered: yes, with workers stopped and with no provider access
+— both are the dev box's default state, not something to arrange.**
+
+**One hard limit.** The box role can **read** the five `-dev` buckets and
+**cannot write or delete** in them, and S3 bucket names are listed as "not
+configured". Voice Studio's intake (`POST /:episodeId/sources`) uploads to S3
+after probing with `ffprobe`, so **the upload path cannot work on dev**
+(`AccessDenied`). `legacy-import` is also out, since it downloads and probes.
+The acceptance plan below therefore avoids media entirely.
+
+## 2. Script tab → Voice Studio functionality comparison
+
+Script tab, `scriptVoiceClipRoutes` + `scriptVoiceClipsService`:
+`GET /:episodeId` (`listClips`), `POST /:episodeId` (`saveClip`),
+`DELETE /:episodeId/:clipId` (`removeClip`). The two writes carry the `frozen`
+middleware; **the read does not.**
+
+| Script-tab capability | With Voice Studio on | Verdict |
+| --- | --- | --- |
+| List a line's clips | Unaffected — `listClips` is not frozen | **Available** |
+| Teleprompter playback | Switches source entirely: approved studio takes only, and the old clips **never** play. A line with no approved take is silent | **Fully replaced** |
+| Record a line's audio | `saveClip` → 409 `VOICE_CLIPS_FROZEN`. The studio equivalent is a four-step flow: upload source → create take → associate to the line → approve | **Partially replaced** — the capability exists, the one-step workflow does not |
+| Replace a clip | New take + approve, with supersession and approval invalidation | **Partially replaced** |
+| Remove a clip | `removeClip` → 409. Studio equivalent: remove take / revoke approval | **Partially replaced** |
+| **Record from the microphone, in the page** | **No equivalent.** There is no `getUserMedia` or `MediaRecorder` anywhere under `frontend/src/components/VoiceStudio/` or in `VoiceStudio.jsx`. Voice Studio accepts an **uploaded file** only. Mic capture lives in `TeleprompterReader.jsx` and the Script tab, and both save through `voiceClipsApi` to `script_voice_clips` — which is frozen | **MISSING** |
+| Bring old clips forward | `POST /:episodeId/legacy-import` exists and imports `script_voice_clips` into sources and takes | **Covered** (but needs S3 download + ffprobe) |
+
+**The gap that matters most, and it is a UI gap, not a data one.**
+`VOICE_CLIPS_FROZEN` is **handled nowhere in the frontend** — it appears in no
+component and in no API wrapper. `voiceClipsApi` has exactly one 409 pattern,
+`isNotReady`, and it is keyed to `MIGRATION_PENDING`, which is what makes the
+pages hide recording. Nothing is keyed to the freeze. So with Voice Studio on,
+the Script tab and the Teleprompter **still show their microphones**, a take can
+be recorded, and the save then fails on an unhandled 409. Nothing is corrupted,
+but the recording is lost and the user is told nothing useful.
+
+This is a pre-existing condition of Voice Studio B1, not of Voice Identity
+Phase 1, and it is a decision for Evoni rather than a defect to fix unasked.
+
+## 3. Risks
+
+| Risk | Assessment |
+| --- | --- |
+| **Authentication** | Dev signs in against **production's Cognito pool and app client** (no dev pool, Evoni 2026-11-10). A dev login is a real production auth event, and anyone who can sign in to production can sign in to dev. No data risk; it is not an isolated identity boundary |
+| **Episode data** | Dev holds a **copy of production data**. Writes there never reach production, but the next refresh **destroys** anything added, so synthetic rows are disposable by design. The copy's freshness is whatever the last refresh left; this session cannot read its date |
+| **Approvals** | Approving on dev writes dev rows only. Worth watching deliberately: an identity-only fill must leave an approval untouched, and re-association must still supersede and invalidate |
+| **Feature flags** | `VOICE_STUDIO=on` on dev means editing `~/.config/episode-dev/app.env` and `pm2 restart episode-api --update-env`. A dev config change, reversible, and **not** authorized by this audit |
+| **Shared database** | None for the app. The only shared surface is the refresh's read-only production role, used by the refresh alone |
+| **Unintended production connection** | Structurally prevented for the database (no production credential on the box). Two real production touchpoints remain: **Cognito** (auth) and **S3 reads** of production's media buckets |
+| **Naming trap** | Production's RDS instance is named `episode-control-dev` and its media buckets are named `…-dev`. Anything that picks a target by the word "dev" can land on production. Verify by endpoint and instance id, never by name |
+| **Box size** | 1.9 GiB RAM + 1 GiB swap. The frontend is built off the box because building on it exhausted memory once |
+
+## 4. Smallest realistic browser acceptance scenario
+
+On the dev box, with the gate open there and nowhere else. It avoids S3 and
+`ffprobe` by inserting synthetic rows directly into the **local** database, which
+is what makes it feasible at all.
+
+**Setup (SQL on the dev box's local database, no media):**
+1. One synthetic `voice_source_assets` row: a plausible `s3_key` that need not
+   exist, `source_kind`, a sha256, a duration. Nothing plays it; a take with no
+   playable audio already renders as a note.
+2. Two synthetic `line_voice_candidates` from that source — enough to prove
+   per-take independence, which is the finding-1 and finding-2 regression.
+3. Pick **one** episode from the production copy whose script has: a line whose
+   speaker matches exactly one live in-show character; a line whose speaker
+   matches **two** (the show with two live registries makes this real, which is
+   the whole point of using the copy); and a line matching none.
+
+**Browser, as ADMIN on `https://dev.primepisodes.com`:**
+4. Open Voice Studio → Dialogue Library. Confirm the three lines show resolved /
+   ambiguous / not-found with the right words, from **real registry data**.
+   This alone closes gap (c).
+5. Associate take 1 to the resolved line; confirm the identity is recorded by
+   UUID and the display is right.
+6. On the ambiguous line, confirm the chooser lists both characters with their
+   registry titles and that nothing resolved itself.
+7. Choose a character whose key differs from the speaker: confirm the two-step
+   warning, then confirm it records.
+8. Associate take 2 to the same line as take 1: both rows visible, each with its
+   own actions; confirm one and check the other is untouched.
+9. Approve take 1, then fill identity on it: the approval must be unchanged.
+10. Re-associate take 1 to another line: supersession and approval invalidation.
+11. At 375px, check the identity row wraps and both actions stay reachable.
+12. Observe the freeze deliberately: with the gate open, try a Script-tab
+    recording **on dev** and watch the unhandled 409 described above. That is
+    the evidence for the decision, not a test of a fix.
+
+**Teardown:** close the gate on dev, or simply run a refresh, which replaces the
+local database wholesale.
+
+**What this still does not cover:** the real upload path (S3 write denied on
+dev), playback of real audio, performance against a long script on production
+hardware, and anything about production's own gate state.
