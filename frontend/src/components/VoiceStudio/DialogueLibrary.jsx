@@ -7,9 +7,16 @@
  *
  * Scope: This Episode. All Episodes is shown but not offered until the
  * library across episodes (S6) exists.
+ *
+ * One exception to read-only, by Evoni's ruling of 2026-12-05 (Voice
+ * Identity Phase 1): each line shows which Registry Character its speaker
+ * is, and an admin can record that character here. It writes one column on
+ * an existing association (no take, revision or approval is touched) and
+ * goes through the same tie call the rest of the page uses. One take per
+ * request, never a bulk write (Evoni's review of PR #4017, finding 2).
  */
 import { useEffect, useMemo, useState } from 'react';
-import { Play, Square, ArrowRight } from 'lucide-react';
+import { Play, Square, ArrowRight, UserCheck, UserX, AlertTriangle } from 'lucide-react';
 import { voiceStudioApi, explainError } from '../../lib/voiceStudioApi';
 import { takeRange, formatMs } from '../../lib/voiceStudioView';
 
@@ -31,7 +38,193 @@ function outcome(a) {
 }
 const when = (ts) => (ts ? new Date(ts).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '');
 
-export default function DialogueLibrary({ episodeId, arranged, statusLabel, audition, onOpenLine }) {
+/** A character, for a picker: the name, with its key and registry so two of a name are told apart. */
+const charLabel = (c) => `${c.display_name || c.character_key}${c.character_key ? ` · ${c.character_key}` : ''}${c.registry_title ? ` · ${c.registry_title}` : ''}`;
+
+/**
+ * Who this line's speaker is (Voice Identity Phase 1; Evoni, 2026-12-05,
+ * revised after her review of PR #4017).
+ *
+ * The character is read, never decided here: `line.identity` is the server's
+ * live match for the script's speaker, and every tied take carries its own
+ * `speaker_identity`. Both come from the server on every read.
+ *
+ * ONE ROW PER TIED TAKE (finding 1). A take whose character is recorded and
+ * a take whose is not sit side by side, each with its own state and its own
+ * actions. No take's state hides another's, and nothing is suppressed
+ * because some other take on the line has been recorded.
+ *
+ * ONE TAKE PER WRITE (finding 2). Each row confirms its own take, in one
+ * request. There is no loop and no bulk action, so there is no way for a
+ * later failure to leave an earlier take changed behind an unrefreshed page.
+ * Every attempt that was not a mismatch warning ends in a reload, so what
+ * is shown afterwards is what the server has — including after a stale
+ * conflict (the take was re-tied, or its identity recorded, elsewhere).
+ *
+ * A character whose key is not the script's label can be chosen on purpose,
+ * but the server refuses the first attempt with the mismatch spelled out,
+ * and the confirmation sends the server's own acknowledgement back
+ * unchanged: the character, ITS KEY and the speaker label, all as reviewed.
+ * If any of the three has changed since, the warning is given again
+ * (finding: acknowledgement staying bound to what was reviewed).
+ */
+function TakeIdentity({ episodeId, line, take, scriptRevision, canEdit, match, chooseFrom, canChoose, onChanged, onMessage }) {
+  const [pick, setPick] = useState('');
+  const [ack, setAck] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const identity = take.speaker_identity || null;
+  const label = take.label || 'take';
+
+  const write = async (characterId, acknowledgement) => {
+    setBusy(true);
+    let warned = false;
+    try {
+      await voiceStudioApi.tie(episodeId, take.id, {
+        scriptRevision, beatNumber: line.beat_number, lineIndex: line.line_index,
+        registryCharacterId: characterId, mismatchAck: acknowledgement || null,
+      });
+      setAck(null);
+      setPick('');
+    } catch (err) {
+      const body = err?.response?.data || {};
+      if (body.code === 'IDENTITY_KEY_MISMATCH' && body.acknowledge) {
+        // Not an error to report: the server is asking for the mismatch to be
+        // confirmed, and it names exactly what the confirmation is for. It is
+        // kept as sent, never rebuilt here.
+        warned = true;
+        setAck({ ...body.acknowledge, display_name: body.display_name, registry_title: body.registry_title });
+      } else {
+        console.error('[VoiceStudio] the speaker was not recorded:', err);
+        onMessage(explainError(err, 'The speaker was not recorded. Nothing was changed.'));
+      }
+    } finally {
+      setBusy(false);
+    }
+    // Nothing was written for a mismatch warning, so the page stays as it is
+    // and keeps the warning. Everything else — written or refused — reloads,
+    // so a conflict can never leave the page showing something the server
+    // does not have.
+    if (!warned) await onChanged();
+  };
+
+  // Already recorded: say who, and keep saying when it no longer holds.
+  if (identity && identity.status !== 'unset') {
+    return (
+      <span className={`vs-ident-who vs-ident-who--${identity.status}`} data-testid={`vs-ident-take-${line.key}-${take.id}`}>
+        {identity.status === 'resolved' ? <UserCheck size={13} aria-hidden="true" /> : <AlertTriangle size={13} aria-hidden="true" />}
+        {' '}
+        <span className="vs-faint">{label}:</span>
+        {' '}
+        {identity.display_name || 'recorded character'}
+        {identity.status !== 'resolved' && <> — {identity.reason_text}</>}
+        {identity.status === 'resolved_key_mismatch' && <> The script says “{line.speaker_key}”.</>}
+        {identity.status === 'resolved' && !identity.voice_configured && <span className="vs-faint"> · no speech voice set</span>}
+      </span>
+    );
+  }
+
+  if (!canEdit) {
+    return (
+      <span className="vs-ident-who vs-ident-who--unset" data-testid={`vs-ident-take-${line.key}-${take.id}`}>
+        <UserX size={13} aria-hidden="true" />
+        {' '}
+        <span className="vs-faint">{label}:</span> no character recorded
+      </span>
+    );
+  }
+
+  return (
+    <span className="vs-ident-take" data-testid={`vs-ident-take-${line.key}-${take.id}`}>
+      <span className="vs-ident-who vs-ident-who--unset">
+        <UserX size={13} aria-hidden="true" />
+        {' '}
+        <span className="vs-faint">{label}:</span> no character recorded
+      </span>
+
+      {ack && (
+        <span className="vs-warn" role="alert" data-testid={`vs-ident-ack-${line.key}-${take.id}`}>
+          The script says “{ack.speaker_key || line.speaker_key}”, but {ack.display_name}’s key is “{ack.character_key}”
+          {ack.registry_title ? ` (${ack.registry_title})` : ''}. Record this character for {label} anyway?
+          <button type="button" className="vs-btn vs-btn--quiet" disabled={busy}
+            onClick={() => write(ack.registry_character_id, ack)} data-testid={`vs-ident-ack-yes-${line.key}-${take.id}`}>
+            Record anyway
+          </button>
+          <button type="button" className="vs-link" disabled={busy} onClick={() => setAck(null)} data-testid={`vs-ident-ack-no-${line.key}-${take.id}`}>
+            Cancel
+          </button>
+        </span>
+      )}
+
+      {!ack && match?.status === 'resolved' && (
+        <button type="button" className="vs-btn vs-btn--quiet" disabled={busy}
+          onClick={() => write(match.resolved.registry_character_id, null)} data-testid={`vs-ident-confirm-${line.key}-${take.id}`}>
+          Confirm {match.resolved.display_name}
+        </button>
+      )}
+
+      {!ack && match?.status !== 'resolved' && canChoose && (
+        <>
+          <label className="vs-filter">
+            <span className="vs-faint">{match?.status === 'ambiguous' ? 'Which character' : 'Choose a character'}</span>
+            <select value={pick} onChange={(e) => setPick(e.target.value)} disabled={busy} data-testid={`vs-ident-pick-${line.key}-${take.id}`}>
+              <option value="">Not chosen</option>
+              {chooseFrom.map((c) => (
+                <option key={c.registry_character_id} value={c.registry_character_id}>{charLabel(c)}</option>
+              ))}
+            </select>
+          </label>
+          <button type="button" className="vs-btn vs-btn--quiet" disabled={busy || !pick}
+            onClick={() => write(pick, null)} data-testid={`vs-ident-use-${line.key}-${take.id}`}>
+            Use this character
+          </button>
+        </>
+      )}
+    </span>
+  );
+}
+
+/**
+ * The line's identity block: what the script's speaker resolves to, then one
+ * row per tied take. Nothing is worked out here; see TakeIdentity.
+ */
+function SpeakerIdentity({ episodeId, line, scriptRevision, canEdit, showCharacters, showCharactersAvailable = true, onChanged, onMessage }) {
+  const match = line.identity;
+  const tied = (line.takes || []).filter((t) => t.association_id != null);
+  const options = match?.status === 'ambiguous' ? (match.options || []) : [];
+  const chooseFrom = options.length ? options : (showCharacters || []);
+  // A choice is offered only where there is a show to choose within and the
+  // show's characters were actually read. A list that is empty because the
+  // read failed is not a list of none (finding 3).
+  const canChoose = canEdit
+    && match?.status !== 'no_show_scope'
+    && match?.status !== 'lookup_failed'
+    && (options.length > 0 || showCharactersAvailable)
+    && chooseFrom.length > 0;
+
+  return (
+    <div className="vs-ident" data-testid={`vs-ident-${line.key}`}>
+      <span className={`vs-ident-who vs-ident-who--${match?.status || 'unset'}`} data-testid={`vs-ident-state-${line.key}`}>
+        {match?.status === 'resolved' ? <UserCheck size={13} aria-hidden="true" /> : <UserX size={13} aria-hidden="true" />}
+        {' '}
+        {match?.status === 'resolved'
+          ? <>{match.resolved.display_name}{!match.resolved.voice_configured && <span className="vs-faint"> · no speech voice set</span>}</>
+          : (match?.reason_text || 'No character is recorded for this speaker yet.')}
+      </span>
+
+      {tied.map((take) => (
+        <TakeIdentity key={take.id} episodeId={episodeId} line={line} take={take} scriptRevision={scriptRevision}
+          canEdit={canEdit} match={match} chooseFrom={chooseFrom} canChoose={canChoose}
+          onChanged={onChanged} onMessage={onMessage} />
+      ))}
+
+      {canEdit && !tied.length && match?.status === 'resolved' && (
+        <span className="vs-faint">Tie a take to this line to record it.</span>
+      )}
+    </div>
+  );
+}
+
+export default function DialogueLibrary({ episodeId, arranged, statusLabel, audition, onOpenLine, scriptRevision = null, canEdit = false, onChanged = () => {}, onMessage = () => {} }) {
   const [speaker, setSpeaker] = useState('all');
   const [status, setStatus] = useState('all');
   const [query, setQuery] = useState('');
@@ -114,6 +307,9 @@ export default function DialogueLibrary({ episodeId, arranged, statusLabel, audi
                     <span className={`vs-line-status vs-line-status--${l.status}`}>{statusLabel[l.status]}</span>
                   </div>
                   <p className="vs-lib-words">{l.words}</p>
+                  <SpeakerIdentity episodeId={episodeId} line={l} scriptRevision={scriptRevision} canEdit={canEdit}
+                    showCharacters={arranged.showCharacters} showCharactersAvailable={arranged.showCharactersAvailable !== false}
+                    onChanged={onChanged} onMessage={onMessage} />
                   <div className="vs-row">
                     {approved ? (
                       <span className="vs-lib-approved">

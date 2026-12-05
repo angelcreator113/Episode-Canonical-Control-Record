@@ -42,6 +42,10 @@ describe('Voice Studio boundaries', () => {
       'src/migrations/20261028100000-create-episode-edit-tables.js',
       // V2's footage jobs point at the extracted source they made (a foreign key only).
       'src/migrations/20261030120000-create-voice-footage-jobs.js',
+      // Voice identity Phase 1 (Evoni, 2026-12-05): one nullable column on
+      // line_voice_associations, pointing at registry_characters(id). It
+      // names that one Voice Studio table and adds nothing else to it.
+      'src/migrations/20261205120000-add-line-voice-association-registry-character.js',
     ].sort());
   });
 
@@ -50,9 +54,20 @@ describe('Voice Studio boundaries', () => {
     expect(code).not.toMatch(/UPDATE\s+voice_source_assets/i);
     expect(code).not.toMatch(/UPDATE\s+line_voice_candidate_revisions/i);
     expect(code).not.toMatch(/DELETE\s+FROM\s+(voice_source_assets|line_voice_)/i);
+    // Superseding, and ONE more shape since Voice Identity Phase 1 (Evoni,
+    // 2026-12-05): filling in which Registry Character the line's speaker
+    // is, on a take that is already tied to that very line. It writes that
+    // one column and updated_at, nothing else -- no line, no hash, no
+    // revision -- which is why no approval is invalidated by it. The
+    // accompanying WHERE is checked below: NULL -> a value, once.
     for (const m of code.matchAll(/UPDATE\s+line_voice_associations\s+SET\s+([^`]*?)\s+WHERE/gi)) {
-      expect(m[1]).toMatch(/^(superseded_at = NOW\(\), updated_at = NOW\(\)|superseded_by = :to)$/);
+      expect(m[1]).toMatch(/^(superseded_at = NOW\(\), updated_at = NOW\(\)|superseded_by = :to|registry_character_id = :identityId, updated_at = NOW\(\))$/);
     }
+    // The identity fill is the only write of that column, and it can only
+    // ever turn NULL into a value: it never overwrites one.
+    const fills = [...code.matchAll(/UPDATE\s+line_voice_associations\s+SET\s+registry_character_id = :identityId, updated_at = NOW\(\)\s+WHERE\s+([^`]*?)\s+RETURNING/gi)];
+    expect(fills).toHaveLength(1);
+    expect(fills[0][1].replace(/\s+/g, ' ').trim()).toBe('id = :id AND registry_character_id IS NULL');
     for (const m of code.matchAll(/UPDATE\s+line_voice_approvals\s+SET\s+([^`]*?)\s+WHERE/gi)) {
       expect(m[1]).toMatch(/^(superseded_at = NOW\(\), updated_at = NOW\(\)|superseded_at = NOW\(\), superseded_by = :byId, updated_at = NOW\(\)|invalidated_at = NOW\(\), invalidated_reason = :reason, updated_at = NOW\(\)|revoked_at = NOW\(\), revoked_by = :userId, updated_at = NOW\(\))$/);
     }
