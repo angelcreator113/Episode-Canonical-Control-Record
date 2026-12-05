@@ -133,13 +133,34 @@ That snapshot was taken **before** the 08:08 deploy, so its `SequelizeMeta` coun
 is 416; the post-deploy measurement in §3 is 417. The Voice Studio counts are
 unaffected by that deploy.
 
-*Derived, not measured:* the counts are still zero now. Every writer to these
-tables is a `/api/v1/voice-studio` route, and all of them answer 404 unless
-`VOICE_STUDIO=on` (see §7). No Voice Studio UI has ever been reachable in
-production.
+**These are historical, not current.** The figures above are true as of
+06:26:17 UTC today. This session cannot take a fresh count, so **whether
+`line_voice_associations` is still empty right now is unverified.**
 
-**Consequence for the release:** the migration adds a column to an empty table.
-There is nothing to backfill, nothing to rewrite, and no row-level risk.
+An earlier draft argued it must still be zero, because every writer is a
+`/api/v1/voice-studio` route and those 404 unless `VOICE_STUDIO=on`. That
+argument is sound in its structure but rests on the flag being off, which §7 now
+records as **unverified**. It is therefore not offered as a conclusion. The
+honest statement of the remaining uncertainty:
+
+- If `VOICE_STUDIO` is off (expected), the count is still 0 and the migration
+  adds a column to an empty table: nothing to backfill, nothing to rewrite, no
+  row-level risk.
+- If `VOICE_STUDIO` were on and the studio had been used in the last 11 hours,
+  there could be associations. **The migration's behaviour does not change**: the
+  `ADD COLUMN` has no default, so it is catalog-only on PostgreSQL 17 whatever
+  the row count, every existing row reads NULL, and no row is rewritten. What
+  would change is the acceptance picture, not the risk of the migration.
+- Either way, **the migration is safe for both cases.** The count matters for
+  what Phase A should expect to see, not for whether to migrate.
+
+**How to close it:** the flag probe in §7 (one authenticated GET, no secret
+revealed) settles the flag; a fresh scheduled `db-snapshot` at 06:17 UTC
+tomorrow, or a dispatched `db-counts`, settles the count. The Deploy Plan phase
+settles neither — it reports the base commit and the pending migration, not rows
+or flags (§11). If neither the count nor the flag has been
+verified by the time the deploy is authorized, that uncertainty stands and is
+recorded here rather than assumed away.
 
 ## 5. `registry_character_id` is not on production
 
@@ -233,45 +254,135 @@ nginx: active
 Because step 12 restarts a worker only if it was already online, this release
 leaves both stopped. Nothing in it starts a worker.
 
-**Flags.** Diagnostics never prints the box's environment, so flag values are
-not directly measurable. Derived from the code and from the data:
+### Flags: not concluded from empty tables
 
-- `VOICE_STUDIO` is **not** `on`. `voiceStudioRoutes` answers every route with
-  404 `VOICE_STUDIO_OFF` unless it is, and every Voice Studio table has zero
-  rows, which could not be true of a studio that had ever been usable.
-- `VOICE_FROM_FOOTAGE` gates the footage worker and its routes; untouched by
-  this release, and the worker is not running.
-- **This release introduces no new flag.** Every new code path sits behind the
-  same `VOICE_STUDIO` gate.
+An earlier draft of this report inferred that `VOICE_STUDIO` is off because every
+Voice Studio table holds zero rows. **That inference is withdrawn.** Empty tables
+are consistent with the flag being off, but also with it being on and unused, so
+they are not evidence of a flag value. The flag state is **unverified** in this
+report.
+
+**The approved mechanism that can verify both values.** The Diagnostics workflow
+deliberately never prints an `.env` value, `pm2 env` or `pm2 describe`, so no
+check in it can read a flag, and none should be added. The safe verification is
+**behavioural, through the gated endpoints**, signed in as ADMIN in the browser
+(or any authenticated client). Each reveals one boolean and no value, and changes
+nothing:
+
+| Probe | Off | On |
+| --- | --- | --- |
+| `GET /api/v1/voice-studio/status` | 404 `{"code":"VOICE_STUDIO_OFF"}` | 200 `{"data":{"on":true}}` |
+| `GET /api/v1/voice-footage/:episodeId/status` | 404 `{"code":"VOICE_FROM_FOOTAGE_OFF"}` | 200 with the episode's job status |
+
+A router-level gate in `voiceStudioRoutes` runs before every route including
+`/status`, so the 404 is definitive: it cannot be produced by a missing episode
+or a permission problem (those are 403 or a different 404 body). The footage gate
+is the conjunction `VOICE_FROM_FOOTAGE=on AND VOICE_STUDIO=on`, so a 404 there
+means at least one of the two is off, and it should be read together with the
+Voice Studio probe rather than alone.
+
+This probe belongs in the Phase A acceptance checklist (§9), i.e. **after** the
+deploy. Before the deploy it can be run exactly as it stands, against the current
+release, since both endpoints exist today — the deploy does not create them.
+
+**Expected behaviour while Voice Studio is off**
+
+- *API:* every route under `/api/v1/voice-studio` answers **404** with
+  `{"success": false, "error": "Voice Studio is not switched on", "code":
+  "VOICE_STUDIO_OFF"}`. The gate precedes `requireAuth`-protected handlers, so
+  no identity work, database read or AI call happens.
+- *Frontend:* `VoiceStudio` renders its `vs-load-error` panel reading "Voice
+  Studio isn't switched on yet. Until it is, the Teleprompter keeps using the
+  voice clips recorded on the Script tab." On the off code the **Try again**
+  button is deliberately suppressed, so there is no retry loop. The Dialogue
+  Library, and therefore every identity control added by this release, is never
+  mounted.
+- *Script tab, unchanged:* `scriptVoiceClipRoutes` freezes the old voice clips
+  with a 409 `VOICE_CLIPS_FROZEN` **only while Voice Studio is on**. With it off,
+  recording, replacing and removing Script-tab clips keeps working as it does
+  today. This is a reason activation must stay a separate, deliberate decision:
+  switching the flag on changes the Script tab's behaviour as well.
+- *Footage:* every route under `/api/v1/voice-footage` answers 404
+  `VOICE_FROM_FOOTAGE_OFF`, and `episode-voice-worker` is not running (measured
+  above).
+
+**This release introduces no new flag**, and must not change either value. Every
+new code path sits behind the same `VOICE_STUDIO` gate. The deploy sequence in §6
+contains no flag edit and no worker start; a worker is restarted only if it was
+already online, and neither is.
 
 **Landing state after deploy:** the column exists and is unused; the Dialogue
-Library remains unreachable; producers see no change. Activation is a separate
-decision.
+Library remains unreachable; producers see no change on either the Voice or the
+Script tab.
 
 ## 8. Rollback procedure (data-preserving)
 
 The release adds one nullable column to an empty table, so there is nothing to
-undo in the data. The boundaries:
+undo in the data. The schema change is **additive and is preserved by every path
+below.**
 
-- **Preferred — revert the code, keep the schema.** Revert PR #4017 on GitHub,
-  merge the revert, and run Deploy on it. The old code never selects
-  `registry_character_id`, so it runs correctly against the migrated schema.
-  A revert must **keep the migration file**: a range that deletes or changes one
-  stops in Plan.
-- **By hand on the box**, if the site must come back before a revert can be
-  merged. As `ubuntu` in `/home/ubuntu/episode-metadata`:
-  `git reset --hard 5e056ac7550b8ed9d2abd4781735ac5d4277ace1`, restore
-  `frontend/dist` from the deploy step's `dist-backup-…`, then
-  `pm2 restart episode-api-prod-hotfix` and check `/health`. Leave
-  `episode-worker` and `episode-voice-worker` stopped.
-- **Never run the migration's `down` as part of a rollback.** The runbook's rule,
-  and it matters here even though `down` is narrow (it drops only this column):
-  today the table is empty so it would lose nothing, but the moment any identity
-  has been recorded it is destructive, and the code-only rollback never needs it.
+### 8.1 When a rollback is required
+
+Rolling back is the answer to a *failure of the deployed release*, not to a
+failure inside the deploy. Judge it by where the run stopped:
+
+- **The run stopped before step 9 (Migrate).** Nothing on production changed.
+  No rollback: read the run summary, fix the cause, start a new run.
+- **The run stopped after Migrate but before or during Deploy.** The schema is
+  ahead of the code, which is harmless here (the old code never names the new
+  column). No rollback is required; the run may be repeated for the same target.
+- **Rollback is required** when the release is live and one of these holds:
+  the API fails `/health` or the public health check after the restart; ADMINs
+  cannot load Producer Mode, the Script tab or a character profile; the
+  Script-tab voice clips stop accepting recordings (which would mean
+  `VOICE_STUDIO` was switched on inadvertently — see §7); or any Phase A
+  acceptance step in §9 fails.
+- **Rollback is *not* required** for anything confined to the Dialogue Library
+  or identity resolution, because with the flag off none of it is reachable.
+  Fix that forward.
+
+### 8.2 The approved rollback: revert the PR and deploy the revert
+
+This is the default and the only path that should be used unless the site is
+down. Runbook §6, "Preferred": revert PR #4017 on GitHub, merge the revert, and
+run the Deploy workflow on it. It deploys the revert like any other commit, with
+its own snapshot and approval.
+
+- **The migration file must stay.** A revert commit removes the model, service,
+  route and frontend changes and leaves `src/migrations/` exactly as it is. A
+  range that deletes, modifies or renames a migration file **stops in Plan** by
+  design.
+- The column survives the revert, unused and nullable. That is correct and
+  intended: the old code never selects it.
+- Because Migrate runs before Deploy, the old code has already been running
+  against the new schema, so going back to it needs no schema change at all.
+
+### 8.3 Emergency containment only: manual git reset on the box
+
+**Not a rollback procedure — containment**, for the case where the site must
+come back before a revert can be reviewed and merged. Evoni's action, on the
+box, as `ubuntu` in `/home/ubuntu/episode-metadata`:
+
+1. `git reset --hard 5e056ac7550b8ed9d2abd4781735ac5d4277ace1`
+2. restore `frontend/dist` from the deploy step's `dist-backup-…-<sha12>`
+3. `pm2 restart episode-api-prod-hotfix`, then check `/health`
+
+Leave `episode-worker` and `episode-voice-worker` stopped. This leaves `main`
+still carrying the commit, so the next Deploy run ships it again until a revert
+is merged; it is therefore a bridge to §8.2, never the end state. The database
+stays migrated.
+
+### 8.4 Boundaries that hold in every case
+
+- **Never run the migration's `down`.** It is the runbook's standing rule, and it
+  applies here even though `down` is narrow (it drops only this column) and today
+  would lose nothing against an empty table: the moment any identity has been
+  recorded it is destructive, and no rollback path above needs it. Not in a
+  rollback, not in containment, not to "clean up".
 - **Snapshot restore** (`deploy-b12526fe8586-…`) is only for *damaged data*. It
-  creates a new instance, and it loses every write made since the snapshot was
-  taken. An additive nullable column on an empty table cannot damage data, so
-  this path should not be needed.
+  creates a new instance and loses every write since the snapshot was taken. An
+  additive nullable column on an empty table cannot damage data, so this path
+  should not be reached.
 - **Not applicable:** the Camera Roll make-safety containment (runbook §6.1).
   Both the target and the rollback target are far past #3739.
 - **The only destructive operation in the whole sequence** is step 14's pruning
@@ -284,14 +395,24 @@ undo in the data. The boundaries:
 
 1. `https://primepisodes.com/health` → 200, `"status":"healthy"`,
    `"environment":"production"`, `"database":"connected"`.
-2. Sign in as ADMIN. Open any episode, then `/episodes/:episodeId/voice`.
-   Expect the switched-off state ("Voice Studio isn't switched on here.").
-   No console errors.
-3. Open a Registry Character's profile and confirm the speech-voice panel from
+2. **Verify both flags (the §7 probe).** Signed in as ADMIN:
+   `GET /api/v1/voice-studio/status` must answer **404
+   `VOICE_STUDIO_OFF`**, and `GET /api/v1/voice-footage/<an episode id>/status`
+   must answer **404 `VOICE_FROM_FOOTAGE_OFF`**. A 200 from either means the
+   deploy changed a flag, which it must not: stop and treat it as a §8.1
+   rollback trigger. Record both results — this is the measurement that closes
+   the uncertainty in §4 and §7.
+3. Open any episode, then `/episodes/:episodeId/voice`. Expect the switched-off
+   panel ("Voice Studio isn't switched on yet. Until it is, the Teleprompter
+   keeps using the voice clips recorded on the Script tab.") with **no Try again
+   button**. No console errors.
+4. Open a Registry Character's profile and confirm the speech-voice panel from
    #4016 still renders unchanged.
-4. Open Producer Mode and one episode's script. Confirm nothing about the
-   producer-facing pages has changed.
-5. Confirm no new `ai_usage_logs` rows are attributable to any of the above.
+5. Open Producer Mode and one episode's Script tab. Confirm the producer-facing
+   pages are unchanged, **and that recording a Script-tab voice clip still
+   works** — a 409 `VOICE_CLIPS_FROZEN` there would mean Voice Studio was
+   switched on (§7).
+6. Confirm no new `ai_usage_logs` rows are attributable to any of the above.
    Identity resolution makes no AI call.
 
 ### Phase B — only under a separate authorization that switches `VOICE_STUDIO=on`
@@ -381,3 +502,40 @@ cover everything above:
 3. **Dispatchable Diagnostics checks** `db`, `db-schema`, `db-counts` — these
    would answer §4 and §5 as of right now. Dispatching is not authorized for
    this session and none was dispatched.
+4. **The flag probe** in §7 — two authenticated GETs, available today against
+   the current release, revealing one boolean each and no secret.
+
+No new verification mechanism was built, and none is needed.
+
+### What the Deploy Plan phase settles, and what it does not
+
+The Plan phase is the pre-migration evidence step. It **does** confirm, read-only
+and on the box, immediately before the snapshot and the migration:
+
+- production's current base commit (`old_sha`), which must equal
+  `5e056ac7550b8ed9d2abd4781735ac5d4277ace1`;
+- the range: `PLAN_COMMITS=1`;
+- the pending migration by name: `PLAN_MIGRATIONS=1` and
+  `PLAN_MIGRATION=20261205120000-add-line-voice-association-registry-character.js`;
+- that the ledger agrees with the deployed code (`check-pending-migrations.js`
+  exits 0), stopping the run otherwise.
+
+It **does not** report row counts and **does not** report flag values. So after
+Plan, the pending-migration and base-commit facts are settled, while the two
+items in §4 and §7 remain open until the Phase A probe. That gap is stated, not
+assumed shut.
+
+## 12. Scope of this release
+
+- The release target is **exactly one commit**, `b12526fe8586c3cb6b75dad9de7aacca133a0803`,
+  carrying **PR #4017 only**. `main` is at that commit and nothing has entered
+  since the merge.
+- **This document's own branch is a review artifact and is not part of the
+  release.** It sits on `claude/voice-identity-phase1-release-readiness`
+  (commit `e82b4d711`), has no pull request, and must not be merged into `main`
+  before the deploy: merging it would move `main` off the approved target and the
+  Deploy run's pin would refuse it.
+- `claude/speech-voice-identity-association`, the merged source branch, is kept
+  at `c6ec89817183a9107394b99b07069c57d33d68e2` and is not deleted.
+- Not authorized, and not done: production deployment, production migration, any
+  feature-flag change, worker activation, ElevenLabs binding, any provider call.
