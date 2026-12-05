@@ -31,9 +31,12 @@ describe('Step 3 CP6 — characterRegistry.js anchor file Tier 1 sweep', () => {
   // Generate and Deepen), requireAuth + aiRateLimiter.
   // 41: +1 for POST /characters/:id/interior/apply (saving what Generate All's
   // preview drafted; no AI call), requireAuth.
-  test('every handler line carries requireAuth (41 router.<verb> definitions)', () => {
+  // 43: +2 for GET and PUT /characters/:id/speech-voice (Voice Identity PR1,
+  // Evoni 2026-12-04): which provider voice says their lines. Both
+  // requireAuth + authorize(['ADMIN']); no AI call, so no aiRateLimiter.
+  test('every handler line carries requireAuth (43 router.<verb> definitions)', () => {
     const handlers = SRC.match(/^router\.(get|post|put|patch|delete)\([^\n]+/gm) || [];
-    expect(handlers.length).toBe(41);
+    expect(handlers.length).toBe(43);
     handlers.forEach((line) => {
       expect(line).toMatch(/\brequireAuth\b/);
     });
@@ -83,9 +86,11 @@ describe('Step 3 CP6 — characterRegistry.js anchor file Tier 1 sweep', () => {
       const handlers = SRC.match(/^router\.(get|post|put|patch|delete)\([^\n]+/gm) || [];
       const writes = handlers.filter((line) => !/^router\.get\(/.test(line));
       const reads = handlers.filter((line) => /^router\.get\(/.test(line));
-      expect(writes.length).toBe(35);
+      // 36 writes / 7 reads since Voice Identity PR1 added PUT and GET
+      // /characters/:id/speech-voice, both ADMIN like every line here.
+      expect(writes.length).toBe(36);
       writes.forEach((line) => expect(line).toMatch(/requireAuth,\s*authorize\(\['ADMIN'\]\)/));
-      expect(reads.length).toBe(6);
+      expect(reads.length).toBe(7);
       reads.forEach((line) => expect(line).toMatch(/requireAuth,\s*authorize\(\['ADMIN'\]\)/));
       expect((SRC.match(/authorize\(\['ADMIN'\]\)/g) || []).length).toBe(writes.length + reads.length);
     });
