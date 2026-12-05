@@ -2229,6 +2229,60 @@ verify, `pm2 save`.
 - **No unapproved fixes during recovery.** If something is broken that these
   three do not cover, it is reported.
 
+### Pre-dispatch checks as measured (2026-12-05, by Evoni on the dev box)
+
+Delivered as the gzip+base64 blob at the second attempt; step 3 matched exactly
+(`ee89d72ee30b123c47928499413ca17ad3492603936986cea6ff4793d8ccc8e8`, 97 lines).
+The terminal injected `>` characters into the blob's echo again and it made no
+difference, which is the point of the transport: base64 has no character with
+shell meaning, so a stray one can only break the decode or the hash.
+`RESULT: PRE-DISPATCH CHECKS PASSED.`
+
+| # | Check | Measured | Verdict |
+|---|---|---|---|
+| 1 | Instance, base SHA, clean tree | `i-016395bb5f7a51a0b`; `.env` → `dev.env`; live tree **exactly** `36163822241c0c6ce5028e1eee58c9b7beec8266`; **0** modified paths (git exit 0) | PASS, `BASE CONFIRMED.` |
+| 2 | ≥ 2048 MiB free | **11801 MiB** free on `/` — 5.8× the requirement, and room for the fourth tree | PASS |
+| 3 | Pending inventory is only the two | ledger **416** applied rows, **407** files in the live tree, **no live-tree file unapplied**, 416 − 407 = the **9** retired names and nothing else; both target names report **not applied** | PASS |
+| 4 | `.prev` swap and recovery target | `.prev` currently holds `c5acd25a7150de3edd9759034bbc15d13eacd8fc`, which the swap will overwrite with `36163822…`; no `.next`, `.failed` or `.bad` tree is present | PASS |
+| 5 | Local PostgreSQL 17, gates closed | `episode_metadata` on `127.0.0.1/32:5432`, **PostgreSQL 17.11**; `/health` 200 healthy + connected; `404 VOICE_STUDIO_OFF`; `404 VOICE_FROM_FOOTAGE_OFF` | PASS |
+| 6 | Production not a target | settled from `deploy-dev.yml` above | PASS |
+| 7 | No unexpected migration, dependency or config change | settled from the range above | PASS |
+
+**The inventory arithmetic closes exactly.** 407 live-tree files, all applied;
+416 applied rows; the 9 excess names are **set-identical** to
+`RETIRED_APPLIED` in `preflight-dev-deploy.sh` (`diff` of the two sorted lists is
+empty). So there is no tenth unmatched name for the preflight to refuse, nothing
+in the live tree is pending, and the target's pending set is exactly the two
+reviewed migrations — not by assumption, by subtraction. The ledger has grown
+415 → 416 since it was read on 2026-11-21, consistent with the one migration
+installed by the 2026-12-02 deploy.
+
+`.prev` holding an older commit confirms the correction recorded above: it is
+irrelevant to this deploy's recovery, because the swap deletes it and writes
+`36163822…` in its place before the new app is started.
+
+### GO — execution-ready
+
+All seven pre-dispatch checks pass. Nothing is dispatched by this session; the
+dispatch is Evoni's, and it is:
+
+> **Actions → Deploy to Development → Run workflow**
+> Branch: `main`
+> `commit`: `b12526fe8586c3cb6b75dad9de7aacca133a0803`
+
+Expected sequence in the run: select (on `main`, CI-verified) → build the
+frontend off the box → stage five files to `deploys/dev/<sha>/` → read-only
+preflight (disk 11801 MiB ≫ 2048; memory; ledger not ahead) → stop
+`episode-api` and `episode-worker` → stage the tree, `npm ci`, unpack `dist`,
+write `dev.env` → **apply the two migrations before the swap**, expecting
+`pending before: 2`, two `== … migrated` lines, `db:migrate exit 0`,
+`pending after: 0`, `MIGRATIONS OK` → swap (live → `.prev`) → start → verify
+(loopback-only `:3002`, `/health` healthy + connected + `production`,
+`/api/v1/shows` 401/403) → `pm2 save`.
+
+Watch for `MIGRATIONS OK` and the verify block in the on-box output: those two
+decide which post-run path applies.
+
 ### After a successful deployment
 
 Re-run the baseline paste (section *Dev live baseline*) and confirm, in its own
