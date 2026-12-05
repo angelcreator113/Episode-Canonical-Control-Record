@@ -1253,34 +1253,46 @@ identity boundary.
 
 ---
 
+
 ## Dev live baseline: operator procedure (read-only)
 
-Evoni's ruling of 2026-12-05 ("Phase 1B Dev Preflight Ruling"). The architecture
-findings above are accepted; what remains is a live read-only baseline of the dev
-box, taken by Evoni because no agent session can reach it (AWS credentials are
-invalid here, the network policy refuses `dev.primepisodes.com`, and the
-Diagnostics workflow targets the production instance only).
+Evoni's rulings of 2026-12-05 ("Phase 1B Dev Preflight Ruling", then "Four
+Safety Corrections"). The architecture findings above are accepted; what remains
+is a live read-only baseline of the dev box, taken by Evoni because no agent
+session can reach it (AWS credentials are invalid here, the network policy
+refuses `dev.primepisodes.com`, and the Diagnostics workflow targets the
+production instance only).
 
-**No new diagnostics infrastructure, no AWS permission change.** This is one
-paste over an access method that already exists: an interactive shell on the box
-(SSH on port 22 from Evoni's IP, or `aws ssm start-session`), both documented in
-`docs/runbooks/dev-environment.md`. Nothing is added to the repository, the box or
-AWS; the script below lives only in this document.
+**This supersedes the first version of this section, filed at `4692f6ada`.** That
+one is replaced rather than kept beside this one, so there is no chance of
+pasting the uncorrected script. The four corrections are: the host gate is now
+fatal; a gate is closed only on the exact status *and* the exact JSON code; an
+unhealthy application, a voice process, a dirty tree or any unreadable critical
+state now produces NO-GO; and duplicate, commented-out, conflicting or
+unreadable flag declarations are detected and reported.
+
+**No new diagnostics infrastructure, no AWS permission change, no script in the
+repository.** This is one paste over an access method that already exists: an
+interactive shell on the box (SSH on port 22 from Evoni's IP, or
+`aws ssm start-session`), both documented in `docs/runbooks/dev-environment.md`.
+The script lives only in this document.
 
 ### What it does and does not do
 
-It reads. It runs `curl` against loopback, `git rev-parse`, `pm2 ls`, `ss -ltn`,
-one `SELECT` of server metadata, and `grep` for two named keys in two files.
-It writes no file, changes no flag, restarts nothing, runs no `pm2 save`, inserts
-no row, creates no recording and contacts no provider. The only state it leaves
-behind is two files under `/tmp` that it deletes itself.
+It reads. It runs `curl` against loopback and the instance metadata service,
+`git rev-parse` and `git status`, `pm2 ls`, `ss -ltn`, `sha256sum`, one `SELECT`
+of server metadata, and `grep` for two named keys in two files. It writes no
+file, changes no flag, restarts nothing, runs no `pm2 save`, inserts no row,
+creates no recording and contacts no provider. The only state it leaves behind is
+a handful of files under `/tmp` that it deletes itself.
 
 **Credentials.** The database login is sourced into a subshell and passed to
 `psql` through `PGPASSWORD`, exactly as `scripts/dev-db/preflight-dev-deploy.sh`
 already does; no value is printed. `/_diag/health` reports `DB_HOST`, `DB_NAME`
 and `DB_SSL` and no secret, and it answers loopback requests only. The only
 environment lines printed are `VOICE_STUDIO=` and `VOICE_FROM_FOOTAGE=`, which
-are named in the `grep` pattern — nothing else from either file is read out.
+are named in the `grep` pattern — nothing else from either file is read out, and
+the integrity check prints `sha256sum` hashes, which expose nothing.
 
 ### The paste
 
@@ -1294,45 +1306,82 @@ set -uo pipefail
 EXPECT_INSTANCE=i-016395bb5f7a51a0b
 APP=/home/ubuntu/episode-metadata
 CONF=/home/ubuntu/.config/episode-dev
-stop=0
+nogo=0
 say() { printf '%s\n' "$*"; }
-stopif() { say "STOP: $*"; stop=1; }
+fatal() { say "NO-GO (fatal): $*"; say "=== RESULT: NO-GO. Stopped before any database or configuration read. Nothing was changed. ==="; exit 2; }
+nogoif() { say "NO-GO: $*"; nogo=1; }
 
-say "=== 1. HOST ==="
+# --- 1. HOST. Any failure here ends the run before anything else is read. ---
+say "=== 1. HOST (fatal gate) ==="
 TOK=$(curl -s -m 5 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' || true)
-IID=$(curl -s -m 5 -H "X-aws-ec2-metadata-token: $TOK" http://169.254.169.254/latest/meta-data/instance-id || true)
+IID=$(curl -s -m 5 -H "X-aws-ec2-metadata-token: ${TOK:-none}" http://169.254.169.254/latest/meta-data/instance-id || true)
 say "instance-id: ${IID:-UNREADABLE}   expected: $EXPECT_INSTANCE"
-[ "$IID" = "$EXPECT_INSTANCE" ] || stopif "this is not the dev instance (or the id could not be read). Run nothing further."
+[ -n "${IID:-}" ] || fatal "the instance id could not be read, so the host cannot be confirmed as the dev box."
+[ "$IID" = "$EXPECT_INSTANCE" ] || fatal "this is not the dev instance."
+ENVTARGET=$(readlink -f "$APP/.env" 2>/dev/null || true)
+say ".env resolves to: ${ENVTARGET:-MISSING}   expected: $CONF/dev.env"
+[ "${ENVTARGET:-}" = "$CONF/dev.env" ] || fatal ".env does not resolve to $CONF/dev.env."
 say "hostname: $(hostname)"
-say ".env symlink: $(readlink -f "$APP/.env" 2>/dev/null || echo MISSING)"
-[ "$(readlink -f "$APP/.env" 2>/dev/null)" = "$CONF/dev.env" ] || stopif ".env does not resolve to $CONF/dev.env"
 say "dev-only markers: dev-db=$([ -d /home/ubuntu/dev-db ] && echo yes || echo NO)  nginx-dev-site=$([ -f /etc/nginx/sites-enabled/dev-site-https.conf ] && echo yes || echo NO)"
+say "HOST CONFIRMED."
 
+# --- 2. APPLICATION ---
 say ""
 say "=== 2. APPLICATION ==="
-say "dev API SHA: $(git -C "$APP" rev-parse HEAD 2>/dev/null || echo UNREADABLE)"
-say "working tree: $(git -C "$APP" status --porcelain 2>/dev/null | wc -l) modified path(s)"
+SHA=$(git -C "$APP" rev-parse HEAD 2>/dev/null || true)
+say "dev API SHA: ${SHA:-UNREADABLE}"
+[ -n "${SHA:-}" ] || nogoif "the dev application SHA could not be read (critical state unreadable)."
+GITOUT=$(git -C "$APP" status --porcelain 2>/dev/null); GITRC=$?
+DIRTY=$(printf '%s' "${GITOUT:-}" | grep -c . || true)
+say "working tree: ${DIRTY} modified path(s)"
+if [ "$GITRC" -ne 0 ]; then nogoif "the dev working tree could not be read (critical state unreadable)."
+elif [ "$DIRTY" -ne 0 ]; then nogoif "the dev working tree is dirty (${DIRTY} path(s)); the box is not at a clean commit."
+fi
 say "--- pm2 ---"
-pm2 ls 2>/dev/null || say "pm2 UNREADABLE"
-say "voice worker defined on dev: $(grep -c "episode-voice-worker" "$APP/ecosystem.dev.config.js" 2>/dev/null) occurrence(s) (expected 0)"
+PM2=$(pm2 ls 2>/dev/null || true)
+if [ -z "${PM2:-}" ]; then
+  say "pm2 UNREADABLE"; nogoif "pm2 state could not be read (critical state unreadable)."
+else
+  printf '%s\n' "$PM2"
+  printf '%s\n' "$PM2" | grep -qi 'voice' && nogoif "pm2 lists a voice process; no voice worker is expected on dev." || true
+  printf '%s\n' "$PM2" | grep -q 'episode-api' || nogoif "pm2 does not list episode-api."
+fi
+if [ -r "$APP/ecosystem.dev.config.js" ]; then
+  VW=$(grep -c 'episode-voice-worker' "$APP/ecosystem.dev.config.js" || true)
+  say "episode-voice-worker in ecosystem.dev.config.js: ${VW:-0} occurrence(s) (expected 0)"
+  [ "${VW:-0}" -eq 0 ] || nogoif "ecosystem.dev.config.js defines a voice worker."
+else
+  nogoif "ecosystem.dev.config.js is unreadable (critical state unreadable)."
+fi
 say "--- GET /health (loopback) ---"
-curl -s -m 10 http://127.0.0.1:3002/health; echo
+HC=$(curl -s -m 10 -o /tmp/h.$$ -w '%{http_code}' http://127.0.0.1:3002/health || echo 000)
+HB=$(cat /tmp/h.$$ 2>/dev/null || true); rm -f /tmp/h.$$
+say "HTTP $HC  body: ${HB:-<none>}"
+case "$HC:$HB" in
+  200:*'"status":"healthy"'*'"database":"connected"'*) say "application: healthy, database connected" ;;
+  200:*'"database":"connected"'*'"status":"healthy"'*) say "application: healthy, database connected" ;;
+  *) nogoif "the application is not demonstrably healthy with its database connected (HTTP $HC)." ;;
+esac
 say "--- GET /_diag/health (loopback only; no credentials in its body) ---"
-DIAG=$(curl -s -m 10 http://127.0.0.1:3002/_diag/health || true)
-printf '%s\n' "$DIAG"
+DC=$(curl -s -m 10 -o /tmp/d.$$ -w '%{http_code}' http://127.0.0.1:3002/_diag/health || echo 000)
+DIAG=$(cat /tmp/d.$$ 2>/dev/null || true); rm -f /tmp/d.$$
+say "HTTP $DC"
+printf '%s\n' "${DIAG:-<none>}"
+[ "$DC" = "200" ] && [ -n "${DIAG:-}" ] || nogoif "/_diag/health did not answer 200 with a body (critical state unreadable)."
 
+# --- 3. DATABASE ---
 say ""
 say "=== 3. DATABASE ==="
-case "$DIAG" in
-  *rds.amazonaws.com*) stopif "the running process names an RDS host in DB_HOST." ;;
+case "${DIAG:-}" in
+  *rds.amazonaws.com*) nogoif "the running process names an RDS host in DB_HOST." ;;
 esac
-case "$DIAG" in
+case "${DIAG:-}" in
   *'"DB_HOST":"127.0.0.1"'*) say "process DB_HOST: 127.0.0.1 (as expected)" ;;
-  *) stopif "the running process's DB_HOST is not 127.0.0.1 (see the body above)." ;;
+  *) nogoif "the running process's DB_HOST is not 127.0.0.1." ;;
 esac
-case "$DIAG" in
+case "${DIAG:-}" in
   *'"DB_NAME":"episode_metadata"'*) say "process DB_NAME: episode_metadata (as expected)" ;;
-  *) stopif "the running process's DB_NAME is not episode_metadata (see the body above)." ;;
+  *) nogoif "the running process's DB_NAME is not episode_metadata." ;;
 esac
 say "--- server identity, read with the app's own login (never printed) ---"
 PG=$(
@@ -1349,91 +1398,206 @@ PG=$(
     || echo "__UNREADABLE__"
 )
 say "${PG:-__UNREADABLE__}"
-case "$PG" in
+case "${PG:-}" in
+  __NOT_LOCAL__) nogoif "the dev database login is not for a local host." ;;
   episode_metadata*127.0.0.1*PostgreSQL\ 17*) say "endpoint, identity and major: as expected" ;;
-  *) stopif "the database is not local PostgreSQL 17 episode_metadata, or could not be read." ;;
+  *) nogoif "the database is not local PostgreSQL 17 episode_metadata, or could not be read (critical state unreadable)." ;;
 esac
 say "listening sockets on 5432 / 3002 (expect 127.0.0.1 only):"
-ss -ltn | awk 'NR==1 || /:5432|:3002/'
+ss -ltn | awk 'NR==1 || /:5432|:3002/' || nogoif "the listening sockets could not be read."
 
+# --- 4. FEATURE FLAGS AS CONFIGURED ---
 say ""
-say "=== 4. VOICE_STUDIO AS CONFIGURED (these two files only) ==="
-for f in "$CONF/dev.env" "$CONF/app.env"; do
-  for k in VOICE_STUDIO VOICE_FROM_FOOTAGE; do
-    if [ ! -r "$f" ]; then say "$f -> $k: FILE UNREADABLE"; continue; fi
-    line=$(grep -nE "^[[:space:]]*${k}=" "$f" || true)
-    if [ -z "$line" ]; then say "$f -> $k: ABSENT"; else say "$f -> $k: SET  [$line]"; fi
+say "=== 4. VOICE FLAGS AS CONFIGURED (these two files only) ==="
+# Prints, per file and key: the number of real declarations, each one with its
+# line number verbatim, and any commented-out line. ABSENT and explicitly set
+# are recorded differently, because they are restored differently.
+decl_count=0
+flagreport() { # $1 file  $2 key  -> echoes "STATE|value"
+  local f="$1" k="$2" n c
+  if [ ! -r "$f" ]; then echo "UNREADABLE|"; return; fi
+  n=$(grep -cE "^[[:space:]]*${k}=" "$f" 2>/dev/null); n=${n:-0}
+  c=$(grep -cE "^[[:space:]]*#[[:space:]]*${k}=" "$f" 2>/dev/null); c=${c:-0}
+  case "$n" in
+    0) [ "$c" -eq 0 ] && echo "ABSENT|" || echo "ABSENT_WITH_COMMENT|${c}" ;;
+    1) echo "SET|$(grep -E "^[[:space:]]*${k}=" "$f" | head -1 | sed -e "s/^[[:space:]]*${k}=//" | tr -d '\r' | sed -e 's/[[:space:]]*$//')" ;;
+    *) echo "DUPLICATE|${n}" ;;
+  esac
+}
+for k in VOICE_STUDIO VOICE_FROM_FOOTAGE; do
+  for f in "$CONF/dev.env" "$CONF/app.env"; do
+    r=$(flagreport "$f" "$k"); st=${r%%|*}; val=${r#*|}
+    case "$st" in
+      ABSENT)              say "$f  $k: ABSENT (restore by DELETING the added line)" ;;
+      ABSENT_WITH_COMMENT) say "$f  $k: ABSENT, but ${val} commented-out line(s) mention it:"
+                           grep -nE "^[[:space:]]*#[[:space:]]*${k}=" "$f"
+                           nogoif "$k in $(basename "$f") has a commented-out declaration; the starting state needs review before anything is changed." ;;
+      SET)                 say "$f  $k: SET to [${val}] — verbatim line(s):"
+                           grep -nE "^[[:space:]]*${k}=" "$f"
+                           decl_count=$((decl_count+1))
+                           case "$val" in
+                             off|OFF|Off) ;;
+                             *) nogoif "$k in $(basename "$f") is set to [${val}], which is neither absent nor off." ;;
+                           esac ;;
+      DUPLICATE)           say "$f  $k: ${val} DECLARATIONS — all of them:"
+                           grep -nE "^[[:space:]]*${k}=" "$f"
+                           nogoif "$k is declared ${val} times in $(basename "$f"); which one wins is not something to guess." ;;
+      UNREADABLE)          say "$f  $k: FILE UNREADABLE"
+                           nogoif "$(basename "$f") is unreadable, so its flag state is unknown (critical state unreadable)." ;;
+    esac
   done
 done
+# Conflict between the two files, for VOICE_STUDIO specifically.
+DEVS=$(flagreport "$CONF/dev.env" VOICE_STUDIO); APPS=$(flagreport "$CONF/app.env" VOICE_STUDIO)
+say "dev.env vs app.env for VOICE_STUDIO: [${DEVS}] vs [${APPS}]"
+if [ "${DEVS%%|*}" = "SET" ] && [ "${APPS%%|*}" = "SET" ] && [ "${DEVS#*|}" != "${APPS#*|}" ]; then
+  nogoif "dev.env and app.env declare different VOICE_STUDIO values; the effective value is not safely predictable."
+fi
+say "--- integrity, so restoration can be proven byte-for-byte (hashes expose nothing) ---"
+sha256sum "$CONF/dev.env" "$CONF/app.env" 2>/dev/null || nogoif "the configuration files could not be hashed (critical state unreadable)."
 
+# --- 5. EFFECTIVE GATE ---
 say ""
 say "=== 5. EFFECTIVE GATE (unauthenticated loopback; the router gate answers before requireAuth) ==="
 VS=$(curl -s -m 10 -o /tmp/vs.$$ -w '%{http_code}' http://127.0.0.1:3002/api/v1/voice-studio/status || echo 000)
-say "GET /api/v1/voice-studio/status -> HTTP $VS  body: $(cat /tmp/vs.$$ 2>/dev/null | head -c 300)"
+VSB=$(cat /tmp/vs.$$ 2>/dev/null || true); rm -f /tmp/vs.$$
+say "GET /api/v1/voice-studio/status -> HTTP $VS  body: ${VSB:-<none>}"
+case "$VS" in
+  404) case "$VSB" in
+         *'"code":"VOICE_STUDIO_OFF"'*) say "Voice Studio gate: CLOSED (404 + VOICE_STUDIO_OFF)" ;;
+         *) nogoif "Voice Studio answered 404 but not with VOICE_STUDIO_OFF; an unrelated or malformed 404 is not a closed gate." ;;
+       esac ;;
+  401) nogoif "Voice Studio is ALREADY ON on dev (401 = the gate let the request reach requireAuth)." ;;
+  000) nogoif "the Voice Studio probe failed to complete (no HTTP response)." ;;
+  *)   nogoif "Voice Studio answered HTTP $VS, which is neither 404 nor 401." ;;
+esac
 VF=$(curl -s -m 10 -o /tmp/vf.$$ -w '%{http_code}' http://127.0.0.1:3002/api/v1/voice-footage/00000000-0000-0000-0000-000000000000/status || echo 000)
-say "GET /api/v1/voice-footage/<zero-uuid>/status -> HTTP $VF  body: $(cat /tmp/vf.$$ 2>/dev/null | head -c 300)"
-rm -f /tmp/vs.$$ /tmp/vf.$$
-case "$VS" in 404) ;; 401) stopif "Voice Studio is ALREADY ON on dev (401 = the gate let the request through to requireAuth)." ;; *) stopif "Voice Studio gate response was $VS, neither 404 nor 401." ;; esac
-case "$VF" in 404) ;; *) stopif "Voice From Footage gate response was $VF, not 404." ;; esac
+VFB=$(cat /tmp/vf.$$ 2>/dev/null || true); rm -f /tmp/vf.$$
+say "GET /api/v1/voice-footage/<zero-uuid>/status -> HTTP $VF  body: ${VFB:-<none>}"
+case "$VF" in
+  404) case "$VFB" in
+         *'"code":"VOICE_FROM_FOOTAGE_OFF"'*) say "Voice From Footage gate: CLOSED (404 + VOICE_FROM_FOOTAGE_OFF)" ;;
+         *) nogoif "Voice From Footage answered 404 but not with VOICE_FROM_FOOTAGE_OFF; an unrelated or malformed 404 is not a closed gate." ;;
+       esac ;;
+  000) nogoif "the Voice From Footage probe failed to complete (no HTTP response)." ;;
+  *)   nogoif "Voice From Footage answered HTTP $VF, not 404." ;;
+esac
 
+# --- RESULT ---
 say ""
-if [ "$stop" -eq 0 ]; then say "=== RESULT: baseline collected, no stop condition. ==="; else say "=== RESULT: STOP — one or more conditions above failed. Change nothing. ==="; fi
+if [ "$nogo" -eq 0 ]; then
+  say "=== RESULT: BASELINE COLLECTED. Every gate above passed; no NO-GO condition. ==="
+  say "Explicit VOICE_* declarations found: ${decl_count} (0 means both flags are absent in both files)."
+else
+  say "=== RESULT: NO-GO. One or more conditions above failed. Change nothing on the box. ==="
+fi
 PREFLIGHT
 ```
 
-### Reading the result
+### Correction 1: section 1 is a fatal gate
 
-| Section | What to record | Expected |
+If the instance id cannot be read, or is not `i-016395bb5f7a51a0b`, or `.env`
+does not resolve to `/home/ubuntu/.config/episode-dev/dev.env`, the script prints
+`NO-GO (fatal)` and **exits 2 before any database or configuration read**. The
+`psql` call, the `/_diag/health` call and both `grep`s over the environment files
+are all after that gate, so an unconfirmed host never reaches them. Exercised:
+run on a host that is not the dev box, the whole output is the host section, one
+`NO-GO (fatal)` line and `exit=2`.
+
+### Correction 2: a gate is closed only on the status *and* the code
+
+| Observed | Verdict |
+|---|---|
+| `404` with `"code":"VOICE_STUDIO_OFF"` | gate CLOSED — the only pass |
+| `404` with any other body (`{"error":"Not found"}`, an nginx page, empty) | **NO-GO** — an unrelated or malformed 404 is not a closed gate |
+| `401` | **NO-GO** — the flag is already on; the gate let the request reach `requireAuth` |
+| `000` (the request did not complete) | **NO-GO** |
+| any other status | **NO-GO** |
+
+The same table applies to `VOICE_FROM_FOOTAGE_OFF`, minus the 401 row: that route
+is gated on both flags, so a 401 there is reported as "neither 404" rather than
+being singled out.
+
+The probe needs no login because the `router.use` gate in
+`src/routes/voiceStudioRoutes.js:27` answers **before** `requireAuth`.
+
+### Correction 3: no successful baseline message while anything is wrong
+
+These now set NO-GO, and the final line is then `RESULT: NO-GO` — the
+`BASELINE COLLECTED` line is printed only when every check passed:
+
+- `/health` that is not `200` with both `"status":"healthy"` and
+  `"database":"connected"`.
+- any `voice` process in `pm2 ls`, or an `episode-voice-worker` in
+  `ecosystem.dev.config.js`, or `episode-api` missing from `pm2 ls`.
+- a dirty working tree (one or more modified paths).
+- unreadable critical state: the SHA, the working tree, `pm2`,
+  `ecosystem.dev.config.js`, `/_diag/health`, the database server line, the
+  listening sockets, either configuration file, or its hash.
+
+### Correction 4: how a flag declaration is classified
+
+Per file and per key, with the verbatim line and its number printed for anything
+that exists:
+
+| Classification | Meaning | Verdict |
 |---|---|---|
-| 1. Host | instance id, `.env` target | `i-016395bb5f7a51a0b`, `/home/ubuntu/.config/episode-dev/dev.env` |
-| 2. Application | dev API SHA, modified-path count, `pm2 ls` table, `/health` body | a SHA on `main`; `episode-api` online; `episode-voice-worker` absent from `pm2 ls` and 0 occurrences in `ecosystem.dev.config.js`; `/health` reporting `"environment":"production"` — the documented safety mode, never an identity (see the preflight above) |
-| 3. Database | the one `psql` line, the socket list | the database `episode_metadata`, the server `127.0.0.1:5432`, and `PostgreSQL 17.x`; `127.0.0.1` only on 5432 and 3002 |
-| 4. Flags | all four lines **verbatim**, `ABSENT` included | `ABSENT` in both files is the expected case |
-| 5. Gate | both HTTP codes and bodies | `404` with `VOICE_STUDIO_OFF`, and `404` with `VOICE_FROM_FOOTAGE_OFF` |
+| `ABSENT` | no declaration at all | pass — restore by **deleting** the added line |
+| `SET` to `off` | exactly one declaration | pass — restore that exact line, byte for byte |
+| `SET` to anything else | exactly one declaration, unexpected value | **NO-GO** |
+| `ABSENT_WITH_COMMENT` | no live declaration, but a commented-out one | **NO-GO** — the starting state needs review first |
+| `DUPLICATE` | two or more declarations | **NO-GO** — which one wins is not something to guess |
+| `UNREADABLE` | the file could not be read | **NO-GO** |
 
-The gate probe needs no login: the router-level gate in
-`src/routes/voiceStudioRoutes.js` answers **before** `requireAuth`, so an
-unauthenticated loopback request returns 404 `VOICE_STUDIO_OFF` while the flag is
-off, and 401 once it is on. A 401 therefore means the flag is already on, which
-is a stop, not a pass.
+`dev.env` and `app.env` declaring **different** `VOICE_STUDIO` values is a
+further NO-GO: the effective value is then not safely predictable. Leading
+whitespace and a trailing `\r` are trimmed before the value is compared, so a
+CRLF file is classified correctly rather than as an unexpected value.
 
-### 6. Restoration, decided by what section 4 reports
+**Enough to restore exactly, without exposing anything unrelated.** For each key
+the report carries the classification, the line number, the verbatim line and the
+value; and `sha256sum` of both files gives a byte-for-byte before-and-after
+comparison that reveals no content. Restoration can therefore be proven in two
+independent ways: the hash returns to its baseline value, and section 4 returns to
+its baseline classification.
 
-The restoration step is chosen by the **observed** starting state, not assumed.
-The flag would be set in `dev.env` only (`app.env` takes effect only at the next
-install, and `dotenv` is called with `override` on dev, so `dev.env` wins).
+### Expected values
 
-| Section 4 reports for `dev.env` | Restoration afterwards | Proof it is restored |
-|---|---|---|
-| `VOICE_STUDIO: ABSENT` | **delete** the line that was added. Never write `VOICE_STUDIO=off` in its place: that is a different starting state | section 4 reports `ABSENT` again, and section 5 reports 404 `VOICE_STUDIO_OFF` |
-| `VOICE_STUDIO: SET [n:VOICE_STUDIO=off]` | restore that exact line, byte for byte | section 4 reports the same line at the same number; section 5 reports 404 `VOICE_STUDIO_OFF` |
-| anything else (`on`, a comment, a duplicate, two files disagreeing) | **stop.** Do not plan the test until the state is understood | — |
+| Section | Expected |
+|---|---|
+| 1. Host | `i-016395bb5f7a51a0b`; `.env` → `/home/ubuntu/.config/episode-dev/dev.env`; `HOST CONFIRMED.` |
+| 2. Application | a SHA on `main`; 0 modified paths; `episode-api` online and no `voice` process; 0 occurrences in `ecosystem.dev.config.js`; `/health` 200, healthy, database connected, `"environment":"production"` — the documented **safety mode**, never an identity |
+| 3. Database | the database `episode_metadata`, the server `127.0.0.1:5432`, `PostgreSQL 17.x`; `127.0.0.1` only on 5432 and 3002 |
+| 4. Flags | `ABSENT` for both keys in both files, and the two hashes |
+| 5. Gate | `404` + `VOICE_STUDIO_OFF`, and `404` + `VOICE_FROM_FOOTAGE_OFF` |
+| Result | `RESULT: BASELINE COLLECTED.` and `Explicit VOICE_* declarations found: 0` |
 
-In every case the restoration is `dev.env` → `pm2 restart episode-api
---update-env` → re-run this same paste and compare sections 4 and 5 against the
-baseline, then the FK-safe data cleanup. A dev deploy also clears it by itself,
-because `dev.env` is regenerated from an `app.env` that never mentions the flag.
+### GO/NO-GO criteria for the narrowly scoped dev test
 
-### 7. Stop conditions
+**GO** requires all of: `exit 0`; the final line `RESULT: BASELINE COLLECTED.`;
+no `NO-GO` line anywhere in the output; the host confirmed as
+`i-016395bb5f7a51a0b`; the database measured as local PostgreSQL 17
+`episode_metadata` on `127.0.0.1`; both gates closed on status **and** code; and a
+`VOICE_STUDIO` starting state that is unambiguously `ABSENT` or exactly one `off`.
 
-The script prints `STOP:` and ends with `RESULT: STOP` on any of these, and the
-test is not to be planned further until the reason is understood:
+**NO-GO** on any `NO-GO` line, any `NO-GO (fatal)` line, a non-zero exit, or an
+output that is incomplete or inconsistent with the table above. A NO-GO is not a
+reason to adjust anything on the box: it is a reason to report what was observed.
 
-1. The instance id is not `i-016395bb5f7a51a0b`, or could not be read.
-2. `.env` does not resolve to `/home/ubuntu/.config/episode-dev/dev.env`.
-3. The running process names an RDS host, or any `DB_HOST` other than
-   `127.0.0.1`, or any `DB_NAME` other than `episode_metadata`.
-4. The database is not local PostgreSQL 17 `episode_metadata`, or the login is
-   not for a local host, or the server could not be read.
-5. Voice Studio answers 401 (already on) or anything other than 404.
-6. Voice From Footage answers anything other than 404.
+### Validation performed here
 
-Two further conditions are for Evoni's eye rather than the script's: an
-`episode-voice-worker` line in `pm2 ls`, and a dirty working tree at the dev SHA.
-Either means the box is not in the state this plan assumes.
+| What | Result |
+|---|---|
+| `bash -n` on the script as embedded in this document, extracted back out | `EXTRACTED SYNTAX OK`, byte-identical to the draft |
+| Fatal host path, run on a host that is not the dev box | host section only, one `NO-GO (fatal)`, `exit=2`, no database or configuration read attempted |
+| Flag classifier, six fixtures: `off`; no key; `on`; declared twice; commented out; `  VOICE_STUDIO=off  ` with CRLF | `SET\|off`, `ABSENT`, `SET\|on`, `DUPLICATE\|2`, `ABSENT_WITH_COMMENT\|1`, `SET\|off`; a missing file gives `UNREADABLE` |
+| Gate decision table, seven responses: 404 + correct code; 404 + `{"error":"Not found"}`; 404 + an HTML page; 404 + empty; 401; 000; 500 | pass only for the first; NO-GO for the other six |
+| Health decision table, four responses: 200 healthy + connected; 200 degraded; 503; 000 | pass only for the first |
+| Dirty-tree counter, three `git status --porcelain` outputs | 0, 1, 2 |
+
+It was **not** run on the dev box, and nothing was changed anywhere.
 
 ### After the baseline
 
-Send the whole output. The GO/NO-GO recommendation for the narrowly scoped
-development-only interactive test follows from it, and nothing in this section
-authorises the test itself.
+Send the whole output. The GO/NO-GO call follows from it against the criteria
+above, and nothing in this section authorises the test itself.
