@@ -1706,8 +1706,7 @@ a.ch-tl-body:hover { background: var(--lala-gold-soft); }
 .ch-sv-id { font-family: var(--font-mono, 'DM Mono', ui-monospace, monospace); font-size: 12.5px; overflow-wrap: anywhere; }
 .ch-sv-prov { margin: 0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; color: var(--text-primary); }
 .ch-sv-prov svg { color: var(--text-secondary); flex: none; }
-.ch-sv-state { display: inline-flex; align-items: center; }
+.ch-sv-readiness .ch-rules-list li { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.ch-sv-state { display: inline-flex; align-items: center; flex: none; }
 .ch-sv-state svg { color: var(--text-secondary); }
 .ch-rules-list li:not(.is-empty) > .ch-sv-state svg { color: var(--success-text); }
-.ch-sv-check { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 700; color: var(--text-secondary); }
-.ch-sv-check input { min-height: 0; width: auto; }

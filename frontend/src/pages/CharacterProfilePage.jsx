@@ -46,7 +46,7 @@ import { voiceKeyOf, HER_KEY } from '../lib/characterVoice';
 // Which provider voice says their lines out loud (PR #4015). Sound, not writing style.
 import {
   bindingOf, speechRows, provenanceOf, readinessOf, bodyOf, formError,
-  MODELS, MODEL_LABELS, DEFAULT_MODEL, SETTING_ROWS,
+  MODELS, MODEL_LABELS, DEFAULT_MODEL, SETTING_ROWS, TRISTATE, tristateOf,
   NOT_RETROACTIVE, FINALIZED_NOTE,
 } from '../lib/speechVoiceDisplay';
 import { dimensionOf as dimension, dimensionText } from '../lib/innerLifeSections';
@@ -2292,7 +2292,9 @@ export function SpeechVoice({ character, onSaved }) {
       stability: unit('stability'),
       similarity_boost: unit('similarity_boost'),
       style: unit('style'),
-      use_speaker_boost: Boolean(settings.use_speaker_boost),
+      // '' when the binding says nothing: the provider's default is a state
+      // of its own, not the same as off (Evoni, 2026-12-05).
+      use_speaker_boost: tristateOf(settings.use_speaker_boost),
     });
   };
 
@@ -2346,7 +2348,11 @@ export function SpeechVoice({ character, onSaved }) {
       {finalized && <p className="ch-note" data-testid="ch-sv-finalized">{FINALIZED_NOTE}</p>}
 
       {form ? (
-        <form className="ch-facts-form" onSubmit={save}>
+        <form className="ch-facts-form" onSubmit={save} noValidate>
+          {/* noValidate: the browser's own refusal blocks the submit without
+              saying anything an operator can act on. min, max and step stay
+              as hints for the spinner; formError gives the server's meaning
+              in words, and the server is still the guard. */}
           <label>Provider
             <input value="ElevenLabs" readOnly aria-readonly="true" />
           </label>
@@ -2374,20 +2380,22 @@ export function SpeechVoice({ character, onSaved }) {
           </label>
           {SETTING_ROWS.filter(([, , kind]) => kind === 'unit').map(([key, label]) => (
             <label key={key}>{label} (optional, 0 to 1)
+              {/* step="any": the server accepts anything from 0 to 1, so the
+                  browser must not refuse 0.33 for landing off a grid. */}
               <input
-                type="number" min="0" max="1" step="0.05"
+                type="number" min="0" max="1" step="any"
                 value={form[key]}
                 onChange={(e) => setForm({ ...form, [key]: e.target.value })}
               />
             </label>
           ))}
-          <label className="ch-sv-check">
-            <input
-              type="checkbox"
-              checked={form.use_speaker_boost}
-              onChange={(e) => setForm({ ...form, use_speaker_boost: e.target.checked })}
-            />
-            speaker boost
+          <label>speaker boost
+            <select
+              value={form.use_speaker_boost}
+              onChange={(e) => setForm({ ...form, use_speaker_boost: e.target.value })}
+            >
+              {TRISTATE.map(([value, label]) => <option key={value || 'default'} value={value}>{label}</option>)}
+            </select>
           </label>
           <span className="ch-facts-row">
             <button type="submit" className="ch-btn" disabled={busy}>{busy ? 'Saving…' : 'Save voice'}</button>
@@ -2412,7 +2420,7 @@ export function SpeechVoice({ character, onSaved }) {
           <p className="ch-sv-prov" data-testid="ch-sv-provenance">
             <UserCheck size={15} aria-hidden="true" />
             <strong>{provenance.label}</strong>
-            {provenance.detail ? ` · ${provenance.detail}` : ''}
+            {provenance.detail ? <span className="ch-sv-prov-detail">{provenance.detail}</span> : null}
           </p>
           {provenance.note && <p className="ch-note">{provenance.note}</p>}
         </>
@@ -2421,7 +2429,7 @@ export function SpeechVoice({ character, onSaved }) {
       )}
 
       {/* Informational only: the state of the work, not a live check of a service. */}
-      <div className="ch-rules" data-testid="ch-sv-readiness">
+      <div className="ch-rules ch-sv-readiness" data-testid="ch-sv-readiness">
         <h3 className="ch-rules-h">Conversion readiness</h3>
         <ul className="ch-rules-list">
           {readiness.rows.map((r) => (

@@ -6,7 +6,7 @@ import { describe, test, expect } from 'vitest';
 import {
   bindingOf, speechRows, provenanceOf, readinessOf, bodyOf, formError,
   settingsLine, modelLabel, providerLabel, MODELS, DEFAULT_MODEL,
-  CONVERSION_AVAILABLE, NO_VOICE_ID, BAD_VOICE_ID,
+  CONVERSION_AVAILABLE, NO_VOICE_ID, BAD_VOICE_ID, TRISTATE, tristateOf,
 } from './speechVoiceDisplay';
 
 const BINDING = {
@@ -102,7 +102,7 @@ describe('the body sent to the server', () => {
     });
   });
   test('an empty form still names the provider and the default model, and sends no settings', () => {
-    expect(bodyOf({ voice_id: 'x', voice_name: '  ', model_id: '', use_speaker_boost: false }))
+    expect(bodyOf({ voice_id: 'x', voice_name: '  ', model_id: '', use_speaker_boost: '' }))
       .toEqual({ provider: 'elevenlabs', voice_id: 'x', model_id: DEFAULT_MODEL });
     expect(MODELS).toContain(DEFAULT_MODEL);
   });
@@ -110,6 +110,44 @@ describe('the body sent to the server', () => {
     const body = bodyOf({ voice_id: 'x', confirmed_by: 'someone@else', confirmed_at: '2020-01-01' });
     expect(body.confirmed_by).toBeUndefined();
     expect(body.confirmed_at).toBeUndefined();
+  });
+});
+
+describe('speaker boost: off is not the same as unspecified', () => {
+  // Evoni, 2026-12-05: the server takes true and false; leaving it out hands
+  // the choice to the provider. Three outcomes, so three answers.
+  test('the control offers exactly the three states', () => {
+    expect(TRISTATE).toEqual([['', 'Provider default'], ['true', 'On'], ['false', 'Off']]);
+  });
+
+  test('a stored value opens on the matching answer, and an absent one on the default', () => {
+    expect(tristateOf(true)).toBe('true');
+    expect(tristateOf(false)).toBe('false');
+    expect(tristateOf(undefined)).toBe('');
+    expect(tristateOf(null)).toBe('');
+  });
+
+  test('turning a saved true into an explicit false sends false, not nothing', () => {
+    const body = bodyOf({ voice_id: 'x', use_speaker_boost: 'false' });
+    expect(body.settings).toEqual({ use_speaker_boost: false });
+    expect('use_speaker_boost' in body.settings).toBe(true);
+  });
+
+  test('choosing the provider default leaves the setting out altogether', () => {
+    expect(bodyOf({ voice_id: 'x', use_speaker_boost: '' }).settings).toBeUndefined();
+    // And with another setting present, the key is still absent rather than false.
+    const body = bodyOf({ voice_id: 'x', stability: '0.4', use_speaker_boost: '' });
+    expect(body.settings).toEqual({ stability: 0.4 });
+  });
+
+  test('explicitly on still sends true', () => {
+    expect(bodyOf({ voice_id: 'x', use_speaker_boost: 'true' }).settings).toEqual({ use_speaker_boost: true });
+  });
+
+  test('the three states read differently on the card', () => {
+    expect(settingsLine({ use_speaker_boost: true })).toBe('speaker boost on');
+    expect(settingsLine({ use_speaker_boost: false })).toBe('speaker boost off');
+    expect(settingsLine({})).toBe('Provider defaults');
   });
 });
 
@@ -126,5 +164,17 @@ describe('the refusals the page makes before asking', () => {
   });
   test('a plain id with no settings is fine', () => {
     expect(formError({ voice_id: 'Abc123', stability: '', similarity_boost: undefined })).toBe(null);
+  });
+
+  test('any value the server accepts is accepted here, not just round ones', () => {
+    // The server checks 0 <= v <= 1 and nothing finer, so 0.33 and 0.07 are
+    // valid settings and the form must not refuse them (Evoni, 2026-12-05).
+    for (const v of ['0', '0.07', '0.33', '0.333333', '1']) {
+      expect(formError({ voice_id: 'ok', stability: v })).toBe(null);
+    }
+    expect(bodyOf({ voice_id: 'ok', stability: '0.33', style: '0.07' }).settings)
+      .toEqual({ stability: 0.33, style: 0.07 });
+    expect(formError({ voice_id: 'ok', stability: '-0.01' })).toMatch(/between 0 and 1/);
+    expect(formError({ voice_id: 'ok', stability: '1.01' })).toMatch(/between 0 and 1/);
   });
 });

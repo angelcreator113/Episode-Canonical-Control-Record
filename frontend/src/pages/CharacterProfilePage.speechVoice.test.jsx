@@ -175,6 +175,79 @@ describe('changing the voice', () => {
   });
 });
 
+describe('voice settings follow the backend contract', () => {
+  // Evoni, 2026-12-05, PR #4016 review.
+  const open = (character) => {
+    const card = show(character);
+    fireEvent.click(within(card).getByRole('button', { name: character.speech_voice ? 'Change' : 'Set speech voice' }));
+    return card;
+  };
+
+  test('speaker boost offers the provider default, on and off', () => {
+    const card = open(BOUND);
+    const select = within(card).getByLabelText('speaker boost');
+    expect([...select.options].map((o) => [o.value, o.textContent])).toEqual([
+      ['', 'Provider default'],
+      ['true', 'On'],
+      ['false', 'Off'],
+    ]);
+  });
+
+  test('a saved setting opens on its own value, so nothing is lost by editing', () => {
+    const card = open(BOUND);
+    expect(within(card).getByLabelText('speaker boost').value).toBe('true');
+    expect(within(card).getByLabelText(/^stability/).value).toBe('0.5');
+    expect(within(card).getByLabelText(/^similarity/).value).toBe('0.8');
+    expect(within(card).getByLabelText(/^style/).value).toBe('');
+    expect(within(card).getByLabelText('Voice ID').value).toBe('Abc123XyZ');
+  });
+
+  test('turning a saved true into an explicit off sends false', async () => {
+    const card = open(BOUND);
+    fireEvent.change(within(card).getByLabelText('speaker boost'), { target: { value: 'false' } });
+    fireEvent.click(within(card).getByRole('button', { name: 'Save voice' }));
+    await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1));
+    const settings = api.put.mock.calls[0][1].settings;
+    expect(settings.use_speaker_boost).toBe(false);
+    expect('use_speaker_boost' in settings).toBe(true);
+    // The rest of the saved settings go back untouched.
+    expect(settings).toEqual({ stability: 0.5, similarity_boost: 0.8, use_speaker_boost: false });
+  });
+
+  test('choosing the provider default leaves the setting out of the body', async () => {
+    const card = open(BOUND);
+    fireEvent.change(within(card).getByLabelText('speaker boost'), { target: { value: '' } });
+    fireEvent.click(within(card).getByRole('button', { name: 'Save voice' }));
+    await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1));
+    const settings = api.put.mock.calls[0][1].settings;
+    expect('use_speaker_boost' in settings).toBe(false);
+    expect(settings).toEqual({ stability: 0.5, similarity_boost: 0.8 });
+  });
+
+  test('the numbers accept anything the server does, including 0.33', async () => {
+    const card = open(BOUND);
+    const stability = within(card).getByLabelText(/^stability/);
+    // The browser must not refuse a value for landing off a step grid.
+    expect(stability.getAttribute('step')).toBe('any');
+    expect(stability.getAttribute('min')).toBe('0');
+    expect(stability.getAttribute('max')).toBe('1');
+    fireEvent.change(stability, { target: { value: '0.33' } });
+    fireEvent.change(within(card).getByLabelText(/^style/), { target: { value: '0.07' } });
+    fireEvent.click(within(card).getByRole('button', { name: 'Save voice' }));
+    await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1));
+    expect(api.put.mock.calls[0][1].settings)
+      .toEqual({ stability: 0.33, similarity_boost: 0.8, style: 0.07, use_speaker_boost: true });
+  });
+
+  test('a number outside the range is refused here, with nothing sent', () => {
+    const card = open(BOUND);
+    fireEvent.change(within(card).getByLabelText(/^stability/), { target: { value: '1.4' } });
+    fireEvent.click(within(card).getByRole('button', { name: 'Save voice' }));
+    expect(api.put).not.toHaveBeenCalled();
+    expect(within(card).getByRole('status').textContent).toContain('stability must be a number between 0 and 1');
+  });
+});
+
 describe('a finalized character', () => {
   // Ruling 8: `finalized` locks the two inner-life writes on the server and
   // nothing else, and it can be reverted, so a forward-only speech voice
