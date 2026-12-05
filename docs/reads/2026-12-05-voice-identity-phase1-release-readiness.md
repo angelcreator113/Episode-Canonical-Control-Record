@@ -1256,52 +1256,95 @@ identity boundary.
 
 ## Dev live baseline: operator procedure (read-only)
 
-Evoni's rulings of 2026-12-05 ("Phase 1B Dev Preflight Ruling", then "Four
-Safety Corrections"). The architecture findings above are accepted; what remains
-is a live read-only baseline of the dev box, taken by Evoni because no agent
-session can reach it (AWS credentials are invalid here, the network policy
+Evoni's rulings of 2026-12-05: "Phase 1B Dev Preflight Ruling", then "Four
+Safety Corrections", then the two attempts recorded under *Delivery* below. The
+architecture findings earlier in this document are accepted; what remains is a
+live read-only baseline of the dev box, taken by Evoni because no agent session
+can reach it (AWS credentials are invalid in the session, the network policy
 refuses `dev.primepisodes.com`, and the Diagnostics workflow targets the
 production instance only).
 
-**This supersedes the first version of this section, filed at `4692f6ada`.** That
-one is replaced rather than kept beside this one, so there is no chance of
-pasting the uncorrected script. The four corrections are: the host gate is now
-fatal; a gate is closed only on the exact status *and* the exact JSON code; an
-unhealthy application, a voice process, a dirty tree or any unreadable critical
-state now produces NO-GO; and duplicate, commented-out, conflicting or
-unreadable flag declarations are detected and reported.
+**This supersedes the versions filed at `4692f6ada` and `eec46c3b0`.** Each is
+replaced rather than kept beside the current one, so an uncorrected script
+cannot be pasted by mistake. The corrections, in the order they were made:
+
+1. The host check is a **fatal** gate: it ends the run before any database or
+   configuration read.
+2. A gate counts as closed only on the exact HTTP status **and** the exact JSON
+   code. An unrelated 404, a malformed body, an empty body, a 401 or a failed
+   request are each NO-GO.
+3. An unhealthy application, a voice process in pm2, a voice worker in
+   `ecosystem.dev.config.js`, a dirty working tree or any unreadable critical
+   state set NO-GO, and the success line is then not printed.
+4. Flag declarations are classified, and duplicate, commented-out, conflicting
+   or unreadable declarations are detected.
+5. The instance id is checked for **shape** before it is compared or printed. A
+   host with no instance metadata service answers with an error page, not an
+   empty string (measured: AWS CloudShell returns a 404 HTML document, and the
+   agent session's proxy returns `Destination IP is in a private/reserved
+   range`). Both now read as "no instance id could be read", and at most 40
+   characters of the response are echoed.
+6. Delivery is no longer one long interactive paste. See *Delivery*.
 
 **No new diagnostics infrastructure, no AWS permission change, no script in the
-repository.** This is one paste over an access method that already exists: an
-interactive shell on the box (SSH on port 22 from Evoni's IP, or
-`aws ssm start-session`), both documented in `docs/runbooks/dev-environment.md`.
-The script lives only in this document.
+repository.** The access method already exists: SSM Session Manager to the dev
+instance, documented in `docs/runbooks/dev-environment.md` and used by
+`.github/workflows/deploy-dev.yml`. The script lives only in this document.
 
 ### What it does and does not do
 
 It reads. It runs `curl` against loopback and the instance metadata service,
 `git rev-parse` and `git status`, `pm2 ls`, `ss -ltn`, `sha256sum`, one `SELECT`
-of server metadata, and `grep` for two named keys in two files. It writes no
-file, changes no flag, restarts nothing, runs no `pm2 save`, inserts no row,
-creates no recording and contacts no provider. The only state it leaves behind is
-a handful of files under `/tmp` that it deletes itself.
+of server metadata, and `grep` for two named keys in two files. It changes no
+flag, restarts nothing, runs no `pm2 save`, inserts no row, creates no recording
+and contacts no provider. It writes only scratch files under `/tmp`: the ones it
+creates for `curl` bodies it deletes itself, and the script file that delivery
+puts there is removed in the last step.
 
 **Credentials.** The database login is sourced into a subshell and passed to
 `psql` through `PGPASSWORD`, exactly as `scripts/dev-db/preflight-dev-deploy.sh`
 already does; no value is printed. `/_diag/health` reports `DB_HOST`, `DB_NAME`
-and `DB_SSL` and no secret, and it answers loopback requests only. The only
-environment lines printed are `VOICE_STUDIO=` and `VOICE_FROM_FOOTAGE=`, which
-are named in the `grep` pattern — nothing else from either file is read out, and
-the integrity check prints `sha256sum` hashes, which expose nothing.
+and `DB_SSL` and no secret, and answers loopback requests only. The only
+environment lines printed are `VOICE_STUDIO=` and `VOICE_FROM_FOOTAGE=`, named
+in the `grep` pattern — nothing else from either file is read out — and the
+integrity check prints `sha256sum` hashes, which expose nothing.
 
-### The paste
+### Delivery
 
-Run it in a shell on the box. It escalates to `ubuntu` itself, so it works
-whether you land as `ubuntu`, `ssm-user` or `root`. Over `AWS-RunShellScript`
-(`aws ssm send-command`) the shell is `sh`, so keep the `bash` wrapper as written.
+**Attempt 1 (2026-12-05) failed twice over, and nothing ran.** The paste went
+into AWS CloudShell, which has no `ubuntu` user, so `sudo -u ubuntu` ended it
+before the script's first line: `sudo: unknown user ubuntu`. Separately, the
+terminal corrupted the paste in transit — the shell's echo shows stray `h`, `u`,
+`f` and `"` characters injected inside the heredoc, at four places. Those bytes
+are not in the committed script (verified byte-for-byte). Had `sudo` succeeded,
+`h   . "$CONF/local-db.env"` would have run as a command named `h`, and the
+database section would have reported `__UNREADABLE__` → NO-GO for a reason that
+had nothing to do with the box.
+
+A ~200-line interactive paste is therefore not an acceptable transport. The
+delivery below replaces it: the script is assembled on the box in five smaller
+pieces and **its hash is checked before it is run**, so a corrupted paste is
+caught instead of being mistaken for a finding.
+
+**Step 1 — from CloudShell, open a shell on the dev instance.**
 
 ```bash
-sudo -u ubuntu -H bash -s <<'PREFLIGHT'
+aws ssm start-session --target i-016395bb5f7a51a0b
+```
+
+**Step 2 — start a fresh file.**
+
+```bash
+rm -f /tmp/vb.sh && umask 022 && : > /tmp/vb.sh && wc -l /tmp/vb.sh
+```
+
+**Step 3 — paste these five chunks, in order.** Each is its own command; wait for
+the prompt between them. If a chunk errors, start again from step 2.
+
+**Chunk 1 of 5** (30 lines)
+
+```bash
+cat >> /tmp/vb.sh <<'P1'
 set -uo pipefail
 EXPECT_INSTANCE=i-016395bb5f7a51a0b
 APP=/home/ubuntu/episode-metadata
@@ -1315,8 +1358,15 @@ nogoif() { say "NO-GO: $*"; nogo=1; }
 say "=== 1. HOST (fatal gate) ==="
 TOK=$(curl -s -m 5 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' || true)
 IID=$(curl -s -m 5 -H "X-aws-ec2-metadata-token: ${TOK:-none}" http://169.254.169.254/latest/meta-data/instance-id || true)
-say "instance-id: ${IID:-UNREADABLE}   expected: $EXPECT_INSTANCE"
-[ -n "${IID:-}" ] || fatal "the instance id could not be read, so the host cannot be confirmed as the dev box."
+# A host with no instance metadata service (CloudShell, a laptop) answers with
+# an error page or a proxy message, not an empty string, so the shape is checked
+# before the value is compared or printed in full.
+IID_SHOWN=$(printf '%s' "${IID:-}" | tr -d '\r\n' | cut -c1-40)
+say "instance-id: ${IID_SHOWN:-UNREADABLE}   expected: $EXPECT_INSTANCE"
+case "${IID:-}" in
+  i-[0-9a-f][0-9a-f]*) ;;
+  *) fatal "no instance id could be read, so this host cannot be confirmed as the dev box (it may have no instance metadata service at all)." ;;
+esac
 [ "$IID" = "$EXPECT_INSTANCE" ] || fatal "this is not the dev instance."
 ENVTARGET=$(readlink -f "$APP/.env" 2>/dev/null || true)
 say ".env resolves to: ${ENVTARGET:-MISSING}   expected: $CONF/dev.env"
@@ -1325,6 +1375,13 @@ say "hostname: $(hostname)"
 say "dev-only markers: dev-db=$([ -d /home/ubuntu/dev-db ] && echo yes || echo NO)  nginx-dev-site=$([ -f /etc/nginx/sites-enabled/dev-site-https.conf ] && echo yes || echo NO)"
 say "HOST CONFIRMED."
 
+P1
+```
+
+**Chunk 2 of 5** (44 lines)
+
+```bash
+cat >> /tmp/vb.sh <<'P2'
 # --- 2. APPLICATION ---
 say ""
 say "=== 2. APPLICATION ==="
@@ -1369,6 +1426,13 @@ say "HTTP $DC"
 printf '%s\n' "${DIAG:-<none>}"
 [ "$DC" = "200" ] && [ -n "${DIAG:-}" ] || nogoif "/_diag/health did not answer 200 with a body (critical state unreadable)."
 
+P2
+```
+
+**Chunk 3 of 5** (37 lines)
+
+```bash
+cat >> /tmp/vb.sh <<'P3'
 # --- 3. DATABASE ---
 say ""
 say "=== 3. DATABASE ==="
@@ -1406,6 +1470,13 @@ esac
 say "listening sockets on 5432 / 3002 (expect 127.0.0.1 only):"
 ss -ltn | awk 'NR==1 || /:5432|:3002/' || nogoif "the listening sockets could not be read."
 
+P3
+```
+
+**Chunk 4 of 5** (50 lines)
+
+```bash
+cat >> /tmp/vb.sh <<'P4'
 # --- 4. FEATURE FLAGS AS CONFIGURED ---
 say ""
 say "=== 4. VOICE FLAGS AS CONFIGURED (these two files only) ==="
@@ -1456,6 +1527,13 @@ fi
 say "--- integrity, so restoration can be proven byte-for-byte (hashes expose nothing) ---"
 sha256sum "$CONF/dev.env" "$CONF/app.env" 2>/dev/null || nogoif "the configuration files could not be hashed (critical state unreadable)."
 
+P4
+```
+
+**Chunk 5 of 5** (35 lines)
+
+```bash
+cat >> /tmp/vb.sh <<'P5'
 # --- 5. EFFECTIVE GATE ---
 say ""
 say "=== 5. EFFECTIVE GATE (unauthenticated loopback; the router gate answers before requireAuth) ==="
@@ -1491,18 +1569,51 @@ if [ "$nogo" -eq 0 ]; then
 else
   say "=== RESULT: NO-GO. One or more conditions above failed. Change nothing on the box. ==="
 fi
-PREFLIGHT
+P5
 ```
+
+**Step 4 — prove the paste arrived intact. Do not skip this.**
+
+```bash
+sha256sum /tmp/vb.sh && wc -l /tmp/vb.sh
+```
+
+Required, exactly:
+
+```
+64adc25cc44ff29b1e17605188d60d77e0cf3044d2e362b5f0c0806e0f541b2e  /tmp/vb.sh
+196 /tmp/vb.sh
+```
+
+A different hash means the terminal altered the script. Delete it, go back to
+step 2, and do not run it: a corrupted script's output is not a baseline.
+
+**Step 5 — run it as the application user.**
+
+```bash
+sudo -u ubuntu -H bash /tmp/vb.sh
+```
+
+**Step 6 — remove the scratch file.**
+
+```bash
+rm -f /tmp/vb.sh
+```
+
+If step 5 reports `sudo: unknown user ubuntu` on a host whose instance id *is*
+`i-016395bb5f7a51a0b`, stop and report it: the runbook's paths would then be
+stale, and the procedure must be corrected against the box rather than against
+the document.
 
 ### Correction 1: section 1 is a fatal gate
 
-If the instance id cannot be read, or is not `i-016395bb5f7a51a0b`, or `.env`
-does not resolve to `/home/ubuntu/.config/episode-dev/dev.env`, the script prints
-`NO-GO (fatal)` and **exits 2 before any database or configuration read**. The
-`psql` call, the `/_diag/health` call and both `grep`s over the environment files
-are all after that gate, so an unconfirmed host never reaches them. Exercised:
-run on a host that is not the dev box, the whole output is the host section, one
-`NO-GO (fatal)` line and `exit=2`.
+If the instance id is unreadable, not instance-id-shaped, or not
+`i-016395bb5f7a51a0b`, or `.env` does not resolve to
+`/home/ubuntu/.config/episode-dev/dev.env`, the script prints `NO-GO (fatal)`
+and **exits 2 before any database or configuration read**. The `psql` call, the
+`/_diag/health` call and both `grep`s over the environment files are all after
+that gate. Exercised twice: on the agent session's host, and against a host with
+no metadata service at all.
 
 ### Correction 2: a gate is closed only on the status *and* the code
 
@@ -1514,16 +1625,16 @@ run on a host that is not the dev box, the whole output is the host section, one
 | `000` (the request did not complete) | **NO-GO** |
 | any other status | **NO-GO** |
 
-The same table applies to `VOICE_FROM_FOOTAGE_OFF`, minus the 401 row: that route
-is gated on both flags, so a 401 there is reported as "neither 404" rather than
-being singled out.
+The same table applies to `VOICE_FROM_FOOTAGE_OFF`, minus the 401 row: that
+route is gated on both flags, so a 401 there is reported as "neither 404" rather
+than being singled out.
 
 The probe needs no login because the `router.use` gate in
 `src/routes/voiceStudioRoutes.js:27` answers **before** `requireAuth`.
 
 ### Correction 3: no successful baseline message while anything is wrong
 
-These now set NO-GO, and the final line is then `RESULT: NO-GO` — the
+These set NO-GO, and the final line is then `RESULT: NO-GO` — the
 `BASELINE COLLECTED` line is printed only when every check passed:
 
 - `/health` that is not `200` with both `"status":"healthy"` and
@@ -1551,15 +1662,32 @@ that exists:
 
 `dev.env` and `app.env` declaring **different** `VOICE_STUDIO` values is a
 further NO-GO: the effective value is then not safely predictable. Leading
-whitespace and a trailing `\r` are trimmed before the value is compared, so a
-CRLF file is classified correctly rather than as an unexpected value.
+whitespace and a trailing carriage return are trimmed before the value is
+compared, so a CRLF file is classified correctly rather than as an unexpected
+value.
 
 **Enough to restore exactly, without exposing anything unrelated.** For each key
-the report carries the classification, the line number, the verbatim line and the
-value; and `sha256sum` of both files gives a byte-for-byte before-and-after
-comparison that reveals no content. Restoration can therefore be proven in two
-independent ways: the hash returns to its baseline value, and section 4 returns to
-its baseline classification.
+the report carries the classification, the line number, the verbatim line and
+the value; and `sha256sum` of both files gives a byte-for-byte before-and-after
+comparison that reveals no content. Restoration can therefore be proven two
+independent ways: the hash returns to its baseline value, and section 4 returns
+to its baseline classification.
+
+### Restoration, decided by what section 4 reports
+
+The flag would be set in `dev.env` only (`app.env` takes effect only at the next
+install, and `dotenv` is called with `override` on dev, so `dev.env` wins).
+
+| Section 4 reports for `dev.env` | Restoration | Proof |
+|---|---|---|
+| `VOICE_STUDIO: ABSENT` | **delete** the line that was added. Never write `VOICE_STUDIO=off` in its place: that is a different starting state | section 4 reports `ABSENT` again, the hash returns to its baseline value, and section 5 reports 404 `VOICE_STUDIO_OFF` |
+| `SET to [off]` | restore that exact line at that line number | the same classification, the same hash, and 404 `VOICE_STUDIO_OFF` |
+| anything else | the baseline is already NO-GO; nothing is to be changed | — |
+
+In every case: `dev.env` → `pm2 restart episode-api --update-env` → re-run this
+same procedure and compare sections 4 and 5 against the baseline, then the
+FK-safe data cleanup. A dev deploy also clears it by itself, because `dev.env` is
+regenerated from an `app.env` that never mentions the flag.
 
 ### Expected values
 
@@ -1574,30 +1702,36 @@ its baseline classification.
 
 ### GO/NO-GO criteria for the narrowly scoped dev test
 
-**GO** requires all of: `exit 0`; the final line `RESULT: BASELINE COLLECTED.`;
-no `NO-GO` line anywhere in the output; the host confirmed as
-`i-016395bb5f7a51a0b`; the database measured as local PostgreSQL 17
+**GO** requires all of: the step 4 hash matching exactly; `exit 0`; the final line
+`RESULT: BASELINE COLLECTED.`; no `NO-GO` line anywhere in the output; the host
+confirmed as `i-016395bb5f7a51a0b`; the database measured as local PostgreSQL 17
 `episode_metadata` on `127.0.0.1`; both gates closed on status **and** code; and a
 `VOICE_STUDIO` starting state that is unambiguously `ABSENT` or exactly one `off`.
 
-**NO-GO** on any `NO-GO` line, any `NO-GO (fatal)` line, a non-zero exit, or an
-output that is incomplete or inconsistent with the table above. A NO-GO is not a
-reason to adjust anything on the box: it is a reason to report what was observed.
+**NO-GO** on a hash mismatch, any `NO-GO` or `NO-GO (fatal)` line, a non-zero
+exit, or output that is incomplete or inconsistent with the table above. A NO-GO
+is not a reason to adjust anything on the box: it is a reason to report what was
+observed.
 
-### Validation performed here
+### Validation performed in the agent session
 
 | What | Result |
 |---|---|
-| `bash -n` on the script as embedded in this document, extracted back out | `EXTRACTED SYNTAX OK`, byte-identical to the draft |
-| Fatal host path, run on a host that is not the dev box | host section only, one `NO-GO (fatal)`, `exit=2`, no database or configuration read attempted |
+| `bash -n` on the script as embedded in this document, extracted back out | syntax OK, byte-identical to the validated draft |
+| The five chunks concatenated | byte-identical to that same script; hash and line count published in step 4 |
+| Fatal host path, run where no instance metadata service answers | host section only, one `NO-GO (fatal)`, `exit=2`, no database or configuration read attempted |
 | Flag classifier, six fixtures: `off`; no key; `on`; declared twice; commented out; `  VOICE_STUDIO=off  ` with CRLF | `SET\|off`, `ABSENT`, `SET\|on`, `DUPLICATE\|2`, `ABSENT_WITH_COMMENT\|1`, `SET\|off`; a missing file gives `UNREADABLE` |
 | Gate decision table, seven responses: 404 + correct code; 404 + `{"error":"Not found"}`; 404 + an HTML page; 404 + empty; 401; 000; 500 | pass only for the first; NO-GO for the other six |
 | Health decision table, four responses: 200 healthy + connected; 200 degraded; 503; 000 | pass only for the first |
 | Dirty-tree counter, three `git status --porcelain` outputs | 0, 1, 2 |
 
-It was **not** run on the dev box, and nothing was changed anywhere.
+Two defects were found and fixed in that validation: `$?` was capturing `wc`'s
+status instead of `git`'s through a pipe, so a failed `git status` would have
+read as clean; and a CRLF or indented `off` would have classified as an
+unexpected value. The script has never been run on the dev box.
 
 ### After the baseline
 
-Send the whole output. The GO/NO-GO call follows from it against the criteria
-above, and nothing in this section authorises the test itself.
+Send the whole output, including the step 4 hash line. The GO/NO-GO call follows
+from it against the criteria above, and nothing in this section authorises the
+test itself.
