@@ -64,10 +64,15 @@ export const voiceStudioApi = {
   /**
    * Ties a take to a line, and optionally records which Registry Character
    * the line's speaker is (Voice Identity Phase 1). registryCharacterId is
-   * the character an admin chose; mismatchAck is that same id, sent back
-   * after the server reported the script does not use the character's key,
-   * so an acknowledgement can never apply to a different choice. Omitting
-   * both leaves the server to match the speaker by its exact key.
+   * the character an admin chose. mismatchAck is the server's own
+   * `acknowledge` object from its IDENTITY_KEY_MISMATCH refusal --
+   * { registry_character_id, character_key, speaker_key }: what the admin was
+   * shown, sent back unchanged. The server re-checks all three, so an
+   * acknowledgement cannot apply to a different choice, and a character
+   * renamed between the warning and the confirmation is warned about again.
+   * Nothing here constructs that object. Omitting both leaves the server to
+   * match the speaker by its exact key.
+   * One take per call: a confirmation is never a bulk write.
    */
   tie: (episodeId, candidateId, { scriptRevision, beatNumber, lineIndex, registryCharacterId = null, mismatchAck = null }) =>
     api.post(`${base(episodeId)}/candidates/${candidateId}/associate`, {
@@ -121,6 +126,9 @@ const MESSAGES = {
   CHARACTER_NOT_FOUND: 'That character could not be found, so nothing was recorded. Reload.',
   CHARACTER_DELETED: 'That character has been deleted, so nothing was recorded.',
   CHARACTER_OUT_OF_SHOW: "That character is not in this episode's show, so nothing was recorded.",
+  // A failed lookup, not an answer about any character: never shown as "no
+  // such character" (Evoni's review of PR #4017, finding 3).
+  IDENTITY_LOOKUP_FAILED: 'The characters could not be read just now, so nothing was recorded. Try again in a moment.',
 };
 
 /**

@@ -178,6 +178,12 @@
 .vs-ident-who--ambiguous, .vs-ident-who--resolved_key_mismatch, .vs-ident-who--character_deleted,
 .vs-ident-who--out_of_show, .vs-ident-who--character_missing { color: var(--lala-gold-text); }
 .vs-ident-who--not_found, .vs-ident-who--no_show_scope, .vs-ident-who--unset { color: var(--lala-ink-muted); }
+/* A failed lookup is not an answer about a character: it reads as a warning,
+   not as the muted "nobody answers to this name" (PR #4017, finding 3). */
+.vs-ident-who--lookup_failed { color: var(--lala-gold-text); }
+/* One row per tied take, each with its own state and actions, so no take's
+   identity hides another's (finding 1). Each row is its own line on a phone. */
+.vs-ident-take { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; flex: 1 1 100%; }
 .vs-ident .vs-warn { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; flex: 1 1 100%; }
 .vs-ident .vs-filter { margin: 0; }
 /* Inside the episode page its own header and tabs are sticky: the columns scroll with the page there,

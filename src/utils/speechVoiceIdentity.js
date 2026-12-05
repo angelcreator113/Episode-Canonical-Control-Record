@@ -31,16 +31,17 @@ const { readBinding } = require('./speechVoice');
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** What a speaker resolves to against the show's live characters. */
-const MATCH_STATUSES = Object.freeze(['resolved', 'ambiguous', 'not_found', 'no_show_scope']);
+const MATCH_STATUSES = Object.freeze(['resolved', 'ambiguous', 'not_found', 'no_show_scope', 'lookup_failed']);
 
 /** What an association's already-stored identity is now, read against live data. */
 const STORED_STATUSES = Object.freeze([
-  'unset', 'resolved', 'resolved_key_mismatch', 'character_deleted', 'out_of_show', 'character_missing',
+  'unset', 'resolved', 'resolved_key_mismatch', 'character_deleted', 'out_of_show', 'character_missing', 'lookup_failed',
 ]);
 
 /** Why a selection was refused. The service turns these into its own failures. */
 const SELECTION_CODES = Object.freeze([
-  'BAD_CHARACTER_ID', 'CHARACTER_NOT_FOUND', 'CHARACTER_DELETED', 'CHARACTER_OUT_OF_SHOW', 'IDENTITY_KEY_MISMATCH',
+  'IDENTITY_LOOKUP_FAILED', 'BAD_CHARACTER_ID', 'CHARACTER_NOT_FOUND', 'CHARACTER_DELETED', 'CHARACTER_OUT_OF_SHOW',
+  'IDENTITY_KEY_MISMATCH',
 ]);
 
 const REASONS = Object.freeze({
@@ -53,6 +54,11 @@ const REASONS = Object.freeze({
   out_of_show: 'The character recorded here is no longer in this episode\'s show.',
   character_missing: 'The character recorded here no longer exists.',
   unset: 'No character is recorded for this speaker yet.',
+  // Not an answer about any character: the characters could not be read at
+  // all. Never shown as "no character answers to this name", because that
+  // would read as a fact about the registry when it is a fact about the
+  // database being unreachable (Evoni's review of PR #4017, finding 3).
+  lookup_failed: 'The show\'s characters could not be read just now, so who this speaker is was not looked up. Reload.',
 });
 
 /** A key or a speaker label, as it is compared: trimmed and lower case. Never used as a reference. */
@@ -89,18 +95,26 @@ function shape(character) {
  * { id, character_key, display_name, speech_voice, registry_id,
  *   registry_title, registry_show_id, character_deleted_at, registry_deleted_at }.
  *
+ * `candidatesAvailable` is false when the caller could not READ the
+ * candidates (a failed query), as opposed to reading them and finding none.
+ * The two must never be confused: an unreachable database is not a fact
+ * about the registry, so it resolves to `lookup_failed`, never `not_found`,
+ * and never to a character (Evoni's review of PR #4017, finding 3).
+ *
  * Resolves { status, reason_text, resolved, options }:
  *   resolved          exactly one live in-show character has this key
  *   ambiguous         more than one does; `options` lists every one of them
  *   not_found         none does
  *   no_show_scope     the episode has no show
+ *   lookup_failed     the characters could not be read; nothing is known
  *
  * Prime and non-dialogue are not statuses here: the caller refuses those
  * before any identity is considered, exactly as it does today.
  */
-function matchSpeaker({ speakerKey, showId, candidates } = {}) {
+function matchSpeaker({ speakerKey, showId, candidates, candidatesAvailable = true } = {}) {
   const key = normaliseKey(speakerKey);
   const none = (status) => ({ status, reason_text: REASONS[status], resolved: null, options: [] });
+  if (candidatesAvailable === false) return none('lookup_failed');
   if (!isUuid(showId)) return none('no_show_scope');
   if (!key) return none('not_found');
 
@@ -122,12 +136,19 @@ function matchSpeaker({ speakerKey, showId, candidates } = {}) {
 /**
  * What an association's stored identity is now.
  *
- * { registryCharacterId, speakerKey, showId, character } — `character` is the
- * stored character's own live record looked up by id, whatever show it is in
- * now, or null when no row exists. Nothing here replaces a stored id with
- * another match: an identity that has gone invalid says so and stays as it is.
+ * { registryCharacterId, speakerKey, showId, character, lookupFailed } —
+ * `character` is the stored character's own live record looked up by id,
+ * whatever show it is in now, or null when no row exists. Nothing here
+ * replaces a stored id with another match: an identity that has gone invalid
+ * says so and stays as it is.
+ *
+ * `lookupFailed` is true when the caller could not read the character at
+ * all. A stored id then reads as `lookup_failed`, never `character_missing`:
+ * "this character no longer exists" is a claim about the registry and must
+ * not be made because a query failed (finding 3). With nothing stored there
+ * is nothing to look up, so it stays `unset`.
  */
-function storedIdentityState({ registryCharacterId, speakerKey, showId, character } = {}) {
+function storedIdentityState({ registryCharacterId, speakerKey, showId, character, lookupFailed = false } = {}) {
   const say = (status, c = null) => ({
     status,
     reason_text: REASONS[status],
@@ -139,6 +160,7 @@ function storedIdentityState({ registryCharacterId, speakerKey, showId, characte
   });
 
   if (!registryCharacterId) return say('unset');
+  if (lookupFailed) return say('lookup_failed');
   if (!character) return say('character_missing');
   if (!isLive(character)) return say('character_deleted', character);
   if (!inShow(character, showId)) return say('out_of_show', character);
@@ -152,29 +174,60 @@ function storedIdentityState({ registryCharacterId, speakerKey, showId, characte
  * { registryCharacterId, ack, speakerKey, showId, character } — `character`
  * is the chosen character's live record looked up by id, or null.
  *
- * `ack` is the acknowledgement of a key mismatch and is **the chosen
- * character's own id**, not a flag: an acknowledgement therefore cannot be
- * replayed against a different selection. Every check below runs whether or
- * not an acknowledgement was sent; `ack` waives the mismatch warning and
- * nothing else.
+ * `ack` is the acknowledgement of a key mismatch. It is not a flag but a
+ * record of WHAT THE ADMIN WAS SHOWN: { registry_character_id,
+ * character_key, speaker_key }. All three must still hold, or the warning is
+ * given again (Evoni's review of PR #4017, additional verification):
+ *   - the character must be the one acknowledged, so an acknowledgement
+ *     cannot be replayed against a different selection;
+ *   - the character's key must be the key that was in the warning, so a
+ *     character renamed between the warning and the confirmation is shown
+ *     afresh rather than recorded against words nobody read;
+ *   - the script's speaker label must be the one that was in the warning.
+ * (The line's own text and position are guarded upstream by the caller's
+ * script-revision check, which refuses the whole write when the script was
+ * saved since the page read it.)
+ *
+ * An `ack` of any other shape -- a bare id, a boolean, anything -- waives
+ * nothing: it cannot carry what was reviewed, so it is treated as absent.
+ * Every check below runs whether or not an acknowledgement was sent; `ack`
+ * waives the mismatch warning and nothing else.
  *
  * Resolves { ok: true, mismatch } or { ok: false, code, detail }.
  */
-function checkSelection({ registryCharacterId, ack, speakerKey, showId, character } = {}) {
+function acknowledges(ack, { registryCharacterId, characterKey, speakerKey }) {
+  if (!ack || typeof ack !== 'object' || Array.isArray(ack)) return false;
+  return sameUuid(ack.registry_character_id, registryCharacterId)
+    && normaliseKey(ack.character_key) === normaliseKey(characterKey)
+    && normaliseKey(ack.speaker_key) === normaliseKey(speakerKey);
+}
+
+function checkSelection({ registryCharacterId, ack, speakerKey, showId, character, lookupFailed = false } = {}) {
   const no = (code, detail = null) => ({ ok: false, code, detail });
   if (!isUuid(registryCharacterId)) return no('BAD_CHARACTER_ID');
+  // A failed read is not "no such character": nothing is recorded, and the
+  // refusal says the lookup failed (finding 3).
+  if (lookupFailed) return no('IDENTITY_LOOKUP_FAILED');
   if (!character) return no('CHARACTER_NOT_FOUND');
   if (!isLive(character)) return no('CHARACTER_DELETED');
   if (!inShow(character, showId)) return no('CHARACTER_OUT_OF_SHOW');
 
   const mismatch = normaliseKey(character.character_key) !== normaliseKey(speakerKey);
-  if (mismatch && !sameUuid(ack, registryCharacterId)) {
+  if (mismatch && !acknowledges(ack, {
+    registryCharacterId, characterKey: character.character_key, speakerKey,
+  })) {
     return no('IDENTITY_KEY_MISMATCH', {
       speaker_key: normaliseKey(speakerKey) || null,
       character_key: character.character_key,
       display_name: character.display_name,
       registry_title: character.registry_title ?? null,
+      // What a confirmation must send back, exactly as reviewed here.
       acknowledge_with: character.id,
+      acknowledge: {
+        registry_character_id: character.id,
+        character_key: character.character_key,
+        speaker_key: normaliseKey(speakerKey) || null,
+      },
     });
   }
   return { ok: true, mismatch };
@@ -182,6 +235,7 @@ function checkSelection({ registryCharacterId, ack, speakerKey, showId, characte
 
 module.exports = {
   MATCH_STATUSES,
+  acknowledges,
   STORED_STATUSES,
   SELECTION_CODES,
   REASONS,

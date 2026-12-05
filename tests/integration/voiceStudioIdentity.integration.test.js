@@ -330,9 +330,11 @@ const LINE_ACTION = 4;
     try {
       await refusal(tie(ep, take.candidate.id, LINE_LALA, { registryCharacterId: 'lala' }), 400, 'BAD_CHARACTER_ID');
       await refusal(tie(ep, take.candidate.id, LINE_LALA, { registryCharacterId: uuid() }), 404, 'CHARACTER_NOT_FOUND');
-      await refusal(tie(ep, take.candidate.id, LINE_LALA, { registryCharacterId: dead, identityMismatchAck: dead }), 409, 'CHARACTER_DELETED');
-      await refusal(tie(ep, take.candidate.id, LINE_LALA, { registryCharacterId: away, identityMismatchAck: away }), 409, 'CHARACTER_OUT_OF_SHOW');
-      await refusal(tie(ep, take.candidate.id, LINE_LALA, { registryCharacterId: orphan, identityMismatchAck: orphan }), 409, 'CHARACTER_OUT_OF_SHOW');
+      // An acknowledgement waives the key warning and no validation at all.
+      const ack = (id, key) => ({ registry_character_id: id, character_key: key, speaker_key: 'lala' });
+      await refusal(tie(ep, take.candidate.id, LINE_LALA, { registryCharacterId: dead, identityMismatchAck: ack(dead, 'ghost') }), 409, 'CHARACTER_DELETED');
+      await refusal(tie(ep, take.candidate.id, LINE_LALA, { registryCharacterId: away, identityMismatchAck: ack(away, 'lala') }), 409, 'CHARACTER_OUT_OF_SHOW');
+      await refusal(tie(ep, take.candidate.id, LINE_LALA, { registryCharacterId: orphan, identityMismatchAck: ack(orphan, 'lala') }), 409, 'CHARACTER_OUT_OF_SHOW');
       // Nothing was tied by any of those.
       expect(await assocOf(take.candidate.id)).toBeNull();
     } finally {
@@ -345,20 +347,37 @@ const LINE_ACTION = 4;
     const take = await makeTake(ep);
     const stylist = await addCharacter(lalaverse, 'the-stylist', 'The Stylist');
     try {
-      // First attempt: refused, with both keys named and the id to confirm with.
-      await expect(tie(ep, take.candidate.id, LINE_DUBOIS, { registryCharacterId: stylist })).rejects.toMatchObject({
+      // First attempt: refused, with both keys named and the acknowledgement
+      // the confirmation must send back.
+      const first = await tie(ep, take.candidate.id, LINE_DUBOIS, { registryCharacterId: stylist }).then(
+        () => { throw new Error('the mismatch was not refused'); }, (e) => e,
+      );
+      expect(first).toMatchObject({
         status: 409,
         code: 'IDENTITY_KEY_MISMATCH',
-        extra: { speaker_key: 'mrs. dubois', character_key: 'the-stylist', display_name: 'The Stylist', acknowledge_with: stylist },
+        extra: {
+          speaker_key: 'mrs. dubois', character_key: 'the-stylist', display_name: 'The Stylist', acknowledge_with: stylist,
+          // What was reviewed: the character, ITS key, and the speaker label.
+          acknowledge: { registry_character_id: stylist, character_key: 'the-stylist', speaker_key: 'mrs. dubois' },
+        },
       });
       expect(await assocOf(take.candidate.id)).toBeNull();
 
-      // An acknowledgement for somebody else does not unlock this one.
-      await refusal(tie(ep, take.candidate.id, LINE_DUBOIS, { registryCharacterId: stylist, identityMismatchAck: lala }), 409, 'IDENTITY_KEY_MISMATCH');
-      await refusal(tie(ep, take.candidate.id, LINE_DUBOIS, { registryCharacterId: stylist, identityMismatchAck: true }), 409, 'IDENTITY_KEY_MISMATCH');
+      // Nothing but that acknowledgement unlocks it.
+      const reviewed = first.extra.acknowledge;
+      for (const bad of [
+        lala,
+        true,
+        { ...reviewed, registry_character_id: lala },
+        { ...reviewed, character_key: 'the-stylist-v2' },
+        { ...reviewed, speaker_key: 'lala' },
+        { registry_character_id: stylist },
+      ]) {
+        await refusal(tie(ep, take.candidate.id, LINE_DUBOIS, { registryCharacterId: stylist, identityMismatchAck: bad }), 409, 'IDENTITY_KEY_MISMATCH');
+      }
 
-      // Its own id confirms it.
-      const { association } = await tie(ep, take.candidate.id, LINE_DUBOIS, { registryCharacterId: stylist, identityMismatchAck: stylist });
+      // The acknowledgement the server asked for confirms it.
+      const { association } = await tie(ep, take.candidate.id, LINE_DUBOIS, { registryCharacterId: stylist, identityMismatchAck: reviewed });
       expect(association.registry_character_id).toBe(stylist);
       expect(association.speaker_key).toBe('mrs. dubois');
 
@@ -529,6 +548,203 @@ const LINE_ACTION = 4;
     const approval = await one('SELECT invalidated_at, invalidated_reason FROM line_voice_approvals WHERE id = :id', { id: approvalId });
     expect(approval.invalidated_at).not.toBeNull();
     expect(approval.invalidated_reason).toBe('take_reassigned');
+  });
+
+  // ── a failed lookup is not an answer ──────────────────────────────────────
+  //
+  // Evoni's review of PR #4017, finding 3: a database error must never be
+  // reported as "no character answers to this name", and must never let a
+  // false resolution through. The failure is forced by renaming the tables
+  // the identity queries read, inside a transaction that is rolled back, so
+  // nothing in the schema is changed by these tests.
+
+  /** Runs fn while the identity reads cannot see registry_characters. */
+  const whileUnreadable = async (fn) => {
+    await run('ALTER TABLE registry_characters RENAME TO registry_characters_hidden');
+    try {
+      return await fn();
+    } finally {
+      await run('ALTER TABLE registry_characters_hidden RENAME TO registry_characters');
+    }
+  };
+
+  test('a take still ties when the characters cannot be read, and nothing is resolved or claimed', async () => {
+    const ep = await makeEpisode();
+    const take = await makeTake(ep);
+    const result = await whileUnreadable(() => tie(ep, take.candidate.id, LINE_LALA));
+
+    // Tying is never blocked by a failed identity lookup...
+    expect(result.association.id).toBeTruthy();
+    expect(result.association.speaker_key).toBe('lala');
+    // ...but nothing was recorded, and the write says the lookup failed
+    // rather than letting NULL read as "no such character".
+    expect(result.association.registry_character_id).toBeNull();
+    expect(result.identity_lookup).toBe('failed');
+
+    // A read that succeeds afterwards tells the truth about the same row.
+    const view = await viewOf(ep);
+    expect(view.identity_by_speaker.lala.status).toBe('resolved');
+    expect((await takeInView(ep, take.candidate.id)).speaker_identity.status).toBe('unset');
+  });
+
+  test('a read while the characters cannot be read says lookup_failed, never not_found', async () => {
+    const ep = await makeEpisode();
+    const take = await makeTake(ep);
+    await tie(ep, take.candidate.id, LINE_LALA); // recorded: lala
+    expect((await assocOf(take.candidate.id)).registry_character_id).toBe(lala);
+
+    const view = await whileUnreadable(() => viewOf(ep));
+    for (const key of ['lala', 'guest', 'mrs. dubois']) {
+      expect(view.identity_by_speaker[key].status).toBe('lookup_failed');
+      expect(view.identity_by_speaker[key].resolved).toBeNull();
+      expect(view.identity_by_speaker[key].reason_text).toMatch(/could not be read/);
+    }
+    // The picker offers nothing, and says the list is not the show's list.
+    expect(view.show_characters).toEqual([]);
+    expect(view.show_characters_available).toBe(false);
+    // A recorded identity is not reported as a character that has vanished.
+    const shown = view.takes.find((t) => t.id === take.candidate.id);
+    expect(shown.speaker_identity).toMatchObject({ status: 'lookup_failed', registry_character_id: lala });
+    expect(shown.speaker_identity.display_name).toBeNull();
+
+    // Nothing was written by any of that.
+    expect((await assocOf(take.candidate.id)).registry_character_id).toBe(lala);
+    // And the next good read is right again.
+    expect((await takeInView(ep, take.candidate.id)).speaker_identity.status).toBe('resolved');
+    expect((await viewOf(ep)).show_characters_available).toBe(true);
+  });
+
+  test('an explicit choice is refused when the character cannot be read, and records nothing', async () => {
+    const ep = await makeEpisode();
+    const take = await makeTake(ep);
+    await whileUnreadable(async () => {
+      await refusal(tie(ep, take.candidate.id, LINE_LALA, { registryCharacterId: lala }), 503, 'IDENTITY_LOOKUP_FAILED');
+      // Not 404: nothing is claimed about whether the character is there.
+      await refusal(tie(ep, take.candidate.id, LINE_DUBOIS, { registryCharacterId: lala }), 503, 'IDENTITY_LOOKUP_FAILED');
+      // A malformed id needs no read, so it is still refused as one.
+      await refusal(tie(ep, take.candidate.id, LINE_LALA, { registryCharacterId: 'lala' }), 400, 'BAD_CHARACTER_ID');
+    });
+    expect(await assocOf(take.candidate.id)).toBeNull();
+  });
+
+  test('a show with no characters is not a failed read: the speaker is simply not found', async () => {
+    const emptyShow = uuid();
+    await run('INSERT INTO shows (id, name, slug, created_at, updated_at) VALUES (:id, :n, :n, NOW(), NOW())', { id: emptyShow, n: `empty-${emptyShow.slice(0, 8)}` });
+    try {
+      const ep = await makeEpisode({ showId: emptyShow });
+      const take = await makeTake(ep);
+      const result = await tie(ep, take.candidate.id, LINE_LALA);
+      expect(result.identity_lookup).toBe('ok');
+      expect(result.association.registry_character_id).toBeNull();
+      const view = await viewOf(ep);
+      expect(view.identity_by_speaker.lala.status).toBe('not_found');
+      expect(view.show_characters_available).toBe(true);
+      expect(view.show_characters).toEqual([]);
+    } finally {
+      await run('DELETE FROM shows WHERE id = :id', { id: emptyShow });
+    }
+  });
+
+  // ── the acknowledgement stays bound to what was reviewed ──────────────────
+
+  test('a character renamed between the warning and the confirmation is warned about again', async () => {
+    const ep = await makeEpisode();
+    const take = await makeTake(ep);
+    const stylist = await addCharacter(lalaverse, 'the-stylist', 'The Stylist');
+    try {
+      const warning = await tie(ep, take.candidate.id, LINE_DUBOIS, { registryCharacterId: stylist })
+        .then(() => { throw new Error('not refused'); }, (e) => e);
+      const reviewed = warning.extra.acknowledge;
+      expect(reviewed).toEqual({ registry_character_id: stylist, character_key: 'the-stylist', speaker_key: 'mrs. dubois' });
+
+      // Somebody edits the character's key before the admin clicks confirm.
+      await run("UPDATE registry_characters SET character_key = 'stylist-v2' WHERE id = :id", { id: stylist });
+
+      const again = await tie(ep, take.candidate.id, LINE_DUBOIS, { registryCharacterId: stylist, identityMismatchAck: reviewed })
+        .then(() => { throw new Error('a stale acknowledgement was accepted'); }, (e) => e);
+      expect(again).toMatchObject({ status: 409, code: 'IDENTITY_KEY_MISMATCH' });
+      // The fresh warning names the key as it is now.
+      expect(again.extra.acknowledge).toEqual({ registry_character_id: stylist, character_key: 'stylist-v2', speaker_key: 'mrs. dubois' });
+      expect(await assocOf(take.candidate.id)).toBeNull();
+
+      // The fresh one works.
+      const { association } = await tie(ep, take.candidate.id, LINE_DUBOIS, { registryCharacterId: stylist, identityMismatchAck: again.extra.acknowledge });
+      expect(association.registry_character_id).toBe(stylist);
+    } finally {
+      await run('UPDATE line_voice_associations SET registry_character_id = NULL WHERE registry_character_id = :id', { id: stylist });
+      await run('DELETE FROM registry_characters WHERE id = :id', { id: stylist });
+    }
+  });
+
+  test('an acknowledgement reviewed at one line does not confirm another line', async () => {
+    const ep = await makeEpisode();
+    const take = await makeTake(ep);
+    const stylist = await addCharacter(lalaverse, 'the-stylist', 'The Stylist');
+    try {
+      const warning = await tie(ep, take.candidate.id, LINE_DUBOIS, { registryCharacterId: stylist })
+        .then(() => { throw new Error('not refused'); }, (e) => e);
+      // The same character, the same key, but the other line's speaker.
+      await refusal(
+        tie(ep, take.candidate.id, LINE_GUEST, { registryCharacterId: stylist, identityMismatchAck: warning.extra.acknowledge }),
+        409, 'IDENTITY_KEY_MISMATCH',
+      );
+      expect(await assocOf(take.candidate.id)).toBeNull();
+    } finally {
+      await run('DELETE FROM registry_characters WHERE id = :id', { id: stylist });
+    }
+  });
+
+  // ── one take at a time ────────────────────────────────────────────────────
+
+  test('two takes on one line are recorded one at a time, and one failing leaves the other alone', async () => {
+    const ep = await makeEpisode();
+    const first = await makeTake(ep);
+    const second = await makeTake(ep);
+    await tie(ep, first.candidate.id, LINE_LALA);
+    await tie(ep, second.candidate.id, LINE_LALA);
+    // Both tied, both resolved automatically here.
+    expect((await assocOf(first.candidate.id)).registry_character_id).toBe(lala);
+    expect((await assocOf(second.candidate.id)).registry_character_id).toBe(lala);
+
+    // A second, different choice on ONE take is refused and overwrites
+    // nothing -- and the other take is untouched by that refusal.
+    const other = await addCharacter(brands, 'lala', 'Lala (brand voice)');
+    try {
+      await refusal(tie(ep, first.candidate.id, LINE_LALA, { registryCharacterId: other }), 409, 'IDENTITY_ALREADY_SET');
+      expect((await assocOf(first.candidate.id)).registry_character_id).toBe(lala);
+      expect((await assocOf(second.candidate.id)).registry_character_id).toBe(lala);
+      // Each take is its own row: two associations, one per take.
+      expect(await allAssocs(first.candidate.id)).toHaveLength(1);
+      expect(await allAssocs(second.candidate.id)).toHaveLength(1);
+    } finally {
+      await run('UPDATE line_voice_associations SET registry_character_id = NULL WHERE registry_character_id = :id', { id: other });
+      await run('DELETE FROM registry_characters WHERE id = :id', { id: other });
+    }
+  });
+
+  test('a line can hold a recorded take and an unrecorded one at the same time', async () => {
+    const other = await addCharacter(brands, 'lala', 'Lala (brand voice)');
+    try {
+      const ep = await makeEpisode();
+      const recorded = await makeTake(ep);
+      const unset = await makeTake(ep);
+      // Ambiguous, so neither is recorded automatically.
+      await tie(ep, recorded.candidate.id, LINE_LALA);
+      await tie(ep, unset.candidate.id, LINE_LALA);
+      // One of them is settled by hand; the other is left.
+      await tie(ep, recorded.candidate.id, LINE_LALA, { registryCharacterId: lala });
+
+      const view = await viewOf(ep);
+      const states = ['recorded', 'unset'].map((_, i) => view.takes.find((t) => t.id === [recorded, unset][i].candidate.id).speaker_identity);
+      expect(states[0]).toMatchObject({ status: 'resolved', registry_character_id: lala });
+      expect(states[1]).toMatchObject({ status: 'unset', registry_character_id: null });
+      // The line's own match still reports the ambiguity, for the take that
+      // has not been settled.
+      expect(view.identity_by_speaker.lala.status).toBe('ambiguous');
+    } finally {
+      await run('UPDATE line_voice_associations SET registry_character_id = NULL WHERE registry_character_id = :id', { id: other });
+      await run('DELETE FROM registry_characters WHERE id = :id', { id: other });
+    }
   });
 
   // ── concurrency ────────────────────────────────────────────────────────────

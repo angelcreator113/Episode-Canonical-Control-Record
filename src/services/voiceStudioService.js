@@ -201,63 +201,95 @@ const IDENTITY_COLUMNS = `rc.id, rc.character_key, rc.display_name, rc.speech_vo
   rc.deleted_at AS character_deleted_at, cr.deleted_at AS registry_deleted_at`;
 
 /**
+ * A read that is allowed to fail without taking the caller's write down with
+ * it (Evoni's review of PR #4017, finding 3).
+ *
+ * Catching the error in JavaScript is NOT enough: a failed statement ABORTS
+ * a PostgreSQL transaction, so every later statement in it fails too --
+ * which would make "an unresolved speaker never stops the take being tied"
+ * false exactly when the registry is unreachable. So inside a transaction
+ * the read runs in a SAVEPOINT (Sequelize nests a transaction as one) and a
+ * failure rolls back only that savepoint, leaving the write to carry on.
+ *
+ * Returns { ok, value }. `ok: false` is a FAILED read, never an empty
+ * answer: the caller reports lookup_failed and records nothing.
+ */
+async function guardedRead(sequelize, t, label, fn) {
+  try {
+    const value = t
+      ? await sequelize.transaction({ transaction: t }, (sp) => fn(sp))
+      : await fn(null);
+    return { ok: true, value };
+  } catch (err) {
+    console.error(`[voiceStudio] ${label} could not be read:`, err.message);
+    return { ok: false, value: null };
+  }
+}
+
+/**
  * The show's live characters, as candidates. Scoped to the show in SQL: a
- * registry of another show, or of no show, is never loaded. Returns [] when
- * the episode has no show, or when the registry cannot be read (logged): a
- * speaker then resolves to nothing, which stores nothing and blocks nothing.
+ * registry of another show, or of no show, is never loaded.
+ *
+ * { ok, characters }. `ok: false` means the query FAILED (logged), which is
+ * not the same answer as an empty list and must never be reported as one
+ * (Evoni's review of PR #4017, finding 3): the caller then reports
+ * `lookup_failed` rather than "no character answers to this name", records
+ * nothing, and resolves nothing. An episode with no show is `ok: true` with
+ * no characters -- that is an answer, not a failure.
  */
 async function showCharacters(sequelize, showId, t) {
-  if (!ident.isUuid(showId)) return [];
-  try {
-    return await rows(sequelize, `SELECT ${IDENTITY_COLUMNS}
+  if (!ident.isUuid(showId)) return { ok: true, characters: [] };
+  const read = await guardedRead(sequelize, t, "the show's characters", (sp) => rows(sequelize, `SELECT ${IDENTITY_COLUMNS}
         FROM registry_characters rc
         JOIN character_registries cr ON cr.id = rc.registry_id
        WHERE rc.deleted_at IS NULL AND cr.deleted_at IS NULL AND cr.show_id = :showId
-       ORDER BY rc.character_key, rc.id`, { showId }, t);
-  } catch (err) {
-    console.error('[voiceStudio] the show\'s characters could not be read:', err.message);
-    return [];
-  }
+       ORDER BY rc.character_key, rc.id`, { showId }, sp));
+  return { ok: read.ok, characters: read.value || [] };
 }
 
 /**
  * One character by id, whatever show it is in and whether or not it is
  * deleted: speechVoiceIdentity decides what that means. LEFT JOIN so a
  * character whose registry has gone still comes back (with no show, which
- * reads as out of this show). null when there is no such row, or on a read
- * failure (logged), which refuses a selection rather than storing it unchecked.
+ * reads as out of this show).
+ *
+ * { ok, character }. `character: null` with `ok: true` means there is no
+ * such row; `ok: false` means the read FAILED, which refuses the selection
+ * as IDENTITY_LOOKUP_FAILED rather than claiming the character is not there
+ * (finding 3). Either way nothing is stored unchecked.
  */
 async function characterById(sequelize, id, t) {
-  if (!ident.isUuid(id)) return null;
-  try {
-    return await one(sequelize, `SELECT ${IDENTITY_COLUMNS}
+  // Not an id: an answer, with no query and no failure. checkSelection
+  // refuses it as BAD_CHARACTER_ID.
+  if (!ident.isUuid(id)) return { ok: true, character: null };
+  const read = await guardedRead(sequelize, t, 'a character', (sp) => one(sequelize, `SELECT ${IDENTITY_COLUMNS}
         FROM registry_characters rc
         LEFT JOIN character_registries cr ON cr.id = rc.registry_id
-       WHERE rc.id = :id`, { id }, t);
-  } catch (err) {
-    console.error('[voiceStudio] a character could not be read:', err.message);
-    return null;
-  }
+       WHERE rc.id = :id`, { id }, sp));
+  return { ok: read.ok, character: read.value || null };
 }
 
-/** Several characters by id, for a read path that has a handful of stored identities. */
+/**
+ * Several characters by id, for a read path that has a handful of stored
+ * identities. { ok, characters: Map }. `ok: false` is a failed read, which a
+ * stored identity reports as `lookup_failed`, never as a missing character
+ * (finding 3). With no stored identity anywhere no query is made at all.
+ */
 async function charactersByIds(sequelize, ids, t) {
   const wanted = [...new Set((ids || []).filter(ident.isUuid))];
-  if (!wanted.length) return new Map();
-  try {
-    const found = await rows(sequelize, `SELECT ${IDENTITY_COLUMNS}
+  // No stored identity to look up: an answer, and no query at all.
+  if (!wanted.length) return { ok: true, characters: new Map() };
+  const read = await guardedRead(sequelize, t, 'the recorded characters', (sp) => rows(sequelize, `SELECT ${IDENTITY_COLUMNS}
         FROM registry_characters rc
         LEFT JOIN character_registries cr ON cr.id = rc.registry_id
-       WHERE rc.id IN (:wanted)`, { wanted }, t);
-    return new Map(found.map((c) => [String(c.id), c]));
-  } catch (err) {
-    console.error('[voiceStudio] the recorded characters could not be read:', err.message);
-    return new Map();
-  }
+       WHERE rc.id IN (:wanted)`, { wanted }, sp));
+  return { ok: read.ok, characters: new Map((read.value || []).map((c) => [String(c.id), c])) };
 }
 
 /** How a refused selection is reported. The codes come from speechVoiceIdentity. */
 const SELECTION_FAILURES = Object.freeze({
+  // Not 404: the character was not read, so nothing is known about it.
+  IDENTITY_LOOKUP_FAILED: [503, 'The character could not be read just now, so nothing was recorded. Try again.'],
   BAD_CHARACTER_ID: [400, 'That is not a character id'],
   CHARACTER_NOT_FOUND: [404, 'That character could not be found'],
   CHARACTER_DELETED: [409, 'That character has been deleted'],
@@ -480,20 +512,34 @@ async function associate(sequelize, {
     // exact key within the show: no match and more than one match both
     // record nothing, and neither stops the take being tied to the line.
     let identityId = null;
+    // Whether the speaker was looked up at all. A failed read is reported as
+    // itself, never as "no character answers to this name" and never as a
+    // resolution (Evoni's review of PR #4017, finding 3).
+    let identityLookup = 'ok';
     if (chosen) {
-      const character = await characterById(sequelize, chosen, t);
+      const found = await characterById(sequelize, chosen, t);
       const check = ident.checkSelection({
-        registryCharacterId: chosen, ack: identityMismatchAck, speakerKey: ctx.speaker_key, showId: state.showId, character,
+        registryCharacterId: chosen,
+        ack: identityMismatchAck,
+        speakerKey: ctx.speaker_key,
+        showId: state.showId,
+        character: found.character,
+        lookupFailed: !found.ok,
       });
       if (!check.ok) {
         const [status, message] = SELECTION_FAILURES[check.code] || [409, 'That character cannot be recorded here'];
         fail(status, check.code, message, check.detail || undefined);
       }
-      identityId = character.id;
+      identityId = found.character.id;
     } else {
+      const found = await showCharacters(sequelize, state.showId, t);
       const match = ident.matchSpeaker({
-        speakerKey: ctx.speaker_key, showId: state.showId, candidates: await showCharacters(sequelize, state.showId, t),
+        speakerKey: ctx.speaker_key,
+        showId: state.showId,
+        candidates: found.characters,
+        candidatesAvailable: found.ok,
       });
+      if (match.status === 'lookup_failed') identityLookup = 'failed';
       identityId = match.status === 'resolved' ? match.resolved.registry_character_id : null;
     }
 
@@ -516,7 +562,7 @@ async function associate(sequelize, {
             registry_character_id: previous.registry_character_id,
           });
         }
-        return { association: previous, identity_set: false };
+        return { association: previous, identity_set: false, identity_lookup: identityLookup };
       }
       const filled = await one(sequelize, `UPDATE line_voice_associations
           SET registry_character_id = :identityId, updated_at = NOW()
@@ -524,7 +570,7 @@ async function associate(sequelize, {
       if (!filled) {
         fail(409, 'IDENTITY_ALREADY_SET', "This take's speaker is already recorded. Tie the take to the line again to change it.");
       }
-      return { association: filled, identity_set: true };
+      return { association: filled, identity_set: true, identity_lookup: identityLookup };
     }
 
     if (previous) await q(sequelize, 'UPDATE line_voice_associations SET superseded_at = NOW(), updated_at = NOW() WHERE id = :id', { id: previous.id }, t);
@@ -541,7 +587,11 @@ async function associate(sequelize, {
       const approvals = await rows(sequelize, `SELECT id FROM line_voice_approvals WHERE candidate_id = :candidateId AND ${IN_FORCE}`, { candidateId }, t);
       for (const a of approvals) await invalidate(sequelize, a.id, 'take_reassigned', t);
     }
-    return { association: row };
+    // identity_lookup says whether the speaker could be looked up at all:
+    // 'failed' means the take was tied (that never blocks) but who the
+    // speaker is was NOT established, so the page must not read the stored
+    // NULL as "no such character" (finding 3).
+    return { association: row, identity_lookup: identityLookup };
   });
 }
 
@@ -972,7 +1022,7 @@ async function boundTakes(sequelize, episodeId, contexts, t, { showId = null } =
   // The characters these associations recorded, read live. Nothing stored is
   // trusted to still be true, and nothing stored is replaced by a read: a
   // recorded id that has gone invalid says so and stays as it is.
-  const characters = await charactersByIds(sequelize, assocs.map((a) => a.registry_character_id), t);
+  const found = await charactersByIds(sequelize, assocs.map((a) => a.registry_character_id), t);
   return takes.map((take) => {
     const assoc = byCandidate.get(take.id);
     if (!assoc) return { ...take, binding: null, speaker_identity: null };
@@ -984,7 +1034,8 @@ async function boundTakes(sequelize, episodeId, contexts, t, { showId = null } =
         registryCharacterId: assoc.registry_character_id || null,
         speakerKey: assoc.speaker_key,
         showId,
-        character: characters.get(String(assoc.registry_character_id)) || null,
+        character: found.characters.get(String(assoc.registry_character_id)) || null,
+        lookupFailed: !found.ok,
       }),
     };
   });
@@ -996,11 +1047,14 @@ async function boundTakes(sequelize, episodeId, contexts, t, { showId = null } =
  * Phase 1): { [speaker_key]: { status, reason_text, resolved, options } }.
  * Nothing is stored, so nothing here can be stale — fix a character's key
  * and the next read of this page says so.
+ *
+ * `candidatesAvailable` false (the characters could not be read) makes every
+ * speaker `lookup_failed`, not `not_found` (finding 3).
  */
-function identityBySpeaker(showId, beats, candidates) {
+function identityBySpeaker(showId, beats, candidates, candidatesAvailable = true) {
   const keys = [...new Set(beats.flatMap((b) => b.lines.filter((l) => l.spoken).map((l) => l.speaker_key)).filter(Boolean))];
   const out = {};
-  for (const key of keys) out[key] = ident.matchSpeaker({ speakerKey: key, showId, candidates });
+  for (const key of keys) out[key] = ident.matchSpeaker({ speakerKey: key, showId, candidates, candidatesAvailable });
   return out;
 }
 
@@ -1038,10 +1092,24 @@ const shownCharacters = (candidates) => candidates.map((c) => ({
  *                    stored and none can be stale
  *   show_characters  the show's live characters, for the page's picker
  *                    (hints; the UUID is the only reference)
+ *   show_characters_available  false when that list could not be READ, which
+ *                    is not the same as a show with no characters: the page
+ *                    then offers no choice and says to reload (finding 3)
  * Each take also carries `speaker_identity`: the character its association
  * recorded, read against live data (storedIdentityState). A recorded id is
  * never replaced by a read: one that has gone invalid says so and stays.
  * Nothing here is computed from the page's words; the page only shows it.
+ *
+ * READ COUNT, measured on PostgreSQL 16 at this basis (Evoni's review of PR
+ * #4017): 11 statements between START TRANSACTION and COMMIT before Voice
+ * Identity; 12 with it when no association carries a recorded identity, and
+ * 13 when any does. The two added statements are:
+ *   - the show's live characters, once, for BOTH the per-speaker match and
+ *     the picker (one read, not one per speaker);
+ *   - in boundTakes, the recorded characters by id, once, for every
+ *     association at once -- and not at all when none has an identity
+ *     (charactersByIds returns early on an empty id list).
+ * Both are inside this snapshot, so they see the same instant as the rest.
  */
 async function studioView(sequelize, { episodeId }) {
   const { Transaction } = require('sequelize');
@@ -1050,8 +1118,10 @@ async function studioView(sequelize, { episodeId }) {
     const ep = await one(sequelize, 'SELECT id, title, episode_number FROM episodes WHERE id = :episodeId', { episodeId }, t);
     const contexts = lc.lineContexts(state.script);
     // One read of the show's live characters, inside this snapshot, for both
-    // the per-speaker match and the page's picker.
-    const candidates = await showCharacters(sequelize, state.showId, t);
+    // the per-speaker match and the page's picker. (The identities already
+    // recorded on associations are read separately, by id, in boundTakes:
+    // see the query count in this function's comment.)
+    const roster = await showCharacters(sequelize, state.showId, t);
     const beats = [];
     const seen = new Set();
     for (const [number, beat] of contexts.beats) {
@@ -1075,8 +1145,12 @@ async function studioView(sequelize, { episodeId }) {
       script_seq: state.seq,
       beats,
       show_id: state.showId,
-      identity_by_speaker: identityBySpeaker(state.showId, beats, candidates),
-      show_characters: shownCharacters(candidates),
+      identity_by_speaker: identityBySpeaker(state.showId, beats, roster.characters, roster.ok),
+      // The picker's list, and whether it IS the list: an empty list because
+      // the read failed must not look like a show with no characters
+      // (finding 3), so the page offers no choice and says to reload.
+      show_characters: shownCharacters(roster.characters),
+      show_characters_available: roster.ok,
       takes: await boundTakes(sequelize, episodeId, contexts, t, { showId: state.showId }),
       summary: await summary(sequelize, { episodeId }, t),
     };

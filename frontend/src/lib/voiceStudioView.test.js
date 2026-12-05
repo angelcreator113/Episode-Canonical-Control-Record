@@ -85,11 +85,12 @@ describe('arrange', () => {
 // Who each line's speaker is (Voice Identity Phase 1; Evoni, 2026-12-05).
 // Nothing here matches a character: arrange only places what the server sent.
 describe('arrange: the speaker identity it places', () => {
-  const identityView = (identityBySpeaker, takes, showCharacters) => ({
+  const identityView = (identityBySpeaker, takes, showCharacters, over = {}) => ({
     ...view([], takes),
     show_id: 'show-1',
     identity_by_speaker: identityBySpeaker,
     show_characters: showCharacters,
+    ...over,
   });
 
   test("each line takes the server's match for its own speaker key, and no other", () => {
@@ -124,6 +125,27 @@ describe('arrange: the speaker identity it places', () => {
       { take_id: 't2', label: null, identity: { status: 'unset', registry_character_id: null } },
     ]);
     expect(a.unassigned.map((t) => t.id)).toEqual(['t3']);
+  });
+
+  // A list that is empty because the server could not READ it is not a show
+  // with no characters (Evoni's review of PR #4017, finding 3).
+  test('whether the show\'s list is the show\'s list is carried through', () => {
+    expect(arrange(identityView({}, [], [])).showCharactersAvailable).toBe(true);
+    expect(arrange(identityView({}, [], [], { show_characters_available: true })).showCharactersAvailable).toBe(true);
+    expect(arrange(identityView({}, [], [], { show_characters_available: false })).showCharactersAvailable).toBe(false);
+    // A server that does not send the field is taken at its word.
+    expect(arrange(view([], [])).showCharactersAvailable).toBe(true);
+  });
+
+  test('every tied take has a row, recorded or not, so none can hide another', () => {
+    const recorded = { ...take('t1', 1, 0), speaker_identity: { status: 'resolved', registry_character_id: 'c-lala', display_name: 'Lala' } };
+    const unset = { ...take('t2', 1, 0), speaker_identity: { status: 'unset', registry_character_id: null } };
+    const failed = { ...take('t3', 1, 0), speaker_identity: { status: 'lookup_failed', registry_character_id: 'c-lala', display_name: null } };
+    const l0 = arrange(identityView({}, [recorded, unset, failed], [])).beats[0].lines[0];
+    expect(l0.takes.map((t) => t.id)).toEqual(['t1', 't2', 't3']);
+    expect(l0.recorded.map((r) => [r.take_id, r.identity.status])).toEqual([
+      ['t1', 'resolved'], ['t2', 'unset'], ['t3', 'lookup_failed'],
+    ]);
   });
 
   test("the show's characters are passed through untouched, for choosing one explicitly", () => {

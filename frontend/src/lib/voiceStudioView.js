@@ -38,10 +38,12 @@ const placeOf = (a) => (a.resolution && a.resolution.status === 'bound' && Numbe
  * { beats: [{ ...beat, lines: [line + { key, approval, inForce, lastClosed,
  *   takes, status, identity, recorded }], attention: [approval],
  *   review: [approval], driftedTakes: [take], counts }],
- *   unassigned: [take], totals, speakers, showCharacters }.
+ *   unassigned: [take], totals, speakers, showCharacters,
+ *   showCharactersAvailable }.
  * line.identity: what the server matched this speaker to in the episode's
  * show, read fresh (resolved | ambiguous | not_found | no_show_scope).
- * line.recorded: the character each associated take already has recorded.
+ * line.recorded: one entry per tied take — the identity state of that take,
+ *   recorded or not, so the page can show them all.
  * line.status: 'approved' | 'review' | 'outdated' | 'takes' | 'none' | 'prime' | 'action'.
  */
 export function arrange(view) {
@@ -95,6 +97,10 @@ export function arrange(view) {
       // line's associated takes already has on its association. Both come
       // from the server on every read; nothing is worked out here.
       const identity = (view?.identity_by_speaker || {})[line.speaker_key] || null;
+      // Every tied take, each with its own identity state, in the order the
+      // takes are shown. Not filtered by status: a take whose character is
+      // recorded and one whose is not sit side by side, so neither hides the
+      // other (Evoni's review of PR #4017, finding 1).
       const recorded = lineTakes
         .filter((t) => t.speaker_identity)
         .map((t) => ({ take_id: t.id, label: t.label || null, identity: t.speaker_identity }));
@@ -119,6 +125,11 @@ export function arrange(view) {
     speakers: [...speakers.entries()].map(([key, name]) => ({ key, name })),
     // The show's live characters, for choosing one explicitly. Hints only.
     showCharacters: view?.show_characters || [],
+    // Whether that list IS the show's list. False when the server could not
+    // read it: an empty list for that reason must not look like a show with
+    // no characters, so the page offers no choice (finding 3). A server that
+    // does not send the field at all is taken at its word (true).
+    showCharactersAvailable: view?.show_characters_available !== false,
   };
 }
 

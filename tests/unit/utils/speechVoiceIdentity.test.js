@@ -218,6 +218,52 @@ describe('storedIdentityState: read live, never re-matched', () => {
   });
 });
 
+// A failed read is not an answer about the registry (Evoni's review of PR
+// #4017, finding 3): it must never read as "nobody answers to this name",
+// and must never resolve to a character.
+describe('a failed lookup is told apart from an empty one', () => {
+  test('unreadable candidates are lookup_failed, whatever was handed in', () => {
+    for (const candidates of [[], [character()], [character(), character({ id: OTHER_SHOW })]]) {
+      const r = ident.matchSpeaker({ speakerKey: 'lala', showId: SHOW, candidates, candidatesAvailable: false });
+      expect(r.status).toBe('lookup_failed');
+      expect(r.resolved).toBeNull();
+      expect(r.options).toEqual([]);
+      expect(r.reason_text).toMatch(/could not be read/);
+    }
+  });
+
+  test('an empty candidate list that WAS read is not_found, as before', () => {
+    expect(match({ candidates: [] }).status).toBe('not_found');
+    expect(match({ candidates: [], candidatesAvailable: true }).status).toBe('not_found');
+  });
+
+  test('a failed read outranks every other answer, including no show', () => {
+    expect(ident.matchSpeaker({ speakerKey: 'lala', showId: null, candidates: [], candidatesAvailable: false }).status).toBe('lookup_failed');
+    expect(ident.matchSpeaker({ speakerKey: '', showId: SHOW, candidates: [], candidatesAvailable: false }).status).toBe('lookup_failed');
+  });
+
+  test('a stored id whose character could not be read is lookup_failed, not character_missing', () => {
+    const r = ident.storedIdentityState({ registryCharacterId: LALA, speakerKey: 'lala', showId: SHOW, character: null, lookupFailed: true });
+    expect(r.status).toBe('lookup_failed');
+    expect(r.registry_character_id).toBe(LALA);
+    // Nothing is claimed about a character that was never read.
+    expect(r.character_key).toBeNull();
+    expect(r.display_name).toBeNull();
+    expect(r.voice_configured).toBe(false);
+  });
+
+  test('with nothing stored there is nothing to look up, so a failed read is still unset', () => {
+    const r = ident.storedIdentityState({ registryCharacterId: null, speakerKey: 'lala', showId: SHOW, character: null, lookupFailed: true });
+    expect(r.status).toBe('unset');
+  });
+
+  test('lookup_failed is a declared status on both paths', () => {
+    expect(ident.MATCH_STATUSES).toContain('lookup_failed');
+    expect(ident.STORED_STATUSES).toContain('lookup_failed');
+    expect(ident.SELECTION_CODES).toContain('IDENTITY_LOOKUP_FAILED');
+  });
+});
+
 describe('checkSelection: a client-supplied id is never trusted', () => {
   const check = (over = {}) => ident.checkSelection({
     registryCharacterId: LALA, ack: null, speakerKey: 'lala', showId: SHOW, character: character(), ...over,
@@ -246,20 +292,56 @@ describe('checkSelection: a client-supplied id is never trusted', () => {
     expect(r.detail).toMatchObject({ speaker_key: 'lala', character_key: 'lala-v2', display_name: 'Lala Two', acknowledge_with: LALA });
   });
 
-  test('the acknowledgement is the chosen character s own id, so it cannot be replayed on another choice', () => {
+  // The acknowledgement records WHAT THE ADMIN WAS SHOWN, so it stays bound
+  // to that: the character, its key and the speaker label (Evoni's review of
+  // PR #4017, additional verification).
+  test('the acknowledgement the server asked for is the one that works', () => {
     const mismatched = character({ character_key: 'lala-v2' });
-    expect(check({ character: mismatched, ack: LALA })).toEqual({ ok: true, mismatch: true });
-    // An acknowledgement for someone else does not unlock this one.
-    expect(check({ character: mismatched, ack: '55555555-0149-4356-a4ea-8a53c2625142' })).toMatchObject({ ok: false, code: 'IDENTITY_KEY_MISMATCH' });
-    expect(check({ character: mismatched, ack: true })).toMatchObject({ ok: false, code: 'IDENTITY_KEY_MISMATCH' });
-    expect(check({ character: mismatched, ack: 'yes' })).toMatchObject({ ok: false, code: 'IDENTITY_KEY_MISMATCH' });
+    const asked = check({ character: mismatched }).detail.acknowledge;
+    expect(asked).toEqual({ registry_character_id: LALA, character_key: 'lala-v2', speaker_key: 'lala' });
+    expect(check({ character: mismatched, ack: asked })).toEqual({ ok: true, mismatch: true });
+  });
+
+  test.each([
+    ['for another character', { registry_character_id: '55555555-0149-4356-a4ea-8a53c2625142', character_key: 'lala-v2', speaker_key: 'lala' }],
+    ['against a key the character no longer has', { registry_character_id: LALA, character_key: 'lala-v1', speaker_key: 'lala' }],
+    ['against another speaker label', { registry_character_id: LALA, character_key: 'lala-v2', speaker_key: 'mrs. dubois' }],
+    ['with the character left out', { character_key: 'lala-v2', speaker_key: 'lala' }],
+    ['with the key left out', { registry_character_id: LALA, speaker_key: 'lala' }],
+    ['with the speaker left out', { registry_character_id: LALA, character_key: 'lala-v2' }],
+  ])('an acknowledgement %s is refused afresh', (_what, ack) => {
+    expect(check({ character: character({ character_key: 'lala-v2' }), ack })).toMatchObject({ ok: false, code: 'IDENTITY_KEY_MISMATCH' });
+  });
+
+  test.each([['the bare id', LALA], ['a flag', true], ['words', 'yes'], ['a list', [LALA]]])
+  ('%s cannot be an acknowledgement: it carries nothing that was reviewed', (_what, ack) => {
+    expect(check({ character: character({ character_key: 'lala-v2' }), ack })).toMatchObject({ ok: false, code: 'IDENTITY_KEY_MISMATCH' });
+  });
+
+  test('a renamed character is warned about again, with the new key in the fresh warning', () => {
+    const asked = check({ character: character({ character_key: 'lala-v2' }) }).detail.acknowledge;
+    // The admin confirms, but the key changed between the warning and the click.
+    const again = check({ character: character({ character_key: 'lala-v3' }), ack: asked });
+    expect(again).toMatchObject({ ok: false, code: 'IDENTITY_KEY_MISMATCH' });
+    expect(again.detail.acknowledge).toEqual({ registry_character_id: LALA, character_key: 'lala-v3', speaker_key: 'lala' });
+  });
+
+  test('a failed read is not a missing character, and records nothing', () => {
+    expect(check({ character: null, lookupFailed: true })).toMatchObject({ ok: false, code: 'IDENTITY_LOOKUP_FAILED' });
+    // Even with a row in hand, a failed read refuses rather than resolving.
+    expect(check({ lookupFailed: true })).toMatchObject({ ok: false, code: 'IDENTITY_LOOKUP_FAILED' });
+    // A bad id is still a bad id: that needs no read at all.
+    expect(check({ registryCharacterId: 'lala', lookupFailed: true })).toMatchObject({ ok: false, code: 'BAD_CHARACTER_ID' });
   });
 
   test('an acknowledgement waives the mismatch warning and no validation at all', () => {
+    const ack = (over) => ({ registry_character_id: LALA, character_key: over.character_key, speaker_key: 'lala' });
+    const deleted = character({ character_key: 'x', character_deleted_at: new Date().toISOString() });
+    const away = character({ character_key: 'x', registry_show_id: OTHER_SHOW });
     for (const over of [
-      { character: character({ character_key: 'x', character_deleted_at: new Date().toISOString() }), ack: LALA },
-      { character: character({ character_key: 'x', registry_show_id: OTHER_SHOW }), ack: LALA },
-      { character: null, ack: LALA },
+      { character: deleted, ack: ack(deleted) },
+      { character: away, ack: ack(away) },
+      { character: null, ack: { registry_character_id: LALA, character_key: 'x', speaker_key: 'lala' } },
     ]) {
       expect(check(over).ok).toBe(false);
     }
