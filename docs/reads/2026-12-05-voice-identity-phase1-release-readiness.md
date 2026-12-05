@@ -2079,144 +2079,108 @@ files, 15 test files, 4 routes, 3 services, 2 utils, 2 migrations, 1 model and
 
 ### To be measured on the box: checks 1, 2, 5 and the ledger half of 3
 
-Same delivery as the baseline: three appends, a published hash, one run, then
-removal. Read-only — `curl` on loopback, `git`, `df`, `du`, `ls`, `comm`, and two
-`SELECT`s. It changes nothing and dispatches nothing.
+**Delivery attempt 1 (2026-12-05) was refused by its own hash, and correctly so.**
+`/tmp/pd.sh` came out `f4f08bef…` at 96 lines against the required `ee89d72e…`
+at 97. The echo shows where: inside section D the terminal injected a `>` into
+
+```
+  printf '%s\n' > "$LEDGER" | sort > /tmp/pa.$$
+```
+
+which turns the ledger into a **redirection target**. It would have truncated a
+file named after the whole ledger text, piped nothing into `sort`, and left
+`/tmp/pa.$$` empty — so section D would have reported `applied rows: 0`, called
+all 407 live-tree files unapplied, and produced a confident NO-GO that was
+entirely an artefact of the paste, while writing a junk file into the live
+application tree. The hash check stopped it. The file was deleted unrun.
+
+**Pasting the script is therefore abandoned.** The corruption lands somewhere
+different every time, so smaller chunks only shrink the blast radius. The script
+now travels as **gzip + base64**: 47 lines of `[A-Za-z0-9+/=]` with no quote, no
+`>`, no `|`, no `$` and no space — nothing a terminal can turn into a different
+instruction. Any injected character breaks the decode or the hash; it cannot
+silently change behaviour. This is the same shape the deploy workflow already
+uses to move files to the box, and it adds nothing to the repository.
 
 **Step 1** — `aws ssm start-session --target i-016395bb5f7a51a0b`
 
-**Step 2** — `rm -f /tmp/pd.sh && umask 022 && : > /tmp/pd.sh && wc -l /tmp/pd.sh`
-
-**Step 3** — paste these three chunks, in order:
-
-**Chunk 1 of 3** (30 lines)
+**Step 2** — paste the blob:
 
 ```bash
-cat >> /tmp/pd.sh <<'Q1'
-set -uo pipefail
-EXPECT_INSTANCE=i-016395bb5f7a51a0b
-EXPECT_BASE=36163822241c0c6ce5028e1eee58c9b7beec8266
-APP=/home/ubuntu/episode-metadata
-PREV=/home/ubuntu/episode-metadata.prev
-CONF=/home/ubuntu/.config/episode-dev
-M1=20261204120000-add-registry-character-speech-voice.js
-M2=20261205120000-add-line-voice-association-registry-character.js
-nogo=0
-say() { printf '%s\n' "$*"; }
-fatal() { say "NO-GO (fatal): $*"; say "=== RESULT: NO-GO. Stopped before any database read. Nothing was changed. ==="; exit 2; }
-nogoif() { say "NO-GO: $*"; nogo=1; }
-
-say "=== A. INSTANCE AND BASE (fatal gate) ==="
-TOK=$(curl -s -m 5 -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' || true)
-IID=$(curl -s -m 5 -H "X-aws-ec2-metadata-token: ${TOK:-none}" http://169.254.169.254/latest/meta-data/instance-id || true)
-say "instance-id: $(printf '%s' "${IID:-}" | tr -d '\r\n' | cut -c1-40)   expected: $EXPECT_INSTANCE"
-case "${IID:-}" in i-[0-9a-f][0-9a-f]*) ;; *) fatal "no instance id could be read." ;; esac
-[ "$IID" = "$EXPECT_INSTANCE" ] || fatal "this is not the dev instance."
-[ "$(readlink -f "$APP/.env" 2>/dev/null)" = "$CONF/dev.env" ] || fatal ".env does not resolve to $CONF/dev.env."
-SHA=$(git -C "$APP" rev-parse HEAD 2>/dev/null || true)
-say "live tree SHA: ${SHA:-UNREADABLE}   expected: $EXPECT_BASE"
-[ "${SHA:-}" = "$EXPECT_BASE" ] || fatal "the live tree is not at the reviewed base; the whole review was measured against $EXPECT_BASE."
-GITOUT=$(git -C "$APP" status --porcelain 2>/dev/null); GITRC=$?
-DIRTY=$(printf '%s' "${GITOUT:-}" | grep -c . || true)
-say "working tree: ${DIRTY} modified path(s) (git exit $GITRC)"
-[ "$GITRC" -eq 0 ] && [ "$DIRTY" -eq 0 ] || fatal "the live working tree is dirty or unreadable."
-say "BASE CONFIRMED."
-
-say ""
-Q1
+cat > /tmp/pd.b64 <<'B64'
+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
+w/4UQ1YZAAA=
+B64
 ```
 
-**Chunk 2 of 3** (28 lines)
+**Step 3** — decode and verify in one line:
 
 ```bash
-cat >> /tmp/pd.sh <<'Q2'
-say "=== B. DISK, AND THE RECOVERY TREE ==="
-AVAIL=$(df -BM --output=avail / | tail -1 | tr -dc '0-9')
-say "free on /: ${AVAIL:-UNKNOWN} MiB   required: 2048 MiB"
-[ -n "${AVAIL:-}" ] && [ "$AVAIL" -ge 2048 ] || nogoif "free disk is under 2048 MiB, or could not be read; the preflight would refuse."
-if [ -d "$PREV" ]; then say "existing .prev holds: $(git -C "$PREV" rev-parse HEAD 2>/dev/null || echo UNREADABLE)"
-else say "existing .prev: ABSENT (it is deleted and rewritten by this deploy's swap, so this is not a blocker)"; fi
-for d in /home/ubuntu/episode-metadata.next /home/ubuntu/episode-metadata.failed /home/ubuntu/episode-metadata.bad; do
-  [ -d "$d" ] && say "leftover tree present: $d ($(du -sm "$d" 2>/dev/null | cut -f1) MiB)"
-done
-
-say ""
-say "=== C. APPLICATION AND DATABASE ==="
-HC=$(curl -s -m 10 -o /tmp/ph.$$ -w '%{http_code}' http://127.0.0.1:3002/health || echo 000)
-HB=$(cat /tmp/ph.$$ 2>/dev/null || true); rm -f /tmp/ph.$$
-say "GET /health -> HTTP $HC  body: ${HB:-<none>}"
-case "$HC:$HB" in 200:*'"status":"healthy"'*'"database":"connected"'*) say "application: healthy, database connected" ;;
-  *) nogoif "the application is not healthy with its database connected." ;; esac
-PG=$(
-  set -a; . "$CONF/local-db.env"; set +a
-  case "${LOCAL_DB_HOST:-}" in 127.0.0.1|localhost) ;; *) echo "__NOT_LOCAL__"; exit 0 ;; esac
-  PGPASSWORD="${LOCAL_DB_PASSWORD:-}" PGCONNECT_TIMEOUT=10 psql -XAtq \
-    -h "$LOCAL_DB_HOST" -p "${LOCAL_DB_PORT:-5432}" -U "${LOCAL_DB_USER:-}" -d "${LOCAL_DB_NAME:-}" \
-    -c "SELECT current_database() || ' | ' || coalesce(inet_server_addr()::text,'socket') || ':' || inet_server_port() || ' | PostgreSQL ' || current_setting('server_version');" 2>/dev/null || echo "__UNREADABLE__"
-)
-say "${PG:-__UNREADABLE__}"
-case "${PG:-}" in episode_metadata*127.0.0.1*PostgreSQL\ 17*) say "database: local PostgreSQL 17, as expected" ;;
-  *) nogoif "the database is not local PostgreSQL 17 episode_metadata, or could not be read." ;; esac
-
-Q2
+base64 -d /tmp/pd.b64 | gunzip -c > /tmp/pd.sh && sha256sum /tmp/pd.sh && wc -l /tmp/pd.sh
 ```
 
-**Chunk 3 of 3** (39 lines)
-
-```bash
-cat >> /tmp/pd.sh <<'Q3'
-say ""
-say "=== D. MIGRATION INVENTORY (ledger vs the live tree, and the two expected names) ==="
-LEDGER=$(
-  set -a; . "$CONF/local-db.env"; set +a
-  case "${LOCAL_DB_HOST:-}" in 127.0.0.1|localhost) ;; *) echo "__NOT_LOCAL__"; exit 0 ;; esac
-  PGPASSWORD="${LOCAL_DB_PASSWORD:-}" PGCONNECT_TIMEOUT=10 psql -XAtq \
-    -h "$LOCAL_DB_HOST" -p "${LOCAL_DB_PORT:-5432}" -U "${LOCAL_DB_USER:-}" -d "${LOCAL_DB_NAME:-}" \
-    -c 'SELECT name FROM "SequelizeMeta" ORDER BY name' 2>/dev/null || echo "__UNREADABLE__"
-)
-case "${LEDGER:-}" in *__UNREADABLE__*|*__NOT_LOCAL__*|'') nogoif "the migration ledger could not be read; the pending inventory cannot be established."; LEDGER="" ;; esac
-if [ -n "${LEDGER:-}" ]; then
-  printf '%s\n' "$LEDGER" | sort > /tmp/pa.$$
-  ls -1 "$APP/src/migrations" | grep '\.js$' | sort > /tmp/pf.$$
-  say "applied rows: $(grep -c . /tmp/pa.$$)   files in the live tree: $(grep -c . /tmp/pf.$$)"
-  UNAPPLIED=$(comm -13 /tmp/pa.$$ /tmp/pf.$$)
-  say "live-tree files NOT applied (expected none):"
-  if [ -z "$UNAPPLIED" ]; then say "  (none)"; else printf '%s\n' "$UNAPPLIED" | sed 's/^/  /'; nogoif "the live tree has unapplied migrations, so the target's pending set is larger than the two reviewed."; fi
-  say "applied names with no file in the live tree (expected the 9 retired):"
-  comm -23 /tmp/pa.$$ /tmp/pf.$$ | sed 's/^/  /'
-  for m in "$M1" "$M2"; do
-    if grep -qxF "$m" /tmp/pa.$$; then say "  $m: ALREADY APPLIED"; nogoif "$m is already in the ledger; the reviewed pending set does not match the box."
-    else say "  $m: not applied (expected)"; fi
-  done
-  rm -f /tmp/pa.$$ /tmp/pf.$$
-fi
-
-say ""
-say "=== E. GATES (must still be closed) ==="
-VS=$(curl -s -m 10 -o /tmp/pv.$$ -w '%{http_code}' http://127.0.0.1:3002/api/v1/voice-studio/status || echo 000)
-VSB=$(cat /tmp/pv.$$ 2>/dev/null || true); rm -f /tmp/pv.$$
-say "voice-studio/status -> HTTP $VS  body: ${VSB:-<none>}"
-case "$VS:$VSB" in 404:*'"code":"VOICE_STUDIO_OFF"'*) say "Voice Studio gate: CLOSED" ;; *) nogoif "Voice Studio did not answer 404 VOICE_STUDIO_OFF." ;; esac
-VF=$(curl -s -m 10 -o /tmp/pf2.$$ -w '%{http_code}' http://127.0.0.1:3002/api/v1/voice-footage/00000000-0000-0000-0000-000000000000/status || echo 000)
-VFB=$(cat /tmp/pf2.$$ 2>/dev/null || true); rm -f /tmp/pf2.$$
-say "voice-footage/<zero-uuid>/status -> HTTP $VF  body: ${VFB:-<none>}"
-case "$VF:$VFB" in 404:*'"code":"VOICE_FROM_FOOTAGE_OFF"'*) say "Voice From Footage gate: CLOSED" ;; *) nogoif "Voice From Footage did not answer 404 VOICE_FROM_FOOTAGE_OFF." ;; esac
-
-say ""
-if [ "$nogo" -eq 0 ]; then say "=== RESULT: PRE-DISPATCH CHECKS PASSED. ==="; else say "=== RESULT: NO-GO. Do not dispatch. Change nothing on the box. ==="; fi
-Q3
-```
-
-**Step 4** — `sha256sum /tmp/pd.sh && wc -l /tmp/pd.sh`, which must read exactly:
+Required, exactly:
 
 ```
 ee89d72ee30b123c47928499413ca17ad3492603936986cea6ff4793d8ccc8e8  /tmp/pd.sh
 97 /tmp/pd.sh
 ```
 
-**Step 5** — `sudo -u ubuntu -H bash /tmp/pd.sh`
+A decode error, a different hash or a different line count: delete both files and
+re-paste. Do not run it.
 
-**Step 6** — `rm -f /tmp/pd.sh`
+**Step 4** — `sudo -u ubuntu -H bash /tmp/pd.sh`
+
+**Step 5** — `rm -f /tmp/pd.sh /tmp/pd.b64`
+
+The decoded script is byte-identical to the one validated earlier in this
+document (`bash -n`, `df`/`comm` forms tested, fatal base-mismatch path
+exercised); only its transport changed.
 
 ### What each section decides
 
