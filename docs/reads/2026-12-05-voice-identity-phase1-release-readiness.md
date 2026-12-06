@@ -9618,3 +9618,87 @@ The remaining AWS console evidence for **D4**, in the order Evoni set:
 
 No further code investigation is outstanding. Blockers: **D1**, **D2**, **D3** (measured),
 **D4**, **D5a**, **D5b**.
+
+---
+
+## OBJECT OWNERSHIP MEASURED: the ACL path is closed, D4 narrows (2026-12-06)
+
+Evoni inspected the production bucket's Permissions tab, 2026-12-06. Added to this register
+as instructed; no new document. Nothing implemented, no policy, IAM, CORS or infrastructure
+change. Phase 1C remains NO-GO.
+
+### Measured
+
+- **Object Ownership: Bucket owner enforced.** AWS confirms ACLs are **disabled** for the
+  bucket.
+- ACL table shows **no public and no Authenticated Users grants.**
+- CORS: `AllowedOrigins: *`; `AllowedMethods: GET, HEAD, PUT, POST`;
+  `ExposeHeaders: ETag, Content-Length, Content-Type`; `MaxAgeSeconds: 86400`.
+
+### What this closes
+
+The ACL-based alternative-grant concern is **resolved.** `BucketOwnerEnforced` means ACLs
+cannot grant anything bucket-wide, regardless of the account-level and bucket-level Block
+Public Access settings being off — `IgnorePublicAcls` becomes irrelevant when there are no
+ACLs to ignore. The condition that would have defeated the `NotResource` design is therefore
+absent: an object ACL granting `AllUsers` READ cannot exist here.
+
+Consequently the earlier conditional resolves in the favourable direction. From the entry at
+`051e7e315`: "If Object Ownership reads BucketOwnerEnforced, items 1 and 2 largely collapse
+and the design is sufficient on its own." Item 1 is now closed. Item 2 is not.
+
+### What remains of D4
+
+Per Evoni's instruction not to declare D4 closed:
+
+1. **S3 Access Points** and Multi-Region Access Points — each has its own policy and its own
+   Block Public Access settings, and an access point can grant access the bucket policy does
+   not. Unassessed.
+2. **Confirmation that `PublicRead` is the only statement** and carries no `Condition`.
+3. **AWS Organizations** — whether any SCP applies. It cannot grant anonymous access, so it
+   matters only in the direction of denying the production role `s3:GetObject`.
+
+Until 1 is answered, the bucket policy is not established as the *only* grant path, which is
+the premise the `NotResource` design rests on.
+
+### CORS: recorded, not acted on, and not an authorization mechanism
+
+Evoni's framing is correct and is the governing reading: CORS governs whether a browser lets
+*JavaScript on another origin* read a response, never whether the request is authorized. S3
+evaluates authorization first; CORS cannot permit a read that the policy denies, and
+`AllowedOrigins: *` grants nothing. **No CORS change is proposed.**
+
+Four observations about how the current configuration interacts with the design, none of them
+a finding:
+
+1. **Audio playback does not depend on CORS.** An `<audio src="…">` element performs a
+   no-CORS media load unless a `crossorigin` attribute is set. None of the five players sets
+   one, so signed-URL playback and seeking work irrespective of the CORS rules.
+2. **`ExposeHeaders` omits `Accept-Ranges` and `Content-Range`.** Harmless for the players
+   above, since they are not CORS-mode requests. It would matter only if some future code
+   fetched audio with `fetch()` and needed to read range metadata — worth knowing before
+   anyone does that, not worth changing now.
+3. **`PUT` and `POST` in `AllowedMethods` with `AllowedOrigins: *` grant no write access.**
+   The bucket policy allows anonymous `s3:GetObject` only, so an unauthorized write is refused
+   before CORS is consulted. These entries exist so that browser uploads with *authorized*
+   credentials work, and they are not a hole.
+4. **After the policy change, CORS on the voice prefixes becomes moot** for anonymous callers,
+   because there will be no authorized anonymous read for CORS to permit or refuse.
+
+One consequence for the Option A test worth recording: that test runs server-side, as a Node
+script on the production box, so it involves no CORS at all. It can establish S3's range
+behaviour and cannot establish browser behaviour. The browser-side evidence stays where it
+already is — checks 5 through 12 of the verification matrix.
+
+### Unchanged
+
+Both voice prefixes remain in scope: `episodes/*/voice/*` and `episodes/*/voice-clips/*`.
+Public-media paths remain untouched, and the negative control in the test plan exists to prove
+it. The implementation inventory (13 source files, 1 test file) and the
+application-before-policy rollout order stand as filed, unexecuted.
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`. **D3** effective anonymous read, measured. **D4** narrowed — the ACL
+path is closed; access points, the single-statement confirmation and Organizations policy
+remain. **D5a** signing mechanism unproven. **D5b** private voice object retrieval unproven,
+reserved for isolated development storage after D1 and D2.
