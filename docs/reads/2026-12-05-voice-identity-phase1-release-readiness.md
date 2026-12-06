@@ -10578,3 +10578,82 @@ inventory. **D5a** signing mechanism unproven. **D5b** unproven.
 The `NotResource` proposal and the application plan are unchanged — 13 source files, 1 test
 file, application before policy, two ordered steps. Both voice prefixes in scope, public
 website media and all existing recording systems preserved.
+
+---
+
+## ENCRYPTION SCOPE: no upload path specifies a mode, so the default governs (2026-12-06)
+
+Evoni, 2026-12-06. Qualification accepted and preserved. Resolved by combining the bucket
+default question with the already-traced upload behaviour — one targeted check, not a new
+investigation. No implementation, no AWS change. Phase 1C remains NO-GO.
+
+### The qualification, preserved as a principle
+
+**A bucket's default encryption does not necessarily determine encryption for every future
+object.** An upload can specify `ServerSideEncryption` on the `PutObject` request, and an
+explicit mode on the request overrides the bucket default. So "read the bucket default" is only
+a complete answer for a given writer once that writer is known not to specify one. The
+principle stands independently of how it resolves here, and the register should not later be
+read as "the bucket default decides everything".
+
+### How it resolves for the two voice writers — measured
+
+`ServerSideEncryption`, `SSEKMSKeyId`, `BucketKeyEnabled` and `aws:kms` appear **nowhere** in
+`src/`. No upload path in the application specifies an encryption mode.
+
+Both voice writers route to the same uploader:
+
+- **Voice Studio.** `defaultMedia()` binds `upload: (localPath, key, contentType) => media.uploadFile(localPath, key, contentType)` (`voiceStudioService.js:106`), used by `createSource` (`:337`).
+- **Legacy Script-tab.** `scriptVoiceClipRoutes.js:106` calls `media.uploadFile` directly.
+
+And `uploadFile` issues `PutObjectCommand` with `Bucket`, `Key`, `Body`, `ContentLength` and
+`ContentType` only (`rawClipMedia.js:137-152`) — the same enumeration that established no `ACL`
+parameter is set.
+
+**Conclusion:** neither voice writer specifies an encryption mode, so a new voice object takes
+the bucket's default encryption. For voice specifically — where the production tables are empty,
+so no existing objects carry a different historical mode — the bucket default is therefore the
+complete answer. That is a measured conclusion about the code at this SHA, not a property of S3.
+
+### Two couplings this creates, recorded rather than left implicit
+
+1. **The encryption assessment is coupled to `uploadFile`'s parameter list.** If a future change
+   adds `ServerSideEncryption` to that call, the conclusion above stops holding for every writer
+   that routes through it — which is all of them. That makes `rawClipMedia.js:137-152` a place
+   where an encryption decision would be made implicitly for voice, poses, wardrobe and raw
+   clips at once.
+2. **`defaultMedia()` is an injection seam.** It is replaceable, which is why the signed-URL
+   plan uses it for test substitution. Production uses `defaultMedia()`, so the conclusion holds
+   there; a substituted media object could specify a mode, which matters only for tests and is
+   noted so a test fixture is not later mistaken for production behaviour.
+
+### What the bucket default observation will mean
+
+With the writers established, the outcome table at `ddfac7657` applies directly to voice:
+
+| Bucket default | Consequence for voice playback |
+|---|---|
+| SSE-S3 (`AES256`) | nothing further; no key permission involved in presigned retrieval |
+| SSE-KMS, AWS managed `aws/s3` key | ordinarily works without a separate IAM `kms` grant, to be confirmed rather than assumed |
+| SSE-KMS or DSSE-KMS, customer managed key | the role needs `kms:Decrypt`, permitted by **both** the key policy and IAM. Absent that, a presigned GET fails 403 for a reason unrelated to S3 permissions — the distinct branch in the diagnostics at `a52d467a8` |
+
+For the Option A object, the object's **own** encryption still governs, not the default, and
+`HeadObject` reports it without retrieving contents (`9a19a6033`).
+
+### Standing
+
+Option A remains **unexecuted** pending separate authorization. **D5b remains the requirement
+for actual authorized retrieval of a private object** and is not closable by any of this.
+
+Effective authorization: identity `Allow` confirmed; inline `Deny` none; managed-policy
+inventory complete; resource-policy `Deny` none; permissions boundary not set; organization
+controls open; **encryption — writers measured, bucket default pending**; runtime conditions
+unreachable by reading.
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`. **D3** effective anonymous read, measured. **D4** reduced to MRAP
+inventory. **D5a** signing mechanism unproven. **D5b** unproven.
+
+The `NotResource` proposal and application plan are unchanged — 13 source files, 1 test file,
+application before policy, two ordered steps. No IAM grant proposed. Both voice prefixes in
+scope, public website media and all existing recording systems preserved.
