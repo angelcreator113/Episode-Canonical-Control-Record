@@ -9296,3 +9296,128 @@ Phase 1C remains NO-GO. The `NotResource` policy stays unimplemented until D4 cl
 key-only cleanup procedure at `2634516ea` stays SUPERSEDED / DO NOT EXECUTE, its
 versioning-aware replacement stays a test-data procedure separate from production retention,
 and the raw footage and deploy artifact finding stays open and unaddressed by this design.
+
+---
+
+## THREE ACCEPTANCE CONSTRAINTS, VERIFIED IN PLACE (2026-12-06)
+
+Authorized by Evoni, 2026-12-06, as targeted verification of three acceptance constraints —
+not a further broad code audit. Nothing implemented. Phase 1C remains NO-GO.
+
+### Constraint 1: no signed URL in logs, including through serialized errors
+
+**Direct logging.** `useAudition.js:39` remains the only site in the codebase that passes an
+audio URL to a log. Verified previously across the other four players; unchanged.
+
+**Serialized error objects.** Searched for logs that pass a whole object which could carry a
+`url` field (take, clip, row, view, approved) across `components/VoiceStudio/`, `hooks/`,
+`components/Teleprompter/` and `components/EpisodeEditor/`. **No such log exists.** Every
+message logs an error, a `message` string or a label.
+
+Two residual paths, both small and both worth closing in the same change rather than
+argued away:
+
+1. `useLineVoice.js:33` — `console.error('[useLineVoice] clip not loaded:', err)` where `err`
+   is whatever `new window.Audio(url)` threw. A constructor failure is an invalid-argument
+   error and does not normally embed the source, but the raw error is being serialized, and
+   what a browser puts in that message is not under our control.
+2. `useLineVoice.js:41` — `err?.message || err`. The fallback serializes a `MediaError`, which
+   exposes `code` and `message` only and carries no URL field. Safe as written, but it is the
+   same pattern.
+
+**Recommendation:** in both, log `err?.name` and `err?.message` explicitly rather than the
+error object. Two lines, same files already in the inventory, no new mechanism. This closes
+the "serialized error object" class rather than relying on current browser behaviour.
+
+**Query-string credentials.** A presigned URL carries `X-Amz-Signature` and
+`X-Amz-Credential` in its query string, so any disclosure of the URL is a disclosure of the
+credential for the remainder of its validity. Two consequences recorded for the test plan:
+the spy assertion must check the *whole* argument list of every `console.*` call, not only the
+first argument; and a React error boundary or unhandled rejection that serialises props could
+disclose a URL by a route no `grep` of log statements will find. Checks 8 and the new spy
+assertion cover the log sites; the boundary case is noted as a known residue, not claimed
+closed.
+
+### Constraint 2: the single-refresh limit must survive rerenders and remounts
+
+A `useRef` guard survives rerenders but **not** unmount and remount. Measured mount scopes:
+
+| Guard would live in | Mount scope | Survives? |
+|---|---|---|
+| `useAudition` at `pages/VoiceStudio.jsx:79` | page level; the `vtab` switch between Needs Attention and Dialogue Library re-renders children but does not unmount the page | **Yes** |
+| `useApprovedTakes` at `TeleprompterReader.jsx:687` | page level | **Yes** |
+| `usePreviewPlayback` in `pages/EpisodeEditor.jsx` | page level | **Yes** |
+| `useLineVoice` at `TeleprompterReader.jsx:735` | page level | **Yes** |
+| **`VoiceRecordPanel`** at `TeleprompterReader.jsx:1888` | **`<VoiceRecordPanel key={voiceFor} …>`** — the `key` is the line, so moving to another line forces a **full remount** | **No** |
+
+So there is exactly one place the guard would silently reset: a guard held inside
+`VoiceRecordPanel` resets every time the reader moves to a different line. Moving between two
+lines whose clips have both expired would then issue one refresh per move, indefinitely —
+bounded per mount, unbounded over time. `EpisodeScriptTab.jsx:603` renders the same panel
+without a `key`, so the two call sites do not even behave alike.
+
+**Requirement:** the guard lives with the **fetch owner**, never with the player.
+Specifically, the clip-refresh guard belongs in `TeleprompterReader` and `EpisodeScriptTab`
+beside their own `voiceClipsApi.list` calls (`:697`, `:1501`), and `VoiceRecordPanel` reports
+failure upward rather than holding any retry state. Keyed by URL, not by line, so a line
+revisited after a successful refresh is not re-counted against the old URL.
+
+**Test to add:** simulate repeated playback failures across a remount — mount, fail, remount
+with a different `key`, fail again — and assert the refresh call count stays bounded. A test
+that only fails twice within one mount would pass against the defective placement, which is
+why the remount is the test.
+
+### Constraint 3: authorized retrieval needs an object, and production has none
+
+Recorded: the production Voice Studio tables are **empty**, so there is no voice object in
+production to retrieve. D5 cannot be closed by assuming one exists, and no upload is
+authorized. Two ways to close it, as a decision rather than a recommendation:
+
+**Option A — presign and retrieve an existing public media object.** Pick one wardrobe or
+thumbnail object, have the production role presign a `GetObject` for it, and fetch it. This
+proves the full mechanism end to end: the role can sign, the signature is accepted, the
+object returns, and the browser can range-request and seek. No upload, no deletion, no
+privacy exposure — the object is already world-readable, so retrieving it discloses nothing
+that is not already disclosed. What it does **not** prove is prefix-specific behaviour under
+the new policy, because the object is not under a voice prefix.
+
+**Option B — one authorized synthetic upload under a voice prefix.** Proves prefix behaviour
+as well, and is the only way to test checks 1-3 of the matrix against a real voice key. It
+requires an authorized upload, and it inherits the versioning-aware cleanup procedure in full,
+including the exact-key capture before Part D and per-version deletion. It cannot run in
+development while D1 stands, because the only resolvable bucket is production.
+
+**Assessment:** A closes the mechanism question cheaply and immediately and is sufficient for
+D5 as stated ("actual authorized retrieval"). B is needed for the anonymous-denial half of the
+matrix, and is better done after D1 is resolved so it can run against a development bucket
+instead of production. Treating D5 as A, and the prefix checks as a separate later step, keeps
+production free of synthetic voice objects.
+
+### Rollout sequence: preserved for review, not for execution
+
+The application-before-policy order at `7b3613e79` stands unchanged and unexecuted. Its gates
+are now explicit: the production access-policy design, test-object availability (constraint 3
+above) and the rollback conditions must each be approved before any step runs. Both voice
+prefixes remain in scope; public website media remains unchanged.
+
+### What remains, and it is not code
+
+No further broad code audit is required. The outstanding work is the AWS configuration
+observations, and nothing in the implementation plan can be approved until D4 closes:
+
+1. **Object Ownership** (bucket → Permissions). `BucketOwnerEnforced` disables ACLs and makes
+   the policy the only grant path, which closes most of D4 by itself. `BucketOwnerPreferred`
+   or `ObjectWriter` leaves ACLs live and the `NotResource` change would not close D3.
+2. **Bucket ACL grants** (same tab) — any `AllUsers` or `AuthenticatedUsers` grant.
+3. **S3 Access Points** on the bucket, and Multi-Region Access Points, with each one's policy
+   and its own Block Public Access settings.
+4. **AWS Organizations** — whether any SCP applies. It cannot grant anonymous access, so it
+   matters only if it would deny the production role `s3:GetObject`.
+5. **Confirmation that `PublicRead` is the only statement** and carries no `Condition`.
+6. **Object Lock** status (Properties tab) — the retention input to the cleanup procedure.
+7. **Any CloudFront distribution with this bucket as origin.** Absent from code, which is not
+   absence from the account.
+
+Blockers: **D1** no isolated development bucket, **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`, **D3** effective anonymous read (measured), **D4** sufficiency
+unestablished pending 1-4 above, **D5** authorized retrieval unproven pending constraint 3.
