@@ -8215,3 +8215,221 @@ performed or is authorized. Phase 1C remains NO-GO pending configuration evidenc
 The two development blockers stand: D1 no isolated development S3 bucket
 (`episode-metadata-storage-dev` is production and must never be selected as a development
 upload destination), D2 ffprobe missing on `i-016395bb5f7a51a0b`.
+
+---
+
+## CONSOLE EVIDENCE: a blanket anonymous-read grant, and a fourth voice path nobody had counted (2026-12-06)
+
+Authorized by Evoni, 2026-12-06, as documentation and read-only analysis only. No code
+was changed, no bucket policy or IAM was touched, nothing was uploaded, deleted or
+deployed.
+
+### Evoni's console observations, recorded verbatim
+
+Bucket `episode-metadata-storage-dev`, inspected through the AWS console:
+
+- Bucket-level Block All Public Access: **OFF**.
+- Existing bucket policy has one visible statement:
+  - Sid: `PublicRead`
+  - Effect: `Allow`
+  - Principal: anonymous (unrestricted)
+  - Action: object read
+  - Resource: the whole bucket, every key
+- No lifecycle rules.
+- No replication rules.
+- Versioning: Enabled (confirmed earlier by the SDK probe).
+- The bucket list also shows `episode-metadata-storage-prod`; its role and configuration
+  are unverified.
+
+Evoni's constraint, preserved: this identifies an existing blanket anonymous-read grant
+covering the voice-object prefix. **It does not yet establish effective anonymous access**
+— account-level Block Public Access and any other relevant controls are still unevaluated.
+The determination is pending, not made.
+
+### Item 2 and item 4: the proposal at `7c0990654` is incomplete, in two ways the policy exposes
+
+The bucket-wide grant means the bucket policy makes no distinction between
+voice audio and website media. Signing voice URLs in the application therefore does not
+make voice audio private: the unsigned URL continues to work for anyone who has it,
+because the grant is on the object, not on the URL form. Application-side signing and a
+bucket-policy restriction are both required, and neither is sufficient alone. This is the
+mechanism behind Evoni's distinction 6.
+
+**A fourth voice audio path exists that the three-producer proposal does not cover.**
+`src/services/scriptVoiceClipsService.js:227`:
+
+```js
+/** The clip's S3 key: episodes/<episode>/voice-clips/<id><ext>. */
+const clipKey = (episodeId, id, ext) => `episodes/${episodeId}/voice-clips/${id}${ext}`;
+```
+
+This is the Teleprompter/Script-tab line-recording path (`VoiceRecord.jsx`,
+`TeleprompterReader.jsx`, `EpisodeScriptTab.jsx`, `useLineVoice.js`, `voiceClipsApi.js`).
+Two consequences:
+
+1. **Its prefix is `episodes/<id>/voice-clips/`, not `episodes/<id>/voice/`.** A prefix
+   restriction written against `episodes/*/voice/*` would leave every Teleprompter line
+   recording world-readable. Both prefixes must be covered.
+2. **It persists an unsigned public URL in the database as recording identity** —
+   precisely what the new design forbids. `src/routes/scriptVoiceClipRoutes.js:106`:
+
+```js
+const url = await media.uploadFile(file.path, s3Key, contentType);
+```
+
+`rawClipMedia.uploadFile` returns `publicUrl(key)` (`rawClipMedia.js:151`), and that value
+is written to the `script_voice_clips.url` column (`scriptVoiceClipsService.js:186-194`)
+and read back in `COLUMNS` (`:37`). Playback consumes it directly:
+`useLineVoice.js:21` `const url = clip?.url || null;` then `:30` `new window.Audio(url)`.
+So this path has no computed-URL seam to change: the stored column is the seam, and rows
+already written hold unsigned URLs. That is a migration question, not a four-file diff,
+and it is why the producer count is five rather than three once stored URLs are counted:
+`/playable`, source and take audition, the Episode Editor take list
+(`episodeEditService.js:518-519`), the `script_voice_clips.url` column, and
+`rawClipMedia.publicUrl` itself.
+
+Nothing here is proposed for implementation. It is recorded because item 4 asked the
+proposal to be evaluated against the actual policy, and against the actual policy the
+proposal is under-scoped.
+
+### Item 3: would a prefix restriction still permit authorized presigned GET?
+
+Yes, and for a reason that is worth stating precisely because it is the crux of the design:
+**a presigned URL is an authenticated request.** SigV4 query authentication carries the
+signer's identity, so such a request is evaluated as `episode-prod-backend-role`, not as an
+anonymous principal. A restriction that applies only to anonymous requests therefore does
+not touch it, and authorization comes from the role's own IAM policy rather than from the
+bucket's `PublicRead` statement.
+
+Two constructions, with an honest trade-off:
+
+**(a) Narrow the `Allow`** — change `PublicRead`'s resource from the whole bucket to the
+specific public prefixes. Architecturally the right shape: voice objects are then simply not granted
+to anyone anonymous, with no condition-key subtleties at all. The risk is that it is
+subtractive on a live site: every currently-public prefix must be enumerated, and missing
+one breaks public media. Code shows at least `wardrobe/`, `thumbnails/<id>/`,
+`episodes/<id>/poses/`, `episodes/<id>/final/`, `episodes/<id>/raw*`,
+`episodes/<id>/thumbnail*` and `deploys/dev/`. That inventory is larger than Phase 1C and
+is not yet verified complete.
+
+**(b) Add a `Deny` scoped to the two voice prefixes, applying only to anonymous requests.**
+An explicit `Deny` always beats an `Allow`, so this is additive, reversible and leaves every
+public prefix untouched. It must cover both `episodes/*/voice/*` and
+`episodes/*/voice-clips/*`, and both `s3:GetObject` and `s3:GetObjectVersion` — versioning
+is Enabled, so a prior version is separately addressable by `?versionId=`. (The current
+`PublicRead` grants only `s3:GetObject`, so anonymous version reads appear not to be granted
+today; denying both is defence in depth, not a correction.)
+
+The exact condition expressing "anonymous only" must be confirmed before any policy text is
+proposed for execution. The construction I would use is `"Condition": {"Null":
+{"aws:PrincipalArn": "true"}}`, which matches requests carrying no principal ARN. I am not
+asserting it as measured, and `aws:PrincipalType` is the alternative candidate. Getting this
+wrong in the restrictive direction would deny the role's own presigned reads and break
+ADMIN playback; getting it wrong in the permissive direction would leave the grant in place.
+It is therefore a gated change requiring its own verification step, not a detail.
+
+**Recommendation:** (b) as the Phase 1C step, (a) as a separate follow-up once the public
+prefix inventory is verified. Both are proposals only; neither is authorized.
+
+### Observations outside Phase 1C scope, recorded not pursued
+
+The blanket grant covers prefixes beyond voice and website media. Two are worth a later
+look on their own terms, and neither is investigated here: `episodes/<id>/raw*` holds raw
+footage, and `deploys/dev/` holds deploy artifacts (`.github/workflows/deploy-dev.yml:100`
+`DEPLOY_BUCKET: episode-metadata-storage-dev`, `DEPLOY_PREFIX: deploys/dev`). Both sit under the same bucket-wide grant. No claim is made about their effective accessibility; the same pending
+account-level evaluation applies.
+
+### Item 5: what the code says about `episode-metadata-storage-prod`
+
+Read-only repository search. The name appears in exactly one place:
+
+```
+.env.production.template:47:AWS_S3_BUCKET=episode-metadata-storage-prod
+.env.production.template:48:S3_PRIMARY_BUCKET=episode-metadata-storage-prod
+.env.production.template:49:S3_THUMBNAIL_BUCKET=episode-metadata-thumbnails-prod
+```
+
+No service, route, worker, script, workflow or test refers to it. Every default in code
+falls back to `episode-metadata-storage-dev` (`wardrobeController.js:27`,
+`wardrobeImageService.js:26`, `ImageProcessingService.js:25`, `videoRenderer.js:24`,
+`reprocess-scene.js:31`, and the `scripts/tests/*` helpers), and the measured production
+environment resolves to `episode-metadata-storage-dev`.
+
+So the template disagrees with the running system: it names `-prod` buckets that the
+production API does not use. The template is stale or aspirational. **Nothing about
+`episode-metadata-storage-prod`'s contents, configuration or history is known**, and it is
+not proposed for any purpose. The observations needed before it could be are listed under
+item 7.
+
+### Item 6: versioning-aware cleanup procedure, replacing the superseded one
+
+Replaces the key-only procedure filed at `2634516ea`, which is SUPERSEDED / DO NOT EXECUTE.
+Every deleting step below is irreversible and gated: each requires Evoni's explicit yes in
+the session for that one action, and none is authorized now.
+
+Before any test recording is made:
+1. Confirm the destination bucket resolves to the intended development bucket, by the
+   precedence in `assetBucket.js:14`. If it resolves to `episode-metadata-storage-dev`,
+   **stop**: that is production storage (blocker D1).
+
+Before Part D runs:
+2. Read and record the exact key from the database:
+   `SELECT id, episode_id, s3_key FROM voice_source_assets WHERE episode_id = '<synthetic>'`.
+   Part D deletes `voice_source_assets` (`D-rows.js:127`), the only record of `s3_key`, and
+   never prints it — so this read must happen first. This ordering defect was the reason the
+   earlier procedure was rewritten once already.
+3. Verify the key's episode segment equals the synthetic episode id exactly, and that the
+   key begins `episodes/<synthetic id>/voice/sources/`.
+4. Verify the object's bucket and metadata match what was uploaded (`HeadObject` on the
+   exact key: size, content type, ETag). No listing, no prefix.
+
+Cleanup, after acceptance:
+5. Enumerate versions for that one key: `ListObjectVersions` with `Prefix=<exact key>`,
+   then **filter to `Key === <exact key>`**. A prefix match can return longer keys; exact
+   equality is required, and the enumeration must include delete markers.
+6. For each version, check Object Lock retention and legal hold before deleting. Bucket-level
+   Object Lock configuration was `AccessDenied` to the production role and is still unread;
+   per-object checks are therefore mandatory rather than optional.
+7. Delete each version by its own identifier: `DeleteObject` with both `Key` and
+   `VersionId`. A keyless delete writes a delete marker and leaves the audio retrievable —
+   that was the defect in the superseded procedure.
+8. Re-run step 5 and confirm zero versions and zero delete markers remain for that key.
+9. Never a wildcard, never a prefix delete, never a bucket-wide operation, never a
+   destination that has not been verified as non-production in step 1.
+
+Permissions this needs — `s3:ListBucketVersions`, `s3:DeleteObjectVersion`,
+`s3:GetObjectRetention` — are unmeasured for any principal. They must be established before
+this procedure is proposed for execution, and no IAM change is requested to obtain them.
+
+### Item 7: the console observations still required
+
+To settle effective public access on `episode-metadata-storage-dev`:
+1. **Account-level Block Public Access** (S3 → Block Public Access settings for this
+   account). This is the one control that can override the bucket policy; without it the
+   determination cannot be made.
+2. **Object Ownership** (Permissions tab) — whether ACLs are disabled.
+3. **Bucket ACL grants** (Permissions tab) — any `AllUsers` or `AuthenticatedUsers` grant.
+4. **Confirmation that `PublicRead` is the only statement**, and that it carries no
+   `Condition` (the observation says "one visible statement"; a condition would change its
+   reach).
+5. **S3 Access Points** on the bucket, if any — a separate access path with its own policy.
+6. **Object Lock** status (Properties tab) — the retention half of the cleanup question.
+7. **Any CloudFront distribution with this bucket as origin.** No CloudFront appears
+   anywhere in `src/` or `.env.example`, but absence in code is not absence in the account.
+8. The Buckets list **Access** column value — supporting evidence only, per Evoni's
+   distinction 5.
+
+Before `episode-metadata-storage-prod` could be proposed for any purpose: its region,
+creation date, object count and total size, versioning, Block Public Access, bucket policy,
+Object Ownership and whether anything outside `.env.production.template` references it.
+
+### Unchanged
+
+Signed-delivery architecture as filed: the existing SDK v3 presigner
+(`@aws-sdk/s3-request-presigner`, the `rawClipMultipart.js:186` pattern), not SDK v2
+`S3Service`. No duplicate recorder, pipeline, bucket, approval mechanism or media system is
+proposed; the `voice-clips` path is reported as an existing fourth path to be covered, not
+replaced. Public website media behaviour preserved. Phase 1C remains NO-GO for real-audio
+testing. Blockers D1 (no isolated development bucket) and D2 (ffprobe missing on
+`i-016395bb5f7a51a0b`) stand, now joined by a third: the blanket anonymous-read grant means
+private voice delivery requires a bucket-policy change as well as application signing.
