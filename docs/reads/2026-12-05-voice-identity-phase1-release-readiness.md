@@ -11669,3 +11669,174 @@ unproven. **D5b-dev** unproven, blocked by D1/D2. **D5b-prod** P1-P3 specified a
 **P4 NOT TESTED, residual by decision.**
 
 Phase 1C **NO-GO**.
+
+---
+
+## D2 MEASURED: ffprobe absent, disk comfortable, and the install needs no restart
+
+Filed 2026-12-06. Nothing was installed, updated, restarted, created or configured. Everything
+below the measurements is a proposal for separate approval, gated independently of D1.
+
+### The measurements
+
+Evoni ran the prepared read-only SSM diagnostic on `i-016395bb5f7a51a0b`. Actual host output,
+not estimates:
+
+- **ffprobe: ABSENT**
+- **ffmpeg: ABSENT**
+- **Root filesystem:** 20 GB total, 7.8 GB used, **12 GB available**, 41% used
+- **RAM:** 1,910 MiB total, 424 MiB used, 1,253 MiB available
+- **Swap:** not measured
+
+**D2 remains OPEN.** ffprobe is missing, so `createSource` fails `400 UNREADABLE` at
+`voiceStudioService.js:320-327` before anything else is attempted.
+
+Three readings against the box's own guards, from `install-dev-app.sh` and the runbook:
+
+- **Disk is comfortable.** The installer refuses below `MIN_FREE_MIB` 2,048 MiB free. At 12 GB
+  there is roughly six times that margin, and even a worst-case ffmpeg dependency chain leaves it
+  far clear. The disk question that chose between apt and a static binary is **settled in favour
+  of apt**.
+- **Memory is thin, and the unmeasured swap matters.** `install-dev-app.sh:62-65` refuses when
+  RAM+swap is under **2,800 MiB**. The runbook records 1.9 GiB RAM + 1 GiB swap (`/swapfile`, in
+  `/etc/fstab`) — about 2,934 MiB, a margin of roughly **134 MiB**. Measured RAM alone is 1,910
+  MiB, so **if the swapfile were not active the box would already be below the deploy guard**.
+  Swap is therefore not an idle curiosity; it is added to the verification step below.
+- **An install does not consume RAM**, so the thin margin does not argue against the install. It
+  argues for measuring swap once, now, while a read-only command is cheap.
+
+### Why D2 is the safest thing on the board
+
+Worth stating before the plan, because it changes how the approval should be weighed:
+**installing ffprobe changes no application behaviour.** Every code path that invokes it —
+Voice Studio `createSource`, the raw-clip pipeline (`rawClipMedia.js:40-41`), the Episode Editor
+probe (`episodeEditService.js:93`) — also needs an S3 bucket, and no bucket is configured on the
+box. So the install moves the failure one step later in each path and nothing else. It is purely
+additive, trivially reversible, and **genuinely independent of the D1 ruling**, which is
+precisely what keeping them separately gated is for.
+
+### Step 0 — verification, read-only, separately approvable
+
+Evoni asked for the OS, package availability and installed dependencies to be verified before
+any command is recommended. **This session cannot verify them**: the AWS credentials are still
+invalid (`InvalidClientTokenId`), and the OS release is not recorded in the runbook — the only
+package evidence there is PostgreSQL 17 installed from the pgdg apt repository, which
+establishes that apt is in use but not which release. Recommending `apt-get install ffmpeg`
+without knowing the release would be a guess dressed as a plan.
+
+So the verification is itself the next step, and it is entirely non-mutating:
+
+```bash
+aws ssm send-command \
+  --instance-ids i-016395bb5f7a51a0b \
+  --document-name AWS-RunShellScript \
+  --comment "Phase 1C D2 read-only package verification" \
+  --parameters 'commands=[". /etc/os-release; echo \"$PRETTY_NAME | $VERSION_CODENAME | $(dpkg --print-architecture)\"","dpkg -s ffmpeg 2>/dev/null | head -2 || echo ffmpeg-not-installed","apt-cache policy ffmpeg","apt-get install -s --no-install-recommends ffmpeg 2>&1 | tail -15","awk \"/^MemTotal|^SwapTotal/\" /proc/meminfo","swapon --show || echo no-swap-active"]'
+```
+
+Each line and what it settles:
+
+- **`/etc/os-release`** — the release and codename, which determine the package name and version.
+- **`dpkg -s ffmpeg`** — confirms absence at the package level, not just on PATH.
+- **`apt-cache policy ffmpeg`** — whether a candidate exists at all, from which repository
+  (`ffmpeg` lives in **universe** on Ubuntu; if universe is not enabled there is no candidate and
+  the apt route is off the table before anything is attempted).
+- **`apt-get install -s --no-install-recommends ffmpeg`** — a **simulation**. It writes nothing
+  and installs nothing, and its last lines name every dependency that would be pulled and print
+  the authoritative `After this operation, N MB of additional disk space will be used.` This is
+  the "verify package availability and installed dependencies" answer, from the box rather than
+  from memory.
+- **`/proc/meminfo` and `swapon --show`** — closes the one gap in the measurements, against the
+  134 MiB guard margin above.
+
+Note deliberately **excluded**: `apt-get update`. It rewrites `/var/lib/apt/lists`, which is a
+mutation, and Evoni's instruction says not to update packages. The consequence is that
+`apt-cache policy` may report a stale candidate; if the simulate shows a version that later
+fails to download, `apt-get update` becomes part of the install step, not the verification step.
+
+### Step 1 — the install, separately approvable, only after Step 0
+
+```bash
+sudo apt-get install -y --no-install-recommends ffmpeg
+```
+
+- **`--no-install-recommends` is not cosmetic.** On a server the recommends set drags in X11,
+  SDL and desktop codec packages that nothing here uses. Omitting it is the difference between a
+  few hundred MB and potentially over a gigabyte. The app needs two binaries, not a media
+  desktop.
+- **Why `ffmpeg` rather than an ffprobe-only package:** Debian/Ubuntu ship both binaries in the
+  single `ffmpeg` package; there is no separate `ffprobe` package to install. The raw-clip and
+  Episode Editor paths want **ffmpeg** as well (`rawClipMedia.js:40`, `episodeEditService.js:93`),
+  so one package covers all three callers.
+- **Expected disk impact:** to be taken from Step 0's simulate line, not guessed here. The order
+  of magnitude is a few hundred MB against 12 GB free; the authoritative number is one command
+  away and will be recorded before the install, not after.
+- **If Step 0 shows no candidate** (universe disabled, or a release without the package), the
+  fallback is a checksum-verified static build to `/usr/local/bin/ffprobe` with
+  `FFPROBE_PATH=/usr/local/bin/ffprobe` in `app.env` — but that is an application-configuration
+  edit, so it would reopen the D1-style gate and is deliberately **not** proposed unless Step 0
+  forces it.
+
+### Service interruption risk: none expected, and no restart required
+
+- **No service is restarted by the package.** `ffmpeg` is a leaf package with no systemd unit;
+  installing it does not touch pm2, nginx or PostgreSQL.
+- **The app does not need restarting to see it.** `rawClipMedia.js:93-97` spawns the binary with
+  `spawn(cmd, args, …)` and **no shell**, so Node resolves `ffprobe` through the parent's `PATH`
+  **at each spawn**. `PATH` already contains `/usr/bin`, which is where apt puts it. The next
+  upload attempt finds it. This is a real difference from D1, which does require
+  `pm2 restart --update-env` because the bucket is captured at module load — another reason the
+  two gates are properly separate.
+- **The one real risk is lock contention:** if `unattended-upgrades` is mid-run, apt will wait or
+  fail with a lock error. That is a retry, not a fault, and it changes nothing when it happens.
+- **The dev app is bound to 127.0.0.1:3002** behind nginx; no public-facing behaviour changes
+  either way.
+
+### Post-install validation
+
+1. `command -v ffprobe` → expect `/usr/bin/ffprobe`; `ffprobe -version | head -1`.
+2. **Exercise the exact invocation the app uses**, rather than merely proving the binary runs —
+   generate a one-second tone and probe it with the same argument vector as
+   `voiceStudioService.js:96-99`:
+   ```bash
+   ffmpeg -v error -f lavfi -i sine=frequency=440:duration=1 -y /tmp/d2check.wav && \
+   ffprobe -v error -print_format json -show_format -show_streams /tmp/d2check.wav | head -20 && \
+   rm -f /tmp/d2check.wav
+   ```
+   A JSON document with an audio stream and a non-zero duration is the pass; this is what
+   `readAudioProbe` consumes, so it proves the shape the app needs and not just the exit code.
+3. `df -h /` — record the actual disk delta against the pre-install 12 GB.
+4. `curl -s 127.0.0.1:3002/health` — confirm the app is untouched, which it should be, since
+   nothing restarted it.
+5. **Voice Studio still fails, and should.** With no bucket configured an upload now reaches the
+   S3 step and returns **503**, not `400 UNREADABLE`. That change of error is the evidence D2 is
+   closed; it is **not** evidence that D1 is.
+
+### Rollback
+
+- **Precise:** read the exact package list from the install transaction in
+  `/var/log/apt/history.log` and `apt-get purge -y` those names. Preferred over a blanket
+  `autoremove`, which can take unrelated packages with it.
+- **Simple:** `sudo apt-get purge -y ffmpeg` leaves the pulled libraries behind — harmless, and
+  they cost only disk.
+- **No rollback is required for correctness.** Nothing depends on ffmpeg being absent, no
+  configuration references it, and leaving it installed changes no behaviour while the bucket is
+  unset. Rollback exists for tidiness, not for safety.
+
+### Standing
+
+**D1 and D2 remain independently gated.** D2 needs a package and nothing else — no bucket, no
+IAM, no configuration edit, no restart. D1 still needs the bucket, the scoped IAM statement, the
+`app.env` line, a restart, and Evoni's ruling on whether the dev box does any wardrobe or scene
+asset work, since `assetBucket.js:14` offers one knob for every asset path.
+
+Production is untouched by all of the above, and PRE-1 — `command -v ffprobe` on the
+**production** host — is still unmeasured and still blocked by this session's invalid
+credentials.
+
+Blockers: **D1** proposal filed, unapproved, gated on the dev-box usage ruling. **D2** measured
+and **OPEN**; Step 0 verification prepared and unexecuted. **D3** effective anonymous read,
+measured. **D4 COMPLETE.** **D5a** unproven. **D5b-dev** unproven, blocked by D1 and D2.
+**D5b-prod** P1-P3 specified and unexecuted; **P4 NOT TESTED, residual by decision.**
+
+Phase 1C **NO-GO**.
