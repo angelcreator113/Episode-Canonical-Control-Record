@@ -10002,3 +10002,116 @@ prerequisite:** the signing role's independent `s3:GetObject` permission, unveri
 The `NotResource` change stays unimplemented. Both voice prefixes stay in scope, public-media
 paths stay untouched, and the 13-file inventory with the application-before-policy rollout
 order stands as filed and unexecuted.
+
+---
+
+## IDENTITY-ONLY AUTHORIZATION CHECK: specification, not execution (2026-12-06)
+
+Evoni, 2026-12-06. Specification only. **Not executed**, and not to be executed without
+separate authorization and existing available credentials. No broader production permission is
+requested to perform it. Phase 1C remains NO-GO.
+
+### The evaluation to run
+
+| Parameter | Value |
+|---|---|
+| Principal | `episode-prod-backend-role` (the actual production role, taken from the instance profile measured earlier) |
+| Action | `s3:GetObject` |
+| Resource 1 | `arn:aws:s3:::<BUCKET>/episodes/00000000-0000-0000-0000-000000000000/voice/sources/<64-hex>.wav` |
+| Resource 2 | `arn:aws:s3:::<BUCKET>/episodes/00000000-0000-0000-0000-000000000000/voice-clips/<uuid>.webm` |
+| Resource policy | **none supplied** — this is the whole point of the check |
+| Also applied | the role's identity policies (managed and inline) and any permissions boundary |
+
+The resource ARNs deliberately use a non-existent episode id. The simulator does not require
+the object to exist, so nothing is enumerated and no real recording is referenced. Both voice
+prefixes are covered because they are governed by different writers
+(`voiceStudioService.js:332`, `scriptVoiceClipsService.js:227`) and could in principle be
+covered by different identity statements.
+
+This is a **different question** from the simulator step filed at `051e7e315`, which supplied
+the proposed resource policy. That one asks "is the request allowed under the new policy"; this
+one asks "is the role authorized without any resource policy at all". The first cannot
+substitute for the second.
+
+### How to read the result
+
+| Decision | Meaning | Consequence |
+|---|---|---|
+| `allowed` | an identity policy grants it | the exclusion does not remove the role's authorization; ADMIN playback survives the policy change |
+| `implicitDeny` | no identity statement grants it | the role's current access comes from `PublicRead`. **The exclusion would break ADMIN playback**, and an IAM grant must accompany it |
+| `explicitDeny` | something actively denies it | must be located and understood before any further step; a `Deny` will also override any grant added later |
+| denied with a boundary named | a permissions boundary caps it | the boundary must be widened as well as any policy, which is a larger change than a role policy edit |
+
+**Report the responsible policy, not just the decision** — the simulator names the matched
+statement and its source policy, and whether that policy is AWS-managed, customer-managed or
+inline determines what the smallest correction would even look like.
+
+**An `allowed` is not proof of live private-object retrieval.** Recorded as Evoni specified. It
+establishes identity-based authorization in the simulator's model only. **D5a** (signing
+mechanism) and **D5b** (actual private-object retrieval) remain separate acceptance
+requirements, and neither closes on this result.
+
+### A limitation of the method, stated rather than glossed
+
+Evoni's specification asks for "applicable identity policies, permission boundaries and
+supported organizational controls". The first two are supported by the simulator. **Service
+control policies are generally not evaluated by the IAM Policy Simulator**, so an `allowed`
+here does not exclude an SCP denying the role `s3:GetObject` in the live account. That residual
+is exactly the SCP item already recorded against D5a/D5b, and it is only settled by a real
+retrieval — which is another reason D5b cannot be closed by simulation.
+
+### What the evidence already suggests, marked as inference
+
+The existing `PublicRead` statement grants `s3:GetObject` **only**. It grants no `PutObject`.
+Yet production uploads to this bucket work — wardrobe images, raw clips, poses are written by
+the running application. Therefore the role must hold an identity policy granting
+`s3:PutObject` on this bucket, because no other source could authorize those writes.
+
+So an S3 identity policy on the role almost certainly exists. Whether its action list includes
+`s3:GetObject`, and whether its resource scope reaches `episodes/*`, is the open question — and
+it is the policy to look at first. This is **inference from observed application behaviour, not
+measurement**, and it predicts where to look rather than what will be found.
+
+### Contingency: the smallest permission correction, if authorization is absent
+
+Proposed for separate approval only. **Nothing is added automatically**, and this is not a
+request to make the change.
+
+If the simulation returns `implicitDeny`, the minimal correction is a customer-managed or
+inline statement on `episode-prod-backend-role` granting `s3:GetObject` on exactly the two
+voice prefixes:
+
+```
+arn:aws:s3:::<BUCKET>/episodes/*/voice/*
+arn:aws:s3:::<BUCKET>/episodes/*/voice-clips/*
+```
+
+Deliberately excluded from that correction, each for a reason:
+
+- **Not the whole bucket, and not `episodes/*`.** The role's read need for the signed-delivery
+  design is these two prefixes. Anything broader is scope it did not previously require.
+- **No `s3:ListBucket`.** A presigned `GetObject` for a known key does not need it, and
+  granting it would also change S3's 403-versus-404 behaviour for the role.
+- **No `s3:GetObjectVersion`.** Playback reads current versions. Versioned reads belong to the
+  cleanup procedure, which is separately gated.
+- **No write or delete actions.** Uploads already work by the inference above.
+
+If instead a permissions boundary is responsible, the correction is larger than a role policy
+edit and should be assessed separately rather than folded into this one.
+
+**Sequencing note.** If the correction turns out to be needed, it is an IAM change and
+therefore gated, and it must land **before** the policy change — otherwise the exclusion
+removes the role's only grant and ADMIN playback breaks in the window between them. That would
+make the rollout three ordered steps rather than two: IAM grant, application change, policy
+change.
+
+### Standing
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`. **D3** effective anonymous read, measured. **D4** open on full
+bucket-policy verification, MRAP inventory outstanding. **D5a** signing mechanism unproven.
+**D5b** private-object retrieval unproven, not closable by simulation. **Prerequisite:** the
+role's independent `s3:GetObject` authorization, unverified, specification above.
+
+The `NotResource` change stays unimplemented. Both voice prefixes stay in scope, public-media
+paths stay untouched, and the 13-file inventory stands as filed and unexecuted.
