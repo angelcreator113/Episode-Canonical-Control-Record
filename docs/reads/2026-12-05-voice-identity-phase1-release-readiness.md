@@ -9702,3 +9702,62 @@ Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
 path is closed; access points, the single-statement confirmation and Organizations policy
 remain. **D5a** signing mechanism unproven. **D5b** private voice object retrieval unproven,
 reserved for isolated development storage after D1 and D2.
+
+---
+
+## ACCESS POINTS: none on the bucket (2026-12-06)
+
+Evoni inspected the production bucket's Access Points tab in the AWS console, 2026-12-06.
+Added to this register; no new document. Nothing implemented or modified. Phase 1C remains
+NO-GO.
+
+### Measured
+
+- **Access Points for general purpose buckets: 0**
+- Region: `us-east-1`
+
+### What this closes
+
+The general-purpose access-point question for this bucket is **resolved.** There is no access
+point whose own policy or Block Public Access settings could grant a read the bucket policy
+does not, so that bypass of the `NotResource` exclusion does not exist.
+
+Combined with the previous entry, two of the three alternative grant paths are now closed by
+measurement rather than by argument:
+
+| Alternative grant path | Status |
+|---|---|
+| Object ACLs | **Closed.** Object Ownership is Bucket owner enforced, so ACLs are disabled bucket-wide |
+| S3 Access Points (general purpose) | **Closed.** Zero access points on the bucket |
+| Multi-Region Access Points | Open |
+
+### What remains of D4
+
+1. **Multi-Region Access Points.** Listed separately from general-purpose access points in
+   the console, and account-scoped rather than per-bucket, so the zero above does not answer
+   it.
+2. **Confirmation that `PublicRead` is the only statement** in the bucket policy, and that it
+   carries no `Condition`. The console observation recorded earlier said "one visible
+   statement"; a second statement, or a condition on the one, would change the exclusion's
+   reach.
+3. **AWS Organizations restrictions.** An SCP cannot grant anonymous access, so it matters
+   only in the direction of denying the production role `s3:GetObject` — which would break the
+   presigned path rather than leave the exposure open.
+
+Of these, 2 is the one that bears directly on the design: the `NotResource` exclusion operates
+on the statement that grants anonymous read, so the exclusion is only as complete as the
+assumption that there is exactly one such statement. 1 and 3 are about paths around the
+bucket policy rather than within it.
+
+### Unchanged
+
+The `NotResource` change stays unimplemented. Both voice prefixes remain in scope
+(`episodes/*/voice/*` and `episodes/*/voice-clips/*`), public-media paths remain untouched,
+and the 13-file inventory with the application-before-policy rollout order stands as filed and
+unexecuted.
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`. **D3** effective anonymous read, measured. **D4** narrowed to
+Multi-Region Access Points, the single-statement confirmation and Organizations policy.
+**D5a** signing mechanism unproven. **D5b** private voice object retrieval unproven, reserved
+for isolated development storage after D1 and D2.
