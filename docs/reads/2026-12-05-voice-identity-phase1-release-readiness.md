@@ -4332,3 +4332,159 @@ cd /home/ubuntu/voice-ident-test && sha256sum -c v3parts.sha256 && cat v3part*.b
 Phase 1B remains suspended. The package is not to be run until the production gate
 investigation is reviewed and a new explicit decision is made. Neither flag has been
 changed, on either box.
+
+## Environment correction, and the approved read-only production channel (2026-12-06)
+
+### Correction accepted: the loopback instruction was wrong
+
+Evoni, 2026-12-06: the endpoint checks ran from her Windows workspace, not from the
+AWS dev or production server, and that local API returned `404 VOICE_STUDIO_OFF`,
+`404 VOICE_FROM_FOOTAGE_OFF` and `503` degraded, database disconnected,
+`environment: development`. **Those three readings are discarded as evidence about
+either AWS environment.** The `503 degraded / environment development` is itself the
+proof: no AWS environment reports that.
+
+The fault is in the investigation command set filed above. Its item 6d said to curl
+`http://127.0.0.1:$PORT/...`, written on the assumption the shell was on the box. On a
+Windows workspace `127.0.0.1` is the operator's own machine. A loopback check is only
+meaningful when the shell is on the instance being measured, and the command set did
+not say so or verify it. Corrected below: every on-box command is preceded by an
+instance-identity check, as part A of the test package already does.
+
+### What the 401 readings were, and what remains unverified
+
+The two `401 AUTH_REQUIRED` readings recorded on 2026-12-05 were taken at the shell
+prompt `ubuntu@ip-172-31-19-114:~/voice-ident-test$`, and part A's own IMDS check in
+that same run returned instance `i-016395bb5f7a51a0b` with HEAD
+`b12526fe8586c3cb6b75dad9de7aacca133a0803`. On that record they were taken from an
+AWS box, not from Windows. `AUTH_REQUIRED` is this application's own code
+(`src/middleware/auth.js:480`, `:514`, `:584`), so an instance of this Express app
+answered, not a WAF, CloudFront or nginx.
+
+What is **not** established is whether `https://primepisodes.com` from that box
+resolves to the production instance. Until that is measured, the production Voice
+Studio gate state is **UNVERIFIED** — which is not the same as closed and not the same
+as 401. The earlier report's operational consequences were written on the reading
+being production's; they stand only if the on-box check below confirms it.
+
+### The approved read-only channel, and what it can and cannot do
+
+**Level 1, standing read-only: the Diagnostics workflow.**
+`.github/workflows/diagnostics.yml` (F-Tools-2, Evoni 2026-10-29). A session may start
+this workflow, and only this one, to investigate production without asking each time.
+It changes nothing: environment `prod-readonly`, role `PrimeStudios-ReadOnly-GHA`,
+one check from a fixed list in `scripts/diagnostics/on-box.sh` run as `ubuntu` via a
+single SSM document. It cannot snapshot, deploy, migrate, restart, read objects or
+read secrets. Reports go to the private repository `angelcreator113/prime-diagnostics`,
+never to the public log; `docs/runbooks/diagnostics-workflow.md` V1 is the step where
+the session attaches that repository read-only to read them.
+
+It is live: dispatches succeeded on 2026-12-03 and 2026-12-05, and the daily snapshot
+runs at 06:17 UTC.
+
+**It cannot verify the Voice Studio gate.** By design — `scripts/diagnostics/on-box.sh`
+lines 16–17: "It never prints an `.env` value, `pm2 env`, `pm2 describe` or an
+unfiltered `pm2 jlist` (those carry the app's environment)." And no check curls an
+arbitrary API path: `check_health` curls only the fixed `$HEALTH_URL`, which on the
+production box is `http://localhost:3000/health`. So the standing read-only channel is
+structurally blind to feature-flag state. Closing that gap would mean a new check in
+`on-box.sh`, which is a repository change and outside the current instruction.
+
+**Level for the gate itself: F-Tools-5 production access**
+(`docs/audit/F-Tools-5_AgentProductionAccess_Ruling_2026-10-31.md`) — SSM Session
+Manager onto the production instance, read-only commands as `ubuntu`. The SSM agent is
+Online (version 3.3.5390.0, last ping 2026-12-05T19:18:35Z). This session's AWS
+credentials are invalid, so the commands are Evoni's to run.
+
+### Production facts measured through Level 1, 2026-12-06 00:33 UTC
+
+From `latest-health.md`, run 47588335775, and `latest-overview.md`, run 47559148248:
+
+```
+public health      200, environment: production, database: connected, uptime 19673 s
+pm2                episode-api-prod-hotfix: online; restarts 17; up 328 min
+on-box health      200 at http://localhost:3000/health, environment: production
+deployed HEAD      b12526fe8586c3cb6b75dad9de7aacca133a0803
+HEAD subject       feat(voice): record which Registry Character a line's speaker is
+                   (Voice Identity Phase 1) [skip-automerge] (#4017), 2026-12-05 17:10
+commits on main not deployed    0
+tracked files modified on box   0
+unfinished-deploy marker        none
+frontend build     2026-12-05 18:54:46
+EC2                t3.small, running, profile episode-prod-backend-role
+SSM agent          Online
+```
+
+**Process lifetime, which bounds investigation item 4d.** At 00:33 UTC on 2026-12-06
+the process reports `up 328 min` and `restarts 17`; at 19:22 UTC on 2026-12-05 it
+reported `up 17 min` and `restarts 17`. The restart count is unchanged across both
+readings, so the process has run continuously since approximately **19:05 UTC on
+2026-12-05**, shortly after the Deploy run that completed at 18:54. Whatever
+environment it holds, it took it at that start and has not re-read it since.
+
+The 401 readings were taken at about 23:57 UTC on 2026-12-05, inside this same process
+lifetime. So if that reading was production's, the flag was on in this process from
+19:05 UTC. The on-box check settles whether it was.
+
+Note also that production runs **only** `episode-api-prod-hotfix`: no `episode-worker`
+and no `episode-voice-worker` appear in either report.
+
+### Corrected on-box commands (read-only, Evoni's to run)
+
+On the production instance, via `aws ssm start-session --target <EC2_INSTANCE_ID>` then
+`sudo -i -u ubuntu`. Step 1 refuses to go further unless the box is the intended one.
+
+**1. Prove which instance this shell is on.**
+
+```bash
+TOK=$(curl -sS -m 3 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token 2>/dev/null) \
+  && ID=$(curl -sS -m 3 -H "X-aws-ec2-metadata-token: $TOK" http://169.254.169.254/latest/meta-data/instance-id 2>/dev/null); \
+case "${ID:-}" in i-*) printf 'instance: %s\nhost: %s\n' "$ID" "$(hostname)" ;; *) echo 'NOT ON AN EC2 INSTANCE - stop here' ;; esac
+```
+
+Compare that id with the repository variable `EC2_INSTANCE_ID`. If it does not match,
+stop: it is not the production box.
+
+**2. The gate, measured on the box, bypassing nginx and the internet.** This is the
+loopback check as it should have been written: `127.0.0.1` here is the production
+instance itself, port 3000 being the port `$HEALTH_URL` already proves the app serves.
+
+```bash
+for u in "voice-studio/status" "voice-footage/00000000-0000-0000-0000-000000000000/status" "health"; do \
+  printf '%-58s -> ' "$u"; \
+  curl -sS -m 5 -o /tmp/g.$$ -w '%{http_code} ' "http://127.0.0.1:3000/api/v1/$u" 2>/dev/null || printf '000 '; \
+  sed -n 's/.*"code"[[:space:]]*:[[:space:]]*"\([A-Z_]*\)".*/\1/p' /tmp/g.$$; rm -f /tmp/g.$$; done
+```
+
+`404 VOICE_STUDIO_OFF` means production's gate is closed and the 401 came from
+somewhere else. `401 AUTH_REQUIRED` means the flag is on in this process.
+
+**3. The two flags in the running process environment, by name only.**
+
+```bash
+pm2 jlist | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const p=JSON.parse(s).find(x=>x.name==="episode-api-prod-hotfix");if(!p){console.log("episode-api-prod-hotfix NOT FOUND");return;}const e=p.pm2_env||{};for(const k of ["VOICE_STUDIO","VOICE_FROM_FOOTAGE"])console.log(k+" = "+(Object.prototype.hasOwnProperty.call(e,k)?JSON.stringify(e[k]):"ABSENT"));})'
+```
+
+**4. What the configuration file declares, with its mtime.** The path is derived from
+the process, never guessed.
+
+```bash
+A=$(pm2 jlist | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const p=JSON.parse(s).find(x=>x.name==="episode-api-prod-hotfix")||{};process.stdout.write(((p.pm2_env||{}).pm_cwd)||"")}'); \
+echo "app cwd: $A"; E=$(readlink -f "$A/.env"); echo ".env -> $E"; stat -c 'mtime=%y  ctime=%z' "$E"; \
+for k in VOICE_STUDIO VOICE_FROM_FOOTAGE; do printf '%s: %s line(s)  ' "$k" "$(grep -c "^$k=" "$E")"; grep "^$k=" "$E" || echo ABSENT; done
+```
+
+Only those two names are matched, anchored, so no other variable or secret is printed.
+
+**5. Where `primepisodes.com` points from the dev box** — run on the dev box
+(`i-016395bb5f7a51a0b`), to settle the provenance of the 401:
+
+```bash
+getent hosts primepisodes.com; grep -n 'primepisodes' /etc/hosts 2>/dev/null || echo '/etc/hosts: no primepisodes entry'
+```
+
+### Status
+
+Phase 1B remains stopped. No flag, credential, database, worker or deployment
+configuration has been changed on either box. Package v3 stays filed and unrun. The
+production gate state is UNVERIFIED pending step 2 above.
