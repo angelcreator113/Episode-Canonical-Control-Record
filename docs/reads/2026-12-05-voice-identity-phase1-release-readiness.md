@@ -10293,3 +10293,114 @@ inventory. **D5a** signing mechanism unproven. **D5b** private-object retrieval 
 The `NotResource` change stays unimplemented, and the 13-file inventory with the
 application-before-policy rollout order — three ordered steps if the IAM contingency is needed
 — stands as filed and unexecuted.
+
+---
+
+## IDENTITY-POLICY ALLOW CONFIRMED: the prerequisite closes, the contingency is withdrawn (2026-12-06)
+
+Evoni inspected `episode-prod-backend-role` in the AWS IAM console, 2026-12-06. Added to this
+register; no new document. No code, policy, IAM or infrastructure change. Phase 1C remains
+NO-GO.
+
+### Measured
+
+- **Permissions boundary: not set.**
+- Inline policy: `episode-prod-application-access`
+- Statement: `S3DevBucketObjects`
+- Effect: `Allow`
+- Actions include `s3:GetObject`
+- Resource includes the complete production storage bucket object ARN with wildcard suffix
+- **Both voice prefixes fall within that resource** — `episodes/*/voice/*` and
+  `episodes/*/voice-clips/*`
+
+### What closes
+
+**The independent-authorization prerequisite is closed.** The role holds an identity-policy
+`Allow` for `s3:GetObject` covering both voice prefixes, from a source entirely separate from
+the bucket policy. No permissions boundary caps it.
+
+**The contingency IAM grant proposed at `b90299131` is withdrawn as unnecessary.** It is not
+to be added, and the existing `S3DevBucketObjects` statement is not to be duplicated or
+narrowed. Recorded so that a later reader does not implement a proposal that measurement has
+made moot.
+
+**It also resolves a thread that ran wrong twice in this document.** At `c8533e818` I claimed
+the role "never depended on the `PublicRead` statement", which Evoni correctly overturned at
+`32681e099`: `Principal: "*"` includes authenticated principals, so the bucket policy could
+have been the role's only source of authorization. The claim is now supportable — but on
+measurement rather than inference, and only for the identity-`Allow` half. The earlier
+reasoning was right about the mechanism and wrong to assert the fact before it was measured.
+The inference recorded at `b90299131` — that an S3 identity policy must exist because uploads
+work while `PublicRead` grants only `GetObject` — was correct in predicting where to look, and
+the statement found is that policy.
+
+**Consequence for the design:** excluding the voice prefixes from the bucket policy's `Allow`
+cannot remove the role's authorization, because that authorization comes from a different
+policy. The failure direction that worried us — the exclusion breaking ADMIN playback — is
+closed at the identity-policy level.
+
+### The three-way distinction, as Evoni specified
+
+1. **Identity-policy `Allow` — confirmed.** Measured above.
+2. **Effective authorization — still open.** An `Allow` is necessary, not sufficient. It
+   remains subject to any applicable explicit `Deny` (an identity-policy `Deny` overrides an
+   `Allow`, as does a resource-policy one — and the bucket policy is confirmed to contain
+   none), organization controls, object encryption requiring a key permission the role may not
+   hold, and runtime condition keys the console does not show.
+3. **Actual private-object retrieval — untested, under D5b.** No policy reading closes it. A
+   real signed GET must return a real private voice object.
+
+### A naming hazard worth recording
+
+The statement is named `S3DevBucketObjects` and grants access to **production** storage. This
+is the third instance of the same hazard in this project: the RDS instance
+`episode-control-dev` is the production database, the S3 bucket
+`episode-metadata-storage-dev` is production asset storage, and now the IAM statement granting
+access to it is named for `Dev` as well. Nothing is wrong with the permission; the name invites
+a future reader to assume it is safe to change. No rename is proposed — renaming the statement
+is a policy edit and is not authorized — but it belongs in the record alongside the other two.
+
+### The next bounded checks
+
+**1. The `episode-prod-deny-secret-reads` policy.** What matters is not the name but the shape.
+Look for:
+
+- any `Deny` whose `Action` is `s3:GetObject`, `s3:*` or a pattern reaching it;
+- any `Deny` using `NotAction` or `NotResource`. These are the dangerous shapes: a `Deny` with
+  `NotResource` denies everything *except* what is listed, so if S3 is not in that list the
+  statement would deny these reads even though its name suggests it only concerns secrets;
+- any `Condition` on such a statement, since a condition that is satisfied at runtime but not
+  visible in the console would produce exactly the intermittent failure the matrix is designed
+  to catch.
+
+An identity-policy `Deny` overrides the `Allow` just measured, so this check is the other half
+of item 2 above.
+
+**2. The bucket's default encryption configuration.** The outcome determines whether anything
+further is needed:
+
+| Default encryption | Implication for presigned retrieval |
+|---|---|
+| SSE-S3 (`AES256`) | nothing further; no key permission involved |
+| SSE-KMS with the AWS managed `aws/s3` key | the key policy grants account principals through S3, so this ordinarily works without a separate IAM `kms` grant — but it should be confirmed rather than assumed |
+| SSE-KMS or DSSE-KMS with a customer managed key | the role needs `kms:Decrypt`, and **both** the key policy and an IAM grant must permit it. If absent, a presigned GET fails with 403 for a reason unrelated to S3 permissions |
+
+This is the SSE-KMS branch added to the 403 diagnostics at `a52d467a8`, and it is why that
+amendment mattered: a KMS failure and an S3 authorization failure are the same status code.
+Note that the *role* is the principal for a presigned GET, so it is the role's `kms:Decrypt`
+that applies — the browser only presents the signature.
+
+**3. MRAP inventory** — preserved as open. Per the documentation-verified evaluation model it
+cannot bypass the bucket policy, so it remains inventory rather than a sufficiency risk.
+
+### Standing
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`. **D3** effective anonymous read, measured. **D4** reduced to MRAP
+inventory. **D5a** signing mechanism unproven. **D5b** private-object retrieval unproven.
+**Prerequisite: closed.**
+
+The `NotResource` proposal and the application plan are unchanged pending final approval —
+13 source files, 1 test file, application before policy, now back to **two** ordered steps
+rather than three since the IAM contingency is withdrawn. Both voice prefixes in scope, public
+website media and all existing recording systems preserved.
