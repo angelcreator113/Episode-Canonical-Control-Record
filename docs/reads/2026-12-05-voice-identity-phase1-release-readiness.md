@@ -10195,3 +10195,101 @@ independent-authorization prerequisite.
 
 The `NotResource` change stays unimplemented. Both voice prefixes stay in scope, public-media
 paths stay untouched, and the 13-file inventory stands as filed and unexecuted.
+
+---
+
+## COMPLETE BUCKET POLICY VERIFIED: one statement, no condition, no deny (2026-12-06)
+
+Evoni inspected and supplied the complete production bucket policy, 2026-12-06. Added to this
+register as instructed; no new document. No bucket policy, IAM, application or infrastructure
+change. Phase 1C remains NO-GO.
+
+### Measured
+
+- **Exactly one statement:** `PublicRead`
+- Effect: `Allow`
+- Principal: `*`
+- Action: `s3:GetObject`
+- Resource: all objects in the production bucket
+- **No `Condition`**
+- **No additional `Allow` statements**
+- **No explicit `Deny` statements**
+
+### What this closes, and what it confirms
+
+The complete-bucket-policy verification item in **D4 is closed.** The `NotResource` proposal
+now has a confirmed baseline rather than an assumed one.
+
+Four consequences follow from the specifics, and each had been carried as an assumption until
+now:
+
+1. **The exclusion's completeness premise holds.** The design operates on the statement that
+   grants anonymous read. There is exactly one such statement, so excluding the two voice
+   prefixes from it leaves no second grant to reach them.
+2. **No `Condition` means the grant's reach is exactly its `Resource`.** Earlier entries
+   flagged that a condition on the statement would change the exclusion's reach. It does not
+   exist.
+3. **No explicit `Deny` anywhere in the policy.** This matters twice: nothing currently
+   overrides the role's authorization, and nothing would override a grant added later if the
+   contingency IAM correction turns out to be needed.
+4. **After the exclusion, anonymous voice reads fall to default deny.** With no other `Allow`
+   in the policy and no identity policy available to an anonymous caller, there is nothing left
+   to authorize the request — which is the structural mechanism the design relies on, now
+   resting on a verified policy rather than a described one.
+
+**It also sharpens the open prerequisite.** A single `Principal: *` statement granting
+`s3:GetObject` on every object is exactly the shape that could be supplying
+`episode-prod-backend-role`'s read authorization today. The policy baseline does not answer
+whether it is — that remains the identity-only check — but it confirms the baseline is
+consistent with that possibility, which is why the prerequisite is a prerequisite.
+
+### The two voice prefixes, in their literal form
+
+Recorded explicitly because the asterisks are consumed as emphasis in some renderings, and
+these strings would eventually be transcribed into a policy document:
+
+```
+episodes/*/voice/*
+episodes/*/voice-clips/*
+```
+
+Both remain in scope. `voice-clips` is **not** matched by `episodes/*/voice/*` — the hyphen
+makes it a distinct path segment — so both ARNs are required, and a single-prefix exclusion
+would leave every Teleprompter line recording readable.
+
+Public website media and all existing recording systems remain preserved and untouched. No new
+audio system, recorder, endpoint, worker, migration or infrastructure.
+
+### D4 status
+
+| Item | Status |
+|---|---|
+| Object ACLs | **Closed** — Bucket owner enforced, ACLs disabled |
+| General-purpose access points | **Closed** — zero on the bucket |
+| Complete bucket-policy verification | **Closed** — this entry |
+| MRAP inventory | Open; per the documentation-verified model it cannot bypass the bucket policy, so it is inventory rather than a sufficiency risk |
+| Organization-level restrictions | Reassigned to D5a/D5b — an SCP cannot grant public access, only deny the role |
+
+### Next priority
+
+Independent IAM authorization for `episode-prod-backend-role` on both voice prefixes, by
+read-only policy inspection or the simulation specified at `b90299131` and amended at
+`27a215baa` — **subject to separate authorization**, which has not been given, and not to be
+run without existing available credentials.
+
+Per the inference recorded earlier, the place to look first is the role's existing S3 identity
+policy: `PublicRead` grants `GetObject` only and no `PutObject`, yet production uploads to this
+bucket work, so an identity policy granting `PutObject` must exist. Whether its action list
+includes `GetObject` and whether its resource scope reaches these prefixes is the question.
+That remains inference, not measurement.
+
+### Standing
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`. **D3** effective anonymous read, measured. **D4** reduced to MRAP
+inventory. **D5a** signing mechanism unproven. **D5b** private-object retrieval unproven.
+**Prerequisite:** the role's independent `s3:GetObject` authorization, unverified.
+
+The `NotResource` change stays unimplemented, and the 13-file inventory with the
+application-before-policy rollout order — three ordered steps if the IAM contingency is needed
+— stands as filed and unexecuted.
