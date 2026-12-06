@@ -9761,3 +9761,63 @@ Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
 Multi-Region Access Points, the single-statement confirmation and Organizations policy.
 **D5a** signing mechanism unproven. **D5b** private voice object retrieval unproven, reserved
 for isolated development storage after D1 and D2.
+
+---
+
+## AMENDMENT: an MRAP is evaluated with the bucket policy, not around it (2026-12-06)
+
+Evoni, 2026-12-06. Corrects the framing of the Multi-Region Access Point item in the previous
+two entries. No code investigation, no implementation, no AWS change. Phase 1C remains NO-GO.
+
+### The correction
+
+Earlier entries described access points as a path that "can grant access the bucket policy
+does not", and listed Multi-Region Access Points as an independent bypass. Evoni's
+instruction is to evaluate the policies **together** rather than assume independence, and that
+is the correct reading of how S3 evaluates such a request: for a request made through an
+access point, the access point policy **and** the underlying bucket policy must both permit
+it. An access point policy does not override a bucket policy; it narrows or delegates within
+it.
+
+**Consequence for the design, in the favourable direction.** If both policies must permit,
+then an MRAP cannot create anonymous access to a voice object once the bucket policy's grant
+no longer covers that object. The `NotResource` exclusion would therefore hold through an MRAP
+as well as directly — not because no MRAP exists, but because an MRAP has no power to allow
+what the bucket policy does not.
+
+**Confidence, stated plainly.** This is my understanding of the evaluation rule, not a
+measurement, and I could not verify it against AWS documentation from this session — the agent
+proxy refuses outbound fetches here. It should be confirmed before being relied on as a
+closure argument. Until then the MRAP item stays on the D4 checklist for completeness: whether
+one exists at all is still worth knowing, and the answer matters for inventory even where it
+cannot defeat the exclusion.
+
+### Status of the three remaining D4 items, re-ranked
+
+1. **Complete bucket-policy verification** — now clearly the one that bears on the design.
+   The exclusion operates on the statement that grants anonymous read, so its completeness
+   depends on there being exactly one such statement, carrying no `Condition`. A second
+   statement, or a condition on the one, changes the exclusion's reach directly.
+2. **Multi-Region Access Points** — on the checklist for completeness. Per the correction
+   above, an MRAP is not expected to be able to bypass the bucket policy, so this is inventory
+   rather than a sufficiency risk.
+3. **Organization-level restrictions** — recorded per Evoni's instruction as affecting
+   **D5a/D5b, not D4.** An SCP cannot grant public access, so it cannot contribute to the
+   exposure. It can deny the production role `s3:GetObject`, which would break authorized
+   retrieval — the signing mechanism (D5a) or private-object retrieval (D5b), not the
+   anonymous-access question.
+
+### Standing
+
+Object ACLs: **resolved** (Bucket owner enforced, ACLs disabled). General-purpose access
+points: **resolved** (zero on the bucket). Both on AWS console evidence.
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`. **D3** effective anonymous read, measured. **D4** open on bucket-policy
+verification and MRAP inventory. **D5a** signing mechanism unproven, and now also subject to
+any SCP. **D5b** private voice object retrieval unproven, reserved for isolated development
+storage after D1 and D2.
+
+The `NotResource` change stays unimplemented, both voice prefixes stay in scope, public-media
+paths stay untouched, and the 13-file inventory with the application-before-policy rollout
+order stands as filed and unexecuted. No further code investigation is outstanding.
