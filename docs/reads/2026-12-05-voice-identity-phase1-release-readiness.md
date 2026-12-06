@@ -6780,3 +6780,232 @@ Phase 1B remains **OPEN**. No code was changed, nothing was deployed, no feature
 flag was touched, no fixture was created, no worker or provider was called, and no
 test was run on the dev box. The corrected package is prepared and awaiting a
 separate execution decision.
+
+---
+
+## RUN 4: corrected browser retest, all eight outstanding items settled (2026-12-06)
+
+Evoni's authorization: *"Phase 1B v6: Corrected Browser Retest Authorization."* One
+controlled development-only browser retest with the existing v6 package, ten
+execution requirements.
+
+### Execution against the ten requirements
+
+| # | Requirement | Done |
+|---|---|---|
+| 1 | Verify the complete v6 package against its manifest, including the revised `C-browser.md` | yes — five `OK`, archive `665a36d4…` |
+| 2 | Confirm ADMIN browser access **before** enabling or creating fixtures | **partially out of order** — see below |
+| 3 | Current-session production preflight, fail-closed checks preserved | yes — `401 AUTH_REQUIRED` / `404 VOICE_FROM_FOOTAGE_OFF`, read fresh |
+| 4 | Parts A and B only on the verified development instance | yes — `i-016395bb5f7a51a0b`, IMDS-confirmed in both scripts |
+| 5 | Keep the synthetic episode while the checklist runs; no premature part D | yes — episode lived from 03:51 to 04:09 |
+| 6 | Complete the corrected checks in their intended locations | yes — Needs Attention, Dialogue Library, both at 375px |
+| 7 | Record actual observations; infer nothing from component tests or service assertions | yes — every row below is from a capture |
+| 8 | Record navigation usability separately | yes — four questions answered below |
+| 9 | Part D, then verify restoration, both dev gates, production gates, complete cleanup | yes |
+| 10 | Report the revised acceptance matrix including every remaining failure or untested item | this section |
+
+**Requirement 2, stated plainly rather than smoothed over.** The authorization puts
+the ADMIN browser confirmation before *enabling* and before *creating fixtures*.
+Part A ran first, so the confirmation came after enabling and before fixtures —
+half of the condition was met in order, half was not. The cause was mine: the
+run instructions bundled the confirmation and part A into one message instead of
+gating one on the other. No safety property depended on the order; the record
+says what happened.
+
+Two wrong invocations of part B (`FATAL: run from /home/ubuntu/episode-metadata`,
+then `FATAL: run with NODE_ENV=production`) were also mine, from not carrying the
+full command across from run 3. Both were caught by the script's own guards before
+anything was written.
+
+### Part A and part B
+
+Part A completed **03:51:26 UTC**: all pre-change checks passed, production read
+AS APPROVED before and after, `dev.env` moved to `45cac2ff…`, dev gate opened to
+exactly `401 AUTH_REQUIRED`.
+
+Part B: **24 of 24 passed**, on a third independent fixture set.
+
+```
+show     702bdb20-a7a5-44af-91c9-b0e350fb962a
+episode  054b32ad-8eeb-4298-a17f-94a9c4221e6a
+takes    guest  361c0e4b-121f-435d-865b-226b5570dc48
+         lala   425ef9b3-58fa-499a-966c-2b6283402c4e
+         dubois 32b070b3-5816-41da-85db-fbf4a46d6b2c
+         moved  92ad9742-8401-449f-a2a7-5ae72210b937
+```
+
+### Needs Attention — approval triage
+
+| # | Item | Result |
+|---|---|---|
+| N1 | The approved line | **PASS** — LALA "This is my moment." reads `Approved` |
+| N2 | Lines with takes but no approval | **PASS** — GUEST `(1)`, MRS. DUBOIS `(2)` |
+| N3 | Prime | **PASS** — `Prime's take`, no take controls |
+| N4 | The non-dialogue line | **PASS** — em-dash speaker, `Not spoken` |
+| N5 | The broken approval | **PASS** — `Invalid` card, `Lala: "Closet time." (approved at line 1)`, *"The take was tied to another line after it was approved."*, beat card `⚠ 1 to check` |
+
+Recorded as a measurement, not a complaint: with `Everyone` selected and all five
+lines of beat 6 visible, **there is no identity information anywhere on this tab** —
+no chip, no character name, no hint. That is the baseline the navigation findings
+are measured against, and it is exactly what run 3 reported. Run 3's observation
+was correct; only its conclusion was wrong.
+
+### Dialogue Library — identity
+
+| # | Item | Result | Observed |
+|---|---|---|---|
+| 1 | Resolved identity chip | **PASS** | C1 line `Guest (test) · no speech voice set` |
+| 2 | Ambiguous distinguishable | **PASS** | C2 line *"More than one character in this show answers to this name. Choose which one."* |
+| 3 | Unmatched / not-found | **PASS** | C3 line *"No character in this show answers to this name."* |
+| 6 | Candidate picker | **PARTIAL** | picker present and working; see below |
+| 7 | Not-found line offers the show's characters | **PASS** | all four, each with key and registry |
+| 8 | Independent take identities | **PASS** | four takes, four separate claims |
+| 10 | Take-level identity chip | **PASS** | `take: Guest (test)`, `take: Lala (test)`, `take: Guest (test) — Chosen by an admin…`, `take: no character recorded` |
+| 11 | Approval preserved after disambiguation | **PASS** | C2 still reads `Approved`, its take chipped `Lala (test)` — the very take part B disambiguated |
+| C11 | The moved take claims nothing | **PASS** | `no character recorded`, not a stale character |
+| — | Mismatch sentence at take level | **PASS** | *"Guest (test) — Chosen by an admin. The script does not use this character's key. The script says "mrs. dubois"."* |
+
+**Why item 6 is PARTIAL and not PASS.** The check asks for a picker labelled
+*Which character* listing exactly the two "lala" characters. That variant renders
+only for an unrecorded take on an ambiguous line (`DialogueLibrary.jsx:167`), and
+part B deliberately disambiguates the only such take in order to prove item 11.
+Beat 8's Lala line ends the run with no take at all, and `IDENTITY_ALREADY_SET`
+(B6d) forbids undoing the recorded one. So the two checks are mutually exclusive
+in this fixture, and the narrower form was unreachable.
+
+What *was* observed covers the substance of it. The open picker on C3 listed:
+
+```
+Guest (test)            · guest      · ZZ Identity Test Registry
+Lala (test)             · lala       · ZZ Identity Test Registry
+Lala brand voice (test) · lala       · ZZ Identity Test Registry (brands)
+Mrs. Dubois (test)      · mrs-dubois · ZZ Identity Test Registry
+```
+
+The two characters sharing the key `lala` are told apart **by registry** on screen.
+That is the property item 6 exists to protect, and it is now direct browser
+evidence rather than an inference from B2b's `options=2`. Only the label is
+untested. `Mrs. Dubois (test) · mrs-dubois` against a script saying `mrs. dubois`
+also shows the no-slug-coercion rule visibly.
+
+### 375px — a real Android device
+
+| # | Item | Result |
+|---|---|---|
+| 16 | No horizontal scroll | **PASS** — both tabs |
+| 17 | Chips wrap | **PASS** — the identity block stacks, nothing clipped |
+| 18 | Long mismatch sentence readable | **PASS** — wraps across three lines, fully legible |
+| 19 | Picker reachable and tappable | **PASS** — full-width select, native picker, four options each wrapping to two lines with radio targets |
+
+**One cosmetic defect.** In the mismatch row at phone width the label `take:`
+breaks mid-word — `tak` / `e:`. That is `overflow-wrap: anywhere` on
+`.vs-ident-who` (`VoiceStudio.css:176`) behaving as written inside a column too
+narrow for it. The sentence itself is unaffected, so it fails nothing; filed as a
+nit.
+
+### Navigation usability (requirement 8)
+
+Four questions, answered from the browser rather than from the code — though the
+code predicted all four.
+
+**Can an ADMIN discover where identity assignment happens without instructions?**
+**Not answerable in this session, and recorded as such.** Evoni had read the
+investigation before testing, so the question was contaminated before it was
+asked; saying otherwise would be inventing evidence. The honest substitute was
+measured instead: *does anything in Needs Attention point toward identity or the
+Library?* Observed across the beat list, the line list with `Everyone` selected,
+and the open two-take panel for Mrs. Dubois: **nothing does.** No label, no link,
+no icon, no hint. An ADMIN with two visually identical takes in front of them has
+nothing on screen suggesting another tab holds the answer.
+
+**Does switching tabs preserve the intended dialogue context?** **No.** Confirmed
+live and matching `VoiceStudio.jsx:101-105` and `DialogueLibrary.jsx:233`: the tab
+switch keeps `beat` and `line` in the URL and the Library reads neither, landing
+on the unfiltered episode list with every line collapsed.
+
+**Can the ADMIN find and open the correct line?** **Yes, with effort.** The Library
+lists lines in script order under beat headings, so a three-line beat is easy. On a
+real episode of seventy-plus lines it would not be.
+
+**Is anything misleading or unnecessarily difficult?** One asymmetry, now observed
+on screen rather than inferred: **every** line in the Library carries
+`Open in Needs Attention →`, and no line in Needs Attention carries anything going
+back. The product already knows these two views belong to each other — it just
+knows it in one direction.
+
+### Part D: restoration, 04:09 UTC
+
+```
+dev.env sha256: 76e3666aa6ea4de7214fc59ca0dbfb472b72a5c9188e8b44f4bac99598de3ec1
+          want: 76e3666aa6ea4de7214fc59ca0dbfb472b72a5c9188e8b44f4bac99598de3ec1
+VOICE_STUDIO in dev.env: ABSENT (want ABSENT)
+dev  voice-studio  gate: 404 VOICE_STUDIO_OFF
+dev  voice-footage gate: 404 VOICE_FROM_FOOTAGE_OFF
+health: {"status":"healthy", ... "database":"connected"}
+pm2: episode-api:online episode-worker:online
+prod voice-studio  gate: 401 AUTH_REQUIRED      — ENABLED, as approved
+prod voice-footage gate: 404 VOICE_FROM_FOOTAGE_OFF — CLOSED, as approved
+
+left behind: {"marker_shows":0,"episodes":0,"characters":0,"registries":0,"takes":0,"approvals":0,"sources":0}
+database now: {"shows":10,"episodes":77,"registry_characters":157,"registries":4,"takes":0,"approvals":0}
+
+RESULT: SYNTHETIC ROWS REMOVED.
+RESULT: DEV RESTORED.
+```
+
+Identical to the pre-test population. Twenty-two scoped deletions, every one
+bounded by the tracked fixture ids, nothing left behind. As in run 3, these are
+part D's own readings: the proxy here refuses both domains and this session's AWS
+credentials are rejected, so no second channel exists. Their weight comes from
+three independent proofs of restoration plus a row census, not a second observer.
+
+### The final Phase 1B acceptance matrix
+
+| Result | Count | Items |
+|---|---|---|
+| **PASS** | 18 | 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 |
+| **PARTIAL** | 1 | 6 — substance observed, label variant unreachable in this fixture |
+| **FAIL** | 0 | — |
+| **NOT TESTED** | 0 | — |
+
+Plus N1–N5 PASS for approval triage, and 24/24 at the service layer on three
+independent fixture sets.
+
+Every one of run 3's four WRONG TAB items now passes on direct browser evidence.
+All four previously NOT TESTED items now pass. Nothing was inferred from the
+service assertions or from the 17 existing component tests.
+
+### Recommendation
+
+**Identity acceptance: recommend ACCEPT.** The Voice Identity Phase 1B feature
+does what it was specified to do, and the browser now says so. Line-level and
+take-level identity are separate and separately displayed; resolved, ambiguous and
+not-found all render accurately; an unresolved take claims nothing; the picker
+offers the right characters and tells same-key characters apart by registry; the
+mismatch acknowledgement, the invalid state and approval preservation all survive
+contact with a real browser on a real phone. The one PARTIAL is a fixture
+limitation, not a product gap, and the single cosmetic defect is a word-break.
+
+**Navigation improvements: separate, optional, and not a condition of acceptance.**
+Two findings, neither affecting correctness:
+
+1. No per-line route from Needs Attention to the Library, and nothing there naming
+   identity at all.
+2. The tab switch discards `beat` and `line`, which the URL is already carrying.
+
+The smallest fix for the second is to seed `DialogueLibrary`'s `open` state from
+those parameters — one component, no new picker, chip, resolver, API or table.
+The first would need an affordance in `LineDetail`, which is a larger decision and
+is **not** recommended on this evidence: run 4 could not test discoverability
+honestly, so there is no measurement to justify it yet.
+
+These are UX improvements to a feature that works, not repairs to one that does
+not. Recommending them as a condition of accepting Phase 1B would conflate the two.
+
+### Status
+
+Phase 1B browser acceptance is **complete**. The acceptance decision is Evoni's.
+No production writes, no production configuration change, no deployment, no code
+change, no new component, no worker, no ElevenLabs, no AI Gateway, no Voice From
+Footage, no further attempt. Dev restored byte-for-byte with zero synthetic rows
+remaining.
