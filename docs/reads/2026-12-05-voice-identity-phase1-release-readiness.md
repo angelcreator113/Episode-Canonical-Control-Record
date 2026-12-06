@@ -10404,3 +10404,89 @@ The `NotResource` proposal and the application plan are unchanged pending final 
 13 source files, 1 test file, application before policy, now back to **two** ordered steps
 rather than three since the IAM contingency is withdrawn. Both voice prefixes in scope, public
 website media and all existing recording systems preserved.
+
+---
+
+## DENY POLICY REVIEWED: no S3 action, and none of the dangerous shapes (2026-12-06)
+
+Evoni inspected the complete `episode-prod-deny-secret-reads` inline policy on
+`episode-prod-backend-role`, 2026-12-06. Added to this register; no new document. No IAM
+permission added, no AWS change. Phase 1C remains NO-GO.
+
+### Measured
+
+One statement:
+
+- Sid: `DenySecretReads`
+- Effect: `Deny`
+- Actions: `secretsmanager:GetSecretValue`, `ssm:GetParameter*`
+- Resource: `*`
+- **No S3 action**
+
+Permissions boundary: **not set** (confirming the previous entry).
+
+### What this closes
+
+The check specified at `ddfac7657` asked after the policy's *shape*, not its name. All three
+dangerous shapes are absent:
+
+| Shape to look for | Found |
+|---|---|
+| `Deny` on `s3:GetObject`, `s3:*` or a pattern reaching it | **No.** Actions are enumerated and confined to Secrets Manager and SSM Parameter Store |
+| `Deny` using `NotAction` or `NotResource` | **No.** The statement uses positive `Action` and `Resource` |
+| A `Condition` producing an intermittent runtime deny | **No.** No condition present |
+
+`Resource: *` is broad but harmless here, because the `Action` list is the limiting factor: a
+`Deny` applies only to the actions it names. This is the inverse of the `NotAction` hazard —
+broad resource with narrow actions denies narrowly, whereas narrow resource with `NotAction`
+would deny almost everything.
+
+**Together with the verified `s3:GetObject` Allow in `episode-prod-application-access`, the
+reviewed role-specific inline policies do not deny S3 voice-object reads.** Recorded in
+Evoni's words, including their scope.
+
+### One residual in that scope, worth naming
+
+The finding covers the role's **inline** policies. Whether any **attached managed policies**
+(AWS-managed or customer-managed) are present on the role has not been stated, and a `Deny` in
+one would override the measured `Allow` exactly as an inline `Deny` would. The role's
+Permissions tab lists both kinds together, so this is a single glance rather than a new
+investigation — and if the tab showed only the two inline policies, saying so closes it
+outright.
+
+Not raised as a doubt about the finding, but because "the reviewed role-specific inline
+policies" is a precise scope and the register should not later be read as "no policy denies
+it".
+
+### Effective authorization: what is left
+
+1. **Identity-policy `Allow`** — confirmed (`ddfac7657`).
+2. **Identity-policy `Deny`** — none in the inline policies; attached managed policies
+   unenumerated, per above.
+3. **Resource-policy `Deny`** — none; the complete bucket policy has no `Deny` statement at
+   all (`723123913`).
+4. **Permissions boundary** — not set.
+5. **Organization controls** — open. An SCP cannot grant public access, so it bears on
+   authorized retrieval rather than on the exposure.
+6. **Encryption** — open. The bucket's default encryption configuration still decides whether
+   a `kms:Decrypt` permission is involved; the outcome table is at `ddfac7657`.
+7. **Runtime conditions** — not visible to policy reading; only live retrieval exercises them.
+
+Items 5, 6 and 7 are precisely why **D5b stays open until actual private-object retrieval
+succeeds.** Four of the seven are now closed by measurement, which is progress on the
+authorization chain and not a substitute for exercising it.
+
+### Standing
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`. **D3** effective anonymous read, measured. **D4** reduced to MRAP
+inventory. **D5a** signing mechanism unproven. **D5b** private-object retrieval unproven.
+
+Next bounded evidence: the bucket's default encryption configuration, the MRAP inventory, and
+— if it is not already answered by the Permissions tab — whether any managed policy is attached
+to the role.
+
+The `NotResource` proposal and the application plan are preserved unchanged: 13 source files,
+1 test file, application before policy, two ordered steps. Both voice prefixes in scope, public
+website media and all existing recording systems preserved. No IAM permission is proposed, and
+the withdrawn contingency grant stays withdrawn.
