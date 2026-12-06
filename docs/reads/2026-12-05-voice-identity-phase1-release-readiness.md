@@ -12159,3 +12159,173 @@ hooks exist, and the call sites are correct. One package, on one development hos
 **Awaiting approval before any implementation.** Step 0's read-only verification is approved but
 still unexecuted for want of valid credentials; Step 1 is unapproved. D1 remains separately
 gated. Phase 1C **NO-GO**.
+
+---
+
+## CONDITIONAL INSTALL: STOPPED AT PRECONDITION 1
+
+Filed 2026-12-06. Evoni conditionally approved installing the Ubuntu ffmpeg package on
+`i-016395bb5f7a51a0b`, subject to five preconditions, with the standing instruction: *"If any
+prerequisite fails or differs from the audit, stop and report rather than proceeding."*
+
+**Precondition 1 fails. Nothing was installed and no further precondition was attempted.**
+Nothing was restarted, configured or changed anywhere.
+
+### Precondition status
+
+| # | Precondition | Status |
+|---|---|---|
+| 1 | Resolve the credential blocker; confirm account, region, instance identity | **FAILED — blocks 2 and 5** |
+| 2 | Measure RAM, swap, disk, active workloads | **NOT ATTEMPTED** (needs 1) |
+| 3 | APT plan uses `--no-install-recommends`, removes/upgrades nothing | **CONFIRMED** (below) |
+| 4 | Binaries reachable by the existing pm2 services | **CONFIRMED** (below) |
+| 5 | Report unexpected resource/package/operational risk | **PARTIAL** — code-side risks reported; host-side unmeasurable |
+
+### Why precondition 1 cannot be resolved from this session
+
+The blocker is diagnosed, and it is not a wrong value or an expired token. **This session's
+environment has no AWS credentials at all.**
+
+Read from the environment record (`Prime Studios — GitHub Intake`,
+`env_01JzwpDT7YquUjpyC3CLY6nq`, personal, this session's current environment):
+
+- `environment_variable_names: null` — **no environment variables are configured.**
+- `network_secrets: []` — **no stored credentials.**
+- `allowed_hosts: ["elevenlabs.io"]`, with package managers and MCP servers allowed.
+
+The `InvalidClientTokenId` responses are consistent with this: the request reaches AWS STS — so
+the network path works — and AWS rejects the identity because no valid key is being presented.
+F-Tools-5 provides for "the credentials she put in the environment secrets"; **this environment
+does not currently hold them.**
+
+**I cannot fix this, and should not try.** A secret value is never set from a session; Evoni
+enters it herself. Two routes, and the second is recommended:
+
+1. **Add them to the environment.** AWS SigV4 signs each request, so AWS credentials cannot be
+   stored as a network secret (those inject a header into a request; they cannot sign one). They
+   would have to be **environment variables** — `AWS_ACCESS_KEY_ID` and
+   `AWS_SECRET_ACCESS_KEY`, entered in the environment's settings, picked up by a **new**
+   session. The trade-off, stated plainly: environment variables are stored and displayed in
+   plain text and are readable by every session and every command on that environment. For
+   long-lived AWS keys with SSM reach to the production estate, that is a real and durable
+   exposure.
+2. **Keep running them yourself** (recommended). Every host measurement in this assessment has
+   been produced this way, pasted as raw output, and filed as measured evidence. For a handful
+   of read-only checks and one `apt-get install`, that is both cheaper and safer than parking
+   production-capable keys in a plaintext variable.
+
+Route 2 also keeps the install itself where the standing rules already put irreversible-adjacent
+work: in Evoni's hands.
+
+### What precondition 1 would have confirmed, and still must
+
+Unchanged and unanswered: the AWS **account id**, the **region**, and the **exact instance
+identity** of `i-016395bb5f7a51a0b` — confirming the target is the development box and not
+something else. The identity check is not a formality here: the production storage bucket is
+named `-dev`, so this estate has already demonstrated that a name is not an identity.
+
+```bash
+aws sts get-caller-identity
+aws ssm describe-instance-information \
+  --filters "Key=InstanceIds,Values=i-016395bb5f7a51a0b" \
+  --query "InstanceInformationList[].{Id:InstanceId,Ping:PingStatus,Platform:PlatformName,Version:PlatformVersion,Agent:AgentVersion}"
+aws ec2 describe-instances --instance-ids i-016395bb5f7a51a0b \
+  --query "Reservations[].Instances[].{Type:InstanceType,State:State.Name,Tags:Tags}"
+```
+
+`describe-instance-information` also returns `PlatformName` and `PlatformVersion`, which answers
+the still-unverified **operating system** without a shell command — and would confirm or refute
+the 4.4.2/jammy assumption before Step 0 even runs.
+
+### Precondition 2, folded into the Step 0 command
+
+Not attempted. The approved Step 0 command already covers RAM, swap and the package questions;
+**active workloads** were not in it, so two read-only lines are added for when it can run:
+
+```
+"uptime","ps -eo pcpu,pmem,etime,comm --sort=-pcpu | head -8"
+```
+
+Load average, and the top processes by CPU — enough to see whether a deploy, a database refresh
+or a render is in flight, which is the operational precondition recorded at `0f6747b5a`.
+
+### Precondition 3: confirmed, from the plan rather than the host
+
+The command is exactly `sudo apt-get install -y --no-install-recommends ffmpeg`. It contains no
+`remove`, `purge`, `upgrade`, `dist-upgrade` or `autoremove`, and `apt-get install` of a single
+package does not upgrade unrelated packages — it installs the named package and the dependencies
+it requires. **`apt-get update` is excluded**, as instructed.
+
+The authoritative proof that nothing unrelated is touched is Step 0's simulate, which prints
+every package under `The following NEW packages will be installed` and would print any
+`REMOVED`/`upgraded` line if one existed. **If the simulate shows any removal or any upgrade of
+an unrelated package, that is a prerequisite differing from the audit, and the correct response
+is to stop and report rather than proceed.**
+
+### Precondition 4: confirmed, by code
+
+The live pipeline spawns the bare names — `rawClipMedia.js:40-41` (`FFMPEG_PATH || 'ffmpeg'`,
+`FFPROBE_PATH || 'ffprobe'`), with neither variable set on the box — through
+`spawn(cmd, args, …)` at `:93-97` **with no shell**, so Node resolves them through the pm2
+process's `PATH` **at each spawn**, not at module load. apt installs to `/usr/bin`, which is on
+any default `PATH`. **The existing pm2 services will reach the binaries with no restart and no
+path variable**, which is exactly what the approval forbids changing.
+
+Two caveats that are properties of the codebase, not of the install: `postProcessingService`
+hardcodes `/usr/bin/ffmpeg` (correct after an apt install, by luck rather than design), and
+abstractions D and E point at Windows paths and **will remain broken afterwards** (R2, R3
+below).
+
+### Precondition 5: the risks, as far as they can be known
+
+Code-side, unchanged from `5aa2bdfe8`: previously-degraded paths begin doing real work
+(thumbnails, the VP9 transcode, four-hour job ceiling, temp files on the root filesystem);
+abstractions C/D/E stay broken; build flags unverifiable until the binary exists.
+
+Host-side — **unmeasurable from here, and therefore unreported rather than guessed**: current
+load, swap state, and whether anything else is running on the box. Precondition 5 cannot be
+honestly signed off until precondition 2 runs.
+
+### Separate remediation items, as instructed
+
+Documented here as distinct from Phase 1C, each independently actionable. **None is proposed for
+this change, and none should be folded into a readiness install.**
+
+**R1 — `FFPROBE_BIN` does not match `FFPROBE_PATH`.** `websiteSlotService.js:100` reads
+`process.env.FFPROBE_BIN`; every other call site reads `FFPROBE_PATH`. Any future deployment
+that relocates ffprobe and sets `FFPROBE_PATH` will silently miss this one site, which then
+falls back to the bare name and may resolve to a different binary or none. One-line fix;
+needs a check for anywhere `FFPROBE_BIN` is actually set before changing it.
+
+**R2 — `VideoProcessingService` points at a binary that does not exist, and fails silently.**
+`:19-20` hardcode `<repo>/bin/ffmpeg.exe` and `<repo>/bin/ffprobe.exe`; there is no `bin/`
+directory in the repository and no fallback, despite the comment at `:18` saying "fallback to
+system ffmpeg". `extractMetadata` catches the spawn failure at `:51`
+(`.catch(err => ({stdout: err.stdout || '', stderr: err.stderr || ''}))`), parses the empty
+string, and returns null duration, width, height and bitrate **with no error logged**. It is
+reachable from `sceneLibraryController.js:10`. This is the most serious of the three: a caller
+cannot distinguish "this video has no metadata" from "ffmpeg was never invoked". Note it would
+also violate the repo's own convention that every `catch` logs
+(`scripts/lint-silent-catches.sh`).
+
+**R3 — `ffmpegService` defaults to a Windows path.** `:7-8` default to
+`C:\ffmpeg\bin\ffmpeg.exe` / `C:\ffmpeg\bin\ffprobe.exe`, reached lazily from
+`youtubeService.js:361`. On Linux this throws rather than failing silently, so it is less
+dangerous than R2, but it is dead on every host the application actually runs on.
+
+**R4 (consolidation, lowest priority, largest).** Four abstractions over two binaries is the
+root cause of R1-R3. Any consolidation is a behavioural change to live scene, wardrobe and
+YouTube paths and needs its own review; it is recorded as an observation, **not** a proposal.
+
+### Standing
+
+Install **not performed**. Production untouched. No application code modified, no new ffmpeg
+abstraction introduced, no path variable changed, no service restarted. Step 0 remains approved
+and unexecuted; Step 1 remains conditionally approved and unreached.
+
+Blockers: **credentials** — this environment holds none, and the resolution is Evoni's.
+**D1** proposal filed, unapproved. **D2** OPEN. **D3** measured. **D4 COMPLETE.** **D5a**
+unproven. **D5b-dev** unproven. **D5b-prod** P1-P3 specified and unexecuted; **P4 NOT TESTED,
+residual by decision.**
+
+Phase 1C **NO-GO**.
