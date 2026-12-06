@@ -5236,3 +5236,103 @@ Phase 1B suspended. Neither flag changed. The recommendation on a product correc
 is held until the counts are in: if `rows_live` is 0 the open gate is hiding nothing
 and only the activation decision is at issue; if it is non-zero, that many recordings
 over that many episodes are currently unreachable from any UI.
+
+## MEASURED: no voice recording work exists in production, either system (2026-12-06)
+
+Run by Evoni on the production instance through the procedure at `51fd59d01`.
+
+### Target and role, re-verified
+
+```
+     database     |      role      | txn_read_only
+ episode_metadata | prime_readonly | on
+```
+
+### Row-level security, read from the catalog (item 4)
+
+```
+           table_name           | rls_enabled | rls_forced | policies
+--------------------------------+-------------+------------+----------
+ line_voice_approvals           | f           | f          |        0
+ line_voice_associations        | f           | f          |        0
+ line_voice_candidate_revisions | f           | f          |        0
+ line_voice_candidates          | f           | f          |        0
+ script_voice_clips             | f           | f          |        0
+ voice_source_assets            | f           | f          |        0
+```
+
+No RLS enabled, none forced, no policies on any of the six. The same query detected a
+deliberately enabled policy in its positive control, so this is a measurement.
+**The zero counts filed at `6a86b692b` are real and not filtered.**
+
+### Legacy Script-tab recordings (item 3)
+
+```
+ rows_total | rows_live | rows_soft_deleted | episodes_with_live_clips | episodes_any
+          0 |         0 |                 0 |                        0 |            0
+ earliest_surviving (none) | latest_surviving (none) | earliest_live (none) | latest_live (none)
+
+=== F. legacy recordings by creation date ===   (0 rows)
+```
+
+**`script_voice_clips` is empty too.** No live clips, no soft-deleted clips, no
+episodes, no dates.
+
+### The conclusion
+
+Across both systems — five Voice Studio tables and the legacy table — production holds
+**no voice recording of any kind**. The enabled gate is therefore hiding nothing, and
+disabling it would make nothing inaccessible. Every access concern raised in the
+sections above is moot in practice: there was never anything to lose.
+
+Applying correction 2 honestly: zero surviving rows is not proof the feature was never
+used. But the evidence is stronger here than for the Voice Studio tables, because
+`script_voice_clips` soft-deletes on both replacement and removal —
+`scriptVoiceClipRoutes.js:11`, "soft delete (the file stays in S3)", enforced by the
+partial unique index `script_voice_clips_one_live_per_line`. A replaced or deleted clip
+would still appear in `rows_soft_deleted`, and that is 0. For any use to have happened
+and left no trace, someone would have had to run a hard DELETE against production.
+Nothing in the register records one. Residual, unmeasured: S3 objects under
+`episodes/<episode>/voice-clips/` would outlive a hard DELETE of their rows. That was
+not in the authorized scope and is not proposed.
+
+### Recommendation: no separate product correction is needed
+
+The fork filed at `51fd59d01` resolves on the `rows_live = 0` branch.
+
+1. The freeze hides nothing, so there is no user-visible loss to repair.
+2. The freeze is the designed behaviour of activation, authorized by Evoni on
+   2026-10-28 (`scriptVoiceClipRoutes.js:68`). It is working as ruled.
+3. Surfacing legacy clips alongside Voice Studio — the alternative sketched earlier —
+   would solve a problem that does not exist, and would add a second read path to a
+   table holding no rows.
+
+The ADMIN Script-tab change is real in the code and inconsequential in production.
+Nothing in the frontend needs changing on this evidence.
+
+### What remains open is the activation decision alone
+
+One question survives this investigation: production Voice Studio is enabled, from
+`VOICE_STUDIO=on` in `/home/ubuntu/episode-metadata/.env`, written at or before
+2026-11-03 14:03:46 UTC, with no decision recorded in the register. The unresolved
+history questions filed at `6a86b692b` stand unchanged: the date the line was added,
+whether the gate has been continuously open, who set it, and whether it was intended.
+The data inventory cannot answer any of them.
+
+What the inventory does change is the cost of either choice: with both tables empty,
+**closing the gate and leaving it open are both no-loss on data**. The decision is
+about intent and about the register, not about risk to work.
+
+### Effect on Phase 1B
+
+The test package's premise — both production voice gates closed — is still false, so
+package v3 still must not run as written. But its *purpose* is intact: Voice Identity
+Phase 1 is deployed and enabled in production and has never been exercised there, so
+no production work depends on the identity behaviour the test was written to check.
+Once the activation question is settled, the test remains meaningful; only its
+production-gate expectation needs correcting to match whatever is then true.
+
+### Status
+
+Phase 1B suspended. Neither flag changed by any session. No code change made or
+proposed. Package v3 unrun.
