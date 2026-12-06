@@ -10915,3 +10915,98 @@ The signed-delivery plan and the `NotResource` proposal stay unimplemented — 1
 test file, application before policy, two ordered steps. No IAM permission proposed. Both voice
 prefixes in scope, public website media and all existing recording systems preserved. No new
 audio system, recorder, endpoint, worker, migration or infrastructure.
+
+---
+
+## HEAD TEST BOUNDARIES, AND THE FOUR ACCEPTANCE PROPERTIES SEPARATED (2026-12-06)
+
+Evoni, 2026-12-06. Presigned HEAD accepted as a privacy-preserving production authorization
+test, subject to separate approval. Seven boundaries recorded. No listing, upload, download,
+deletion, application change or policy modification. Phase 1C remains NO-GO.
+
+### The seven boundaries, as governing constraints
+
+1. An authenticated presigned **HEAD returning 200** on a confirmed-existing private object
+   establishes **metadata-access authorization**, without downloading audio.
+2. An anonymous **HEAD returning 403** on that same object is evidence of **anonymous denial**,
+   provided the authenticated control confirms the object exists.
+3. **These tests do not independently prove private GET retrieval or browser playback.** Those
+   are separate acceptance properties.
+4. **D5a** validates the general signing and range mechanism on an approved nonsensitive public
+   object — not every possible private-object behaviour.
+5. A direct production `PutObject` is a **production mutation** requiring its own explicit
+   approval, safe sequencing, exact-object tracking and version-aware cleanup authorization.
+6. **Do not read or play orphan recording contents** merely because an object is discovered.
+7. **Do not log signed URLs or sensitive object metadata.**
+
+### Boundary 3 corrects a blur in the previous entry
+
+`b37742a41` said a presigned HEAD "proves the signing role holds `s3:GetObject` authorization
+on that key". That is accurate at the policy-evaluation level — `HeadObject` is authorized by
+`s3:GetObject` — but it does **not** establish that a GET would return bytes. A HEAD can succeed
+where a GET fails: an archived storage class answers `InvalidObjectState` to a GET while
+answering a HEAD normally, and body-path failures such as a KMS decrypt denial do not arise
+until the body is read.
+
+Usefully, the HEAD response itself carries what is needed to *predict* GET viability without
+performing one: it reports storage class and server-side encryption. So the HEAD both exercises
+the authorization boundary and reports whether a GET would be expected to succeed — while still
+proving only the former.
+
+### The four acceptance properties, separated
+
+| Property | Closed by | Production status |
+|---|---|---|
+| **P1 — metadata-access authorization** (the role is authorized at the boundary) | presigned HEAD → 200 | closable at step 4 or 5, privacy-preserving |
+| **P2 — anonymous denial** | anonymous HEAD → 403, with P1 as the existence control | closable at step 6, privacy-preserving |
+| **P3 — private GET retrieval** (bytes actually return) | a presigned GET returning the body | **closable only on a nonpersonal object.** Boundary 6 forbids retrieving an orphan's contents, so P3 cannot be closed on a discovered orphan — it needs the step 5 synthetic fixture |
+| **P4 — browser playback of a production private object** | a browser playing it through the application | see below |
+
+P3's constraint is a direct consequence of boundary 6 and is worth stating because it changes
+what step 4 can achieve: finding a suitable orphan closes P1 and P2 but **cannot** close P3. If
+P3 is required for production acceptance, the step 5 fixture is needed whether or not step 4
+finds something.
+
+### Where the residue lands: P4
+
+P4 is the one property with no privacy-preserving production closure. A browser can only play
+what the application surfaces, and the application surfaces takes from database rows — of which
+production has none. So:
+
+- A **direct `PutObject`** fixture (the smaller-footprint option) creates an object with no row,
+  so the application will not surface it. It closes P1, P2 and P3, and **not** P4.
+- An **application-path** fixture would close P4 as well, at the cost of ffprobe on the
+  production host (unmeasured), rows across the voice tables, and the discovery-based cleanup.
+- Otherwise **P4-prod remains residual**, carried explicitly rather than implied closed, with
+  D5b-dev's browser evidence plus P1-P3 as its mitigation.
+
+This is not a reopening of the rejected "first recording is the acceptance test" option: that
+proposal treated the whole of D5b-prod that way. P4 is one property of four, and the point is
+that it should be either closed deliberately via the application-path fixture or **accepted as
+residual in writing** — not quietly assumed to follow from P1-P3.
+
+### Output discipline for either test, per boundary 7
+
+The script reports **only**: HTTP status; server-side encryption type; storage class; and a
+truncated SHA-256 of the key, for correlation between runs.
+
+Explicitly **not** reported: the signed URL in any form (it carries `X-Amz-Signature` and
+`X-Amz-Credential`); the full object key, which ties an episode and a character to the existence
+of a voice recording; `Content-Length` and `ETag` for a private object, both of which are
+metadata about a real recording. For **D5a**'s public object, status, content-length and
+encryption are all reportable, since the object is already world-readable.
+
+### Standing
+
+The development/production acceptance distinction is preserved: **D5b-dev** proves the
+application and the flow; **D5b-prod** proves the authorization boundary; neither substitutes
+for the other. Voice Studio architecture unchanged — no new audio system, recorder, endpoint,
+worker, migration or infrastructure.
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`; ffprobe on the production host unmeasured. **D3** effective anonymous
+read, measured. **D4** reduced to MRAP inventory. **D5a** unproven. **D5b-dev** unproven, blocked
+by D1 and D2. **D5b-prod** unproven, gated behind steps 3-6, now tracked as P1-P4.
+
+The signed-delivery plan and the `NotResource` proposal stay unimplemented — 13 source files, 1
+test file, application before policy, two ordered steps.
