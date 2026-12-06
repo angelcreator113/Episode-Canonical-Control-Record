@@ -13730,3 +13730,279 @@ recommendation, only the confidence attached to the history.
 
 **G2 CLOSED.** Proposal unchanged and evidence-complete. G3–G6 open and non-blocking. No change
 applied. Phase 1C **NO-GO**.
+
+---
+
+## D1 IMPLEMENTATION SPEC: four separately authorized steps, prepared and unexecuted
+
+Filed 2026-12-06 on Evoni's design approval of `517dc7385` §7. **Nothing executed.** No bucket, no
+IAM change, no settings edit, no restart. Production untouched. D2 closed, VP9 alpha verified,
+Phase 1C **NO-GO**.
+
+### Finding first: D1 alone does not unblock D5b-dev, and I said otherwise
+
+I have been reporting D5b-dev as "blocked by D1 alone". **That is wrong.** Measured:
+
+```
+src/services/voiceStudioService.js:109
+    // Where a stored source is played from (the asset bucket's public URL, …).
+    url: (key) => media.publicUrl(key),
+```
+
+`publicUrl` (`rawClipMedia.js:65`) builds `https://<bucket>.s3.<region>.amazonaws.com/<key>` with
+**no signature**. Against a private bucket every playback returns **403**.
+
+So **A4 — private playback in a browser, the actual D5b-dev property — cannot pass on D1 alone.**
+It needs the signed-delivery plan (13 source files, 1 test file), filed and still unimplemented.
+A1, A2, A3, A6, A7 and A8 all pass without it. D1 unblocks the **upload** half of D5b-dev.
+
+Correcting this before the steps, not after, because approving a bucket on the belief that
+playback follows would have produced a 403 and a wasted mutation. **D5b-dev is blocked by D1 *and*
+signed delivery.**
+
+### Step 0 — read-only preconditions (3 commands, no mutation)
+
+| # | Checks | Stop condition |
+|---|---|---|
+| 0a | the proposed name is free, and what the eleven buckets are | name taken ⇒ pick another, re-file |
+| 0b | the role has **no permissions boundary** | a boundary exists ⇒ the new statement may be inert; stop and re-file |
+| 0c | account-level Block Public Access | any setting *off* ⇒ note it; the bucket's own block still applies |
+
+```bash
+aws s3api list-buckets --query 'Buckets[].Name' --output table
+```
+
+```bash
+aws iam get-role --role-name episode-dev-backend-role --query 'Role.PermissionsBoundary' --output json
+```
+
+```bash
+aws s3control get-public-access-block --account-id 637423256673 --output json
+```
+
+### Step 1 — create the bucket (AWS mutation; reversible)
+
+**Name: `episode-voice-fixtures-sandbox`.** Deliberately **not** `-dev`: in this account `-dev`
+means production media (G2's own Sid is `S3ProdMediaReadOnly`), and the whole premise of this
+audit is that the suffix misleads. `sandbox` matches no existing prefix, so no future wildcard
+written for `episode-metadata-*` reaches it.
+
+**Region `us-east-1`** — same as the instance, so no cross-region transfer, and the role's existing
+statements are all `us-east-1`.
+
+```bash
+aws s3api create-bucket --bucket episode-voice-fixtures-sandbox --region us-east-1
+```
+
+**`us-east-1` takes no `--create-bucket-configuration`.** Passing `LocationConstraint=us-east-1`
+fails with `InvalidLocationConstraint`.
+
+```bash
+aws s3api put-public-access-block --bucket episode-voice-fixtures-sandbox --region us-east-1 --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
+```
+
+```bash
+aws s3api put-bucket-ownership-controls --bucket episode-voice-fixtures-sandbox --region us-east-1 --ownership-controls 'Rules=[{ObjectOwnership=BucketOwnerEnforced}]'
+```
+
+```bash
+aws s3api put-bucket-encryption --bucket episode-voice-fixtures-sandbox --region us-east-1 --server-side-encryption-configuration '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"},"BucketKeyEnabled":true}]}'
+```
+
+All four are current defaults for a new bucket; they are set explicitly so the state is asserted
+rather than assumed, and so a later default change cannot silently alter it.
+
+**Encryption is SSE-S3, not SSE-KMS, and that is a measured choice.** `grep -rn
+"ServerSideEncryption" src/` returns **nothing** — the application sends no encryption header, so
+the bucket default applies cleanly. SSE-KMS would additionally require `kms:GenerateDataKey` and
+`kms:Decrypt` on the role, and every Put and Get would fail without them. SSE-S3 keeps the IAM
+statement to two actions.
+
+**Versioning: left disabled** (the default; no command). §2 of `517dc7385` measured that no
+workflow overwrites a distinct object — every key carries a uuid, a millisecond stamp or a sha256,
+and the one same-key rewrite is a voice source whose bytes are identical by construction. So
+versioning guards a hazard this codebase does not have, while turning each fixture deletion into
+two operations.
+
+**No bucket policy.** Access is identity-only, through the role — the same model the production
+`NotResource` proposal relies on, so A2 exercises the real mechanism.
+
+**Expected result:** the bucket exists, is private, is encrypted, has ACLs disabled and is empty.
+**Stop condition:** any of the four commands errors.
+
+### Step 2 — the IAM statement (AWS mutation; reversible)
+
+**A new inline policy, not an edit of the existing one.** `put-role-policy` **replaces** the named
+document wholesale, so writing into `episode-dev-backend-role-permissions` would risk the seven
+statements G2 just verified. A separate policy is additive, and rollback is one delete that cannot
+touch the others.
+
+Policy name: **`dev-voice-fixtures-sandbox-rw`**.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "VoiceFixturesSandboxObjectRW",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:GetObject"
+      ],
+      "Resource": "arn:aws:s3:::episode-voice-fixtures-sandbox/*"
+    }
+  ]
+}
+```
+
+**Two actions, one resource. Measured, not guessed:**
+
+- **`s3:PutObject`** — the upload is a single `PutObjectCommand` (`rawClipMedia.js:145`). There is
+  **no `lib-storage`, no multipart**: `CreateMultipartUpload`, `UploadPart`,
+  `CompleteMultipartUpload` and `AbortMultipartUpload` are all unnecessary.
+- **`s3:GetObject`** — covers `GetObjectCommand` (`:165`, `:176`) and `HeadObjectCommand` (`:164`),
+  since **HeadObject is authorised by `s3:GetObject`**, not a separate action. It also covers the
+  presigned `GET` in `rawClipMultipart.js:186`, because presigning is a local signature over the
+  caller's own permission.
+- **No `s3:ListBucket`, no `s3:GetBucketLocation`** — nothing in the voice path lists, and the
+  region comes from `AWS_REGION`. Omitted deliberately; A8 expects a list to be denied.
+- **No `s3:DeleteObject`.** The role then cannot destroy anything, anywhere. One measured
+  consequence: `deleteStoredObject` (`rawClipMedia.js:159`), reached only from
+  `rawClipRoutes.js:160` for a refused raw-clip upload's own file, would fail `AccessDenied` and
+  leave an orphan **in the sandbox bucket only**. The voice path never deletes
+  (`voiceStudioService.js:347`, "sources are never deleted"), so D5b-dev is unaffected. Fixture
+  removal is Evoni's, under her own credentials — §Retention.
+
+```bash
+aws iam put-role-policy --role-name episode-dev-backend-role --policy-name dev-voice-fixtures-sandbox-rw --policy-document file://sandbox-rw.json --region us-east-1
+```
+
+**Confirmation that the new bucket cannot reach existing media, and vice versa.** Four independent
+reasons, each verified at `27bc583cc`:
+
+1. The new statement's `Resource` is a single ARN. It grants nothing on any other bucket.
+2. The existing five remain under `S3ProdMediaReadOnly` with **`s3:GetObject` only** — no Put, no
+   Delete, no `s3:*`.
+3. **No statement anywhere uses a wildcard bucket ARN**, so nothing existing extends to the new
+   bucket and nothing new extends to the existing five.
+4. The role holds no managed policies (`AttachedPolicies: []`), so there is no second source of S3
+   permission to reconcile.
+
+**Expected result:** `list-role-policies` returns four names. **Stop condition:** the command
+errors, or Step 0b found a permissions boundary.
+
+### Step 3 — the configuration change (settings edit on the dev box; reversible)
+
+One line, appended to two files. `app.env` is the durable copy; `dev.env` is what the running app
+reads through the `.env` symlink.
+
+```bash
+aws ssm send-command --instance-ids i-016395bb5f7a51a0b --region us-east-1 --document-name AWS-RunShellScript --comment "D1 step 3 config" --parameters commands='printf "AWS_S3_BUCKET=episode-voice-fixtures-sandbox\n" | sudo -u ubuntu tee -a /home/ubuntu/.config/episode-dev/app.env /home/ubuntu/.config/episode-dev/dev.env >/dev/null; grep -c AWS_S3_BUCKET /home/ubuntu/.config/episode-dev/app.env /home/ubuntu/.config/episode-dev/dev.env' --query 'Command.CommandId' --output text
+```
+
+**`tee -a` appends.** A single `>` in place of `>>`/`-a` would truncate a mode-600 settings file
+holding the local database login and `JWT_SECRET`; the form above cannot, and the trailing
+`grep -c` proves exactly one line landed in each.
+
+**Deployment persistence — measured.** `install-dev-app.sh:111` rebuilds `dev.env` from `app.env`,
+dropping only comments, blanks, `DB_`, `DATABASE_URL`, `HOST=` and `NODE_ENV=`. `AWS_S3_BUCKET` is
+none of those, so **every future deploy carries it through**; it does not need re-adding. Writing
+both files keeps the live process and the next install consistent.
+
+**Why the value reaches the app at all** (`f4abd261a` §3): pm2 passes the API no bucket variable,
+and plain `dotenv.config()` will not replace a key already present — but **ten files under
+`src/routes/memories/` call `dotenv.config({ override: !process.env.ANTHROPIC_API_KEY })`**, and
+dev has no `ANTHROPIC_API_KEY`, so `.env` wins. Same mechanism the runbook uses at line 198 for
+`NODE_ENV`.
+
+**Expected result:** `1` and `1` from the two greps. **Stop condition:** anything but `1`, or the
+invocation is not `Success` — then remove the added line before going on.
+
+### Step 4 — the restart (service restart; reversible)
+
+**Baseline first**, in the runbook's ASCII form, since `pm2 list`'s box-drawing characters broke
+PowerShell's encoding earlier in this session:
+
+```bash
+aws ssm send-command --instance-ids i-016395bb5f7a51a0b --region us-east-1 --document-name AWS-RunShellScript --comment "D1 step 4 baseline" --parameters commands='sudo -u ubuntu pm2 jlist | python3 -c "import json,sys;[print(a[\"name\"], a[\"pid\"], a[\"pm2_env\"][\"status\"], a[\"pm2_env\"][\"restart_time\"]) for a in json.load(sys.stdin)]"' --query 'Command.CommandId' --output text
+```
+
+Two processes are expected, from `ecosystem.dev.config.js:51,92`: **`episode-api`**
+(`src/server.js`) and **`episode-worker`** (`src/workers/start.js`). G1 saw them as pid 337126 and
+332545.
+
+**The minimum restart is `episode-api` alone.**
+
+```bash
+aws ssm send-command --instance-ids i-016395bb5f7a51a0b --region us-east-1 --document-name AWS-RunShellScript --comment "D1 step 4 restart api" --parameters commands='sudo -u ubuntu pm2 restart episode-api; sleep 5; curl -s http://127.0.0.1:3002/health' --query 'Command.CommandId' --output text
+```
+
+**Why the API only, and why a restart is needed at all.** `assetBucket.js:14` is a module-level
+`const`, re-read from `rawClipMedia.js:42` as `ASSET_BUCKET: BUCKET` — captured at **module load**,
+so unlike the ffmpeg binary (resolved per `spawn`, which needed no restart) the bucket changes only
+on re-exec. The worker is excluded for two independent reasons: `videoRenderer.js:24` reads
+`S3_PROCESSED_VIDEOS_BUCKET || S3_PRIMARY_BUCKET` and **never `AWS_S3_BUCKET`**, and its generation
+loop stays disabled (`workerStartup.js:59-62`). **No `--update-env`** — plain restart keeps every
+other variable as it is and lets dotenv supply the new one.
+
+**Expected result:** `episode-api` online, `restart_time` exactly one higher than baseline,
+`episode-worker` **untouched** at its baseline pid, and `/health` reporting healthy, connected and
+`"environment":"production"`. **Stop condition:** `/health` not healthy, or `environment` not
+`production` — then roll back Step 3 and restart again.
+
+### Rollback, accounting for test objects
+
+In reverse order. Each is reversible on its own; none requires the others.
+
+1. **Config** — remove the line from both files, then `pm2 restart episode-api`. Resolution returns
+   to `null`, Voice Studio returns to its 503, and existing previews are unaffected because every
+   stored URL is absolute.
+2. **IAM** — `aws iam delete-role-policy --role-name episode-dev-backend-role --policy-name dev-voice-fixtures-sandbox-rw`.
+   Touches only the policy added in Step 2; the three G2 verified are untouched.
+3. **Test objects** — they **stay**, and that is deliberate. The bucket holds nothing but synthetic
+   fixtures, nothing references it once the config line is gone, and storage is a few WAVs. After
+   step 2 the role cannot even read them.
+4. **The bucket itself** — emptying or deleting it is a **delete**, so it is gated: it needs the
+   command, the target, what is lost and Evoni's explicit yes for that one action, named at the
+   time. Not pre-authorised here. A bucket must be empty before it can be deleted, so that is two
+   gated operations, not one.
+
+### Controlled fixture retention
+
+**No lifecycle rule**, per Evoni's Issue 2 ruling. Retention is a procedure:
+
+- Fixtures live under the keys the application chooses — `episodes/<episodeId>/voice/sources/<sha256><ext>`
+  — so they are already segregated by the synthetic episode id that D5b-dev creates. Recording that
+  id in the register at test time makes the whole fixture set addressable by one prefix afterwards.
+- Review at the close of D5b-dev. Removal is `aws s3api delete-object` per key, by Evoni, under her
+  own credentials — the role has no delete, so nothing on the box can remove a fixture.
+- A lifecycle rule becomes defensible **later** if she wants one, precisely because this bucket
+  holds no ongoing development assets — the objection that killed the blanket 30-day rule was that
+  it would have applied to a bucket that did. Recorded as available, **not** proposed now.
+
+### Acceptance criteria A1–A8, with negative controls
+
+| # | Positive test | Expected | Negative control | Expected |
+|---|---|---|---|---|
+| A1 | anonymous `curl` of a fixture URL | **403** | — | — |
+| A2 | presigned `GET` signed by the role | **200** | the same URL after expiry | 403 |
+| A3 | synthetic WAV through the existing **Upload** button | `voice_source_assets` row + object at `episodes/<id>/voice/sources/<sha256>.wav` | upload a second time | **row returned, no second object** (content-addressed; `voiceStudioService.js:335`) |
+| A4 | browser playback, Teleprompter + Voice Studio | **BLOCKED — needs signed delivery**, see the finding above | — | — |
+| A5 | let a presigned URL expire mid-session | one refresh attempt, no loop, incl. across remount | force two expiries | still one attempt each |
+| A6 | read the app's resolved bucket from configuration | `episode-voice-fixtures-sandbox` | — | **no production listing is performed** |
+| A7 | open a page whose rows hold `episode-metadata-storage-dev` URLs | **renders** — absolute references unaffected | — | — |
+| A8 | `s3:ListBucket` on the sandbox from the role | **`AccessDenied`** — not granted | `PutObject` to `episode-metadata-storage-dev` from the role | **`AccessDenied`** — the escape hatches still fail |
+
+A8's second half is the one that matters most: it demonstrates the §5 fallback paths
+(`wardrobeImageService.js:26`, `ImageProcessingService.js:25`, `videoRenderer.js:24`) still cannot
+write to production media **after** the change, so the isolation is enforced by IAM and not by
+configuration.
+
+### Standing
+
+**Four steps prepared, none executed.** Step 0 is read-only. Steps 1 and 2 are AWS mutations,
+Step 3 a settings edit, Step 4 a service restart — each separately authorized, each with its
+expected result and stop condition. Deleting the bucket or its objects stays gated and
+unauthorized. **D1 unblocks the upload half of D5b-dev; A4 additionally needs signed delivery.**
+D2 closed. VP9 alpha verified. Production untouched. Phase 1C **NO-GO**.
