@@ -4611,3 +4611,153 @@ hold. No flag, file, credential, database, worker or deployment configuration ha
 changed on either box by any session. The production flag is Evoni's decision, and
 changing it is a production feature-flag change needing her explicit yes on a named
 command — which should not be given before the data-volume count above.
+
+## Production Voice Studio data inventory: validated queries, awaiting execution (2026-12-06)
+
+Authorized by Evoni, 2026-12-06: a narrowly scoped read-only production data
+inventory over the Voice Studio tables, column names to be validated first, no row
+contents. This session cannot reach production (AWS credentials invalid here), so the
+queries below are prepared and validated; the readings are Evoni's to take.
+
+### Register integrity
+
+`git diff f5b203fb8..00cc214cd --numstat` on this file reports **909 insertions, 0
+deletions**. Every section added during this investigation is additive. The earlier
+Phase A user-confirmed browser observations, and every other earlier section, are
+unchanged and remain the historical evidence of what was observed at the time.
+
+### Column validation (against the current production schema)
+
+From `latest-db-snapshot.md`, run 2026-12-05, the Diagnostics workflow's own reading of
+the production database:
+
+| table | timestamp columns present |
+| --- | --- |
+| `voice_source_assets` | `created_at`, `updated_at`, `deleted_at` |
+| `line_voice_candidates` | `created_at`, `updated_at`, `deleted_at` |
+| `line_voice_candidate_revisions` | `created_at`, `updated_at`, `deleted_at` |
+| `line_voice_associations` | `created_at`, `updated_at`, `deleted_at`, `superseded_at` |
+| `line_voice_approvals` | `created_at`, `updated_at`, `deleted_at`, `approved_at`, `superseded_at`, `invalidated_at`, `revoked_at` |
+
+All five carry `created_at timestamp with time zone, not null, default now()`, so the
+earliest/latest and by-date reporting is supported on every table.
+
+The validity conditions are taken from the schema's own partial unique indexes, not
+invented:
+
+```
+line_voice_approvals_current       superseded_at IS NULL AND invalidated_at IS NULL
+                                   AND revoked_at IS NULL AND deleted_at IS NULL
+line_voice_associations_current    superseded_at IS NULL AND deleted_at IS NULL
+```
+
+### The queries, validated
+
+Both were run on a throwaway PostgreSQL 16 cluster against tables built to the column
+definitions above, with synthetic rows covering each branch the inventory has to
+distinguish: a soft-deleted source, a superseded association, and approvals that are
+in force, superseded, invalidated, revoked and soft-deleted. Measured output:
+
+```
+            table_name             | rows_total | rows_live |        earliest        |         latest
+-----------------------------------+------------+-----------+------------------------+------------------------
+ line_voice_approvals              |          6 |         5 | 2026-11-04 10:09:00+00 | 2026-12-02 08:00:00+00
+ line_voice_approvals (in force)   |          2 |         2 | 2026-11-04 10:09:00+00 | 2026-12-02 08:00:00+00
+ line_voice_associations           |          2 |         2 | 2026-11-04 10:07:00+00 | 2026-11-04 10:08:00+00
+ line_voice_associations (current) |          1 |         1 | 2026-11-04 10:07:00+00 | 2026-11-04 10:07:00+00
+ line_voice_candidate_revisions    |          1 |         1 | 2026-11-04 10:06:00+00 | 2026-11-04 10:06:00+00
+ line_voice_candidates             |          2 |         2 | 2026-11-04 10:05:00+00 | 2026-12-01 09:05:00+00
+ voice_source_assets               |          4 |         3 | 2026-11-04 10:00:00+00 | 2026-12-01 09:00:00+00
+```
+
+6 approvals, 5 live, **2 in force** — superseded, invalidated, revoked and deleted each
+correctly excluded. 2 associations, 1 current. The cluster was removed after the run.
+
+The queries return counts, dates and nothing else: no id, no media path, no dialogue,
+no personal data, no credential. They are filed in the operator section below.
+
+### What the 2026-11-03 mtime does and does not prove
+
+Evoni's caution is right, and there is a concrete mechanism behind it. `dotenv` **does
+not overwrite an existing `process.env` entry**. So if `VOICE_STUDIO` had been exported
+in the shell as anything else before a `pm2 start`, that value would have won over the
+file for the whole life of that process, and the gate would have been closed while the
+file said `on`. The file is the source only when nothing else set the variable first.
+
+The mtime therefore proves: the file has not been written since 2026-11-03 14:03:46
+UTC, and the `VOICE_STUDIO=on` line was written at or before that moment.
+
+It does **not** prove: that the line was added on that date rather than earlier; that
+the gate has been continuously open since; that any process between then and now
+actually read it; that the activation was intended or authorized; or that the feature
+has been used. Only the data inventory speaks to use, and only process-start records
+would speak to continuity.
+
+### Operator queries (read-only, production)
+
+On the production instance as `ubuntu`, after the instance-identity check. Connection
+values are taken the way the approved diagnostics path takes them
+(`scripts/diagnostics/db-check.js:161`): host, port, database and SSL from the app's
+`.env`, user and password from the read-only file `~/.episode-readonly.env`. No value
+is printed.
+
+```bash
+command -v psql >/dev/null && echo "psql present" || echo "psql ABSENT - use the node form below"
+```
+
+```bash
+v() { sed -n "s/^$1=//p" "$2" | head -1 | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"; }
+cd /home/ubuntu/episode-metadata || exit 1
+PGHOST=$(v DB_HOST .env); PGDATABASE=$(v DB_NAME .env); PGPORT=$(v DB_PORT .env); PGPORT=${PGPORT:-5432}
+PGUSER=$(v DB_USER /home/ubuntu/.episode-readonly.env)
+PGPASSWORD=$(v DB_PASSWORD /home/ubuntu/.episode-readonly.env)
+export PGHOST PGDATABASE PGPORT PGUSER PGPASSWORD
+[ "$(v DB_SSL .env)" = "false" ] || export PGSSLMODE=require
+printf 'connecting as %s to %s (host and password not shown)\n' "${PGUSER:-UNSET}" "${PGDATABASE:-UNSET}"
+```
+
+Then the inventory:
+
+```bash
+psql -v ON_ERROR_STOP=1 -P pager=off <<'SQL'
+SELECT 'voice_source_assets' AS table_name, count(*) AS rows_total, count(*) FILTER (WHERE deleted_at IS NULL) AS rows_live, min(created_at) AS earliest, max(created_at) AS latest FROM voice_source_assets
+UNION ALL SELECT 'line_voice_candidates', count(*), count(*) FILTER (WHERE deleted_at IS NULL), min(created_at), max(created_at) FROM line_voice_candidates
+UNION ALL SELECT 'line_voice_candidate_revisions', count(*), count(*) FILTER (WHERE deleted_at IS NULL), min(created_at), max(created_at) FROM line_voice_candidate_revisions
+UNION ALL SELECT 'line_voice_associations', count(*), count(*) FILTER (WHERE deleted_at IS NULL), min(created_at), max(created_at) FROM line_voice_associations
+UNION ALL SELECT 'line_voice_associations (current)', count(*) FILTER (WHERE superseded_at IS NULL AND deleted_at IS NULL), count(*) FILTER (WHERE superseded_at IS NULL AND deleted_at IS NULL), min(created_at) FILTER (WHERE superseded_at IS NULL AND deleted_at IS NULL), max(created_at) FILTER (WHERE superseded_at IS NULL AND deleted_at IS NULL) FROM line_voice_associations
+UNION ALL SELECT 'line_voice_approvals', count(*), count(*) FILTER (WHERE deleted_at IS NULL), min(created_at), max(created_at) FROM line_voice_approvals
+UNION ALL SELECT 'line_voice_approvals (in force)', count(*) FILTER (WHERE superseded_at IS NULL AND invalidated_at IS NULL AND revoked_at IS NULL AND deleted_at IS NULL), count(*) FILTER (WHERE superseded_at IS NULL AND invalidated_at IS NULL AND revoked_at IS NULL AND deleted_at IS NULL), min(approved_at) FILTER (WHERE superseded_at IS NULL AND invalidated_at IS NULL AND revoked_at IS NULL AND deleted_at IS NULL), max(approved_at) FILTER (WHERE superseded_at IS NULL AND invalidated_at IS NULL AND revoked_at IS NULL AND deleted_at IS NULL) FROM line_voice_approvals
+ORDER BY 1;
+SQL
+```
+
+And the by-date rollup:
+
+```bash
+psql -v ON_ERROR_STOP=1 -P pager=off <<'SQL'
+SELECT day, table_name, n FROM (
+  SELECT created_at::date AS day, 'voice_source_assets' AS table_name, count(*) AS n FROM voice_source_assets WHERE deleted_at IS NULL GROUP BY 1
+  UNION ALL SELECT created_at::date, 'line_voice_candidates', count(*) FROM line_voice_candidates WHERE deleted_at IS NULL GROUP BY 1
+  UNION ALL SELECT created_at::date, 'line_voice_candidate_revisions', count(*) FROM line_voice_candidate_revisions WHERE deleted_at IS NULL GROUP BY 1
+  UNION ALL SELECT created_at::date, 'line_voice_associations', count(*) FROM line_voice_associations WHERE deleted_at IS NULL GROUP BY 1
+  UNION ALL SELECT approved_at::date, 'line_voice_approvals (in force)', count(*) FROM line_voice_approvals WHERE superseded_at IS NULL AND invalidated_at IS NULL AND revoked_at IS NULL AND deleted_at IS NULL GROUP BY 1
+) x ORDER BY day, table_name;
+SQL
+```
+
+Afterwards: `unset PGPASSWORD PGUSER PGHOST PGDATABASE PGPORT PGSSLMODE`.
+
+### Non-ADMIN exposure, precisely
+
+With the gate open, `voiceStudioMode()` returns `on` for any signed-in user, so
+`EpisodeScriptTab.jsx:1501` never calls `voiceClipsApi.list`. `voiceClips` stays empty
+and `voiceReady` stays **`null`** — not `true` (loaded) and not `false` (the explicit
+not-ready state set by `onNotReady`). The `voice` object handed to the Script tab
+(`:1528`) therefore carries `ready: null` with an empty `byLine`. What that renders is
+for observation, not assertion; it can be checked by opening the Script tab as a
+non-admin without creating or modifying any recording.
+
+### Status
+
+Phase 1B suspended. Package v3 must not be executed. No flag change is recommended and
+none will be until this inventory has been read and reviewed.
