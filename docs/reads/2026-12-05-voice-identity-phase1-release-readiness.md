@@ -14163,3 +14163,81 @@ service reads `AWS_BUCKET || S3_BUCKET` and so cannot target this bucket anyway.
 (verified), ACLs pending one read-back. No IAM change, no settings edit, no restart. The bucket is
 unreferenced and unreachable: the dev role has **no** grant on it until Step 2. Deleting it or any
 object in it remains gated. Production untouched. Phase 1C **NO-GO**.
+
+---
+
+## D1 STEP 2 EXECUTED: the scoped grant is in place, byte-exact, and nothing else changed
+
+Filed 2026-12-06. Executed by Evoni on her authorization of Step 2. Dev-side IAM only;
+**production untouched.** Phase 1C **NO-GO**.
+
+### Step 1's owed read-back, closed
+
+```
+"OwnershipControls": { "Rules": [ { "ObjectOwnership": "BucketOwnerEnforced" } ] }
+```
+
+ACLs are disabled on the sandbox. **Step 1 is now fully evidenced** — private, AES256, versioning
+off, ACLs off, each read back rather than inferred from a silent exit.
+
+### The grant, as applied
+
+```
+"PolicyNames": [
+    "dev-refresh-readonly-secret-read",
+    "dev-voice-fixtures-sandbox-rw",
+    "episode-dev-backend-role-permissions",
+    "episode-dev-backend-ssm-agent"
+]
+```
+
+```
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "VoiceFixturesSandboxObjectRW",
+            "Effect": "Allow",
+            "Action": [ "s3:PutObject", "s3:GetObject" ],
+            "Resource": "arn:aws:s3:::episode-voice-fixtures-sandbox/*"
+        }
+    ]
+}
+```
+
+**Byte-exact to the specification at `735b200cc`.** Two actions, one ARN, no `ListBucket`, no
+`DeleteObject`, no wildcard. The role still cannot delete an object anywhere in the account.
+
+**The three pre-existing policies are all still listed**, which is the point of having used a new
+policy name rather than editing `episode-dev-backend-role-permissions`: `put-role-policy` replaces
+a named document wholesale, and the seven statements G2 verified were never in the path of this
+change. Rollback remains one `delete-role-policy` that cannot reach them.
+
+### What the bucket can and cannot do, now that it is reachable
+
+| | |
+|---|---|
+| Sandbox ← dev role | `PutObject`, `GetObject` on `/*` — **newly possible** |
+| Sandbox ← anyone else | nothing: no bucket policy, all four public blocks on, ACLs enforced off |
+| Existing five ← dev role | `GetObject` only, unchanged |
+| `-prod` pair ← dev role | **no grant at all**, unchanged |
+| Anything ← dev role, delete | **impossible**, unchanged |
+
+The isolation argument is therefore intact and now testable: A8's negative half — a `PutObject` to
+`episode-metadata-storage-dev` from the role returning `AccessDenied` — exercises it directly.
+
+### A correction to Step 3 before it runs
+
+The Step 3 command filed at `735b200cc` uses `--parameters commands='… printf "…" …'` with double
+quotes inside a single-quoted argument. **PowerShell will strip those quotes**, exactly as it did to
+the Step 1 encryption JSON and the first G1 attempt. Caught by reading my own filed command against
+three failures in the same class rather than by discovering it a fourth time. Step 3 is reissued
+below as a `--cli-input-json` file, and it additionally records `wc -l` on both settings files
+before and after, so the append is shown to have added one line and changed nothing else.
+
+### Standing
+
+**Steps 1 and 2 COMPLETE and verified.** The sandbox exists, is private, and is writable by the dev
+role alone. No settings edit, no restart, no code change. Voice Studio still resolves to `null` and
+still returns its 503 until Step 3. Deleting the bucket or its objects remains gated. Production
+untouched. **D5b-dev needs D1 *and* signed delivery.** Phase 1C **NO-GO**.
