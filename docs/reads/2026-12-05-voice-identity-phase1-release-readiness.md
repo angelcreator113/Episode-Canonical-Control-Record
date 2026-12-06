@@ -11465,3 +11465,207 @@ the production host) still unmeasured. **D3** effective anonymous read, measured
 specified and unexecuted; **P4 NOT TESTED, residual by decision**.
 
 Phase 1C **NO-GO**.
+
+---
+
+## D1/D2 CORRECTED: the dev box has one bucket knob, and unsigned URLs are fetched server-side
+
+Filed 2026-12-06, answering the two issues raised against `f6e522460`. Nothing was created,
+installed, configured, restarted, deployed, uploaded or deleted. The host checks were prepared
+and **could not be executed** — see the authorization section.
+
+### Issue 1: yes, and the dependency is deeper than previews
+
+The question was whether existing development wardrobe, image, scene or other asset previews
+rely on unsigned `publicUrl()` access. Traced read-only, the answer separates into three layers,
+and only the first is the one the question anticipated.
+
+**Layer 1 — existing stored media does NOT depend on the setting.** Asset URLs are persisted
+**absolute** in `TEXT` columns at upload time (`still_image_url`, `base_still_url`, `image_url`,
+`s3_url`, `thumbnail_url`, `portrait_url`, and the rest). The dev box's local Postgres is a
+restored copy of production, so those rows already hold
+`https://episode-metadata-storage-dev.s3...` URLs — production storage, publicly readable, and
+entirely unaffected by what `S3_PRIMARY_BUCKET` is set to afterwards. **Changing the setting
+cannot break an existing preview.** That part of the concern is resolved.
+
+**Layer 2 — unsigned URL construction is pervasive for new writes.** Roughly thirty sites build
+`https://<bucket>.s3[.<region>].amazonaws.com/<key>` directly rather than through one helper:
+`wardrobeController.js:213,368,754,1165,1336`, `wardrobeLibraryController.js:100,118,223`,
+`sceneLibraryController.js:233,434`, `sceneGenerationService.js` at a dozen sites,
+`objectGenerationService.js:173,203`, `invitationGeneratorService.js:255`,
+`todoListService.js:645`, `socialChecklistService.js:263`, `depthEstimationService.js:159`,
+`eventDocumentOverlayService.js:714,820`, `financialFrameGeneratorService.js:82`,
+`episodePoseMedia.js:66`, `CompositionService.js:365`. Every one of them would produce an
+unreadable URL against a private bucket.
+
+**Layer 3 — and this is the decisive one — the server fetches its own stored URLs back over
+public HTTPS.** `sceneGenerationService.js` calls `axios.get(<stored url>)` at `:236`, `:330`,
+`:342`, `:450`, `:644`, `:730`, `:801`, `:1368`, `:1734`, `:1830` to re-read reference images and
+videos as generation inputs. These are **server-to-S3-over-the-internet, unsigned**. A private
+bucket returns 403 and the generation chain fails — and no amount of browser-side signing fixes
+it, because the consumer is not a browser. There is also URL round-trip parsing by bucket host
+(`sceneGenerationService.js:916`, `:861-894`, `sceneStudioController.js:1914`); with a
+mixed-bucket history `deleteOldS3Asset` simply returns early when the host does not match, so
+old assets are silently orphaned rather than cleaned.
+
+**What this means for the dev box specifically.** All of layers 2 and 3 are **already
+non-functional there**: no bucket name is configured (`requireAssetBucket()` → 503) and the box
+role cannot write to any `-dev` bucket (`AccessDenied`). So configuring a private bucket **breaks
+nothing that currently works**. What it changes is the *quality of the failure*: today a dev
+wardrobe or scene upload fails cleanly and immediately; with a private bucket configured it
+would succeed, persist an unreadable URL into the local database, and then fail later at the
+preview or at the server-side self-fetch. A clean 503 becomes a silent half-success.
+
+**The structural constraint.** `assetBucket.js:14` resolves `AWS_S3_BUCKET || S3_PRIMARY_BUCKET
+|| S3_ASSET_BUCKET` — one value, read once at module load, used by every asset path including
+Voice Studio. **There is exactly one bucket knob on the box.** Per-feature isolation is not
+available by configuration; it would need a code change. So the honest choice is between:
+
+- **Option A — configuration only (recommended).** Point the one knob at the private test bucket
+  and accept that the dev box becomes **voice-only for new uploads**. Zero code, zero new
+  service, zero architecture. It costs nothing that presently works, and the half-success
+  behaviour above is documented rather than discovered.
+- **Option B — a voice-only bucket override.** Three lines in `voiceStudioService.defaultMedia()`
+  reading a `VOICE_BUCKET` variable. It is one env var in an existing helper, not a second media
+  service — but it is an **application change**, not configuration, so it sits outside "prefer
+  the smallest configuration-only isolation" and is not proposed. Recorded only so the option is
+  on the record if Option A's trade is unacceptable.
+
+**The one fact that decides it is Evoni's, not mine:** whether she does wardrobe, scene or other
+asset work on the dev box. If no — and the runbook's "AWS access" note implies uploads have been
+failing there since at least 2026-11-10 — Option A costs nothing. If yes, Option A is wrong and
+the question reopens.
+
+### Issue 2: the blanket lifecycle rule is withdrawn
+
+**Withdrawn.** The 30-day expiration was proposed on the assumption the bucket would hold only
+throwaway fixtures; under Option A it may also receive ordinary dev uploads, and a rule that
+silently deletes those is exactly the wrong default. It is removed from the proposal.
+
+A tag-filtered rule was considered as the targeted replacement and **does not work without code**:
+`rawClipMedia.uploadFile` (`:137-152`) sends only `Bucket`, `Key`, `Body`, `ContentLength` and
+`ContentType`, so nothing tags objects at PUT time. A prefix-filtered rule does not work either —
+S3 lifecycle prefixes are literal, and the voice sources live at `episodes/<id>/voice/sources/`,
+with the variable segment in the middle.
+
+**Proposed instead: no lifecycle rule at all, and a controlled cleanup procedure.** Each test
+records the exact key at the moment it is written (deterministic: the fixture's sha256 plus its
+extension). Teardown deletes those exact recorded keys and nothing else. This is strictly
+narrower than any rule, it leaves ordinary dev uploads alone, and it is auditable after the fact
+because the key list is written down before the delete rather than inferred from a listing.
+
+### Versioning: disabled, and here is the argument rather than the assertion
+
+**Proposed: versioning disabled on the test bucket, deliberately diverging from production.**
+Three reasons, and one concession.
+
+1. **Version semantics are outside the boundary under test.** Nothing in the signed-delivery plan
+   references `VersionId`; a `GetObject` without one returns the current version. And
+   `s3:GetObjectVersion` is a **distinct action**, granted to nobody — it is not part of the
+   authorization property P1-P3 and D5b exercise either. Matching production's versioning would
+   add fidelity in a dimension no test reads.
+2. **Deletability is a security property here, not a convenience.** This bucket will hold
+   synthetic audio that must be removable on demand. With versioning on, a keyless `DeleteObject`
+   writes a delete marker and the audio persists as a prior version — precisely the trap that
+   invalidated the earlier cleanup procedure at `2634516ea` and forced it to be marked SUPERSEDED
+   / DO NOT EXECUTE. Re-creating that trap in the one bucket whose purpose is disposable fixtures
+   would be a self-inflicted repeat.
+3. **It keeps the controlled cleanup above honest.** "Delete the exact recorded keys" is a true
+   statement with versioning off and a false one with versioning on.
+
+**The concession, recorded so it cannot be read the wrong way later:** with dev versioning off
+and production versioning on, **no dev test can ever demonstrate that a production teardown
+works.** Any future version-aware production cleanup must be reasoned about and authorized on its
+own terms; dev teardown evidence is not evidence for it. That is the cost of this choice, and it
+is cheaper than the trap in reason 2.
+
+### The read-only host checks — prepared, and blocked
+
+Prepared as authorized. **Not executed:** this cloud session has no usable AWS credentials.
+
+```
+$ aws sts get-caller-identity
+An error occurred (InvalidClientTokenId) when calling the GetCallerIdentity operation:
+The security token included in the request is invalid.
+```
+
+Under F-Tools-5 a cloud session may use AWS and SSM for what Evoni asks, so the authorization
+exists; the **credentials** do not. Rather than ask for new ones mid-assessment, the exact
+commands are below for Evoni to run from her laptop, or for a later session once the environment
+secret is valid. All three are read-only: no file is written, no package installed, no process
+restarted.
+
+Via SSM (one command, three answers):
+
+```bash
+aws ssm send-command \
+  --instance-ids i-016395bb5f7a51a0b \
+  --document-name AWS-RunShellScript \
+  --comment "Phase 1C D1/D2 read-only readiness check" \
+  --parameters 'commands=["command -v ffprobe || echo FFPROBE_ABSENT","command -v ffmpeg || echo FFMPEG_ABSENT","ffprobe -version 2>&1 | head -1","df -h / | tail -1","free -m | head -2"]'
+```
+
+then read the output with the returned command id:
+
+```bash
+aws ssm get-command-invocation --command-id <id> --instance-id i-016395bb5f7a51a0b --query StandardOutputContent --output text
+```
+
+Or over SSH, the same five lines:
+
+```bash
+ssh ubuntu@<dev-box> 'command -v ffprobe || echo FFPROBE_ABSENT; command -v ffmpeg || echo FFMPEG_ABSENT; ffprobe -version 2>&1 | head -1; df -h / | tail -1; free -m | head -2'
+```
+
+What each answer decides: **ffprobe present** would close D2 outright and remove the install step
+entirely (the app honours `FFPROBE_PATH`, `voiceStudioService.js:96`, so "installed but not on
+PATH" is also a pass). **Free disk** chooses between `apt-get install -y ffmpeg` and a
+checksum-verified static binary. **Memory** is recorded because `install-dev-app.sh` refuses
+below RAM+swap 2800 MiB, so an install that crowds the box would surface at the next deploy
+rather than now.
+
+The same `command -v ffprobe` on the **production** host (PRE-1) remains unmeasured and blocked
+by the same missing credentials.
+
+### The corrected minimal D1/D2 proposal
+
+Changed from `f6e522460`: the lifecycle rule is **removed**, versioning is **argued rather than
+asserted**, and the configuration change now carries an explicit named trade requiring Evoni's
+ruling. Everything else stands.
+
+1. **One bucket**, `us-east-1`, `episode-voice-testfixtures` — no `dev`/`prod` suffix to misread.
+   **Block Public Access: all four ON at creation** (the account's are off, so nothing is
+   inherited). **SSE-S3**, matching production. **Versioning off**, per the argument above.
+   **No lifecycle rule.** **No bucket policy at all** — so an anonymous GET fails because nothing
+   grants it, not because something denies it, which is the cleanest possible control for A1.
+2. **One inline IAM statement** on `episode-dev-backend-role`: `s3:PutObject`, `s3:GetObject`,
+   `s3:DeleteObject` on `arn:aws:s3:::episode-voice-testfixtures/*` and `s3:ListBucket` on the
+   bucket. No existing statement touched. Evoni's to run.
+3. **One configuration line** — `S3_PRIMARY_BUCKET=episode-voice-testfixtures` in
+   `/home/ubuntu/.config/episode-dev/app.env`, plus `pm2 restart episode-api --update-env`
+   (required: the value is captured at module load). **Gated on Evoni confirming she does no
+   wardrobe, scene or other asset work on the dev box**, because this is the one knob and Option
+   A makes the box voice-only for new uploads.
+4. **ffprobe**, only if the host check says it is absent, by whichever route the disk reading
+   indicates.
+5. **Cleanup**: exact recorded keys, deleted explicitly. No automatic expiration.
+
+Cost is unchanged and remains pennies per month: $0 to create, under a cent of storage and
+requests, $0 in-region transfer, no new compute. Rollback is unchanged and still four
+independent reverse-order steps, none touching production. The six acceptance checks A1-A6 are
+unchanged.
+
+### Standing
+
+The `NotResource` bucket-policy proposal and the signed-delivery implementation (13 source
+files, 1 test file, application before policy) remain **unexecuted and unchanged**. No new media
+service, endpoint, table, worker or upload mechanism is proposed; Option B is recorded as
+declined-for-now, not adopted.
+
+Blockers: **D1** corrected proposal above, unapproved, and gated on Evoni's dev-box usage ruling.
+**D2** unmeasured — the host checks are prepared but this session has no valid AWS credentials.
+**PRE-1** likewise blocked. **D3** effective anonymous read, measured. **D4 COMPLETE.** **D5a**
+unproven. **D5b-dev** unproven, blocked by D1/D2. **D5b-prod** P1-P3 specified and unexecuted;
+**P4 NOT TESTED, residual by decision.**
+
+Phase 1C **NO-GO**.
