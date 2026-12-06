@@ -5630,3 +5630,82 @@ over on Evoni's word, verified against the manifest above.
 Phase 1B still suspended. Neither flag changed. No application code changed, nothing
 deployed, no process restarted, no fixture written, no worker started, no provider
 called. Package v4 exists and is validated; it has not been run.
+
+## AUTHORIZED: one development-only Phase 1B test with package v4 (2026-12-06)
+
+Evoni, 2026-12-06, accepting `dd0d746cf`. **One** controlled development-only
+identity acceptance test, package v4, subject to its existing safety preflights.
+Nine execution conditions and eight boundaries, recorded verbatim in her message.
+The authorization covers one test session and does not authorize production Voice
+Studio feature changes or further implementation work.
+
+### Her override of my step-P note, and the one stale sentence it exposes
+
+Evoni:
+
+> If the dev box cannot verify production, STOP. Step P from my laptop does not
+> override a failed Part A production check.
+
+This **corrects what I wrote at `dd0d746cf`**, where I called step P from the laptop
+"the remedy" for a dev box that cannot reach production. It is not. Step P is an
+independent confirmation of production state; it is not a substitute for the on-box
+check, and it cannot authorize a run that part A refused.
+
+That leaves one sentence inside the authorized bytes that now reads wrongly.
+`A-enable.sh:155`, the `000 NO_CODE` arm of `prodwhy`:
+
+> ... Read it from your laptop (step P) and run this again only once it reads
+> exactly %s.
+
+Under this authorization that advice is wrong twice over: a laptop reading does not
+clear a failed on-box production check, and a second attempt needs a fresh
+authorization regardless.
+
+**The package is handed over unchanged anyway, and deliberately so.** Evoni
+authorized v4 against a published SHA-256 manifest and made verification against
+that manifest condition 1. Editing the bytes now would invalidate the manifest she
+accepted and force another authorization cycle for a printed sentence that has no
+effect on control flow: the script already STOPs on `000 NO_CODE`, as measured in
+V4. The sentence is advice printed on the way out, not a branch.
+
+So it is recorded here instead, as the operating instruction that overrides it:
+
+> If `A-enable.sh` stops on a production reading of `000 NO_CODE`, that is the end of
+> this authorized session. Report the reading. Do not re-run `A-enable.sh`, with or
+> without a laptop step-P reading, until Evoni authorizes another attempt.
+
+If a later revision of the package is ever authorized on its own merits, that
+sentence should be corrected in it.
+
+### Hand-over, and why not by base64 this time
+
+The five files and a `files.sha256` manifest were delivered to Evoni as files
+rather than as eleven base64 paste blocks. Transport by paste has corrupted six
+times in this work, twice through my own generation of a long block, and every
+recovery cost a round trip. File delivery removes the paste step entirely, and
+condition 1 is satisfied the same way either way: `sha256sum -c files.sha256` on the
+dev box against the hashes published at `dd0d746cf`.
+
+The verified eleven-part base64 transport still exists and is unchanged — manifest
+re-checked, all eleven parts `OK`, archive `3880834f9ea335d2...` — and remains the
+fallback if the files cannot be moved onto the box.
+
+### v4 file manifest, as handed over
+
+```
+8e561358264997bee6b0e60f7df54da791bb2d47979464f125145fc787bd6815  A-enable.sh
+e9e2d36f934ec17880fd5d5691bfa90bc27192941834eaf0f31f4adbf207ec42  B-fixtures.js
+c6f137dc7a2d33c7cde5eadfb87f71a867083adf490bd2503f1b59b4b0d26ead  C-browser.md
+efff4d7afce397829f8fd40abdf72f251b236b7f882337a3037e28e0bb3084a2  D-cleanup.sh
+6aab2337b6b5494d8b7f80c8b436093a331e503b001a603cc0812d3ccb6c584c  D-rows.js
+```
+
+Identical to the hashes published at `dd0d746cf`. Nothing was edited after that
+commit, and the on-disk copies were re-verified before delivery.
+
+### Status
+
+Awaiting Evoni's execution. Nothing has been run. Both feature flags stand as they
+were: production Voice Studio on, development absent. No code change, no deployment,
+no process restart, no fixture written, no worker started, no provider called by any
+session.
