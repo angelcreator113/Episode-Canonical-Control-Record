@@ -11128,3 +11128,98 @@ unexecuted, awaiting a confirmed-existing private object. P3 awaits a separately
 nonpersonal synthetic fixture. Remaining priority unchanged: **D4** MRAP inventory, and
 **D1/D2** development readiness. Nothing implemented; the signed-delivery plan (13 source files,
 1 test file) and the `NotResource` proposal both stay filed and unexecuted.
+
+---
+
+## P4-PROD: NOT TESTED, by decision, and carried as a named residual
+
+Filed 2026-12-06. Evoni's P4 production acceptance decision, recorded as the governing ruling
+for how Phase 1C's acceptance is to be read. Nothing was executed, implemented, deployed or
+changed by this entry.
+
+### The decision
+
+> Do not create a synthetic approval against one of Lala's real production script lines. The
+> production approval history is append-only, and the test would mutate live episode data.
+
+The recommendation offered at `01f6f8933` is therefore adopted in its stricter form: the
+append-only approval history and the live episode line are not spent on a test. The existing
+Voice Studio **Upload** feature is accepted as sufficient for exercising the application
+playback path — no new upload system and no recording-architecture change, which the tracing at
+`01f6f8933` had already established were unnecessary.
+
+PRE-2 (designate an expendable production episode and line) and PRE-4 (the production
+application-path upload) are **withdrawn, not deferred**. They are not to be re-proposed as a
+route to closing P4.
+
+### The acceptance strategy, as adopted
+
+**D5b-dev — required, and it is now the only place browser playback is proven.** Full browser
+playback through the existing ADMIN-only Voice Studio workflow, against a **synthetic
+development episode, a synthetic line and a synthetic audio file**. This raises the bar on
+D5b-dev rather than lowering it: it is no longer "the flow works", it is the whole chain —
+upload, source, take, association, approval, `playableApprovals`, signed URL, `<audio>`
+playback, and expiry recovery — end to end in a browser. It remains blocked by **D1** (no
+isolated development S3 bucket) and **D2** (ffprobe), which is why D1/D2 are now the critical
+path and not a side quest.
+
+**D5b-prod P1-P3 — planned, separately approved, nonpersonal synthetic object.** Unchanged from
+the filed specifications: authenticated presigned HEAD (P1), anonymous HEAD denial on the same
+confirmed-existing object (P2), and an authorized GET against a separately approved nonpersonal
+synthetic fixture (P3). The privacy-safe output discipline already filed stands. No listing,
+upload or retrieval is authorized by this entry.
+
+**D5b-prod P4 — NOT TESTED.** Production browser playback through the application is **not
+verified and must not be described as verified**, in this register, in a release note, in a PR
+body, in an issue comment or in conversation. The claim available after P1-P3 and D5b-dev is
+narrower and should be written out in full whenever it is made:
+
+> Private voice delivery is proven end-to-end in development, and the production storage
+> authorization boundary is proven at the S3 layer. Production browser playback is untested.
+
+What specifically remains unknown while P4 is NOT TESTED: that the production API's instance-role
+credentials sign a URL the production browser can actually play; that the presigned lifetime
+surviving the role's session-token ceiling is long enough in production; and that no production
+network path (nginx, the proxy, CORS in practice) interferes with a query-signed S3 URL. P1-P3
+address the first of those only at the S3 layer, with the SDK rather than a browser.
+
+### Before the first real production recording
+
+Required, per decision 4, and not satisfiable by any evidence currently filed:
+
+1. **Explicit authorization** in session, for that recording, naming the episode.
+2. **A production readiness review** — at minimum: the policy change and the application change
+   both deployed and confirmed in that order; P1-P3 closed; D5b-dev closed; ffprobe measured on
+   the production host (PRE-1, still open).
+3. **A documented fallback if playback fails**, which is written here rather than invented in the
+   moment:
+   - **Tier 1, diagnostic, no change.** Run the P1/P2 presigned HEAD procedure against the exact
+     key of the recording that failed, and the filed six-cause 403 table. This touches nothing and
+     distinguishes signing, credential, region, authorization, encryption and skew causes. An
+     `<audio>` error event carries no status, so this is the only way to learn why.
+   - **Tier 2, application only.** Revert the signed-delivery application change, leaving the
+     bucket policy in place. The recording then does not play and is **not** publicly readable —
+     a failed playback, not an exposure. This is the safe direction and needs no policy edit.
+   - **Tier 3, policy rollback — gated.** Restoring the single `PublicRead` statement's
+     unrestricted `Resource` restores **effective anonymous read of the voice prefixes**, which is
+     precisely the D3 finding. It is a re-exposure, not a neutral rollback, so it requires Evoni's
+     explicit yes for that one action, and if taken, no further voice recording may be made while
+     it stands.
+
+   The ordering matters: Tier 2 before Tier 3. A playback failure is never a reason to re-open
+   anonymous access as a first move.
+
+### Standing constraints restated
+
+Existing approval history is preserved in full; no actual episode line is modified to satisfy a
+test. No new audio service, endpoint, table, worker or upload mechanism. The signed-delivery plan
+(13 source files, 1 test file) and the `NotResource` bucket-policy proposal are unchanged and
+unimplemented, application before policy, two ordered steps.
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`; ffprobe on the production host unmeasured (PRE-1). **D3** effective
+anonymous read, measured. **D4** reduced to MRAP inventory. **D5a** unproven. **D5b-dev**
+unproven and now carrying the browser-playback burden, blocked by D1 and D2. **D5b-prod** P1-P3
+specified and unexecuted; **P4 NOT TESTED, residual by decision.**
+
+Next work: the MRAP inventory, and a separately approved solution to D1/D2. Phase 1C **NO-GO**.
