@@ -6220,3 +6220,212 @@ One authorized session, complete and closed. Dev restored byte-for-byte with zer
 synthetic rows left. Production untouched and at its approved state. No production
 writes, no deployment, no code change, no workers, no providers, no recordings, no
 third attempt.
+
+---
+
+## RUN 3: Phase 1B browser acceptance completed, Phase 1B PARTIAL (2026-12-06)
+
+Evoni's authorization: *"Prime Studios — Phase 1B Run 2 Accepted; Authorize Final
+Browser Acceptance Session."* Record the service-layer acceptance as PASSED while
+keeping the overall Phase 1B status OPEN because the ADMIN browser checklist was
+not completed; one additional session to complete the browser acceptance, ten
+numbered conditions. This section is that session's result.
+
+### Condition order, as executed
+
+| # | Condition | Done |
+|---|---|---|
+| 1 | Confirm ADMIN browser reach **before** activating the flag | yes, confirmed before part A |
+| 2 | Run step P fresh, do not carry over an earlier reading | yes, pasted fresh: `401 AUTH_REQUIRED`, `404 VOICE_FROM_FOOTAGE_OFF` |
+| 3 | Verify hashes, instance, database, production gates, original config | yes, all five v5 files `OK` against `files.sha256` |
+| 4 | Run A and B, preserve the synthetic episode | yes, episode preserved for the browser pass |
+| 5 | Do not run part D yet | honoured; part D ran only after observations |
+| 6 | Conduct and record actual browser observations | yes, four attended captures, matrix below |
+| 7 | PASS / FAIL / NOT TESTED per item, no inference from service assertions | yes, every row below is from a capture |
+| 8 | Run part D after observations, or on failure or interruption | yes, 03:25 UTC |
+| 9 | Independently verify restoration and synthetic-row removal | **partial** — see "limits of this verification" |
+| 10 | Recheck dev health, PM2 and both production gates | yes, part D steps 3–5 |
+
+### Part A and part B
+
+Part A completed 03:08:51 UTC. All isolation checks passed; production read
+AS APPROVED both before and after; `dev.env` moved to
+`45cac2ffbe9b6dca79f5f10d4339e55e75d25a0ac4529944b0f5a4662c8e17df`; the dev gate
+opened to exactly `401 AUTH_REQUIRED`.
+
+Part B: **24 of 24 assertions passed**, the same as run 2, on a second independent
+fixture set.
+
+```
+show     c0aab37b-c3c2-47e2-bfc9-3648688653b3
+episode  85da3c10-2061-430c-8927-ff0c50b4d72f
+takes    guest  80a9596a-5764-452e-a1c3-cdf657cf3c81
+         lala   8b5d3266-4782-4540-a01e-02a717a914f6
+         dubois 2d316b35-c02b-4ae6-bd01-14a3d0b3e020
+         moved  15d91fc1-6fa7-4aa5-aa4a-d17713774916
+```
+
+The episode was preserved after part B, as condition 4 requires.
+
+### A documentation defect found on the way in
+
+`C-browser.md` directs the operator to `/episodes/<id>/voice`. There is no such
+route. The voice surface is a tab parameter on the episode route:
+`frontend/src/pages/VoiceStudio.test.jsx:309` uses `/episodes/${EP}?tab=voice&beat=2`
+and `:331` uses `?tab=voice&beat=8&line=0`. Evoni's own URL shape was correct and
+the package's was wrong. Recorded, not fixed: no package change was authorized in
+this session, and the defect is in prose, not in an executable file, so the
+authorized v5 manifest stands unaltered.
+
+### The browser acceptance matrix
+
+Four attended captures: beat 6 at desktop width, beat 6 filtered to Mrs. Dubois,
+beat 8 at desktop width, and the Mrs. Dubois line detail on a real Android phone.
+A real device, not an emulated viewport.
+
+| # | Item | Result | Evidence |
+|---|------|--------|----------|
+| 1 | Resolved identity visible on a confidently matched take | **FAIL** | Guest Take 1 renders `Take 1 · uploaded · zzident-take.wav · 2.0 s`; no identity chip |
+| 2 | Ambiguous identity distinguishable between candidates | **FAIL** | Mrs. Dubois Take 1 and Take 2 render byte-identical strings |
+| 3 | Unmatched / not-found identity surfaced | **NOT TESTED** | no view reached in the session exposed this state distinctly |
+| 4 | Non-dialogue line not treated as dialogue | **PASS** | "She opens the closet door slowly." shows em-dash speaker, `Not spoken`, no take controls |
+| 5 | Invalid identity state surfaced | **PASS** | beat 8 `Invalid` chip |
+| 6 | Candidate choices offered for an ambiguous take | **FAIL** | no picker, no candidate list, no disambiguation affordance present |
+| 7 | Display names rather than slugs | **PASS** | "Lala", "Mrs. Dubois", "Guest"; no `zzident-*` key reaches the surface |
+| 8 | Line attribution correct | **PASS** | `Beat 6 · line 1` for Guest, `Beat 6 · line 3` for Mrs. Dubois |
+| 9 | Line-level status chip | **PASS** | `Approved`, `Takes, none approved (n)`, `Prime's take`, `Not spoken` |
+| 10 | Take-level identity chip | **FAIL** | absent on every valid take; present only for the invalid case |
+| 11 | Approval preserved after disambiguation | **NOT TESTED** | no disambiguation UI exists to exercise; approval *at rest* is preserved (item 9) |
+| 12 | Moved take flagged invalid | **PASS** | `Invalid` chip on the Needs Attention card |
+| 13 | No stale identity chip on the moved take | **PASS** | carries the invalid state only |
+| 14 | No misleading "current take" indicator | **PASS** | sits in `NEEDS ATTENTION (1)`; beat card counts it `⚠ 1 to check`; never shown as approved or current |
+| 15 | Full mismatch sentence | **PASS** | `Lala: "Closet time." (approved at line 1)` + "The take was tied to another line after it was approved." |
+| 16 | No horizontal scroll at phone width | **PASS** | real Android device |
+| 17 | Filter chips wrap at phone width | **NOT TESTED** | list view was not captured at phone width |
+| 18 | Long mismatch sentence readable at phone width | **NOT TESTED** | beat 8 was not opened on the phone |
+| 19 | Take controls reachable and tappable | **PASS** | Approve / Trim and level / Remove stack full width with comfortable targets |
+
+**11 PASS, 4 FAIL, 4 NOT TESTED.**
+
+### What the four failures are
+
+They are one defect with four faces, not four defects. Take-level identity
+presentation is not wired to the surface. The chip machinery plainly exists and
+works — beat 8 renders an `Invalid` chip with a complete, plain-English causal
+sentence naming both the prior approval point and the cause, which is the best
+piece of presentation in the whole feature. It simply is not connected to the
+resolved and ambiguous states.
+
+The consequence is specific and worth stating plainly: on a line where identity is
+ambiguous, an ADMIN choosing between two takes is choosing blind. The service layer
+resolved that line correctly — part B proved it twice, 24/24 on two independent
+fixture sets — so this is a presentation gap, not a data defect. Nothing is wrong
+underneath. Whether it ships in this state is a product decision for Evoni and is
+not recorded here as one.
+
+The states that *warn* the operator render well. The states that ask the operator
+to *choose* do not render at all.
+
+### One observation, not a failure
+
+Filtering beat 6 to "Mrs. Dubois" removes the Guest line from the list but leaves
+the Guest line's detail open in the right-hand panel — detail persists on a line
+the filter has hidden. Beat 8 handles the same situation correctly, showing
+`No lines for this character in this beat.` with an empty-state panel. Recorded as
+a presentation inconsistency outside Phase 1B's scope.
+
+### Part D: restoration and cleanup, 03:25 UTC
+
+```
+instance-id: i-016395bb5f7a51a0b
+the expected dev box.
+.env -> /home/ubuntu/.config/episode-dev/dev.env
+before: VOICE_STUDIO in dev.env = on
+
+dev.env sha256: 76e3666aa6ea4de7214fc59ca0dbfb472b72a5c9188e8b44f4bac99598de3ec1
+          want: 76e3666aa6ea4de7214fc59ca0dbfb472b72a5c9188e8b44f4bac99598de3ec1
+VOICE_STUDIO in dev.env: ABSENT (want ABSENT)
+dev  voice-studio  gate: 404 VOICE_STUDIO_OFF (want 404 VOICE_STUDIO_OFF)
+dev  voice-footage gate: 404 VOICE_FROM_FOOTAGE_OFF (want 404 VOICE_FROM_FOOTAGE_OFF)
+
+health: {"status":"healthy", ... "database":"connected"}
+pm2 processes: episode-api:online episode-worker:online
+
+prod voice-studio  gate: 401 AUTH_REQUIRED   (want exactly 401 AUTH_REQUIRED)
+prod voice-footage gate: 404 VOICE_FROM_FOOTAGE_OFF   (want exactly 404 VOICE_FROM_FOOTAGE_OFF)
+production voice-studio: ENABLED, as approved
+production voice-footage: CLOSED, as approved
+```
+
+Row removal, every statement scoped to the tracked fixture ids:
+
+```
+ok    un-link superseded approvals  (2 row(s))
+ok    approvals  (2 row(s))
+ok    take revisions  (4 row(s))
+ok    un-link superseded associations  (5 row(s))
+ok    associations  (5 row(s))
+ok    takes  (4 row(s))
+ok    source assets  (4 row(s))
+ok    episodes  (1 row(s))
+ok    characters  (4 row(s))
+ok    registries  (2 row(s))
+ok    the show  (1 row(s))
+
+left behind: {"marker_shows":0,"episodes":0,"characters":0,"registries":0,"takes":0,"approvals":0,"sources":0}
+database now: {"shows":10,"episodes":77,"registry_characters":157,"registries":4,"takes":0,"approvals":0}
+
+RESULT: SYNTHETIC ROWS REMOVED.
+RESULT: DEV RESTORED.
+```
+
+`database now` matches the pre-test population exactly: 10 shows, 77 episodes,
+157 registry characters, 4 registries, 0 takes, 0 approvals. The pre-test copy of
+`dev.env` was removed only after the live file was proven back at its baseline hash.
+
+The v5 IMDS identity guard fired correctly in both `D-cleanup.sh` and `D-rows.js`,
+confirming `i-016395bb5f7a51a0b` before anything was written or deleted. This is
+the correction that run 1 earned, now exercised on the deletion path as well as
+the write path.
+
+### Limits of this verification
+
+Condition 9 asks for independent verification. It is partial, and the shortfall is
+named rather than papered over.
+
+The gate and hash readings above were produced by `D-cleanup.sh` on the dev box.
+This cloud session cannot corroborate them from outside: the agent proxy refuses
+both `primepisodes.com` and `dev.primepisodes.com` (`CONNECT tunnel failed,
+response 403`), and this session's AWS credentials are rejected
+(`InvalidClientTokenId`), so there is no second channel to the box or to the
+public endpoints. What makes the readings trustworthy is their internal structure,
+not a second observer: three independent proofs of restoration (file hash, flag
+absence, live gate response), a scoped row census that independently counts what
+is left behind, and a production check that is fail-closed in both directions.
+
+`health` reports `"environment":"production"` on the dev box. That is dev's
+`NODE_ENV`, a long-standing quirk of this deployment, not a sign the command
+touched production. The instance id, the database host and the gate readings all
+confirm the box.
+
+Items 3, 11, 17 and 18 are NOT TESTED. Items 3 and 11 could not be reached: the
+state and the affordance they test are the ones the UI does not render. Items 17
+and 18 were not captured before the restoration window closed. None was inferred
+from the service assertions.
+
+### Phase 1B status
+
+**Service layer: PASSED.** 24/24 on two independent runs against two independent
+fixture sets, on a verified dev instance, against a verified local database.
+
+**Browser acceptance: PARTIAL.** 11 PASS, 4 FAIL, 4 NOT TESTED. The failures are a
+single unwired presentation path, not a data or logic defect.
+
+**Phase 1B overall: does not yet meet its browser acceptance criteria.** It meets
+them for every state that warns the operator, and fails them for the state that
+asks the operator to choose.
+
+No production writes, no production configuration change, no deployment, no code
+change, no new recording or diagnostics system, no workers, no ElevenLabs, no AI
+Gateway, no Voice From Footage, no additional retry. One authorized session,
+complete and closed, dev restored byte-for-byte.
