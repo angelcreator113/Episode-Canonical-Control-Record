@@ -6429,3 +6429,193 @@ No production writes, no production configuration change, no deployment, no code
 change, no new recording or diagnostics system, no workers, no ElevenLabs, no AI
 Gateway, no Voice From Footage, no additional retry. One authorized session,
 complete and closed, dev restored byte-for-byte.
+
+---
+
+## INVESTIGATION: the four browser failures are one wrong tab (2026-12-06)
+
+Evoni's authorization: *"Phase 1B Browser Defect: Targeted Correction."* Read-only
+code investigation and correction proposal; no implementation, no deployment.
+
+The headline, before the evidence: **no code is broken.** All four failures have a
+single cause, and it is not a defect in the identity feature. The feature is
+complete, correct and already tested. It is rendered in the **Dialogue Library**
+tab. Run 3's browser pass never left the **Needs Attention** tab.
+
+### 1. Root cause, with file and line references
+
+The Voice Studio page has two tabs (`frontend/src/pages/VoiceStudio.jsx:37-40`):
+
+```js
+const TABS = [
+  { key: 'attention', label: 'Needs Attention' },   // the default
+  { key: 'library',   label: 'Dialogue Library' },
+];
+```
+
+They render different component trees (`VoiceStudio.jsx:158-160` and `:223`):
+
+| Tab | Component | Identity rendered |
+|---|---|---|
+| Dialogue Library | `DialogueLibrary.jsx` | **yes, all of it** |
+| Needs Attention (default) | `LineDetail.jsx` | **none** |
+
+`LineDetail.jsx` contains no reference to `identity`, `recorded`, `showCharacters`
+or any chip or picker. Its only match for the word "recorded" is a source-kind
+label at `LineDetail.jsx:92`. That is the panel in every run 3 screenshot — the
+one showing `Take 1 · uploaded · zzident-take.wav · 2.0 s`.
+
+The data was never missing. It reaches the browser and is arranged for display on
+every read:
+
+- `src/services/voiceStudioService.js:1148` sends `identity_by_speaker`
+- `src/services/voiceStudioService.js:1054` builds it via
+  `src/utils/speechVoiceIdentity.js:114` `matchSpeaker`
+- `frontend/src/lib/voiceStudioView.js:99` puts the line-level match on `line.identity`
+- `frontend/src/lib/voiceStudioView.js:102-104` puts the per-take state on `line.recorded`
+- `voiceStudioView.js:134-142` exposes `showCharacters` and `showCharactersAvailable`
+
+So `arrange()` computes every value the four failed checks looked for, and hands
+them to a tab that does not read them.
+
+**One root cause, not four.** Each failed item maps to a renderer that exists only
+in `DialogueLibrary.jsx`:
+
+| Failed item | Where it is implemented | Not in |
+|---|---|---|
+| 1. Resolved identity chip | `DialogueLibrary.jsx:205-213` (`SpeakerIdentity`, `UserCheck` + `display_name`) | `LineDetail.jsx` |
+| 2. Ambiguous distinguishable | `DialogueLibrary.jsx:114-120` (`AlertTriangle` + `reason_text` per take) | `LineDetail.jsx` |
+| 3. Candidate picker | `DialogueLibrary.jsx:165-179` (`<select data-testid="vs-ident-pick-…">`, labelled "Which character" when ambiguous) | `LineDetail.jsx` |
+| 4. Take-level identity chip | `DialogueLibrary.jsx:71-182` (`TakeIdentity`, one row per tied take) | `LineDetail.jsx` |
+
+### 2. The design requirements are already met in the existing code
+
+Evoni's nine design requirements were checked against what is written, not against
+what a change would add. Eight are already satisfied by `DialogueLibrary.jsx`:
+
+| Requirement | Status in existing code |
+|---|---|
+| Reuse the existing resolver, picker and chip | They exist: `matchSpeaker`, `SpeakerIdentity`, `TakeIdentity` |
+| Distinguish line-level from take-level identity | **Two separate state machines.** Line: `matchSpeaker` → `resolved \| ambiguous \| not_found \| no_show_scope \| lookup_failed` (`speechVoiceIdentity.js:114-134`). Take: `storedIdentityState` → `unset \| resolved \| resolved_key_mismatch \| character_missing \| character_deleted \| out_of_show \| lookup_failed` (`speechVoiceIdentity.js:150-170`) |
+| Display resolved and ambiguous accurately | `DialogueLibrary.jsx:111-121`, `:205-212` |
+| Do not imply an unresolved take has a confirmed character | `voiceStudioView.js:102` drops takes with no `speaker_identity` from `recorded`; `DialogueLibrary.jsx:128-142` renders an explicit `UserX` "no character recorded" |
+| Preserve mismatch acknowledgment and conflict protection | `DialogueLibrary.jsx:88-96` (`IDENTITY_KEY_MISMATCH`), `:145-156` ("Record anyway" / Cancel), acknowledgement echoed back unchanged |
+| Preserve the Invalid state and its explanation | Untouched — it lives in `voiceStudioView.js:10-19` `STATE_INFO` and the attention list, a different path entirely |
+| Approval preservation and invalidation unchanged | Untouched — same reason |
+| 375px without horizontal scroll | **Already written mobile-first.** `VoiceStudio.css:175-188`: `.vs-ident` is `flex-wrap: wrap`, `.vs-ident-who` is `overflow-wrap: anywhere`, sub-rows are `flex: 1 1 100%`. Every media query in the file is `min-width` — i.e. additions for larger screens. No CSS change needed |
+| Voice Studio ADMIN-only | `voiceStudioRoutes.js:50` `const admin = [requireAuth, authorize(['ADMIN'])]`, applied to every endpoint including the identity write at `:136`. No change |
+
+### 3. The smallest proposed code change
+
+Not authorized to implement; this is the proposal.
+
+If the decision is that identity belongs in the Needs Attention tab as well, the
+change is three edits and no new logic, no new component, no new state, no new
+endpoint, no database change:
+
+1. `DialogueLibrary.jsx:190` — add the `export` keyword to `function SpeakerIdentity`.
+2. `VoiceStudio.jsx:223` — pass the two props already in hand at that call site:
+   `showCharacters={arranged.showCharacters}` and
+   `showCharactersAvailable={arranged.showCharactersAvailable !== false}`
+   (identical to the existing `DialogueLibrary` call at `VoiceStudio.jsx:311`).
+3. `LineDetail.jsx` — import `SpeakerIdentity` and render one element below the
+   line header, above `TAKES (n)`.
+
+`LineDetail` already receives six of the eight props `SpeakerIdentity` needs
+(`episodeId`, `line`, `scriptRevision`, `canEdit`, `onChanged`, `onMessage`,
+`LineDetail.jsx:131`). Only the two above are new, and both already exist on
+`arranged`.
+
+A tidier variant — moving `TakeIdentity` and `SpeakerIdentity` into
+`components/VoiceStudio/SpeakerIdentity.jsx` and importing from both call sites —
+is a pure move with no behaviour change. It is cleaner but larger. The three-edit
+version is the smallest and is what is recommended if a change is made at all.
+
+**Whether to make the change is a product question, not a defect fix.** Both
+readings are defensible and the choice is Evoni's:
+
+- *Nothing is broken.* The identity workspace is the Dialogue Library; Needs
+  Attention is a triage queue for approval states. Re-run the four checks in the
+  right tab and Phase 1B closes with no code change.
+- *Something is missing.* Needs Attention is the default tab and the one that says
+  "1 need attention". An ADMIN who stays there, as the operator did for the whole
+  of run 3, sees two identical takes and no way to tell them apart. That is a real
+  usability gap even though every underlying part works.
+
+### 4. Regression tests
+
+`DialogueLibrary.identity.test.jsx` already holds **17 tests** covering resolved,
+ambiguous, unmatched, mismatch, lookup-failed, no-show-scope, per-take isolation
+and the no-bulk-write rule — including `:248` "an ambiguous speaker offers the
+server's own options, told apart by key and registry" and `:263` "a failed lookup
+shows the server's words and offers no choice".
+
+The four states Evoni asks for are therefore already covered for the Dialogue
+Library. What a change would need is the equivalent for the new mount point, and
+nothing more:
+
+1. `LineDetail` renders the line-level resolved chip with the display name.
+2. `LineDetail` renders one identity row per tied take, with an ambiguous take's
+   reason text and the two takes told apart.
+3. `LineDetail` offers the picker for an ambiguous take and sends exactly one
+   `tie` per confirmation.
+4. `LineDetail` shows "no character recorded" for an unset take and claims nothing
+   about it.
+5. Invariance: a take's approval state and the `Invalid` attention card are
+   unchanged by the identity block being present.
+
+Items 1–4 can be adapted from the existing 17 rather than written new, which is
+the point of reusing the component.
+
+### 5. Browser retest plan
+
+Covers all four failed and all four untested checks. Six observations, one
+activation window, no new fixtures beyond the package's own.
+
+| Step | Tab / width | Items settled |
+|---|---|---|
+| 1 | Dialogue Library, desktop, Guest line | 1 (resolved chip), 10 (take-level chip) |
+| 2 | Dialogue Library, desktop, Mrs. Dubois line | 2 (ambiguous distinguishable), 3 (unmatched state), 6 (picker present, options told apart by key and registry) |
+| 3 | Dialogue Library, desktop — choose a character, then re-read the line | 11 (approval preserved after disambiguation) |
+| 4 | Needs Attention, desktop, beat 8 | re-confirm 5, 12–15 still pass (the Invalid card is untouched) |
+| 5 | Dialogue Library, 375px, Mrs. Dubois line | 17 (chip wrap), 19 (picker reachable and tappable at phone width) |
+| 6 | Needs Attention, 375px, beat 8 | 18 (the long mismatch sentence readable at phone width) |
+
+Steps 3 and 11 are the only ones that write. The write is `associate` /
+`voiceStudioApi.tie`, ADMIN-only, scoped to a synthetic take, removed by part D
+with everything else.
+
+### 6. Risks
+
+| Risk | Assessment |
+|---|---|
+| To approved takes | **None from the investigation** — it was read-only. From the proposed change: none. Identity is written through `associate`; approval state is written through `approve` / `resolve` / `revoke`. Separate endpoints, separate columns, separate view paths |
+| To the `Invalid` state | **None.** It is produced from `STATE_INFO` and the attention list (`voiceStudioView.js:10-28`), a path the proposal does not touch |
+| To Script-tab functionality | **None.** The Script tab uses `voiceClipsApi`, a different API and different tables (`EpisodeScriptTab.jsx:44`), and loads clips only when `voiceStudioMode() === 'off'` (`:1501`). No component and no endpoint is shared |
+| To ADMIN-only enforcement | **None.** No route change is proposed; `voiceStudioRoutes.js:50` already gates every endpoint |
+| To 375px layout | **Low.** The CSS already exists and is mobile-first; the proposal adds no new class |
+| Of the change itself | **Low but not zero.** Mounting a component that performs writes into a second surface doubles the places a write can start. The existing one-take-per-write rule (`DialogueLibrary.jsx:56-62`) is a property of `TakeIdentity`, so it travels with the component rather than needing to be re-established |
+
+### 7. The documentation-only route correction
+
+`C-browser.md` directs the operator to `/episodes/<id>/voice`. There is no such
+route. The verified route is the tab parameter on the episode route, confirmed in
+`frontend/src/pages/VoiceStudio.test.jsx:309` (`/episodes/${EP}?tab=voice&beat=2`)
+and `:331` (`?tab=voice&beat=8&line=0`), and confirmed live in run 3.
+
+The correction, for whenever a package edit is authorized:
+
+```
+-  https://dev.primepisodes.com/episodes/<episode-id>/voice
++  https://dev.primepisodes.com/episodes/<episode-id>?tab=voice
++
++  The identity chips and the character picker are in the DIALOGUE LIBRARY
++  tab, not in Needs Attention (the default). Add &beat=<n> to open a beat.
+```
+
+The second half of that is the correction that actually matters. The route error
+cost a URL; the missing tab instruction cost four checks.
+
+No file was edited in this investigation. No application code was changed, nothing
+was deployed, no configuration was touched, no test was run on the dev box, and
+Phase 1B remains OPEN.
