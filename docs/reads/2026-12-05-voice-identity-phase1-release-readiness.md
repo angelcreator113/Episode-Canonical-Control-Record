@@ -10740,3 +10740,85 @@ The signed-delivery implementation plan and the `NotResource` policy proposal bo
 unimplemented — 13 source files, 1 test file, application before policy, two ordered steps. No
 IAM permission is proposed. Both voice prefixes in scope, public website media and all existing
 recording systems preserved.
+
+---
+
+## ACCEPTANCE BOUNDARIES: each test named by environment and principal (2026-12-06)
+
+Evoni, 2026-12-06. Two corrections accepted. No implementation, no AWS change, no broad code
+investigation reopened, no new audio system. Phase 1C remains NO-GO.
+
+### Correction 1: KMS stays a conditional diagnostic for Option A
+
+The previous entry said the KMS branch is "eliminated from the 403 diagnostics" for any object
+under the measured default. That is right for objects written under the current SSE-S3 default
+and wrong as a global reduction — the Option A object is pre-existing, and an object written
+when a different default was in force would keep that mode.
+
+**Amended:** the four-cause diagnostic list (signing, credential, region, authorization) applies
+to **new voice objects**. For **Option A**, KMS remains a live branch until the selected
+object's own encryption metadata is known. `HeadObject` reports
+`x-amz-server-side-encryption` and any key id without retrieving contents, so the Option A
+script reports it **before** any 403 has to be interpreted — which removes the branch by
+measurement rather than by assumption, for that object specifically.
+
+### Correction 2: development retrieval does not establish production authorization
+
+This is the more consequential correction, and it exposes a gap my plan papered over rather than
+a detail it omitted. A successful private-object retrieval in development uses a **different
+principal, a different bucket and a different policy** from production. It establishes that the
+application works; it establishes nothing about whether `episode-prod-backend-role` can retrieve
+a private object from the production bucket after the exclusion is applied.
+
+**Each test now names its environment and principal:**
+
+| Test | Environment | Principal | Bucket | Policy state | What it establishes |
+|---|---|---|---|---|---|
+| **D5a** | production | `episode-prod-backend-role` | production | current (pre-change) | the signing mechanism: signature accepted, object returned, range honoured. Nothing about private objects |
+| **D5b-dev** | development | the development role | isolated development bucket (**D1**) | development | the end-to-end flow — record, store, presign, play, approve, Teleprompter select — and the application change. **Not** production authorization |
+| **D5b-prod** | production | `episode-prod-backend-role` | production | **post-change** | the actual authorization boundary: a private voice object, excluded from the anonymous grant, retrieved by the signing role |
+
+D5b-dev and D5b-prod are different requirements. Neither substitutes for the other, and my
+earlier framing of "D5b" as one requirement satisfiable against isolated development storage was
+wrong.
+
+### The structural consequence, which is a decision rather than a task
+
+**D5b-prod requires a private voice object in the production bucket, and there is none.** The
+production voice tables are empty. So closing it needs one of:
+
+1. **A production voice recording** — explicitly not approved, and not proposed here.
+2. **An existing orphan object** under `episodes/*/voice/*` or `episodes/*/voice-clips/*`. These
+   may exist: `voiceStudioService.js:347` records that sources are never deleted, so past
+   activity could have left objects with no surviving database row. Whether any exist is
+   **unknown** and is answerable only by a prefix listing, which is not currently authorized.
+   This is the option that closes D5b-prod **without creating anything**, and it is the one worth
+   checking first.
+3. **Accepting that D5b-prod closes on first production use.** If no orphan exists and no test
+   recording is made, then the first real recording through the changed system *is* the
+   acceptance test. The gate and the first production use coincide.
+
+Option 3 is not a failure of planning so much as a property of the situation: an authorization
+boundary around private objects cannot be exercised in an environment that holds no private
+objects. It is recorded as a decision for Evoni, with its trade-off stated — option 3 means the
+first production recording carries the risk that would otherwise have been absorbed by a test,
+mitigated only by D5a, D5b-dev and the post-change matrix having passed first.
+
+### Standing
+
+**D5b remains open**, now as two named requirements. Neither is closable by configuration
+reading, and D5b-prod is not closable by development evidence.
+
+Effective authorization: identity `Allow` confirmed; inline `Deny` none; managed-policy inventory
+complete; resource-policy `Deny` none; permissions boundary not set; encryption SSE-S3 for new
+objects, per-object for Option A; organization controls open; runtime conditions reachable only
+by live retrieval.
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`. **D3** effective anonymous read, measured. **D4** reduced to MRAP
+inventory. **D5a** unproven. **D5b-dev** unproven, blocked by D1 and D2. **D5b-prod** unproven,
+and blocked additionally by the absence of a production test object.
+
+The signed-delivery plan and the `NotResource` proposal stay unimplemented — 13 source files, 1
+test file, application before policy, two ordered steps. No IAM permission proposed. Both voice
+prefixes in scope, public website media and all existing recording systems preserved.
