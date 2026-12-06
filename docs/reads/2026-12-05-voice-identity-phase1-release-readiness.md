@@ -8796,3 +8796,189 @@ CloudFront distribution or database structure is proposed. The key-only cleanup 
 stays open and is not addressed by this design. Blockers: D1 no isolated development bucket,
 D2 ffprobe missing on `i-016395bb5f7a51a0b`, D3 the effective anonymous grant — now measured
 rather than suspected.
+
+---
+
+## FINAL MINIMAL PROPOSAL AND REMAINING BLOCKERS (2026-12-06)
+
+Authorized by Evoni, 2026-12-06: continued read-only validation. No S3 policy, IAM,
+application code, database, flag or infrastructure was modified; nothing was uploaded or
+deleted. Phase 1C remains NO-GO for real-audio testing.
+
+### Status of her eight confirmations
+
+| # | Confirmation | Status |
+|---|---|---|
+| 1 | Object Ownership; ACLs enabled? | **Not obtainable from this session.** Console read required. `GetBucketOwnershipControls` and `GetBucketAcl` were both `AccessDenied` to the production role |
+| 2 | ACL grants and S3 access points | **Not obtainable.** Console read required |
+| 3 | AWS Organizations policy effect | **Not obtainable.** No Organizations client is installed and this session's credentials are rejected |
+| 4 | Other statements or grants permitting voice-prefix reads | **Partly.** The bucket policy has one statement (Evoni, console). ACLs and access points are the unexamined paths, i.e. items 1 and 2 |
+| 5 | Production role authorized to retrieve private voice objects | **Not obtainable.** Simulator test designed; actual retrieval still required for acceptance |
+| 6 | Legacy URL replaceable by a stable key without schema change or breaking consumers | **Confirmed in code. See below** |
+| 7 | Current-version and version-specific anonymous voice access covered | **Confirmed structurally. See below** |
+| 8 | Post-change verification plan | **Delivered** (previous entry's matrix, restated below) |
+
+Anonymous exposure is treated as a substantiated production security risk. The
+organization-level and alternative-authorization-path uncertainties (items 1, 2, 3) remain
+open and are not resolved by that substantiation: they decide whether the proposed change is
+*sufficient*, not whether exposure exists.
+
+### Item 6: confirmed — no schema change, no migration, and no consumer breaks
+
+Measured facts: the production `script_voice_clips` table is **empty** (Evoni); the column is
+`url: { type: Sequelize.TEXT, allowNull: false }`
+(`src/migrations/20261020120000-create-teleprompter-remote-and-voice-clips.js:76`).
+
+Two further code facts settle it:
+
+**`COLUMNS` does not select `s3_key`** (`scriptVoiceClipsService.js:36-37`):
+
+```js
+const COLUMNS = `id, episode_id, beat_number, line_index, speaker, line_text, url, content_type,
+  duration_seconds, file_size_bytes, created_by, created_at, updated_at`;
+```
+
+**`shape()` is the single read seam** (`:~160`), and every list response passes through it
+(`listClips` → `(rows || []).map(shape)`):
+
+```js
+const shape = (row) => (row ? {
+  ...row,
+  duration_seconds: row.duration_seconds == null ? null : Number(row.duration_seconds),
+  file_size_bytes: row.file_size_bytes == null ? null : Number(row.file_size_bytes),
+} : row);
+```
+
+So the response field named `url` can be *computed* rather than *stored*, while keeping the
+field name and the response shape byte-identical. Every consumer reads the API response, not
+the database:
+
+- `frontend/src/hooks/useLineVoice.js:21` — `const url = clip?.url || null;`
+- `frontend/src/components/Teleprompter/VoiceRecord.jsx:122` — `<audio src={clip.url} …>`
+- `frontend/src/components/Teleprompter/TeleprompterReader.jsx:755` — passes `activeClip.url`
+  to `approved.onFailed`
+
+**None of the three requires any change**, because the field they read keeps its name and
+keeps holding a playable URL — a short-lived signed one instead of a permanent public one.
+The `NOT NULL` constraint is satisfied by storing the key string, which is a stable reference
+and not a URL. And because the production table holds zero rows, there is no legacy format to
+tolerate: no dual-path read, no backfill, no migration. Evoni's zero-row evidence is what
+makes this a two-seam code change rather than a data problem, and it is preserved as the
+reason.
+
+### Item 7: confirmed — both version cases covered, structurally
+
+- **Current version.** An anonymous `GetObject` with no `versionId` returns the current
+  version and is authorized solely by the statement from which voice is excluded. No Allow
+  remains, so default deny applies.
+- **Version-specific.** Reading `?versionId=` requires `s3:GetObjectVersion`, a distinct
+  action. The statement grants only `s3:GetObject`. That action is therefore granted to no
+  anonymous caller for *any* key in the bucket, voice included, both before and after the
+  change.
+
+No deny list, no second action, no condition key. This is the one place where the
+`NotResource` design is strictly simpler than the conditioned `Deny` it replaced, which would
+have needed `GetObjectVersion` named explicitly and correctly.
+
+### The final minimal implementation proposal
+
+Four backend files. No frontend file, no schema change, no migration, no new endpoint,
+service, bucket, recorder, approval mechanism or CloudFront distribution. Not authorized;
+filed for approval.
+
+**1. `src/services/voiceStudioService.js`** — replace the `publicUrl` producers with signed
+URLs: `sourceUrl` (`:998`), `listTakes`'s `audio_url` (`:1013`), and `playableApprovals`'s
+`audio_url` (`:924`). Keep `defaultMedia()`'s injection seam (`:93-110`) so tests can
+substitute a fake signer, exactly as they substitute the uploader today.
+
+**2. `src/services/episodeEditService.js:518-519`** — the producer a naive diff misses. It
+requires `rawClipMedia.publicUrl` directly and never passes through `sourceUrl`:
+
+```js
+const { publicUrl } = require('./rawClipMedia');
+const withUrls = Object.fromEntries(Object.entries(takes).map(([id, k]) => [id, { ...k, audio_url: k.s3_key ? publicUrl(k.s3_key) : null }]));
+```
+
+Served by `episodeEditRoutes.js:83`, which is `...admin`.
+
+**3. `src/services/scriptVoiceClipsService.js`** — add `s3_key` to `COLUMNS`; have `shape()`
+compute `url` from `s3_key` and drop `s3_key` from the returned object so the response
+contract is unchanged. `shape` becomes async (or takes an injected signer), which makes
+`listClips`'s `.map(shape)` an `await Promise.all(...)`. `saveClip`'s returned row goes
+through the same path, so the 201 response carries a signed URL too.
+
+**4. `src/routes/scriptVoiceClipRoutes.js:106`** — store the key, not a URL:
+
+```js
+const url = await media.uploadFile(file.path, s3Key, contentType);   // today: publicUrl
+```
+
+becomes an upload whose return is discarded, with `s3Key` persisted in the `url` column.
+
+**Signing mechanism**, unchanged from `7c0990654`: the existing SDK v3 presigner, the
+`rawClipMultipart.js:186` pattern —
+
+```js
+const readLink = (key) => getSignedUrl(media.getS3(), new GetObjectCommand({ Bucket: requireAssetBucket(), Key: key }), { expiresIn: 10 * 60 });
+```
+
+— issued only inside the existing authenticated ADMIN routes, never logged, never persisted.
+`useAudition.js:39` logs the URL on playback failure and must stop doing so:
+
+```js
+a.onerror = () => { console.error('[useAudition] audio failed to load:', url); … };
+```
+
+**Expiry.** Production signs with the EC2 instance role, so lifetime is
+`min(expiresIn, remaining session-token lifetime)` — a ceiling, not a guarantee.
+`useApprovedTakes.js:94-98` already self-heals via `onFailed → refresh`. `useAudition` has no
+equivalent. Whether to add one is settled by the expiry test in the matrix below, not now.
+
+**What is explicitly preserved:** every unrelated `publicUrl()` call site — wardrobe, poses,
+scene studio, thumbnails, overlays, shows, exports and the rest — is untouched. Approval and
+character-identity logic is untouched. Voice Studio stays ADMIN-only.
+
+### Post-change verification plan (item 8)
+
+Ordering, because it matters: **code ships before policy.** Policy first would break new
+Teleprompter recordings in the window between the two, since a stored unsigned URL would stop
+resolving.
+
+| # | Check | Expected |
+|---|---|---|
+| 1 | Anonymous HEAD, Voice Studio source key | 403 |
+| 2 | Anonymous HEAD, Script-tab `voice-clips` key | 403 |
+| 3 | Anonymous HEAD with `?versionId=` on a prior voice version | 403 |
+| 4 | Anonymous HEAD, one object per public prefix, against the pre-change baseline | identical status and content-length |
+| 5 | ADMIN plays an approved take in Voice Studio | plays |
+| 6 | ADMIN plays a Teleprompter line recording | plays |
+| 7 | ADMIN plays from the Episode Editor take list | plays |
+| 8 | Teleprompter `/playable` across a session longer than the expiry | plays, and recovers |
+| 9 | Public website media in a logged-out browser | unchanged |
+
+HEAD rather than GET throughout the anonymous checks: it establishes the authorization
+outcome without retrieving anyone's audio. Checks 5-8 are the authenticated control that
+distinguishes "voice is private" from "voice is broken" — the thing earlier matrices in this
+document omitted, and the thing that would catch a `NotResource` typo denying the production
+role along with the public.
+
+Private audio delivery is verified only when 1-3 fail closed **and** 5-8 succeed. Neither
+half alone, per Evoni's distinction 6.
+
+### Remaining blockers
+
+- **D1** No isolated development S3 bucket. `episode-metadata-storage-dev` is production
+  storage and must never be selected as a development upload destination.
+- **D2** ffprobe is not installed on `i-016395bb5f7a51a0b`, and `defaultMedia().probe`
+  (`voiceStudioService.js:96-99`) runs it at upload.
+- **D3** Effective anonymous read of voice objects in production — measured, not suspected.
+- **D4** Sufficiency of the fix is unestablished pending Object Ownership, ACL grants, access
+  points and any Organizations policy (her items 1-3). If ACLs are live or an access point is
+  permissive, the `NotResource` change would not close D3.
+- **D5** Authorized retrieval is unproven. The simulator can show the role is *authorized*;
+  acceptance needs an actual signed GET returning the object, which no authorized test has yet
+  performed.
+
+The versioning-aware cleanup plan stays a test-data procedure, separate from any production
+retention policy, and the key-only procedure at `2634516ea` stays SUPERSEDED / DO NOT EXECUTE.
+The raw footage and deploy artifact finding stays open and is not addressed by this design.
