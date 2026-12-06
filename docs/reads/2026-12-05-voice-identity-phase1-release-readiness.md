@@ -4488,3 +4488,126 @@ getent hosts primepisodes.com; grep -n 'primepisodes' /etc/hosts 2>/dev/null || 
 Phase 1B remains stopped. No flag, credential, database, worker or deployment
 configuration has been changed on either box. Package v3 stays filed and unrun. The
 production gate state is UNVERIFIED pending step 2 above.
+
+## FINDING: production Voice Studio has been switched on since on or before 2026-11-03 (2026-12-06)
+
+### The measurement that settles it
+
+Run by Evoni on the production instance (`ip-172-31-26-1`, pm2 process
+`episode-api-prod-hotfix` present, app cwd `/home/ubuntu/episode-metadata`), on
+loopback, port 3000 — nginx, DNS, any CDN and any proxy all bypassed:
+
+```
+http://127.0.0.1:3000/api/v1/voice-studio/status  ->  401 AUTH_REQUIRED
+http://127.0.0.1:3000/api/v1/voice-footage/00000000-0000-0000-0000-000000000000/status  ->  404
+```
+
+`voiceStudioRoutes.js:53` is the gate and `:95` is `router.get('/status', requireAuth, ...)`.
+The gate runs first, so with the flag off that request could only return
+`404 VOICE_STUDIO_OFF`. It returned `requireAuth`'s own refusal
+(`src/middleware/auth.js:480`/`:514`/`:584`). **`enabled()` is true in the running
+production process: the production Voice Studio gate is OPEN.** The footage gate is
+closed.
+
+### The source, and the date
+
+```
+app cwd: /home/ubuntu/episode-metadata
+.env -> /home/ubuntu/episode-metadata/.env          (a real file, not a symlink)
+mtime=2026-11-03 14:03:46.680839346 +0000  ctime=2026-11-03 14:03:46.680839346 +0000
+VOICE_STUDIO: VOICE_STUDIO=on
+VOICE_FROM_FOOTAGE: ABSENT
+```
+
+And in pm2's saved environment for that process, read twice:
+
+```
+VOICE_STUDIO = ABSENT
+VOICE_FROM_FOOTAGE = ABSENT
+```
+
+Those two readings are consistent, not contradictory, and together they identify the
+delivery path exactly. `src/server.js:7` is `require('dotenv').config()`, run inside
+the process at startup; anything dotenv adds never appears in `pm2_env`, which pm2
+recorded before the process started. `ecosystem.config.js` declares no `VOICE_STUDIO`.
+So the flag reaches the app from the `.env` file at every process start, and pm2 is
+not involved at all.
+
+**The file's mtime and ctime are both 2026-11-03 14:03:46 UTC.** So the
+`VOICE_STUDIO=on` line was written on or before that moment, and nothing in that file
+has changed since — roughly 33 days. The deploy script links `.env` into each staged
+release rather than rewriting it (`scripts/deploy/workflow-deploy.sh:590`), which is
+why it survives every deploy.
+
+### Correction to this read's own earlier bound
+
+The section above ("Environment correction") bounded the environment to the process
+start of about 19:05 UTC on 2026-12-05. That is correct for *this process instance* and
+is the wrong bound for *the setting*. The file evidence pushes the change back to on or
+before 2026-11-03 14:03:46 UTC. Yesterday's deploy did not cause this; it only
+re-applied a value that was already there.
+
+Voice Studio B1 landed 2026-10-27 and B2/B2b on 2026-10-28
+(`72fdbceb7`, `3606f2d62`). The flag was therefore switched on in production within
+about a week of the feature landing, and has been on ever since.
+
+**The Phase 1B authorization's premise was never true.** It required, and its package
+verified, that "both production voice gates remain closed". The Voice Studio gate has
+been open throughout Phase 1B's planning, review and dry-run work. Every statement in
+this read that treats the production Voice Studio gate as closed is wrong for any date
+after 2026-11-03, including the baselines in the earlier dev-test sections.
+
+### Consequences, measured rather than inferred
+
+- **Admins**: the whole feature is reachable in production. Entry points render
+  (`ScriptReadActions.jsx:83`, `EpisodeDetail.jsx:141`).
+- **Signed-in non-admins**: `/status` is `requireAuth` and not `authorize(['ADMIN'])`
+  (`:95`), so they receive `{ on: true }`. `EpisodeScriptTab.jsx:1501` then does not
+  load the legacy voice clips, while every other Voice Studio route refuses them 403.
+  The Script tab's old clips are withdrawn from them with nothing in their place. That
+  behaviour shipped 2026-10-28 (`3606f2d62`), so it has been live for about 33 days.
+- **Anonymous**: unaffected; 401 before any data.
+- **Nothing self-corrects.** dotenv re-reads the file at every start, so restarts and
+  redeploys preserve it.
+
+### Why switching it off is NOT a neutral revert
+
+If Voice Studio has been in use in production for a month, then setting the flag off
+makes **every** Voice Studio route answer 404 and returns the Script tab to legacy
+clips. Any takes, associations, revisions and approvals created in that time stay in
+the database but become unreachable from the UI, and `/playable` stops answering, so
+anything downstream that reads approved takes loses them. Turning it off is therefore
+a change with user-visible loss of access, not a restoration of a baseline.
+
+The volume of production Voice Studio data must be established before that decision.
+The standing read-only channel cannot answer it: `db-counts` has a fixed table list
+that does not include the voice tables, and `db-snapshot` (current, 2026-12-05)
+carries their schema but no row counts. It needs a read-only count against the
+production database under F-Tools-5, on Evoni's instruction:
+
+```sql
+SELECT 'voice_source_assets' AS t, count(*) FROM voice_source_assets
+UNION ALL SELECT 'line_voice_candidates', count(*) FROM line_voice_candidates
+UNION ALL SELECT 'line_voice_candidate_revisions', count(*) FROM line_voice_candidate_revisions
+UNION ALL SELECT 'line_voice_associations', count(*) FROM line_voice_associations
+UNION ALL SELECT 'line_voice_approvals', count(*) FROM line_voice_approvals
+UNION ALL SELECT 'approvals_in_force', count(*) FROM line_voice_approvals
+  WHERE superseded_at IS NULL AND invalidated_at IS NULL AND revoked_at IS NULL AND deleted_at IS NULL;
+```
+
+Read-only, no table named outside the Voice Studio set, no row contents.
+
+### Minor
+
+`http://127.0.0.1:3000/api/v1/health` answers `302 Found. Redirecting to /health`. The
+health route is `/health`, which is what the Diagnostics workflow already uses as
+`$HEALTH_URL`; the `/api/v1/health` path in the command above was wrong and is not a
+finding about the box.
+
+### Status
+
+Phase 1B remains stopped and package v3 remains unrun: its isolation premise does not
+hold. No flag, file, credential, database, worker or deployment configuration has been
+changed on either box by any session. The production flag is Evoni's decision, and
+changing it is a production feature-flag change needing her explicit yes on a named
+command — which should not be given before the data-volume count above.
