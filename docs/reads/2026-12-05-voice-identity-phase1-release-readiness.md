@@ -12462,3 +12462,197 @@ It is held until the Step 0 output has been reviewed and explicitly approved.
 No production modification, no credential added or exposed, no package installed, no service
 restarted, no duplicate infrastructure or ffmpeg service, R1-R3 filed separately. D1 remains
 separately gated. Phase 1C **NO-GO**.
+
+---
+
+## STEP 0 MEASURED: everything passes except the dependency count, which differs from the audit
+
+Filed 2026-12-06. Evoni executed the Step 0 sequence from her laptop; the raw output is below as
+measured evidence. **Nothing was installed, updated, restarted or configured.** One reading
+differs from what the audit predicted, so under her standing instruction — *"If any prerequisite
+fails or differs from the audit, stop and report rather than proceeding"* — the install is
+**not** proposed for execution in this entry.
+
+### Commands 1-3, AWS API, from the laptop
+
+```
+$ aws sts get-caller-identity
+{
+    "UserId": "AIDAZI2LDARQZQMRI4J7D",
+    "Account": "637423256673",
+    "Arn": "arn:aws:iam::637423256673:user/evoni-admin"
+}
+```
+
+Account **637423256673**, independently corroborated by the bucket names already filed
+(`episode-deploy-builds-637423256673`, `episode-metadata-cloudtrail-637423256673`). The
+principal is an IAM **user**, not an assumed role, so no session-token expiry applies.
+
+```
+$ aws ssm describe-instance-information --region us-east-1 --filters "Key=InstanceIds,Values=i-016395bb5f7a51a0b" ...
+[{"Id": "i-016395bb5f7a51a0b", "Ping": "Online", "Platform": "Ubuntu", "Version": "22.04", "Agent": "3.3.4793.0"}]
+```
+
+```
+$ aws ec2 describe-instances --region us-east-1 --instance-ids i-016395bb5f7a51a0b ...
+[{"Type": "t3.small", "State": "running", "Tags": [
+  {"Key": "Cost-Attribution", "Value": "dev-isolation"},
+  {"Key": "Environment", "Value": "dev"},
+  {"Key": "Keystone", "Value": "F-Deploy-1"},
+  {"Key": "Name", "Value": "episode-dev-backend"},
+  {"Key": "Phase", "Value": "B"}]}]
+```
+
+**Identity confirmed four ways** — instance id, `Name` tag, `Environment=dev` and
+`Cost-Attribution=dev-isolation` — rather than by the name alone, which this estate has already
+shown to be unreliable. `t3.small` matches the measured 1,910 MiB.
+
+### Command 4, inside the instance via SSM (read-only), collected by command 5
+
+```
+OS: Ubuntu 22.04.5 LTS jammy amd64
+--- memory and swap ---
+               total        used        free      shared  buff/cache   available
+Mem:            1910         422         123          27        1364        1254
+Swap:           1023         120         903
+NAME      TYPE  SIZE   USED PRIO
+/swapfile file 1024M 120.3M   -2
+--- disk ---
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/root        20G  7.8G   12G  41% /
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/root        20G  7.8G   12G  41% /
+--- load and top processes ---
+ 19:11:50 up 31 days, 52 min,  0 users,  load average: 0.00, 0.00, 0.00
+%CPU %MEM     ELAPSED COMMAND
+ 0.2  8.9    15:02:57 node /home/ubun
+ 0.1  0.2 30-23:59:46 redis-server
+ 0.1  3.0    21:54:43 node /home/ubun
+--- pm2 ---
+episode-api online 13
+episode-worker online 1
+--- ffmpeg present ---
+FFMPEG_ABSENT
+FFPROBE_ABSENT
+--- candidate ---
+ffmpeg:
+  Installed: (none)
+  Candidate: 7:4.4.2-0ubuntu0.22.04.1
+  Version table:
+     7:4.4.2-0ubuntu0.22.04.1 500
+        500 http://us-east-1.ec2.archive.ubuntu.com/ubuntu jammy-updates/universe amd64 Packages
+        500 http://security.ubuntu.com/ubuntu jammy-security/universe amd64 Packages
+     7:4.4.1-3ubuntu5 500
+        500 http://us-east-1.ec2.archive.ubuntu.com/ubuntu jammy/universe amd64 Packages
+--- removals and upgrades planned ---
+0 upgraded, 123 newly installed, 0 to remove and 31 not upgraded.
+```
+
+The simulation's `Inst` list (truncated to the last 40 lines by the command) ends:
+
+```
+Inst libsdl2-2.0-0 (2.0.20+dfsg-2ubuntu1.22.04.2 ...)
+Inst libxcb-shape0 (...)
+Inst libxv1 (...)
+Inst libavdevice58 (7:4.4.2-0ubuntu0.22.04.1 ...)
+Inst ffmpeg (7:4.4.2-0ubuntu0.22.04.1 ...)
+```
+
+### What passes
+
+| Check | Result | Verdict |
+|---|---|---|
+| Account / principal | 637423256673, `evoni-admin` | **PASS** |
+| SSM ping | `Online` | **PASS** |
+| OS | **Ubuntu 22.04.5 LTS jammy** | **PASS** — the 4.4.2 assumption is now measured |
+| Instance identity | four corroborating tags | **PASS** |
+| Swap | **active**, 1,023 MiB, 903 free | **PASS** — RAM+swap **2,933 MiB** vs the 2,800 guard |
+| Disk | 12 GB free | **PASS** — six times `MIN_FREE_MIB` |
+| Load | 0.00/0.00/0.00, 0 users, up 31 days | **PASS** — idle, no deploy or refresh in flight |
+| pm2 | `episode-api` and `episode-worker` online | **PASS** |
+| ffmpeg/ffprobe | both **ABSENT** | **CONFIRMS D2** |
+| Candidate | **7:4.4.2-0ubuntu0.22.04.1**, universe enabled | **PASS** |
+| Removals | **0 to remove** | **PASS** |
+| Unrelated upgrades | **0 upgraded** (31 held, untouched) | **PASS** |
+
+The predicted RAM+swap margin was "about 134 MiB"; measured it is **133 MiB** (2,933 − 2,800).
+The guard holds, and it holds only because the swapfile is active — RAM alone is 1,910 MiB.
+
+### What differs: 123 packages, and `--no-install-recommends` does not prevent it
+
+**The audit was wrong about what `--no-install-recommends` buys here.** At `5aa2bdfe8` I wrote
+that omitting recommends is "the difference between a few hundred MB and potentially over a
+gigabyte" of "X11, SDL and desktop codec packages that nothing here uses". The simulation shows
+**123 newly installed packages even with the flag**, and the pulled set is exactly that stack:
+
+`libgl1-mesa-dri`, `libglx-mesa0`, `libglx0`, `libgl1`, `libgbm1`, `libdrm-amdgpu1`,
+`libdrm-intel1`, `libdrm-nouveau2`, `libdrm-radeon1`, `libsdl2-2.0-0`, `libwayland-client0`,
+`libwayland-server0`, `libwayland-cursor0`, `libwayland-egl1`, `libdecor-0-0`, `libxcb-dri2-0`,
+`libxcb-dri3-0`, `libxcb-glx0`, `libxcb-present0`, `libxcb-randr0`, `libxcb-shape0`,
+`libxcb-sync1`, `libxcb-xfixes0`, `libxcursor1`, `libxi6`, `libxinerama1`, `libxrandr2`,
+`libxss1`, `libxv1`, `libxkbcommon0`, `libxshmfence1`, `libxxf86vm1`, `libopenal1`,
+`libopenal-data`, `libjack-jackd2-0`, `libsndio7.0`, `libiec61883-0`, `libpciaccess0` …
+
+**Why the flag does not help:** the `ffmpeg` binary package *Depends on* `libavdevice58`, and
+`libavdevice58` *Depends on* the SDL2, GL, DRM, Wayland, X11 and audio-server stack.
+`--no-install-recommends` suppresses *Recommends*; it cannot suppress *Depends*. The graphics
+stack is a hard dependency of the distribution's ffmpeg CLI, not an optional extra.
+
+The pipeline uses **none of it**. Every invocation is headless file-to-file or file-to-pipe:
+probe, thumbnail, rawvideo sample, VP9 cutout, audio extract. `libavdevice` exists for capture
+and playback devices, which nothing in this codebase touches.
+
+**Two things remain unmeasured about this:** the simulate's `After this operation, N MB` line
+was cut by the `tail -40` (apt prints `Inst` lines last in `-s` mode), so there is **no
+authoritative disk figure yet**; and `/tmp` is on `/dev/root` — the same 20 GB filesystem — so
+the apt cache, the installed files and ffmpeg's own temp output all share one 12 GB pool.
+
+### The choice this creates
+
+Not a blocker on any stop condition — 0 removals, 0 upgrades, ample disk — but a materially
+different change from the one described, so it is Evoni's call, not an implementation detail:
+
+**Option A — the distribution package as planned.** 123 packages, maintained by Ubuntu with
+security updates, one command, `apt-get purge` to reverse. Cost: a desktop graphics and audio
+stack permanently resident on an internet-facing application server that will never render a
+frame to a screen.
+
+**Option B — a static ffmpeg build in `/usr/local/bin`.** Two files, no packages, no GL stack.
+Crucially, **it needs no path variable and no restart**: `/usr/local/bin` precedes `/usr/bin` on
+the default `PATH`, and `rawClipMedia.js:93-97` spawns bare names resolved per spawn — so
+Option B satisfies the same "no configuration change, no restart" constraint Option A does.
+Reversal is deleting two files. Cost: a third-party binary requiring checksum verification, with
+**no distribution security updates** — someone must track it.
+
+**Option C — neither, for now.** D2 stays open. Voice Studio development testing stays blocked.
+
+My reading, offered as a recommendation and not a decision: **Option B** fits this box better —
+a 1.9 GiB t3.small running a web application has no use for Mesa, Wayland or JACK, and the
+attack surface of 123 unused libraries on a server is a worse long-run cost than tracking one
+binary. But Option A is the conservative, distribution-supported path and is defensible on
+exactly that ground. The audit's claim that `--no-install-recommends` avoids this was wrong, and
+the choice should be made on the measurement rather than on that claim.
+
+### Observations, not blockers
+
+- `episode-api` shows **13 restarts** over 31 days of uptime; `episode-worker` 1. Not
+  investigated, not part of this work, recorded because it was measured.
+- 31 packages have updates available and are **not** touched by this install.
+- `/tmp` shares the root filesystem, which matters for the green-screen path's
+  `KEY_MARGIN_BYTES` 500 MB requirement — comfortable at 12 GB, but the same pool.
+
+### Standing
+
+Install **not performed and not proposed for execution** pending Evoni's choice between A, B and
+C. No production modification, no credential added or exposed, no package installed, no service
+restarted, no duplicate infrastructure or ffmpeg service. R1-R3 filed as
+[#4018](https://github.com/angelcreator113/Episode-Canonical-Control-Record/issues/4018),
+[#4019](https://github.com/angelcreator113/Episode-Canonical-Control-Record/issues/4019),
+[#4020](https://github.com/angelcreator113/Episode-Canonical-Control-Record/issues/4020); R4
+remains an observation.
+
+Blockers: **D1** proposal filed, unapproved. **D2** OPEN, Step 0 **PASSED** with the dependency
+finding above. **D3** measured. **D4 COMPLETE.** **D5a** unproven. **D5b-dev** unproven.
+**D5b-prod** P1-P3 specified and unexecuted; **P4 NOT TESTED, residual by decision.**
+
+Phase 1C **NO-GO**.
