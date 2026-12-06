@@ -12840,3 +12840,167 @@ TESTED, residual by decision.**
 
 Phase 1C **NO-GO**, and stays NO-GO until the install and the required functional verification
 are both completed and separately approved.
+
+---
+
+## D2 CLOSED: ffmpeg installed on the development instance, verified, with one open question
+
+Filed 2026-12-06. Evoni authorized Option A and executed the guarded install and the
+verification from her laptop via SSM. **Development instance only. Production untouched: no
+command in this sequence addressed any production host, bucket, database or workflow.**
+
+### Condition 1 — needrestart honours `NEEDRESTART_MODE`, from its own source
+
+```
+Version: 3.5-5ubuntu2.6
+/usr/sbin/needrestart:222:$opt_r = $ENV{NEEDRESTART_MODE} if(!defined($opt_r) && exists($ENV{NEEDRESTART_MODE}));
+```
+
+Honoured, with the caveat visible in the line itself: the variable applies only when `-r` was
+not passed on the command line. The apt hook passes none —
+`DPkg::Post-Invoke {"test -x /usr/lib/needrestart/apt-pinvoke && /usr/lib/needrestart/apt-pinvoke || true"; };`
+— so `NEEDRESTART_MODE=l` reached needrestart. The structural protection stood regardless:
+**0 upgrades means no library a running process had open was replaced.**
+
+### Condition 2 — the simulation was reconfirmed by the command itself
+
+The guard ran inside the same shell as the install and would have exited before `apt-get
+install` on any mismatch:
+
+```
+0 upgraded, 123 newly installed, 0 to remove and 31 not upgraded.
+GUARD-PASS
+```
+
+### The install
+
+```
+Need to get 64.7 MB of archives.
+After this operation, 188 MB of additional disk space will be used.
+Fetched 64.7 MB in 1s (75.3 MB/s)
+```
+
+`Status: Success`, `ResponseCode: 0`, stderr empty. apt's own figures confirm the pre-install
+estimates exactly: 64.7 MB download against the measured 64,711,213 bytes, and 188 MB disk
+against the computed 183,472 KiB (187.9 MB decimal). `apt-get clean` reclaimed the cache. The
+command carried `--no-install-recommends`, no `apt-get update`, no upgrade, purge or
+autoremove, no path variable, no file edit and no pm2 command, scoped to
+`i-016395bb5f7a51a0b` in `us-east-1`.
+
+### Verification results — actual output
+
+**1. Versions — PASS**
+
+```
+ffmpeg version 4.4.2-0ubuntu0.22.04.1
+ffprobe version 4.4.2-0ubuntu0.22.04.1
+-rwxr-xr-x 1 root root 301544 May 19  2022 /usr/bin/ffmpeg
+-rwxr-xr-x 1 root root 178832 May 19  2022 /usr/bin/ffprobe
+```
+
+Both in `/usr/bin`, which is on both pm2 processes' `PATH`, so `spawn('ffprobe')` resolves with
+no configuration change and no restart — as predicted at `8ba6aee72`.
+
+**2. Encoders — PASS.** `libx264`, `libx264rgb`, `libvpx-vp9`, `libopus` all present. The
+build-flag residual carried since the audit is now closed by measurement.
+
+**3. Filters — PASS.** `chromakey`, `despill`, `curves`, `unsharp`, `vignette` all present.
+
+**4a. The Voice Studio probe convention — PASS, and this is the one that matters for D2.** The
+exact argument vector from `voiceStudioService.js:96-99` returned valid JSON:
+
+```
+"codec_name": "pcm_s16le", "codec_type": "audio", "sample_rate": "44100",
+"channels": 1, "duration": "1.000000"
+```
+
+`readAudioProbe` needs `hasAudio` and a non-zero `duration_ms`; both are present. **This is
+the measurement that closes D2:** `createSource` will no longer fail `400 UNREADABLE`.
+
+**4b. Thumbnail convention — PASS.** `thumbnailArgs`' shape produced a 1,259-byte JPEG.
+
+**4c. Chromakey chain — RAN, with one result I cannot yet explain.** The full
+`chromakeyArgs` chain executed and produced output:
+
+```
+frame=   25 ... Lsize=      23kB time=00:00:01.01
+"codec_name": "vp9",
+"pix_fmt": "yuv420p",
+"codec_name": "opus",
+```
+
+VP9 and Opus are confirmed working together. **But `pix_fmt` reports `yuv420p`, not
+`yuva420p`**, despite `-pix_fmt yuva420p` on the command line and `format=yuva420p` ending the
+filter chain. Two possible explanations, and I am not asserting either:
+
+1. **A reporting artifact.** VP9 alpha in WebM is carried as a separate additional-block layer
+   with an `alpha_mode` stream tag, and ffprobe may report the primary stream as `yuv420p` while
+   alpha is in fact present.
+2. **Alpha is genuinely being dropped**, in which case the green-screen cutout would produce
+   opaque video on this build.
+
+**This does not affect D2 or Phase 1C** — Voice Studio probes audio and never touches this path
+— but it is a real open question about the raw-clip green-screen feature, and it should not be
+recorded as a pass. It resolves with one read-only command, which does not need to run now:
+
+```bash
+ffmpeg -v error -f lavfi -i color=c=green:s=320x240:d=1 -y /tmp/g.mp4 && \
+ffmpeg -v error -y -i /tmp/g.mp4 -vf chromakey=color=0x00FF00:similarity=0.2:blend=0.08,despill=type=green,format=yuva420p \
+  -c:v libvpx-vp9 -pix_fmt yuva420p -b:v 0 -crf 30 -deadline realtime -cpu-used 8 -auto-alt-ref 0 /tmp/g.webm && \
+ffprobe -v error -show_entries stream=codec_name,pix_fmt -show_entries stream_tags=alpha_mode -of json /tmp/g.webm; \
+rm -f /tmp/g.mp4 /tmp/g.webm
+```
+
+An `alpha_mode` tag of `1` means explanation 1 and the feature is fine; its absence means
+explanation 2 and the green-screen path needs its own investigation — **separate from Phase 1C
+and separate from R1-R3**.
+
+One deliberate deviation in the test, recorded so the evidence is not overread: the production
+expression `scale='if(gte(iw,ih),min(1920,iw),-2)':…` was replaced with a plain `scale=320:-2`
+to keep the shell quoting safe. The same filter was exercised; the same expression was not.
+
+**5. Cleanup — PASS.** `temp-files-removed`.
+
+**6. pm2 against the pre-install baseline — PASS, identical in every field**
+
+| | pid | status | restarts | up since |
+|---|---|---|---|---|
+| `episode-api` | 337126 → **337126** | online | 13 → **13** | 04:08:53 → **04:08:53** |
+| `episode-worker` | 332545 → **332545** | online | 1 → **1** | 21:17:07 → **21:17:07** |
+
+**No process restarted.** Same pids, same restart counters, same start times. Condition 6 held.
+
+**7. No worker activation, no service disruption — PASS**
+
+```
+GENERATION_WORKER_ENABLED-still-not-set
+active / active / active       (nginx, postgresql, redis-server)
+health: 200
+/dev/root        20G  7.8G   12G  41% /
+```
+
+The gate is still unset, so `workerStartup.js:59` keeps the worker disabled and no rendering job
+can start. The dev API answers `/health` with 200. Disk still reads 12 G free at `df`'s
+precision — the 188 MB installed and the ~62 MB cache reclaimed by `apt-get clean` net out below
+the rounding.
+
+### Status
+
+**D2 is CLOSED.** ffprobe and ffmpeg are present on `i-016395bb5f7a51a0b`, reachable by the
+running pm2 processes without configuration change, and the exact Voice Studio probe invocation
+succeeds.
+
+Not closed, and not touched by this work: **D1** (no isolated development bucket; the proposal
+is filed and gated on Evoni's dev-box asset-usage ruling). Voice Studio uploads on the dev box
+will now progress past the probe and fail at the S3 step with **503** rather than `400
+UNREADABLE` — which is the predicted and correct behaviour, and is **not** evidence that D1 is
+resolved.
+
+R1-R3 were not addressed and no ffmpeg abstraction was consolidated, as instructed.
+
+Blockers: **D1** proposal filed, unapproved. **D2 CLOSED.** **D3** measured. **D4 COMPLETE.**
+**D5a** unproven. **D5b-dev** unproven, now blocked by D1 alone. **D5b-prod** P1-P3 specified
+and unexecuted; **P4 NOT TESTED, residual by decision.** Open question: VP9 alpha reporting in
+4c, outside Phase 1C.
+
+Phase 1C **NO-GO**.
