@@ -6619,3 +6619,164 @@ cost a URL; the missing tab instruction cost four checks.
 No file was edited in this investigation. No application code was changed, nothing
 was deployed, no configuration was touched, no test was run on the dev box, and
 Phase 1B remains OPEN.
+
+---
+
+## CORRECTED BROWSER PLAN: package v6, documentation only (2026-12-06)
+
+Evoni's authorization: *"Voice Identity Phase 1B: Corrected Browser Acceptance
+Plan."* The four missing identity features are already implemented in the existing
+Dialogue Library; do not duplicate them in Needs Attention; do not implement the
+three-file rendering change yet. Documentation and read-only investigation only.
+
+### Package v6 — one file changed
+
+| File | SHA-256 | Change |
+|---|---|---|
+| `A-enable.sh` | `8e561358264997bee6b0e60f7df54da791bb2d47979464f125145fc787bd6815` | **unchanged from v5** |
+| `B-fixtures.js` | `4a6584d2f0885d9a9f6e48d8cf019ff027726c2138bd5898f57e5a89a2e0fdcb` | **unchanged from v5** |
+| `C-browser.md` | `7e35abf81cb0de5ff831f1007a2d121c573da9ed39233a75e705a49777426bb5` | revised (was `c6f137dc7a2d33c7cde5eadfb87f71a867083adf490bd2503f1b59b4b0d26ead`) |
+| `D-cleanup.sh` | `efff4d7afce397829f8fd40abdf72f251b236b7f882337a3037e28e0bb3084a2` | **unchanged from v5** |
+| `D-rows.js` | `e81246d5e90ff0fe8c463e9a9c33b99e0bce14e2835f99fbf195778fd08c8f61` | **unchanged from v5** |
+
+No executable file changed. The production gate expectations, the IMDS identity
+guards, the database isolation checks, the restoration safeguards and the scoped
+cleanup are all exactly as authorized and validated for v5.
+
+What changed in `C-browser.md`:
+
+1. The route is now `https://dev.primepisodes.com/episodes/<EPISODE_ID>?tab=voice`,
+   with `&beat=6` to land on the beat under test.
+2. A new section, "The two tabs, and what each is for", stating plainly:
+   **"Identity is not in Needs Attention. Do not look for it there."**
+3. The checks are split into **Part 1 — Needs Attention** (N1–N5, approval triage)
+   and **Part 2 — Dialogue Library** (C1–C11, every identity feature).
+4. C3 and C11 now describe the second take as *"no character recorded"* rather than
+   *"no chip at all"*, matching what `DialogueLibrary.jsx:128-142` actually renders.
+5. C10 now cross-checks the approval state across both tabs.
+6. The instruction to record observations now adds: **"Record the tab each
+   observation was made in."**
+7. A dated banner at the top says what was wrong and that no executable changed.
+
+### The corrected status of the 19 checks
+
+Run 3's observations are preserved as made. Nothing is retroactively converted to a
+pass.
+
+| # | Item | Run 3 | Corrected status |
+|---|---|---|---|
+| 1 | Resolved identity chip | FAIL (Needs Attention) | **WRONG TAB / RETEST REQUIRED** |
+| 2 | Ambiguous distinguishable | FAIL (Needs Attention) | **WRONG TAB / RETEST REQUIRED** |
+| 3 | Unmatched / not-found state | NOT TESTED | **NOT TESTED** |
+| 4 | Non-dialogue line | PASS | PASS — unchanged |
+| 5 | Invalid state surfaced | PASS | PASS — unchanged |
+| 6 | Candidate picker | FAIL (Needs Attention) | **WRONG TAB / RETEST REQUIRED** |
+| 7 | Display names not slugs | PASS | PASS — unchanged |
+| 8 | Line attribution | PASS | PASS — unchanged |
+| 9 | Line-level status chip | PASS | PASS — unchanged |
+| 10 | Take-level identity chip | FAIL (Needs Attention) | **WRONG TAB / RETEST REQUIRED** |
+| 11 | Approval preserved after disambiguation | NOT TESTED | **NOT TESTED** |
+| 12 | Moved take flagged invalid | PASS | PASS — unchanged |
+| 13 | No stale chip on the moved take | PASS | PASS — unchanged |
+| 14 | No misleading current indicator | PASS | PASS — unchanged |
+| 15 | Full mismatch sentence | PASS | PASS — unchanged |
+| 16 | No horizontal scroll at 375px | PASS | PASS — unchanged |
+| 17 | Filter chips wrap at 375px | NOT TESTED | **NOT TESTED** |
+| 18 | Long sentence readable at 375px | NOT TESTED | **NOT TESTED** |
+| 19 | Controls reachable and tappable | PASS | PASS — unchanged |
+
+**11 PASS (unchanged) · 4 WRONG TAB / RETEST REQUIRED · 4 NOT TESTED.**
+
+The four FAILs are restated, not erased: they are true observations of the Needs
+Attention tab, and they remain the evidence that an ADMIN who stays in that tab
+sees no identity information. What is withdrawn is only the inference that the
+behaviour is absent from the product.
+
+**Service-layer results are unchanged.** Run 2 and run 3 each passed 24/24; that
+stands untouched and is not re-run.
+
+### The navigation finding
+
+Evoni asked, before requesting execution, how an ADMIN gets from an
+identity-related item in Needs Attention to the corresponding Dialogue Library
+entry. Measured in the code, not guessed:
+
+**Library → Needs Attention: exists, per line.** `DialogueLibrary.jsx:329` renders
+a button per line (`data-testid="vs-lib-open-${l.key}"`) calling `onOpenLine`,
+which is `VoiceStudio.jsx:130`:
+
+```js
+const openLine = (l) => choose({ vtab: null, beat: l.beat_number, line: l.line_index }, { push: true });
+```
+
+It clears the tab and opens that exact line in Needs Attention. One click, the
+right line.
+
+**Needs Attention → Dialogue Library: no per-line route exists.** Nothing in
+`LineDetail.jsx`, `BeatReview.jsx` or `BeatList.jsx` links to the library. The only
+way across is the tab strip itself (`VoiceStudio.jsx:147-149`).
+
+So the answer to the three-way question Evoni posed:
+
+| | Verdict |
+|---|---|
+| **Already exists?** | Only as a tab click. There is no link from a line, a take or an attention card to that line in the library. |
+| **Discoverable?** | The *tab* is discoverable — permanently visible, plainly labelled `Dialogue Library`, next to the default tab. What is **not** discoverable is that identity lives behind it. Nothing in Needs Attention names identity, hints at it, or says where it is. An ADMIN looking at two identical takes has no on-screen reason to try the other tab. |
+| **Missing?** | The line-to-line continuity is missing, and provably so. `choose()` at `VoiceStudio.jsx:101-105` **merges** parameters, so switching tabs keeps `beat` and `line` in the URL — but `DialogueLibrary` reads neither. Its `open` state is `useState(null)` (`DialogueLibrary.jsx:233`) and its three filters start at `all` / `all` / `''`. The tab switch therefore lands on the full, unfiltered, all-collapsed episode list, and the line you were working on must be found again by hand. |
+
+That last row is the precise defect: **the context is already in the URL and the
+destination discards it.** This is the navigation gap, and it is one-directional —
+the library carries context to Needs Attention, and Needs Attention cannot carry
+it back.
+
+### Smallest recommended UX improvement
+
+Not authorized to implement; recorded as the recommendation Evoni asked for.
+
+**One change, in one component, with no new anything.** Have `DialogueLibrary` seed
+its `open` state from the `beat` and `line` parameters already in the URL
+(`DialogueLibrary.jsx:233`), so that clicking the `Dialogue Library` tab while a
+line is selected lands with that line already open.
+
+- No second picker, chip system, resolver, API or database structure — it reads
+  parameters that `choose()` already maintains and `lineKey()` already formats
+  (`voiceStudioView.js:30`).
+- It makes the existing tab button *into* the missing navigation rather than adding
+  a competing affordance.
+- It is strictly smaller than the three-file rendering change already on hold, and
+  the two are independent: this one moves nobody's chips anywhere.
+
+A second, optional and larger step — a "Who is this?" link on `LineDetail` calling
+`choose({ vtab: 'library' })` — would fix discoverability as well as continuity. It
+is **not** recommended yet: it adds an affordance, and the retest below will show
+whether the tab alone is enough once the tester is told where to look. Deciding
+that on evidence is cheaper than deciding it now.
+
+### The targeted retest: eight outstanding observations
+
+One attended session. Six observations, one activation window, no new fixtures, no
+new executable, the v5 scripts unchanged.
+
+| Step | Tab | Width | Settles |
+|---|---|---|---|
+| 1 | Dialogue Library, Guest line (C1) | desktop | **1** resolved chip, **10** take-level chip |
+| 2 | Dialogue Library, Lala line (C2) | desktop | **2** ambiguous distinguishable, **6** picker present and options told apart by key and registry |
+| 3 | Dialogue Library, Mrs. Dubois line (C3) | desktop | **3** not-found state, and the second take reading *no character recorded* |
+| 4 | Dialogue Library, C2 — choose a character, reload, re-read | desktop | **11** approval preserved after disambiguation (cross-check against N1) |
+| 5 | Dialogue Library, Mrs. Dubois line | **375px** | **17** chip wrap, **19** picker reachable and tappable at phone width |
+| 6 | Needs Attention, beat 8 | **375px** | **18** the long mismatch sentence readable at phone width |
+
+Step 4 is the only one that writes. The write is `associate` / `voiceStudioApi.tie`,
+ADMIN-only (`voiceStudioRoutes.js:136`), scoped to a synthetic take, and removed by
+part D with everything else.
+
+Also worth recording from the retest, though not one of the nineteen: whether the
+tester, following the corrected instructions, finds the Dialogue Library tab
+without help. That is the evidence that decides the optional second step above.
+
+### Status
+
+Phase 1B remains **OPEN**. No code was changed, nothing was deployed, no feature
+flag was touched, no fixture was created, no worker or provider was called, and no
+test was run on the dev box. The corrected package is prepared and awaiting a
+separate execution decision.
