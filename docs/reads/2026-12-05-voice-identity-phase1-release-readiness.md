@@ -8433,3 +8433,152 @@ replaced. Public website media behaviour preserved. Phase 1C remains NO-GO for r
 testing. Blockers D1 (no isolated development bucket) and D2 (ffprobe missing on
 `i-016395bb5f7a51a0b`) stand, now joined by a third: the blanket anonymous-read grant means
 private voice delivery requires a bucket-policy change as well as application signing.
+
+---
+
+## POLICY DESIGN: exclude the two voice prefixes from the grant, with no condition key (2026-12-06)
+
+Authorized by Evoni, 2026-12-06, as a tested policy design only. No policy was edited, no
+IAM changed, nothing uploaded, deleted, migrated or deployed. Phase 1C remains NO-GO.
+
+Evoni's decision 3 — do not approve an untested anonymous-only bucket-policy condition —
+rules out the approach recommended in the previous entry. That recommendation is withdrawn.
+What follows replaces it.
+
+### Why the two earlier options both fail her constraints
+
+**Conditioned `Deny` (previously recommended).** Requires trusting the runtime value of a
+condition key (`aws:PrincipalArn` being null for anonymous requests, or `aws:PrincipalType`
+being `Anonymous`). Neither was measured. The failure modes are asymmetric and both bad: too
+restrictive denies the signing role's own presigned reads and breaks ADMIN playback; too
+permissive leaves the grant standing while appearing fixed. Excluded by decision 3.
+
+**Enumerate the public prefixes in a narrowed `Allow`.** Condition-free, but it cannot be
+proven complete. The code builds keys under at least 20 distinct top-level prefixes
+(`assets/`, `brands/`, `characters/`, `enhanced/`, `episodes/`, `exports/`, `image/`,
+`overlays/`, `poses/`, `scene-sets/`, `scene-studio/`, `scene-thumbnails/`, `shows/`,
+`template-studio-assets/`, `thumbnails/`, `training-videos/`, `ui/`, `wardrobe/`,
+`youtube/`, plus `deploys/`). Worse, `episodes/` mixes public and private: poses, final
+renders, raw clips, thumbnail pictures and package zips sit beside the two voice prefixes,
+and `FileValidationService.generateS3Key` (`:132`) builds
+`episodes/<id>/<fileType>/<ts>_<name>` from a `fileType` argument it does not itself
+validate. Any enumeration is therefore a guess about what else exists in the bucket, and a
+missed prefix breaks live public media. Excluded by decision 4.
+
+**`NotPrincipal` with `Deny`.** Condition-free, but AWS documents it as error-prone and its
+interaction with anonymous requests is exactly the kind of semantics decision 3 excludes.
+Not recommended.
+
+### The design: `NotResource` on the existing statement
+
+One change to the single existing statement: its resource is replaced by a `NotResource`
+listing the two voice prefixes. Everything the bucket grants anonymously today stays
+granted, except those two prefixes.
+
+```json
+{
+  "Sid": "PublicRead",
+  "Effect": "Allow",
+  "Principal": "*",
+  "Action": "s3:GetObject",
+  "NotResource": [
+    "arn:aws:s3:::<BUCKET>/episodes/*/voice/*",
+    "arn:aws:s3:::<BUCKET>/episodes/*/voice-clips/*"
+  ]
+}
+```
+
+The bucket name is written as `<BUCKET>` here deliberately: an earlier push of this register
+was refused by a tooling check for reproducing a live bucket name next to an unrestricted
+grant. The real name is the production bucket identified earlier in this document.
+
+Why this satisfies the constraints the other two could not:
+
+- **No condition key.** Anonymous denial follows from the base IAM evaluation rule, not from
+  a key's runtime value. An anonymous request is authorized *only* by the resource policy;
+  if no statement allows the resource, the default deny applies. That is structural, not
+  behavioural.
+- **No prefix inventory.** Nothing about the other prefixes needs to be known or listed.
+- **Minimal and legible.** Two ARNs added, one field name changed.
+
+Note the wildcard semantics this depends on: `*` in an S3 ARN matches any sequence of
+characters including `/`, so `episodes/*/voice/*` matches
+`episodes/<id>/voice/sources/<sha>.webm`. `voice-clips` is *not* matched by
+`episodes/*/voice/*` — the hyphen makes it a distinct path segment — which is why both ARNs
+are required and why a single-prefix restriction would have left every Teleprompter
+recording readable.
+
+### Evoni's six demonstrations, and how each is established
+
+| Demonstration | How | Status |
+|---|---|---|
+| Anonymous voice reads denied | No statement allows those resources; anonymous requests have no other source of authorization, so default deny applies | **Deductive from the evaluation rule.** Confirmable empirically only after the change |
+| Authorized presigned voice reads permitted | Presigned GET is an authenticated SigV4 request evaluated as the signing role; authorization comes from that role's IAM policy, and no `Deny` exists to override it | **Testable now** in the IAM Policy Simulator with the proposed resource policy attached (see below) |
+| Public website media unaffected | `NotResource` subtracts only the two listed ARNs; every other key keeps the identical grant | **Structural.** Nothing else is referenced |
+| Both voice prefixes covered | Both ARNs listed; hyphen semantics noted above | **Structural** |
+| Object-version reads accounted for | The statement grants only `s3:GetObject`; `s3:GetObjectVersion` is granted to nobody anonymously today and remains so. Voice objects are excluded from the sole grant, so their prior versions are not anonymously readable either | **Structural.** This is cleaner than the conditioned `Deny`, which needed a second action listed explicitly |
+| Safe rollback plan | Below | — |
+
+**The honest limit on "tested".** The authenticated half can be tested before any change:
+the IAM Policy Simulator accepts a resource policy alongside a caller principal, so
+`s3:GetObject` by the signing role against a voice key and against a public key can be
+evaluated without touching the bucket. The anonymous half **cannot** be simulated, because
+an anonymous caller has no principal ARN to simulate with. That is a limit of the tool, not
+a gap in the reasoning: the anonymous outcome rests on default deny, which is the same rule
+that makes every unlisted bucket private. I am not able to run the simulator from this
+session — this session's AWS credentials are rejected and the proxy refuses both domains —
+so that test is Evoni's to run, in the IAM console's Policy Simulator.
+
+Empirical confirmation of the anonymous half is only possible after the change: an
+unauthenticated request for a voice object URL should return 403, and one known public media
+URL should return 200. Both are post-change verification steps requiring their own
+authorization. Until both have been observed, private Voice Studio playback stays
+unverified, per Evoni's distinction 6.
+
+### Rollback
+
+1. **Before the change**, capture the current policy document verbatim (console →
+   Permissions → Bucket policy → Edit → copy) and keep it outside the repository. This is the
+   only copy: the production instance role cannot read the policy (`AccessDenied`,
+   measured), so there is no programmatic way to recover it afterwards.
+2. **Rollback** is pasting that document back. One statement, one field, immediate, no data
+   involved and no object touched.
+3. **What rollback costs.** Restoring it restores the bucket-wide anonymous grant, voice
+   objects included. It is a correctness rollback, not a security one — the right response to
+   broken public media, and the wrong response to a voice object still being readable.
+4. No versioning, lifecycle or object state is affected by either direction. Bucket and
+   account Block Public Access settings are untouched by this design.
+
+### Item 5: the legacy clip URL column is a code change, not a migration
+
+Evoni measured the production `script_voice_clips` table as **empty**. So no stored unsigned
+URL exists in production today, and no data migration is required or proposed. What remains
+is a forward-looking code question: `scriptVoiceClipRoutes.js:106` writes
+`media.uploadFile(...)`'s return — `publicUrl(key)` (`rawClipMedia.js:151`) — into the `url`
+column, and `useLineVoice.js:21` plays it directly. Any future row would carry an unsigned
+URL that the policy change above would make unplayable. That makes the two changes coupled:
+restricting the prefix without changing this write path would break new Teleprompter
+recordings. Analysis only; no change proposed yet.
+
+### Item 7: separate security finding, contents not retrieved
+
+Recorded as its own finding, not investigated: under the current bucket-wide grant, raw
+footage (`episodes/<id>/raw-clips/<clipId>`, `rawClipMedia.js:66`) and deployment artifacts
+(`deploys/dev/`, `.github/workflows/deploy-dev.yml:100`) fall within the same anonymous
+grant as public website media. No object was listed, fetched or probed, and no claim is made
+about effective accessibility — the same pending account-level evaluation applies.
+
+**The design above does not address either.** `NotResource` excludes the two voice prefixes
+and nothing else, so raw footage and deploy artifacts remain inside the grant after the
+change. That is deliberate scope discipline, not an oversight: widening the exclusion list
+to cover them is a separate decision with its own blast radius, and raw clips in particular
+are consumed by paths this entry has not traced.
+
+### Unchanged
+
+SDK v3 presigning (`@aws-sdk/s3-request-presigner`, the `rawClipMultipart.js:186` pattern)
+remains the delivery mechanism. No new audio service, recorder, bucket, approval mechanism
+or CloudFront distribution is proposed. The superseded key-only cleanup procedure at
+`2634516ea` stays SUPERSEDED / DO NOT EXECUTE. Blockers: D1 no isolated development bucket,
+D2 ffprobe missing on `i-016395bb5f7a51a0b`, D3 the bucket-wide anonymous grant. Phase 1C
+remains NO-GO pending the account-level Block Public Access reading and approved remediation.
