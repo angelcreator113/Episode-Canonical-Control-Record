@@ -5709,3 +5709,182 @@ Awaiting Evoni's execution. Nothing has been run. Both feature flags stand as th
 were: production Voice Studio on, development absent. No code change, no deployment,
 no process restart, no fixture written, no worker started, no provider called by any
 session.
+
+## RUN 1: Phase 1B v4 executed, blocked at part B, dev fully restored (2026-12-06)
+
+The one authorized development-only test session, run by Evoni on the dev box
+(`i-016395bb5f7a51a0b`, `episode-dev-backend`) through an SSM session, 02:22-02:25 UTC.
+
+### Acceptance matrix against the nine execution conditions
+
+| # | Condition | Result |
+|---|---|---|
+| 1 | Verify transferred files against the published v4 manifest | **PASS** - all five `OK` |
+| 2 | Step P against the production domain | **PASS** - 401 AUTH_REQUIRED, 404 VOICE_FROM_FOOTAGE_OFF |
+| 3 | Part A on the verified dev instance, STOP on any failure | **PASS** - every check passed |
+| 4 | Enable Voice Studio in development only | **PASS** - one declaration, dev gate opened to exactly 401 |
+| 5 | Run the synthetic-fixture and identity procedures | **BLOCKED** - part B stopped on its own guard, nothing written |
+| 6 | ADMIN browser acceptance checklist | **NOT REACHED** - depends on part B |
+| 7 | Mandatory part D restoration and cleanup | **PASS** - exit 0 |
+| 8 | Confirm dev hash, both dev gates, production gates, pm2 state | **PASS** - all four |
+| 9 | Return this matrix | this section |
+
+### Condition 1 - transfer
+
+The box held the **v2** package from 2026-12-05 (`phase1b.tgz` = `43f70030b9...`), not
+v3. `B-fixtures.js` and `D-rows.js` already matched v4 byte-for-byte, so only the three
+changed files were transferred, in six base64 parts. The stale v2 files were moved to
+`old-v2/`, not deleted. After extraction:
+
+```
+A-enable.sh: OK
+B-fixtures.js: OK
+C-browser.md: OK
+D-cleanup.sh: OK
+D-rows.js: OK
+```
+
+Against the hashes published at `dd0d746cf`. No corruption; the transfer passed first time.
+
+### Conditions 2, 3, 4 - step P and part A
+
+Step P from Evoni's own machine, against `https://primepisodes.com`:
+
+```
+voice-studio  -> HTTP 401  {"code":"AUTH_REQUIRED"}
+voice-footage -> HTTP 404  {"code":"VOICE_FROM_FOOTAGE_OFF"}
+```
+
+Part A, every check:
+
+```
+instance-id: i-016395bb5f7a51a0b
+HEAD: b12526fe8586c3cb6b75dad9de7aacca133a0803   modified paths: 0
+.env -> /home/ubuntu/.config/episode-dev/dev.env
+dev.env sha256: 76e3666aa6ea4de7214fc59ca0dbfb472b72a5c9188e8b44f4bac99598de3ec1
+VOICE_STUDIO in dev.env: ABSENT     VOICE_STUDIO in app.env: ABSENT
+health: healthy, database connected
+diag db: "DB_HOST":"127.0.0.1","DB_NAME":"episode_metadata","DB_SSL":"false"
+pm2 processes: episode-api:online episode-worker:online
+dev  voice-studio  gate: 404 VOICE_STUDIO_OFF
+dev  voice-footage gate: 404 VOICE_FROM_FOOTAGE_OFF
+prod voice-studio  gate: 401 AUTH_REQUIRED          -> AS APPROVED
+prod voice-footage gate: 404 VOICE_FROM_FOOTAGE_OFF -> AS APPROVED
+ALL PRE-CHANGE CHECKS PASSED.
+--- after the write and restart ---
+declaration count: 1
+dev  voice-studio  gate: 401 AUTH_REQUIRED          (exactly, as required)
+dev  voice-footage gate: 404 VOICE_FROM_FOOTAGE_OFF (unmoved)
+prod voice-studio  gate: 401 AUTH_REQUIRED          -> AS APPROVED
+prod voice-footage gate: 404 VOICE_FROM_FOOTAGE_OFF -> AS APPROVED
+pm2 processes: episode-api:online episode-worker:online   (identical)
+dev.env sha256 (changed, expected): 45cac2ffbe9b6dca79f5f10d4339e55e75d25a0ac4529944b0f5a4662c8e17df
+```
+
+**The two-sided production check was exercised for real.** Both production readings
+were asserted against the approved state before the dev flag was touched and again
+after, and both read AS APPROVED. This is the first run whose premise was true.
+
+### The blocker: a miscalibrated isolation guard in part B
+
+Part B stopped at its own guard, **before any write**:
+
+```
+=== 0. isolation guards ===
+db host: 127.0.0.1   database: episode_metadata
+current_database: episode_metadata
+version: PostgreSQL 17.11
+population: {"shows":"10","episodes":"77","registry_characters":"157","registries":"4","takes":"0"}
+
+FATAL: 10 shows: this does not look like the dev database. Nothing was written.
+```
+
+The guard is `B-fixtures.js:97`:
+
+```js
+if (Number(counts.shows) > 5) fatal(`${counts.shows} shows: this does not look like the dev database. Nothing was written.`);
+```
+
+**The heuristic is wrong, not the box.** The real dev database holds 10 shows, 77
+episodes and 157 registry characters. The threshold of 5 was a guess at what "dev"
+looks like, and it was never validated against the actual dev database: every dry run
+of this package ran against a throwaway PostgreSQL in the agent container, which was
+nearly empty. The dry runs proved the SQL and the invariants; they could not prove a
+threshold calibrated on the wrong population.
+
+What makes this a defect rather than a near miss is that the guard is the **weakest**
+of the four isolation tests and the only one that failed. The three sound ones all
+passed: local database host, `current_database = episode_metadata`, PostgreSQL 17 -
+plus part A's instance-id match on the same box minutes earlier. Isolation was
+established. A data-volume heuristic was layered on top of identity evidence and
+overrode it.
+
+No bypass was attempted, per condition 3, and no second attempt was made, per the
+final boundary.
+
+### Conditions 7 and 8 - restoration, measured
+
+```
+instance-id: i-016395bb5f7a51a0b   the expected dev box.
+before: VOICE_STUDIO in dev.env = on
+dev.env sha256: 76e3666aa6ea4de7214fc59ca0dbfb472b72a5c9188e8b44f4bac99598de3ec1
+          want: 76e3666aa6ea4de7214fc59ca0dbfb472b72a5c9188e8b44f4bac99598de3ec1
+VOICE_STUDIO in dev.env: ABSENT (want ABSENT)
+dev  voice-studio  gate: 404 VOICE_STUDIO_OFF
+dev  voice-footage gate: 404 VOICE_FROM_FOOTAGE_OFF
+health: healthy, database connected
+pm2 processes: episode-api:online episode-worker:online
+prod voice-studio: ENABLED, as approved    prod voice-footage: CLOSED, as approved
+no show with slug zzident-show: there is nothing of part B's left in this database.
+confirmed: 0 row(s).          RESULT: NOTHING TO CLEAN UP.
+removed /home/ubuntu/dev.env.before-voice-test
+RESULT: DEV RESTORED. dev.env byte-identical, both dev gates closed, production
+measured unchanged and at its approved state.
+```
+
+Restored to the byte, not to the intent: `dev.env` hashes to the pre-test value, the
+flag is ABSENT rather than `off`, both dev gates are closed again, and the
+synthetic-row sweep confirmed 0 rows because part B never wrote one.
+
+**The one residual delta, stated rather than glossed:** `episode-api` restarted twice
+(pm2 restart counter 5 -> 7), once to enable and once to restore. `episode-worker` was
+never restarted - counter 1, uptime 5h, unchanged across both scripts. Nothing else on
+the box differs from its pre-test state.
+
+### Untested scenarios
+
+Everything downstream of the guard. Nothing about Voice Identity Phase 1 behaviour was
+exercised:
+
+- identity resolution, ambiguity, the unmatched case and the admin mismatch case;
+- independent take identities and approval preservation across identity recording;
+- the invalid moved take;
+- the 375px layout and every row of the part C checklist;
+- audio, playback, upload, microphone, ElevenLabs, AI Gateway, Voice From Footage and
+  workers - all outside the authorization and untouched.
+
+The dev gate did open to exactly `401 AUTH_REQUIRED`, so the flag plumbing is proven
+on dev. That is the only Voice Studio behaviour this run established.
+
+### What a second attempt would need, if Evoni authorizes one
+
+Not proposed for execution, and nothing has been built. Raising the threshold would
+repeat the same class of error with a different number. The principled fix is to
+identify the dev box the way parts A and D already do:
+
+- give `B-fixtures.js` and `D-rows.js` the IMDS instance-id check that `A-enable.sh`
+  and `D-cleanup.sh` carry. This is the gap already flagged earlier today, when the
+  wrong-box moment showed those two files resting on a single condition while the
+  other two had an identity assertion;
+- then drop the shows-count heuristic entirely, rather than recalibrate it. Identity
+  by instance and database name is evidence; population size is a guess.
+
+That is a package revision, which the current authorization does not cover, and a
+second run, which it explicitly excludes.
+
+### Status
+
+This authorized session is complete and closed: one run, blocked, fully restored.
+Production untouched throughout and measured at its approved state four times - step P,
+part A before, part A after, part D. No production data, no deployment, no recordings,
+no Voice From Footage, no workers, no paid providers, no new system, no second attempt.
