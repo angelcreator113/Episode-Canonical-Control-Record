@@ -11010,3 +11010,121 @@ by D1 and D2. **D5b-prod** unproven, gated behind steps 3-6, now tracked as P1-P
 
 The signed-delivery plan and the `NotResource` proposal stay unimplemented — 13 source files, 1
 test file, application before policy, two ordered steps.
+
+---
+
+## P4 FEASIBILITY: the upload path already exists, and P4 is still blocked
+
+Filed 2026-12-06 under Evoni's P1-P4 acceptance decision, which authorized **only** this
+narrowly scoped feasibility question and no proposal:
+
+> Can an approved synthetic audio fixture be exercised through the existing Voice Studio
+> approval and playback path without requiring a new production microphone recording or
+> modifying the recording architecture?
+
+Nothing was executed. No upload, listing, playback test, database write, policy edit or
+deployment. What follows is read-only tracing of the existing code.
+
+### The architecture half: yes, and nothing needs to change
+
+A non-microphone source is not a workaround here. It is a first-class, named source kind that
+the application already ships:
+
+- `src/services/voiceStudioService.js:62` — `const SOURCE_KINDS = ['uploaded', 'recorded'];`
+- `src/services/voiceStudioService.js:315` — `createSource` rejects anything else:
+  `if (!SOURCE_KINDS.includes(kind)) fail(400, 'BAD_KIND', 'A source is "uploaded" or "recorded"');`
+- `frontend/src/components/VoiceStudio/LineDetail.jsx:228-230` — a visible **Upload** button
+  beside **Record**, and a hidden `<input type="file" accept={ACCEPT} data-testid="vs-file" />`
+- `frontend/src/components/VoiceStudio/LineDetail.jsx:176-180` — its handler:
+  `if (file) saveTake({ kind: 'uploaded', media: { file }, contextHash: line.context_hash });`
+- `frontend/src/lib/voiceStudioApi.js:53` — `uploadSource: (episodeId, { blob, file, type }, kind)`
+  takes either a recorder blob or a file, with `kind` as the discriminator
+- `useTakeSave.js:13,34` — one chain for both kinds: `{ kind: 'recorded' | 'uploaded', media,
+  contextHash }` → `voiceStudioApi.uploadSource(episodeId, p.media, p.kind)`
+- `frontend/src/components/VoiceStudio/LineDetail.jsx:17` — the accepted set:
+  `.m4a,.mp3,.wav,.webm,.ogg,.oga,.opus,.aac,.mp4,audio/*`, matching `AUDIO_EXTS` at
+  `voiceStudioService.js:61`
+
+So the answer to the question as asked is **yes**: a synthetic audio file can travel the same
+`createSource` → `createTake` → associate → approve → `playableApprovals` path a microphone take
+travels, through the same ADMIN routes, with **no new microphone recording, no database
+shortcut, no duplicated service, no bypassed approval and no architecture change**. The path for
+an uploaded source is not a test seam; it is the production feature.
+
+### Why P4 is nevertheless **blocked**
+
+Feasible is not executable. The same tracing shows five gates, each of which is separately
+authorized work that nobody has approved:
+
+**1. ffprobe on the production host — unmeasured, and a hard gate.**
+`createSource` probes before anything else succeeds (`voiceStudioService.js:320-327`), via
+`defaultMedia().probe` at `:96-99`, which shells out to `FFPROBE_PATH || 'ffprobe'`. A missing
+binary fails `400 UNREADABLE`. The failure mode is at least benign: the probe precedes
+`media().upload(...)` at `:337`, so a host without ffprobe leaves **no orphan S3 object**. But
+until ffprobe is measured on the production box, the application path cannot be assumed to run
+there at all. D2 covered only `i-016395bb5f7a51a0b`.
+
+**2. The fixture must satisfy real gates, not merely be audio.** `hasAudio`, a non-zero
+`duration_ms`, and `duration_ms <= VOICE_SOURCE_MAX_SECONDS * 1000` (default 600). A synthetic
+tone satisfies these; a zero-length or metadata-only file does not.
+
+**3. A real production episode and script line.** `createSource` calls
+`episodeState(sequelize, episodeId)`. Approval needs more: a spoken line in a usable beat (1-14),
+its `context_hash`, the episode's script revision and `script_seq` pin. There is no synthetic
+line to attach to — the fixture would have to be approved **against one of Lala's real script
+lines**, in a real production episode.
+
+**4. Production database writes across the voice tables.** A row in `voice_source_assets`, a
+take, an association carrying an immutable Registry Character UUID, and an approval. Not
+authorized, and not something to request casually: the association records character identity.
+
+**5. The approval history cannot be undone.** This is the finding that matters most for the
+decision, and it is a property of the design, not of the test. `voiceStudioService.js:34` —
+"Approvals are history: superseded, invalidated and revoked rows stay." A test approval can be
+**revoked** (`revoke`, which is how it would stop playing), but it can never be erased, and
+while it is in force it is the line's **current** approval — exactly the "never change approval
+state as a side effect" condition, applied to a real line. `:347` adds the storage half:
+"sources are never deleted" — the application has no path that removes a source object, so
+cleanup is entirely out-of-band, and version-aware because production versioning is Enabled.
+
+So the shape of the cost is: to close P4 the way it is specified — "verification through the
+existing ADMIN-only application playback workflow" — a synthetic take must be made the current
+approval of a real line in a real episode, leaving a permanent revoked-approval row and an S3
+source object the application will never delete.
+
+### Minimal separately approved prerequisites, if P4 is to be closed
+
+Smallest first, each its own approval:
+
+- **PRE-1 (read-only, cheap).** Measure ffprobe on the production host: `command -v ffprobe` and
+  `ffprobe -version`. Read-only, no S3, no database. Until this returns, every other prerequisite
+  is premature.
+- **PRE-2.** Evoni designates one expendable production episode and line to carry the fixture,
+  accepting that its approval history will permanently contain a synthetic revoked approval.
+- **PRE-3.** The bucket-policy change (D1's `NotResource`) and the signed-delivery application
+  change land first, in that order. Before them the test proves nothing about private delivery:
+  the object would be anonymously readable and playback would succeed for the wrong reason.
+- **PRE-4.** Approval for the production write itself — one ADMIN upload through the existing
+  `/sources` route, with the exact key recorded at the moment of the write
+  (`episodes/<episode>/voice/sources/<sha256><ext>`, deterministic from the fixture's hash, so it
+  is known in advance).
+- **PRE-5.** Version-aware cleanup authorized **in advance**, not after: revoke the approval,
+  delete the four rows, then `DeleteObjectVersion` for every version of the exact key. Per
+  F-Tools-5 the S3 version deletions are Evoni's to run.
+
+### Recommendation, offered and not acted on
+
+P4 as specified is a four-table production mutation against a real script line to prove a
+browser-level property. The cheaper and sufficient alternative already filed is to close
+**P4 in development** under D5b-dev — the same application path, the same five players, an
+isolated bucket — and carry **P4-prod as an explicit written residual** mitigated by P1, P2, P3
+and the development browser evidence, rather than buy it with permanent production approval
+history. That remains Evoni's call, and the residual must be written down either way.
+
+### Standing
+
+Phase 1C **NO-GO**. P4 **blocked** on PRE-1 through PRE-5. P1 and P2 remain specified and
+unexecuted, awaiting a confirmed-existing private object. P3 awaits a separately approved
+nonpersonal synthetic fixture. Remaining priority unchanged: **D4** MRAP inventory, and
+**D1/D2** development readiness. Nothing implemented; the signed-delivery plan (13 source files,
+1 test file) and the `NotResource` proposal both stay filed and unexecuted.
