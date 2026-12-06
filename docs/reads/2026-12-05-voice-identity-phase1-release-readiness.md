@@ -13558,3 +13558,91 @@ A8 is added because §5 found escape hatches my earlier criteria did not cover.
 **PRE-1** (`command -v ffprobe` on production) still unmeasured. R1–R3 (#4018/#4019/#4020) filed,
 untouched. The signed-delivery plan and the `NotResource` proposal remain filed and unimplemented.
 Phase 1C **NO-GO**.
+
+---
+
+## D1 G1 MEASURED: the precondition holds, and the dev failure mode is two failures, not one
+
+Filed 2026-12-06. Read-only. One SSM invocation on `i-016395bb5f7a51a0b`, command id
+`1a71c399-9b7a-48f3-8784-7f1a956e7761`, `Success`, empty stderr. **Nothing was written on the
+box** — no temp file, no `node` run; greps restricted to eight bucket variable names, so no
+credential could appear. Phase 1C **NO-GO**.
+
+### Raw output
+
+```
+=== settings files ===
+none-in-files
+=== ecosystem file ===
+27:  AWS_S3_BUCKET: process.env.AWS_S3_BUCKET || '',
+28:  S3_PRIMARY_BUCKET: process.env.S3_PRIMARY_BUCKET || '',
+29:  S3_THUMBNAIL_BUCKET: process.env.S3_THUMBNAIL_BUCKET || '',
+=== running node processes ===
+pid=332545 node /home/ubuntu/episode-metadata/src/workers/start.js
+AWS_S3_BUCKET=
+S3_PRIMARY_BUCKET=
+pid=337126 node /home/ubuntu/episode-metadata/src/server.js
+none
+```
+
+### 1. The precondition is satisfied — VERIFIED
+
+**No bucket variable holds a value anywhere on the dev box.** Not in `.env`, `app.env` or
+`dev.env` (`none-in-files`); not in the API process; and in the worker only as the **empty
+string** that `ecosystem.dev.config.js:27-29` substitutes with `|| ''`.
+
+`'' || x` is falsy in JS, so an empty string resolves exactly as unset through every `||` chain in
+§5 of the audit at `517dc7385`. **`S3_PRIMARY_BUCKET` cannot win over `AWS_S3_BUCKET`, so the
+corrected recommendation holds.** This was the one thing that could have invalidated it.
+
+### 2. A limit of my own method, stated
+
+`/proc/<pid>/environ` is the environment **as at exec**. It does not show `dotenv`'s in-process
+loading, which mutates `process.env` after the kernel snapshot. So the API's `none` means *pm2
+passed it nothing*, not *the app resolved nothing*. On its own that line proves less than it
+appears to. It is the **`none-in-files`** result that closes the question: with no bucket line in
+any settings file, dotenv has nothing to load either.
+
+### 3. Why the proposed line will actually take effect — VERIFIED
+
+Worth establishing before proposing a one-line change, because §1 shows pm2 passes an empty string
+and plain `dotenv.config()` does **not** replace a key that is already present:
+
+- `src/server.js:7` and `src/app.js:9` call `require('dotenv').config()` unconditionally.
+- **Ten files under `src/routes/memories/` call `require('dotenv').config({ override:
+  !process.env.ANTHROPIC_API_KEY })`.** Dev has no `ANTHROPIC_API_KEY` (runbook line 70), so
+  `override` is **true** and `.env` replaces pm2's values — **including an empty-string key.**
+  This is the same mechanism the runbook relies on at line 198 to force `NODE_ENV=production`.
+- `install-dev-app.sh:111` builds `dev.env` from `app.env`, dropping only comments, blanks, `DB_`,
+  `DATABASE_URL`, `HOST=` and `NODE_ENV=`. **A bucket line in `app.env` is carried through every
+  install**, so it survives deploys rather than needing to be re-added.
+
+So: add the line to **`app.env`** (durable), and it reaches `dev.env` and then the API.
+
+### 4. The lever reaches the API and not the worker — VERIFIED, and harmless
+
+Two independent reasons: the worker's exec environment already has the key present as an empty
+string, and `src/workers/start.js` does not load the `memories` routes that force `override`. But
+`videoRenderer.js:24` reads `S3_PROCESSED_VIDEOS_BUCKET || S3_PRIMARY_BUCKET` and **never
+`AWS_S3_BUCKET`**, so there is nothing for the lever to reach there. Voice Studio is API-side. The
+generation loop is also still disabled (`workerStartup.js:59-62`, reconfirmed at `826d8a7fb`).
+
+### 5. Correction: dev uploads fail two different ways
+
+At `517dc7385` §3C and §5 Q3 I wrote that dev uploads fail with `AccessDenied`. **That is right for
+some workflows and wrong for the ones D1 is about.** With no bucket set:
+
+| Group | Resolves to | Failure |
+|---|---|---|
+| `assetBucket.js` consumers — **Voice Studio**, character poses, raw clips, thumbnail studio, scene library | `null` | **503 `No S3 bucket is set on the server`** — S3 is never contacted |
+| Hardcoded production fallbacks — `wardrobeImageService.js:26`, `ImageProcessingService.js:25`, `videoRenderer.js:24` | `episode-metadata-storage-dev` | request reaches S3, role denies it → **`AccessDenied`** |
+| `AssetProcessingService`, `financialFrameGeneratorService` | undefined | SDK parameter error |
+
+**This strengthens §3 rather than weakening it.** For every family-1 workflow — Voice Studio
+included — a dev upload has not merely been refused by IAM, it has **never reached S3 at all**.
+There is correspondingly less to look for in G5, though G5 still stands for the fallback group.
+
+### Standing
+
+**G1 CLOSED.** The §5/§7 precondition is satisfied and the three-part proposal is unchanged.
+**G2–G6 open.** No change applied. Phase 1C **NO-GO**.
