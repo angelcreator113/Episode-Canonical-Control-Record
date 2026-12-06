@@ -11956,3 +11956,206 @@ credentials. **D3** measured. **D4 COMPLETE.** **D5a** unproven. **D5b-dev** unp
 D1 and D2. **D5b-prod** P1-P3 specified and unexecuted; **P4 NOT TESTED, residual by decision.**
 
 Phase 1C **NO-GO**.
+
+---
+
+## FFMPEG DEPENDENCY AND EXECUTION-PATH AUDIT
+
+Filed 2026-12-06 at Evoni's request, before any install. **Read-only throughout:** nothing was
+installed, no service restarted, no environment variable changed, no production job or
+deployment configuration touched, and no rendering pipeline created or duplicated. Two of the
+seven questions need host access and could not be answered from here; they are marked as such
+rather than estimated.
+
+### 1. Where Prime Studios invokes ffmpeg and ffprobe
+
+There are **four independent abstractions** over the same two binaries, plus one direct
+`execFile`. This is pre-existing duplication, and it is the main structural finding of the audit.
+
+**A. The live pipeline — `rawClipMedia.run()`** (`:93-97`, `spawn`, no shell), configured by
+`FFMPEG_PATH` / `FFPROBE_PATH` (`:40-41`), defaulting to bare `ffmpeg` / `ffprobe` on `PATH`:
+
+| Call site | Binary | Work |
+|---|---|---|
+| `rawClipMedia.js:188` | ffprobe | clip duration/size on upload |
+| `rawClipMedia.js:203` | ffmpeg | 480px JPEG thumbnail |
+| `rawClipMedia.js:273` | ffprobe | duration of a file or link |
+| `rawClipMedia.js:395` | ffmpeg | 16x16 rawvideo sample frame (key-colour pick) |
+| `rawClipMedia.js:422` | ffmpeg | **green-screen cutout**, with `-progress pipe:1` |
+| `rawClipMultipart.js:199,219` | both | probe and thumbnail for multipart uploads |
+| `voiceFootageExtract.js:101,105,110` | both | footage audio extraction |
+| `voiceStudioService.js:98` | ffprobe | **the Voice Studio source probe — the D2 blocker** |
+| `episodeEditService.js:96` | ffprobe | angle/source probe |
+| `sceneGenerationService.js:1373` | ffmpeg | direct `execFile('ffmpeg', …)`, bare name |
+
+**B. `websiteSlotService.js:100`** — `execFile(process.env.FFPROBE_BIN || 'ffprobe', …)`. Note
+the variable: **`FFPROBE_BIN`, not `FFPROBE_PATH`.** Setting `FFPROBE_PATH` would not reach this
+call site. A latent inconsistency, recorded, not changed.
+
+**C. `postProcessingService.js:28-29`** — fluent-ffmpeg, defaulting to `/usr/bin/ffmpeg` and
+`/usr/bin/ffprobe` on Linux. Reachable from `src/routes/sceneSetRoutes.js:20` and
+`src/queues/sceneRefinementQueue.js:100`. Colour grade, sharpen, vignette; x264 CRF 18.
+
+**D. `ffmpegService.js:7-8`** — fluent-ffmpeg defaulting to **`C:\ffmpeg\bin\ffmpeg.exe`**.
+Required lazily at `youtubeService.js:361` for scene detection and frame extraction.
+
+**E. `VideoProcessingService.js:19-20`** — hardcoded `<repo>/bin/ffmpeg.exe`. Required at
+`sceneLibraryController.js:10`. **There is no `bin/` directory in the repository.** The comment
+says "fallback to system ffmpeg"; the code has no fallback and no existence check, and
+`extractMetadata` swallows the spawn failure at `:51` (`.catch(err => ({stdout:'', stderr:''}))`),
+parses empty output and returns null metadata **silently**. On Linux this path has never worked
+and never reported that it did not.
+
+D and E are Windows-era paths that cannot function on the Linux hosts. They are live code
+reachable from a controller and a route, not archived files.
+
+### 2. Is ffmpeg available through a container, worker or bundled binary?
+
+**No, on all three counts. The host binary is the only possible source.**
+
+- **Container:** `Dockerfile` and `Dockerfile.prod` are `FROM node:20-alpine` and run only
+  `npm ci`; **neither installs ffmpeg** (no `apk add`, no `apt-get`). No workflow under
+  `.github/workflows/` references docker at all, and the deploy path is SSM → on-box scripts →
+  pm2. Containers are neither the runtime nor a source of the binary.
+- **Bundled:** `fluent-ffmpeg@^2.1.3` is present in `package.json` and `node_modules`, but it is
+  a **wrapper that shells out** — it ships no binary. There is no `ffmpeg-static`,
+  `@ffmpeg-installer/*` or similar in the dependency tree. The `bin/ffmpeg.exe` that
+  `VideoProcessingService` expects does not exist in the repository.
+- **Worker:** `episode-worker` is a pm2 process on the **same host** as `episode-api`
+  (`ecosystem.config.js:124-129`, `src/workers/start.js`). Same filesystem, same `PATH`. It is
+  not a separate environment and cannot supply a binary the host lacks.
+
+### 3. Which execution environment actually does the work
+
+One host, two pm2 processes, no container and no separate render node:
+
+- **`episode-api`** (port 3002, bound to 127.0.0.1) does the **synchronous** media work inline:
+  probing, thumbnails, the key-colour sample, **green-screen background removal**
+  (`rawClipMedia.js:422`), footage audio extraction, and the Voice Studio probe.
+- **`episode-worker`** (`src/workers/start.js`) loads `videoRenderer` (Bull/Redis) and
+  `sceneGenerationWorker`. **Video rendering** is `videoRenderer.js:536` — fluent-ffmpeg over a
+  `concat` demuxer, x264 `-preset medium`, `-pix_fmt yuv420p`, `-movflags +faststart`. Frame
+  composition is done in **`node-canvas`**, not ffmpeg (`:15`, `:337`). The worker is **off by
+  default** (`GENERATION_WORKER_ENABLED`, issue #3714).
+- **Audio conversion** is `voiceFootageExtract.js:105`; **Voice Studio does no conversion at
+  all** — it probes, hashes and stores the file as uploaded.
+- **"Prime picture-in-picture composition":** no ffmpeg `filter_complex` or `overlay=` exists
+  anywhere in `src/`. The only compositing is node-canvas in the renderer and
+  `sharp`-style image work in the overlay services. **If a PiP feature is expected to be
+  ffmpeg-based, it is not implemented that way today** — worth flagging rather than assuming I
+  mapped it to the wrong service.
+
+### 4. Resources and current workload
+
+**Development instance `i-016395bb5f7a51a0b` — measured** (Evoni's SSM run, filed above):
+20 GB disk with 12 GB free (41% used); 1,910 MiB RAM, 1,253 MiB available; **swap not measured**,
+and the runbook's 1 GiB `/swapfile` leaves only ~134 MiB over `install-dev-app.sh`'s 2,800 MiB
+RAM+swap guard.
+
+**Production — NOT MEASURED.** This session's AWS credentials remain invalid
+(`InvalidClientTokenId`, fourth attempt), so production RAM, swap, disk and current workload are
+unknown, as is whether ffmpeg exists there (PRE-1). **No production figure in this audit is
+estimated or inferred.** Note that the green-screen path can hold a tmp file sized at
+`KEY_MB_PER_SECOND` 1.2 MB/s of clip and requires `KEY_MARGIN_BYTES` 500 MB free
+(`rawClipsService.js:713-721`), so production free disk is a real input to any future decision
+there — not to this one.
+
+### 5. Does Ubuntu's ffmpeg 4.4.2 cover what the pipeline uses?
+
+4.4.2 is the **Ubuntu 22.04 (jammy)** version, which is consistent with a jammy box; the OS has
+still not been verified from the host, so that remains Evoni's datum rather than a measurement.
+
+Complete requirement inventory, gathered from the argument builders:
+
+- **Filters:** `scale`, `fps`, `chromakey`, `despill`, `format=yuva420p`
+  (`rawClipsService.js:768-785`); `select='gt(scene,…)'`, `showinfo` (`ffmpegService.js:36`);
+  `eq`, `curves`, `unsharp`, `vignette` (`postProcessingService.js:208-217`).
+- **Encoders:** `libvpx-vp9` with **alpha** (`-pix_fmt yuva420p`, `-row-mt 1`, `-auto-alt-ref 0`,
+  `-deadline realtime`, `-cpu-used 8`), `libopus`, `libx264`, mjpeg via `-q:v`.
+- **Input/protocol:** the `concat` demuxer; http(s) with `-reconnect`, `-reconnect_streamed`,
+  `-reconnect_delay_max`, `-rw_timeout`.
+- **Other:** `-progress pipe:1` emitting `out_time_us`; `-movflags +faststart`; `rawvideo`
+  `rgb24` to `pipe:1`.
+
+**Every one of these exists in upstream FFmpeg 4.4** — `despill` since 4.0, `chromakey` since
+3.1, the rest long-standing. The code even anticipates older builds: `progressSeconds`
+(`rawClipsService.js:794-796`) accepts `out_time_ms` as well as `out_time_us`.
+
+**The residual risk is build flags, not version.** `libvpx-vp9`, `libopus` and `libx264` are
+*external* libraries that must have been compiled in. Ubuntu's `ffmpeg` package is built with all
+three, so the expected answer is yes — but that is knowledge, not measurement, and it cannot be
+verified without the binary present. The honest statement: **4.4.2 is expected to be sufficient,
+and the only way to confirm is to check the installed build**, which is a post-install
+verification, not a pre-install one:
+
+```
+ffmpeg -hide_banner -encoders | grep -E "libvpx-vp9|libopus|libx264"
+ffmpeg -hide_banner -filters  | grep -E "chromakey|despill|unsharp|vignette|curves"
+```
+
+If any line is missing, the distro package is the wrong answer and the decision reopens.
+
+### 6. Why host ffmpeg is missing, and whether installing it is necessary
+
+**Why:** nothing ever installed it. `install-dev-app.sh` installs **node dependencies only** —
+`npm ci` at `:96-98`, plus the tree swap and migrations. It runs no `apt-get` and no system
+package step at any point. The dev box was built in November 2026 (Tasks #3715/#3716) as an
+app-plus-local-database box; system media tooling was never part of that provisioning. There is
+**no record of a deliberate decision to exclude it** — this is an omission, not a policy.
+
+**Is it necessary?** For the Phase 1C objective, **yes, and there is no alternative within the
+existing architecture.** Voice Studio's `createSource` probes before anything else
+(`voiceStudioService.js:320-327`) and fails `400 UNREADABLE` without the binary. The probe cannot
+be satisfied by a container (none is used, and none would contain it), by the worker (same
+host), or by a bundled module (fluent-ffmpeg ships nothing). The only remaining options would be
+to remove the probe or to add a second media path — the first weakens a real validation, the
+second is exactly the duplication the instruction forbids.
+
+### 7. The safest solution within the existing architecture
+
+**Install the distribution ffmpeg package on the development instance only, and change nothing
+else.** Concretely, and unchanged from the plan at `709287099` as corrected at `0f6747b5a`:
+
+- `sudo apt-get install -y --no-install-recommends ffmpeg` on `i-016395bb5f7a51a0b`, after the
+  approved Step 0 verification has actually run.
+- **No `FFMPEG_PATH` or `FFPROBE_PATH` is set.** The live pipeline (abstraction A) defaults to
+  the bare names on `PATH`, and `spawn` resolves `PATH` at each call, so **no pm2 restart is
+  needed** and no environment variable changes. This is the single smallest intervention that
+  reaches every live call site.
+- **Production is not touched.** It is outside Phase 1C's development-readiness scope and its
+  state is unmeasured.
+- **No new service, wrapper, queue, container or render path.** The audit's finding is that the
+  codebase already has four ffmpeg abstractions; the correct response is to add none, which this
+  plan does.
+
+Consolidating abstractions C, D and E, fixing `VideoProcessingService`'s silent failure, and
+reconciling `FFPROBE_BIN` with `FFPROBE_PATH` are **real defects worth their own work** and are
+explicitly **not** proposed here. They are pre-existing, unrelated to Phase 1C, and folding them
+into a readiness install would be scope creep on a security gate.
+
+### Risks
+
+1. **Previously-dead paths wake up.** Confirmed at `0f6747b5a`: `rawClipMedia.js:188-196`
+   tolerates a missing ffprobe and carries on, so the install converts fast degradation into real
+   work — thumbnails and the VP9 cutout transcode, CPU-bound up to a four-hour job timeout, with
+   temp files on the same root filesystem. Mitigated by `low: true` / nice 15 and by the worker
+   being off by default; not eliminated.
+2. **Abstractions C/D/E stay broken.** The install does not fix them: D and E point at Windows
+   paths regardless. Anyone reading "ffmpeg is installed" as "the video features work" would be
+   wrong, and E will keep failing silently.
+3. **Build-flag uncertainty** until the post-install encoder/filter check above is run.
+4. **Memory margin.** ~134 MiB over the deploy guard, with swap unmeasured; the install must not
+   run during a deploy or a database refresh.
+5. **Disk**, transiently doubled by apt's download cache; `apt-get clean` afterwards. 12 GB free
+   makes this comfortable.
+6. **Production remains unmeasured** and unaddressed by this plan, by design.
+
+### The actual missing dependency
+
+**The `ffmpeg` system package on `i-016395bb5f7a51a0b`** — supplying both `/usr/bin/ffmpeg` and
+`/usr/bin/ffprobe`. Nothing else is missing: the Node wrapper is installed, the configuration
+hooks exist, and the call sites are correct. One package, on one development host.
+
+**Awaiting approval before any implementation.** Step 0's read-only verification is approved but
+still unexecuted for want of valid credentials; Step 1 is unapproved. D1 remains separately
+gated. Phase 1C **NO-GO**.
