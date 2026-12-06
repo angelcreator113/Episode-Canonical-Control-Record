@@ -14425,3 +14425,15 @@ can delete nothing.
 Rollback remains: remove the line from both settings files, restart `episode-api`, and optionally
 `delete-role-policy dev-voice-fixtures-sandbox-rw`. Deleting the bucket or any object in it is a
 delete and stays gated. **D2 closed. VP9 alpha verified. Production untouched. Phase 1C NO-GO.**
+
+### A8 minimality, now tested in the correct form
+
+```
+s3:ListBucket   implicitDeny     → arn:aws:s3:::episode-voice-fixtures-sandbox
+```
+
+Bucket ARN, no `/*` — the resource form `ListBucket` actually evaluates against. **A8's minimality
+half is now proven rather than inferred**, and the imprecise reading noted above is superseded by
+this one. The Step 2 grant is exactly `PutObject` + `GetObject` on objects, with no bucket-level
+listing: four actions tested, one allowed, three denied, all on the intended resource forms.
+Phase 1C **NO-GO**.
