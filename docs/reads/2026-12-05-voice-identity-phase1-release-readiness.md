@@ -9821,3 +9821,82 @@ storage after D1 and D2.
 The `NotResource` change stays unimplemented, both voice prefixes stay in scope, public-media
 paths stay untouched, and the 13-file inventory with the application-before-policy rollout
 order stands as filed and unexecuted. No further code investigation is outstanding.
+
+---
+
+## MRAP AUTHORIZATION MODEL: documentation-verified (2026-12-06)
+
+Evoni, 2026-12-06. No code investigation, no implementation, no AWS change. Phase 1C remains
+NO-GO.
+
+### Documentation-verified behaviour
+
+Evoni verified against AWS documentation that Multi-Region Access Point permissions are
+evaluated **alongside** the underlying bucket's permissions, and that an MRAP policy does not
+automatically override missing bucket authorization.
+
+- `https://docs.aws.amazon.com/AmazonS3/latest/userguide/MultiRegionAccessPointPermissions.html`
+- `https://docs.aws.amazon.com/AmazonS3/latest/userguide/CreatingMultiRegionAccessPoints.html`
+
+This **lifts the confidence flag** placed on the previous entry at `7a737df8d`, where the
+evaluation rule was recorded as my understanding rather than verified fact because the agent
+proxy refuses outbound fetches from this session. It is now documentation-verified.
+
+**Recorded as a separate thing from inventory.** Documentation-verified: an MRAP cannot grant
+anonymous access to a voice object once the bucket policy's grant no longer covers it.
+**Still unmeasured:** whether any MRAP exists on this account at all. The first is a property
+of the authorization model; the second is a fact about the account. Neither substitutes for
+the other, and the inventory item stays open on its own terms.
+
+### The distinction to preserve: same-account IAM authorization versus anonymous access
+
+This asymmetry is why the design works, and it is worth stating exactly because the withdrawn
+alternative failed on it.
+
+- **Same-account principals.** A request by `episode-prod-backend-role` is authorized if
+  *either* its identity (IAM) policy *or* the resource (bucket) policy allows it, provided no
+  explicit `Deny` applies. The role therefore does not depend on the bucket policy's
+  `PublicRead` statement for its own access.
+- **Anonymous requests.** An anonymous caller has no identity policy. The resource policy is
+  the *only* thing that can authorize it. Remove the grant and there is nothing left to
+  authorize the request.
+
+Two consequences:
+
+1. **Excluding the voice prefixes from the `Allow` removes anonymous authorization completely
+   while leaving the role's IAM-based authorization untouched.** The presigned path continues
+   to work not by exemption but because it never depended on that statement.
+2. **This is precisely why the conditioned `Deny` was the riskier design.** An explicit `Deny`
+   overrides an IAM `Allow`, so a `Deny` that matched the role — through a mis-specified
+   condition key — would have broken ADMIN playback. An exclusion from an `Allow` cannot do
+   that, because it removes a grant rather than adding a prohibition. The design that survived
+   Evoni's decision 3 is also the one that cannot fail in the direction that breaks authorized
+   access.
+
+### Final D4 priority
+
+One item bears on the design: **confirm the full existing bucket policy contains only the
+previously observed `PublicRead` statement, with no additional conditions and no additional
+grants.** The exclusion operates on that statement, so its completeness rests on there being
+exactly one, unconditioned.
+
+Remaining alongside it, neither a sufficiency risk: **MRAP inventory** (per the model above,
+it cannot bypass the bucket policy) and **Organization-level restrictions** (recorded as
+bearing on D5a/D5b, since an SCP cannot grant public access but can deny the role
+`s3:GetObject`).
+
+Resolved on AWS console evidence: Object ACLs (Bucket owner enforced, ACLs disabled) and
+general-purpose access points (zero on the bucket).
+
+### Standing
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`. **D3** effective anonymous read, measured. **D4** open on full
+bucket-policy verification, with MRAP inventory outstanding as inventory. **D5a** signing
+mechanism unproven, subject to any SCP. **D5b** private voice object retrieval unproven,
+reserved for isolated development storage after D1 and D2.
+
+The `NotResource` change stays unimplemented. Both voice prefixes stay in scope
+(`episodes/*/voice/*` and `episodes/*/voice-clips/*`), public-media paths stay untouched, and
+the 13-file inventory with the application-before-policy rollout order stands as filed and
+unexecuted. No code investigation is outstanding.
