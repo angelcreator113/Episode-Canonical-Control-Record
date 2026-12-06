@@ -5392,3 +5392,241 @@ What must not change in any adjustment: the v3 failure behaviour filed at `aabc0
 gate must open to exactly `401 AUTH_REQUIRED` or the run aborts and restores. An
 adjustment that made an unexpected production reading non-fatal would reintroduce
 the defect this investigation was opened by.
+
+## PRODUCT DECISION: production Voice Studio is intentionally on (2026-12-06)
+
+Evoni, recorded 2026-12-06, deciding as of 2026-12-05:
+
+> Voice Studio is intentionally ON in production and should remain enabled as my
+> ADMIN-only recording and character-voice management workspace.
+
+This is a decision about the **intended operating state** as of 2026-12-05. Her
+instruction on its scope is explicit and is recorded here so no later reader
+mistakes it:
+
+> Do not retroactively claim that the original November activation was authorized or
+> that its history is known.
+
+So the findings filed at `00cc214cd` and `6a86b692b` stand unchanged. Still
+**unestablished**: the date `VOICE_STUDIO=on` was added to
+`/home/ubuntu/episode-metadata/.env`, whether the gate has been continuously open
+since, who set it, and whether that act was authorized at the time. This decision
+fixes the state going forward; it does not ratify the past.
+
+What this decision does settle, for the test package:
+
+| production gate | approved state | unauthenticated reading |
+|---|---|---|
+| voice-studio | ENABLED, ADMIN-only | `401 AUTH_REQUIRED` |
+| voice-footage | CLOSED | `404 VOICE_FROM_FOOTAGE_OFF` |
+
+### Authorization granted
+
+Documentation and test-package revision only. Still **not** authorized: running the
+revised package, changing either feature flag, restarting either API, writing test
+fixtures, starting workers, calling ElevenLabs or the AI Gateway, deploying
+application changes.
+
+## Package v4: the revision, and its validation (2026-12-06)
+
+Built from the verified v3 set. All five v3 hashes were confirmed before editing.
+
+### What changed, and nothing else
+
+92 insertions, 30 deletions across three files. `B-fixtures.js` and `D-rows.js` are
+**byte-identical to v3**, so their PostgreSQL dry-run evidence carries over unchanged.
+
+1. **One constant per gate**, declared once in each script and used at every
+   comparison site: `PROD_VS_WANT='401 AUTH_REQUIRED'` and
+   `PROD_VF_WANT='404 VOICE_FROM_FOOTAGE_OFF'`. The four production checks in
+   `A-enable.sh` and the two in `D-cleanup.sh` now read the same two values, so
+   they cannot drift apart. This is why the change is a changed argument rather
+   than six separately edited literals.
+2. **`A-enable.sh`**: both production checks in the preflight (step 4) and both in
+   the post-change verification (step 7) take the constants. `prodok` prints
+   `AS APPROVED` rather than `CLOSED`, which was no longer true of the voice-studio
+   gate. `prodwhy` now says "is not in its approved state" and adds "report this
+   rather than adjusting the expectation".
+3. **`D-cleanup.sh`**: step 5 renamed to "production, unchanged and at its approved
+   state"; its two `case` arms take the constants and print `ENABLED, as approved`
+   and `CLOSED, as approved`.
+4. **`C-browser.md`** step P: the expected voice-studio reading is `401
+   AUTH_REQUIRED`, with the reason stated so the reading is not mistaken for a
+   failure, and an explicit list of what to stop on in either direction.
+5. **Voice From Footage is untouched** at every one of its six sites, dev and
+   production: still exactly `404 VOICE_FROM_FOOTAGE_OFF`.
+6. **The dev checks are untouched**: closed is still exactly `404 VOICE_STUDIO_OFF`
+   (`A-enable.sh` step 4, `restore()`, `D-cleanup.sh` step 3) and the activation
+   check is still exactly `401 AUTH_REQUIRED` (`A-enable.sh` step 7). The dev and
+   production expectations are now deliberately different values, and no site
+   borrows the other's.
+
+### The check is now two-sided
+
+Because the approved production reading is `401 AUTH_REQUIRED`, a
+`404 VOICE_STUDIO_OFF` **no longer passes**. The package now stops if production
+Voice Studio has been turned *off* since the decision, as well as if the footage
+gate has been turned on. Drift in either direction is a STOP. That is a property
+v3 did not have.
+
+### One defect found during validation, and fixed
+
+Pre-existing in v3 and earlier, in `gate()` in both scripts. When `curl` never
+creates its output file — connection refused, DNS failure, timeout — the bare
+`<` redirect in `tr -d '\n' < /tmp/g.$$` printed a shell error
+(`No such file or directory`) that `2>/dev/null` cannot suppress, because the shell
+emits it before the command runs. Measured, both forms:
+
+```
+tr -d "\n" < /tmp/nope.$$ 2>/dev/null       stderr=[/bin/bash: line 1: /tmp/nope.13197: No such file or directory]
+cat /tmp/nope.$$ 2>/dev/null | tr -d "\n"   stderr=[]
+```
+
+The reading was correct either way (`000 NO_CODE`, which STOPs), so this was never
+a safety defect — but it prints a message that reads like a broken script at exactly
+the moment the operator must correctly read UNVERIFIED. Changed to the `cat` form in
+both scripts. Re-measured after the fix: identical readings, identical STOP
+decisions, no stderr.
+
+### Validation results
+
+Sixteen checks. Every one on the shipped bytes; the gate and predicate tests extract
+the functions verbatim from the shipped file rather than retyping them.
+
+**V1-V2 syntax.** `bash -n` on both scripts: OK. `node --check` on both JS files: OK.
+
+**V3 expectation census.** Every occurrence of the three gate codes in all three
+files, classified. No production site still expects `404 VOICE_STUDIO_OFF`; every
+remaining occurrence of it is a dev site or the new "this is drift, stop" bullet in
+step P. Every footage site unchanged.
+
+**V4 production predicate, 12 readings** against `prodok`/`prodwhy` taken verbatim
+from `A-enable.sh`:
+
+```
+READING                    | voice-studio | why (truncated)
+[401 AUTH_REQUIRED]        | PASS (AS APPROVED)
+[404 VOICE_STUDIO_OFF]     | STOP   production voice-studio gate is not in its approved state
+[000 NO_CODE]              | STOP   could not be read from this box ... UNVERIFIED, not confirmed
+[200 NO_CODE]              | STOP
+[200 OK]                   | STOP
+[401 NO_CODE]              | STOP
+[401 AUTH_REQUIREDX]       | STOP
+[403 FORBIDDEN]            | STOP
+[500 NO_CODE]              | STOP
+[502 NO_CODE]              | STOP
+[]                         | STOP
+[401  AUTH_REQUIRED]       | STOP      (two spaces - no loose matching)
+
+voice-footage: [404 VOICE_FROM_FOOTAGE_OFF] PASS; 401 / 200 / 000 / 404 VOICE_STUDIO_OFF all STOP
+```
+
+Exactly one reading passes per gate.
+
+**V5 `D-cleanup.sh` step 5 arms**, lines 135-140 verbatim, six production states:
+
+```
+P1=[401 AUTH_REQUIRED]    P2=[404 VOICE_FROM_FOOTAGE_OFF] -> ENABLED/CLOSED as approved; FAILED=0 UNVERIFIED=0
+P1=[404 VOICE_STUDIO_OFF] P2=[404 VOICE_FROM_FOOTAGE_OFF] -> NOT RESTORED (want 401);    FAILED=1
+P1=[000 NO_CODE]          P2=[000 NO_CODE]                -> NOT VERIFIED both;          UNVERIFIED=1
+P1=[401 AUTH_REQUIRED]    P2=[401 AUTH_REQUIRED]          -> NOT RESTORED (footage);     FAILED=1
+P1=[200 NO_CODE]          P2=[404 VOICE_FROM_FOOTAGE_OFF] -> NOT RESTORED (want 401);    FAILED=1
+P1=[401 AUTH_REQUIRED]    P2=[000 NO_CODE]                -> NOT VERIFIED (footage);     UNVERIFIED=1
+```
+
+The three-way result block is intact: exit 0 only when both counters are zero, exit 2
+for DEV RESTORED / PRODUCTION UNVERIFIED, exit 1 for RESTORATION INCOMPLETE.
+
+**V6-V7 `gate()` fail-closed, against a real HTTP server** (item 4). `gate()` taken
+verbatim from the shipped file; ten transport and response conditions:
+
+```
+correct 401 AUTH_REQUIRED          reading=[401 AUTH_REQUIRED]      PASS
+gate off (404 STUDIO_OFF)          reading=[404 VOICE_STUDIO_OFF]   STOP
+truncated JSON body                reading=[401 NO_CODE]            STOP
+HTML 502 body                      reading=[502 NO_CODE]            STOP
+empty body, 401                    reading=[401 NO_CODE]            STOP
+JSON 401 with no code field        reading=[401 NO_CODE]            STOP
+lowercase code                     reading=[401 NO_CODE]            STOP
+connection refused                 reading=[000 NO_CODE]            STOP
+DNS failure                        reading=[000 NO_CODE]            STOP
+timeout (server sleeps 20s)        reading=[000 NO_CODE]            STOP  (10s, curl -m 10)
+```
+
+Timeout, unreachable endpoint, malformed response and unexpected status/code all STOP.
+The 10-second bound is honoured.
+
+**V8 full diff** reviewed line by line: confined to the expectation sites, the
+`gate()` fix and comments. No change to `restore()`, `EXPECT_ENV_SHA`, the byte-copy
+backup, the three-way restoration proof, the synthetic-row cleanup, the IMDS instance
+check, the `.env`-symlink derivation, the pm2 process-list comparison or the
+local-database assertion. Items 5 and 6 of the instruction are preserved by
+inspection of the diff, not by assertion.
+
+**V9** `B-fixtures.js` and `D-rows.js` byte-identical to v3.
+
+**V11 shellcheck 0.11.0**, `-S warning`, both scripts: no findings.
+
+**V12 isolation guard.** Both scripts run in this container, which is not the dev box:
+
+```
+A-enable.sh : FATAL: instance-id is not an instance id. Stopping before it is printed.
+              RESULT: STOPPED. No change was made.                        exit=1
+D-cleanup.sh: FATAL: cannot confirm the instance. Nothing was changed.    exit=1
+```
+
+Both abort at the first guard. Nothing written: `/home/ubuntu` empty, repository clean.
+
+**V14-V16 transport, verified by round-trip.** Archive, base64, 11 parts of at most 30
+lines, per-part manifest. Reassembled base64 compared equal to the original; decoded
+archive hash equal to the built archive hash; all five extracted files byte-identical
+to the originals; and the decoded copies re-passed `bash -n`, `node --check` and
+shellcheck from scratch.
+
+### v4 hashes
+
+```
+8e561358264997bee6b0e60f7df54da791bb2d47979464f125145fc787bd6815  A-enable.sh    (changed)
+e9e2d36f934ec17880fd5d5691bfa90bc27192941834eaf0f31f4adbf207ec42  B-fixtures.js  (identical to v3)
+c6f137dc7a2d33c7cde5eadfb87f71a867083adf490bd2503f1b59b4b0d26ead  C-browser.md   (changed)
+efff4d7afce397829f8fd40abdf72f251b236b7f882337a3037e28e0bb3084a2  D-cleanup.sh   (changed)
+6aab2337b6b5494d8b7f80c8b436093a331e503b001a603cc0812d3ccb6c584c  D-rows.js      (identical to v3)
+3880834f9ea335d2fde4bdb37a564bafc03b71774aed4170cad7f06411ee3640  archive
+```
+
+### Execution-readiness recommendation
+
+**The package is ready to run, and running it is not yet authorized.** On the
+evidence above I see no remaining reason to withhold it:
+
+- its premise is now true — the preflight asserts the state production is actually
+  in, and that state is the one Evoni approved;
+- every production check is exact and two-sided, so the test cannot proceed on an
+  unverified, drifted or misread production;
+- the dev restoration path, hash verification, synthetic-data cleanup and isolation
+  guards are unchanged from the version whose dry-runs passed, and the isolation
+  guard was re-proven by running both scripts off-box;
+- the transport is verified by round-trip rather than assumed.
+
+Two things to note before any run, neither of them a defect:
+
+1. **Step P must be read from Evoni's laptop, not the Windows workspace and not the
+   dev box.** The 2026-12-06 environment correction stands: `127.0.0.1` from the
+   Windows workspace is her own machine and is not evidence about either AWS
+   environment. Step P uses `https://primepisodes.com`, which is correct from any
+   machine with egress.
+2. **The dev box's own egress to production was never confirmed.** On 2026-12-05 the
+   production readings from the dev box succeeded, so `prodok` had real values to
+   test; if that egress is ever blocked, `A-enable.sh` will read `000 NO_CODE` and
+   STOP, which is the designed behaviour and not a fault to work around. Step P from
+   the laptop is the remedy.
+
+The transport parts are built and verified but not pasted into this record: they are
+needed only at execution time, and execution is not authorized. They will be handed
+over on Evoni's word, verified against the manifest above.
+
+### Status
+
+Phase 1B still suspended. Neither flag changed. No application code changed, nothing
+deployed, no process restarted, no fixture written, no worker started, no provider
+called. Package v4 exists and is validated; it has not been run.
