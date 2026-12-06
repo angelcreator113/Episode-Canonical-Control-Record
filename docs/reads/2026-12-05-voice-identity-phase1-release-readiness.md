@@ -14437,3 +14437,302 @@ half is now proven rather than inferred**, and the imprecise reading noted above
 this one. The Step 2 grant is exactly `PutObject` + `GetObject` on objects, with no bucket-level
 listing: four actions tested, one allowed, three denied, all on the intended resource forms.
 Phase 1C **NO-GO**.
+
+---
+
+## D5b SIGNED-DELIVERY DESIGN REVIEW: the plan would fail at runtime, and no migration is needed
+
+Filed 2026-12-06 at `8eb3732dd`. **Strictly read-only.** Nothing implemented, nothing deployed, no
+S3 or IAM change, the sandbox is still private. Production untouched. Phase 1C **NO-GO**.
+
+Reviewing the plan filed earlier this session (§"FINAL SCOPED PLAN", 13 source files + 1 test)
+against the code as it stands.
+
+### Answer first — three findings that change the plan
+
+1. **Plan file #5 would fail at runtime.** `script_voice_clips.url` is **`TEXT NOT NULL`**
+   (`20261020120000-create-teleprompter-remote-and-voice-clips.js:76`). The plan says *"persist
+   `s3Key`, not a URL"* — that INSERT would violate the NOT NULL constraint on every clip upload.
+2. **No migration and no backfill are needed anywhere** — better than the plan assumed. Every
+   persistent record already holds the object key, non-nullably, from its create migration.
+3. **There is no existing authenticated streaming endpoint**, so presigning is the only approach
+   consistent with "do not create a new media-delivery system" — and a presigned helper that
+   already works against this bucket and this role exists.
+
+### 1. The proposed 13 source files and 1 test
+
+The inventory holds up as a list of **files needing edits**. Checked against current code: the
+backend five are all real sites; `publicUrl` is at `rawClipMedia.js:65`; `sourceUrl` at
+`voiceStudioService.js:998`; the two emission sites are `:924` and `:1013`; the edit-service site
+is `:518-519`. One substantive defect (file #5, above) and two refinements (§9).
+
+### 2. Existing presigned helpers, streaming endpoints, delivery services
+
+**Presigned helpers that exist (6).** The one that matters:
+
+| Site | Shape | Status |
+|---|---|---|
+| **`rawClipMultipart.js:186` `readLink`** | `getSignedUrl(media.getS3(), new GetObjectCommand({ Bucket: requireAssetBucket(), Key }), { expiresIn: 10*60 })` | **the reusable precedent** — same bucket resolver, same client, same role; consumed at `rawClipRoutes.js:288` |
+| `AssetService.js:1394` | own client, own bucket var (`AWS_S3_BUCKET \|\| S3_ASSET_BUCKET`) | different bucket family — do not reuse |
+| `S3Service.js:71`, `productionPackageService.js:516` | **AWS SDK v2** | legacy; do not extend |
+| `s3AIService.js` | raw-footage buckets | different family |
+
+**`readLink` is the whole mechanism, already proven in production code.** Signing is therefore not
+novel here; only its second caller would be.
+
+**Authenticated streaming endpoints: none.** Measured — **no route under `src/routes/` emits
+`Accept-Ranges`, `Content-Range` or `206`.** The two stream-shaped things are not endpoints:
+`rawClipMedia.js:173 openStoredFile` is a **server-side** reader for ffmpeg (`voiceFootageExtract.js:99`),
+and `export.js:507` is an SDK-v2 file download, not media playback with seeking.
+
+**This settles the architecture question.** Proxying audio through the app would mean a new route
+with Range handling, byte-serving and its own authorization — **a new media-delivery system**,
+which Evoni's instruction forbids, and which would also put audio bytes through the 2 GB dev box.
+**Presigned URLs reuse what exists. Recommended, and the alternative is ruled out on her own
+constraint rather than on preference.**
+
+### 3. How Voice Studio stores references and makes `publicUrl`
+
+```
+voiceStudioService.js:332   const key = `episodes/${episodeId}/voice/sources/${sha}${ext}`;
+voiceStudioService.js:107   url: (key) => media.publicUrl(key),
+voiceStudioService.js:998   const sourceUrl = (key) => (media().url ? media().url(key) : …publicUrl(key));
+rawClipMedia.js:65          const publicUrl = (key) => `https://${BUCKET}.s3.${REGION}.amazonaws.com/${key}`;
+```
+
+**Exactly two emission sites**, both computing from the key at read time:
+
+- `:924` `playableApprovals` → `audio_url: take.s3_key ? sourceUrl(take.s3_key) : null`
+- `:1013` `listTakes` → `{ s3_key: key, ...take }` → `audio_url: sourceUrl(key)`
+
+Plus `episodeEditService.js:518-519`, which computes `audio_url` from `k.s3_key` inside
+`loadEditIn`, and `scriptVoiceClipsService` for the legacy clip path.
+
+**An inconsistency worth fixing while here:** `:1013` **destructures `s3_key` out** so it never
+reaches the client; `:924` spreads `...take` and therefore **does return `s3_key`**. With private
+delivery, no surface should emit keys. One line, and it is in a file the plan already touches.
+
+**CloudFront is not involved.** `CLOUDFRONT_DOMAIN` is read at only two sites
+(`Thumbnail.js:203`, `youtubeThumbnailService.js:85`); voice audio is direct-to-S3. So S3
+presigning is sufficient and no CDN signing problem arises. Checked, because a CDN in front would
+have invalidated the whole approach.
+
+### 4. Do the records hold keys, buckets, or only URLs?
+
+**Keys — non-nullably, from the create migrations. This is the finding that removes the most risk.**
+
+| Table | Reference columns | Consequence |
+|---|---|---|
+| `voice_source_assets` | **`s3_key TEXT NOT NULL UNIQUE`**, **no `url` column** (`20261027200000:76`) | **zero schema change, zero backfill.** The URL has always been computed |
+| `script_voice_clips` | **`s3_key TEXT NOT NULL`** *and* **`url TEXT NOT NULL`** (`20261020120000:75-76`) | key present on **every** row; `url` is a stored absolute URL that must keep being written |
+| voice renders | `rendered_s3_key TEXT NULL` (`:147`) | **declared and never read anywhere in `src/`** — dead column, **not** a playback surface |
+
+**No table stores a bucket identity.** The bucket comes from the resolver at read time, which is
+why D1's configuration change worked without rewriting a single row — and why signing needs no
+data migration either.
+
+**So there are no legacy rows to handle.** No `NULL`-key branch, no backfill script, no "old rows
+keep the public URL" compatibility mode. The plan did not claim otherwise but did not establish it;
+it is now measured.
+
+### 5. Upload-time versus playback-time signing
+
+| | Upload-time | Playback-time |
+|---|---|---|
+| What is stored | a signed URL in `url` | nothing new; key only |
+| After expiry | **the stored row is permanently broken** — the URL in the database is dead and only a migration fixes it | the next GET of the list returns a fresh URL |
+| Blast radius of a wrong expiry | every row written in that period | one request |
+| Works for `voice_source_assets` | **impossible** — there is no `url` column to store it in | yes |
+
+**Playback-time signing is the only viable choice, and the schema already forces it.** Upload-time
+signing would mean adding a column to store a credential with an expiry date in it — the opposite
+of the current design, in which `voice_source_assets` deliberately has no URL column.
+
+**After expiration**, with playback-time signing: the `<audio>` element raises `error`, the owning
+component re-fetches its list (a **GET**, so no state can change), and the player gets a fresh URL
+— one attempt per (identifier, URL) pair, per `useApprovedTakes.js:94-98`. A second failure shows
+the existing message and stops.
+
+**Verified: a signed URL can never enter stored data.** All three backend sites compute `audio_url`
+inside a read, and no save path carries it — `episodeEditApi.js` mentions `audio_url` only in a
+comment, and `editorModel.js:112` builds a client-side view model that is never posted back. This
+was the one risk that could have turned a 15-minute credential into persistent corruption, and it
+is absent by construction.
+
+### 6. Every frontend consumer of a Voice Studio audio URL
+
+**12 production sites consume one. 8 need changes. The difference matters and the plan did not
+state it.**
+
+| Consumer | Needs a change? | Why |
+|---|---|---|
+| `VoiceStudio/LineDetail.jsx:97` | **no** | calls `audition.play(take.id, take.audio_url)` — the shared hook owns failure |
+| `VoiceStudio/BeatReview.jsx:174` | **no** | same hook |
+| `VoiceStudio/DialogueLibrary.jsx:317` | **no** | same hook |
+| `lib/previewPlan.js:146` | **no** | pure mapper |
+| `lib/teleprompterVoiceStudio.js:52,58` | **no** | pure mapper |
+| `lib/editorModel.js:112` | **no** | pure mapper |
+| `VoiceStudio/useAudition.js` | **yes** (#6) | owns the element |
+| `pages/VoiceStudio.jsx` | **yes** (#7) | owns `voiceStudioApi.view` |
+| `EpisodeEditor/usePreviewPlayback.js` | **yes** (#8) | owns the element |
+| `pages/EpisodeEditor.jsx:140-141` | **yes** (#9) | owns `reloadAll` |
+| `Teleprompter/TeleprompterReader.jsx:755` | **yes** (#10) | owns a legacy fetch |
+| `Episodes/EpisodeScriptTab.jsx:1501` | **yes** (#11) | owns the second legacy fetch |
+| `Teleprompter/VoiceRecord.jsx:122` | **yes** (#12) | native `<audio>`, no error handler |
+| `hooks/useLineVoice.js` | optional (#13) | position only |
+
+The four mappers and three VoiceStudio buttons need nothing because failure is handled where the
+element and the fetch live. **That is the right boundary** — wiring refresh into a mapper would
+duplicate the mechanism. Recorded so "every consumer" is not mistaken for "every file edited".
+
+### 7. Preserving production behaviour, and not exposing private media
+
+**Production behaviour is preserved, for a structural reason: a presigned GET works on a public
+bucket too.** Production media is unsigned-readable today (the `NotResource` change is
+unimplemented), and signing a request against a bucket that would have allowed it anyway returns
+the same bytes. So this change can ship to production before any bucket-policy change, and in
+either order. **`publicUrl` stays, untouched**, for the raw-clip and thumbnail paths that still use
+it.
+
+Two honest costs:
+
+- **Browser and CDN caching is defeated** for audio, because the query string varies per request.
+  For takes of at most 10 minutes, fetched a handful of times in a session, this is negligible —
+  but it is a real change and not zero.
+- **A signed URL is a bearer credential in a URL.** It belongs in no log, no error message and no
+  analytics event. Plan file #6 already drops it from a log (`useAudition.js:39`); §9 extends that
+  to a rule for the whole change.
+
+**No new exposure of private media.** Authorization is unchanged (§8), the expiry is short, the
+URL is single-object, and no listing is granted — D1's A8 proved `s3:ListBucket` is denied, so a
+leaked URL exposes exactly one take and only until it expires.
+
+### 8. Authorization, expiry, errors, backward compatibility
+
+**Authorization is unchanged, and that is the point.** Signing happens *inside* handlers that
+already enforce `requireAuth` (and `authorize(['ADMIN'])` where they did). A presigned URL is
+minted only after the existing check passes, so the check is not relocated, weakened or duplicated.
+**No route's middleware changes anywhere in this plan** — worth stating plainly, because "signed
+URLs" can sound like a new authorization mechanism and this is not one.
+
+**Expiry.** `readLink` uses 10 minutes. I recommend **15 minutes** for playback, because a single
+take can be 10 minutes long (`MAX_SECONDS = 600`) and a URL that expires mid-playback of a legal
+take would be a self-inflicted refresh. 15 covers any take plus seeking, and the one-retry
+mechanism makes the exact number non-critical. `readLink` is left at 10 — it serves ffprobe, not a
+listener.
+
+**Error handling.** The limitation already recorded stands and is worth restating as a design
+constraint, not a defect: an HTML `<audio>` `error` event **does not expose the HTTP status**, so
+expired (403), unauthorized (403), missing (404) and network failure are one event. All four
+consume the single retry and then surface the existing message. A `HEAD` probe would distinguish
+them; I continue to recommend against it, since it is a second request path existing to improve a
+message.
+
+**Backward compatibility: total, and now measured.** No migration, no backfill, no NULL branch
+(§4). `publicUrl` is untouched. The `script_voice_clips.url` column keeps being written, so no
+constraint is violated and a rollback of the application change leaves every row still valid. **The
+change is revertible by reverting code alone** — there is no data state to unwind.
+
+### 9. The smallest implementation that reuses existing abstractions
+
+**Three refinements to the filed plan. Net effect: one defect removed, no file added.**
+
+**R-A — file #5 must keep writing `url`.** `script_voice_clips.url` is `NOT NULL`. So
+`scriptVoiceClipRoutes.js:106` keeps `url` in the INSERT exactly as it is, and the change is
+confined to **what is returned**: `scriptVoiceClipsService` adds `s3_key` to `COLUMNS`, computes a
+signed `url` in `shape()`, and drops both the stored `url` and `s3_key` from the response. The
+stored column becomes unused rather than removed. Dropping its NOT NULL is a migration, is not
+needed, and is **not proposed**.
+
+**R-B — add `signedUrl` to `rawClipMedia.js`, and leave `readLink` alone.** Two lines beside
+`publicUrl` (`:65`), reusing `getS3()` and `requireAssetBucket()`:
+
+```js
+const signedUrl = (key, expiresIn = 15 * 60) =>
+  getSignedUrl(getS3(), new GetObjectCommand({ Bucket: requireAssetBucket(), Key: key }), { expiresIn });
+```
+
+Importing `readLink` from `rawClipMultipart` instead would add **zero** lines, and I considered it
+— but it points the voice path at a multipart-upload module and inherits a 10-minute expiry chosen
+for ffprobe. `rawClipMedia` already owns `publicUrl`, `getS3` and the bucket resolver, and the
+`defaultMedia()` seam (`voiceStudioService.js:93-110`) makes it injectable in tests. **The
+duplication is real and I am stating it**: two signing helpers will exist. Collapsing `readLink`
+onto `signedUrl` touches the raw-clip pipeline and belongs in a separate, optional cleanup.
+
+**R-C — stop emitting `s3_key` at `:924`.** One line, in a file already in scope, closing the
+inconsistency in §3.
+
+**Also adopt as a rule:** no signed URL in any log, message or analytics payload. Plan file #6
+covers the one existing instance.
+
+**Final count: 13 source files and 1 test — unchanged.** The work shrinks rather than grows,
+because the migration and backfill the plan left open turn out to be unnecessary.
+
+### 10. Tests
+
+Existing: `tests/integration/voiceStudio.integration.test.js` — `:883` and `:913` break (they
+assert the unsigned URL shape), `:809` passes, `:952` unaffected. Four new cases, using the
+`setMedia()` seam so none of them touches S3:
+
+| Case | Asserts |
+|---|---|
+| **Successful delivery** | `listTakes` and `playableApprovals` return an `audio_url` carrying a signature, derived from `s3_key`, and **no `s3_key`** in either payload (covers R-C) |
+| **Expired URL** | given a signer returning an expired URL, one refresh per (identifier, URL) pair and **no second attempt** — the loop guard, asserted on call count, not on timing |
+| **Unauthorized access** | the handlers still refuse without a token and without ADMIN **before** any signer call — asserted as *signer not called*, so a future refactor cannot sign first and check later |
+| **Missing object** | a `null`/absent `s3_key` yields `audio_url: null` and no signer call, and the client surfaces the existing message rather than a broken element |
+
+The unauthorized case is the one worth having: it fails if signing ever moves ahead of the
+authorization check, which is the single way this change could expose private media.
+
+### Risk assessment
+
+| Risk | Severity | Status |
+|---|---|---|
+| Plan file #5 violates `NOT NULL` | **was high** | **removed** by R-A before any code was written |
+| A signed URL persisted into stored data | high if present | **absent** — verified, no save path carries `audio_url` |
+| Authorization bypassed by signing before checking | high | guarded by the "signer not called" test |
+| Signed URL leaked via a log | medium | one known site, already in scope; adopted as a rule |
+| Caching defeated for audio | low | accepted and stated |
+| Two signing helpers coexist | low | stated; cleanup optional and separate |
+| Production behaviour changes | **none** | a presigned GET works on a public bucket too |
+
+### Acceptance criteria
+
+| # | Criterion |
+|---|---|
+| S1 | Voice Studio, Episode Editor and Teleprompter all play a take from the private sandbox — **A4** |
+| S2 | No payload from any voice endpoint contains `s3_key` |
+| S3 | An expired URL triggers exactly one refresh per (identifier, URL); a second failure stops |
+| S4 | Identity, association, approval state and selection survive a refresh — structurally, every refresh path is a GET |
+| S5 | `publicUrl` is unchanged and the raw-clip and thumbnail paths behave as before |
+| S6 | No migration ran and no row changed — `script_voice_clips.url` still populated on new rows |
+| S7 | Reverting the application change restores current behaviour with no data step |
+| S8 | No signed URL appears in any log or error message |
+
+### The synthetic fixture procedure — prepared, not executed
+
+**Through the application's own API only. No raw INSERT, no invented shortcut**, per Evoni's
+standing instruction. Nothing below is authorized yet.
+
+| # | Step | Mechanism | Stop condition |
+|---|---|---|---|
+| F1 | create a development episode | existing episode-create route, signed in as ADMIN at `https://dev.primepisodes.com` | creation refused |
+| F2 | attach a script with at least one line in **beats 1-14** | `POST /:episodeId/scripts` (`episodes.js:1010`) — the beat range is enforced at `voiceStudioService.js:496` | no line appears in Voice Studio |
+| F3 | generate a synthetic WAV **on Evoni's machine**, not on the box | any local tool; a plain tone, no voice, no personal content | — |
+| F4 | upload it through the existing **Upload** button | `LineDetail.jsx:228-230`, `kind: 'uploaded'` — a first-class feature, not a test seam | 503 (bucket unset) or `AccessDenied` ⇒ stop, D1 regressed |
+| F5 | approve through the normal ADMIN flow | unchanged approval path | — |
+| F6 | record the episode id in the register | makes the whole fixture set addressable by one key prefix for retention | — |
+
+**Notes.** The object lands at `episodes/<episodeId>/voice/sources/<sha256>.wav` in the sandbox,
+and because the key is the content hash, re-uploading the same file is idempotent — F4 can be
+repeated safely. The episode exists **only in the dev box's local Postgres**; production is not
+touched, and a dev-data refresh will erase it, which is the correct lifetime for a fixture. **F1-F5
+are mutations of dev data and need separate authorization.** A4 will still fail at F5 until signed
+delivery ships — the fixture is what makes A1, A2, A3, A5 and A7 testable.
+
+### Standing
+
+**Review complete, nothing implemented.** The plan is sound in shape, had one runtime defect, and
+needs no migration. **13 source files, 1 test, three refinements (R-A, R-B, R-C).** The sandbox is
+still private; no IAM, S3 or configuration change was made. D1 closed. D2 closed. VP9 alpha
+verified. Production untouched. Phase 1C **NO-GO**.
