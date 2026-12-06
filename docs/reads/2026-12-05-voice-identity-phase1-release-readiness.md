@@ -5057,3 +5057,182 @@ have nothing to reference, but it was not measured.
 
 Phase 1B suspended. Package v3 unrun. No flag change recommended or proposed; the
 finding is filed for review. Nothing on either box has been changed by any session.
+
+## Legacy Script-tab recordings: schema, code paths, and the authorized query (2026-12-06)
+
+Authorized by Evoni, 2026-12-06: one read-only production inventory of
+`script_voice_clips`, a direct catalog RLS check on the five Voice Studio tables, and a
+code review of what each role sees. Prepared and validated here; the production
+readings are Evoni's to take.
+
+### Correction to this read: the non-ADMIN claim was wrong
+
+Earlier sections of this read say the open gate took the legacy clips away from
+signed-in non-admins. **That is wrong and is withdrawn.** Reading legacy clips has been
+ADMIN-only since Evoni's ruling of 2026-11-22
+(`docs/audit/F-AUTH-1_ScriptReads_AdminOnly_Amendment2_2026-11-22.md`), stated at
+`src/routes/scriptVoiceClipRoutes.js:13` and enforced at `:80`:
+
+```js
+router.get('/:episodeId', requireAuth, authorize(['ADMIN']), async (req, res) => {
+```
+
+A non-admin is refused 403 whether the gate is open or closed, so the gate takes
+nothing from them that they had. The state is identical either way, and provably so:
+`isNotReady` (`frontend/src/lib/voiceClipsApi.js:20`) is true only for
+`409 MIGRATION_PENDING`, so a 403 falls to `setVoiceReady(null)`
+(`EpisodeScriptTab.jsx:1505`) — the same `null` the gate produces by never making the
+call at all. **The affected user is the ADMIN, not the non-admin.**
+
+### What each role sees on the Script tab with Voice Studio enabled
+
+| | gate closed | gate open (now) |
+| --- | --- | --- |
+| **ADMIN** | `voiceClipsApi.list` runs, legacy clips listed and playable, `voiceReady = true` | list never called; `voiceReady = null`, `byLine` empty; **no legacy clips**; Voice Studio entry points shown instead, and it holds no rows |
+| **non-ADMIN** | list runs, 403, `voiceReady = null`, no clips | list never called, `voiceReady = null`, no clips — **identical** |
+| **anonymous** | 401 before any data | 401 before any data |
+
+The mechanism is `EpisodeScriptTab.jsx:1501`, which is not admin-gated — the mode
+decides for everyone:
+
+```js
+voiceStudioMode().then((mode) => (mode === 'off' && live ? voiceClipsApi.list(episodeId) : null))
+```
+
+The Teleprompter does the same, explicitly
+(`TeleprompterReader.jsx:693`): `const legacyVoice = !!voiceEpisode && studioMode ===
+'off';`, with the comment "Only while Voice Studio is off: with it on, the old clips
+are neither played nor shown." And `useApprovedTakes.js:47` fails closed: on any mode
+other than `on` it sets `list(null)` and never falls back to the legacy clips.
+
+### Other read or playback paths while Voice Studio is enabled (item 6)
+
+One, and no UI uses it. `GET /api/v1/script-voice-clips/:episodeId` is `requireAuth +
+authorize(['ADMIN'])` and is **not** wrapped in the `frozen` middleware
+(`scriptVoiceClipRoutes.js:80`), so it still returns the rows to an admin. But with the
+gate open neither the Script tab nor the Teleprompter calls it, so nothing surfaces it.
+The data is reachable only by a direct API call.
+
+Writes are deliberately refused while the gate is open — `POST` and `DELETE` carry
+`frozen` (`:91`, `:120`), answering `409 VOICE_CLIPS_FROZEN`:
+
+```js
+const frozen = (req, res, next) => {
+  if (!voiceStudioOn()) return next();
+  return res.status(409).json({ success: false, error: FROZEN, code: 'VOICE_CLIPS_FROZEN' });
+};
+```
+
+`:68` records the authority: "While Voice Studio is on, lines are recorded there; the
+old clips are frozen (Evoni, 2026-10-28)." **Freezing is the designed behaviour of
+activation, authorized on 2026-10-28.** It is not a defect. What is in question is
+whether the activation that triggers it was decided.
+
+### `script_voice_clips` schema, confirmed before querying (item 2)
+
+From `latest-db-snapshot.md:3858`, production's own catalog:
+
+```
+id uuid | episode_id uuid | beat_number integer | line_index integer | speaker varchar
+line_text text | s3_key text | url text | content_type varchar | duration_seconds numeric
+file_size_bytes bigint | created_by varchar
+created_at timestamptz not null default now() | updated_at timestamptz | deleted_at timestamptz
+index script_voice_clips_one_live_per_line: unique (episode_id, beat_number, line_index) WHERE deleted_at IS NULL
+```
+
+Soft delete is supported, so the soft-deleted count is available. The unique partial
+index means at most one live clip per line, so a replaced clip is soft-deleted rather
+than overwritten and remains countable.
+
+`line_text`, `s3_key`, `url` and `created_by` are **never selected** by the query
+below: no transcript content, no media URL, no user identity.
+
+### The RLS check has a positive control (item 4)
+
+A catalog query that cannot see RLS would report "no RLS" either way, so it was
+validated against a cluster with RLS deliberately enabled on one of the six tables:
+
+```
+           table_name           | rls_enabled | rls_forced | policies
+--------------------------------+-------------+------------+----------
+ line_voice_approvals           | t           | f          |        1   <- positive control
+ line_voice_associations        | f           | f          |        0
+ line_voice_candidate_revisions | f           | f          |        0
+ line_voice_candidates          | f           | f          |        0
+ script_voice_clips             | f           | f          |        0
+ voice_source_assets            | f           | f          |        0
+```
+
+It detected the one and reported the others correctly. So an all-`f`, all-`0` reading
+on production is a measurement, not a blind spot. This is a direct catalog reading and
+is independent of the earlier repository grep.
+
+### Validated aggregates
+
+Against a fixture of 5 clips over 3 episodes — 3 live, 2 soft-deleted, one of them a
+replaced clip older than its replacement:
+
+```
+ rows_total | rows_live | rows_soft_deleted | episodes_with_live_clips | episodes_any
+          5 |         3 |                 2 |                        2 |            3
+ earliest_surviving 2026-10-29 | latest_surviving 2026-11-15
+ earliest_live      2026-10-30 | latest_live      2026-11-15
+```
+
+### The authorized procedure
+
+Same hardened wrapper as `6064e55ce`: subshell scoping for the credentials, `psql -X`,
+`BEGIN READ ONLY`, `statement_timeout 30s`, `idle_in_transaction_session_timeout 60s`.
+Run the preflight from that section first and stop unless it reports database
+`episode_metadata`, role `prime_readonly`, `txn_read_only on`, all role attributes `f`,
+`SELECT` only and no insert/update/delete.
+
+```bash
+(
+set -u
+v() { sed -n "s/^$1=//p" "$2" | head -1 | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"; }
+cd /home/ubuntu/episode-metadata || exit 1
+export PGHOST=$(v DB_HOST .env) PGPORT=$(v DB_PORT .env) PGDATABASE=$(v DB_NAME .env)
+export PGPORT=${PGPORT:-5432}
+export PGUSER=$(v DB_USER /home/ubuntu/.episode-readonly.env)
+export PGPASSWORD=$(v DB_PASSWORD /home/ubuntu/.episode-readonly.env)
+[ "$(v DB_SSL .env)" = "false" ] || export PGSSLMODE=require
+psql -X -v ON_ERROR_STOP=1 -P pager=off <<'SQL'
+SET statement_timeout = '30s';
+SET idle_in_transaction_session_timeout = '60s';
+BEGIN READ ONLY;
+SELECT current_database() AS database, current_user AS role, current_setting('transaction_read_only') AS txn_read_only;
+\echo === D. row-level security, from the catalog ===
+SELECT c.relname AS table_name, c.relrowsecurity AS rls_enabled, c.relforcerowsecurity AS rls_forced,
+       (SELECT count(*) FROM pg_policies p WHERE p.schemaname = n.nspname AND p.tablename = c.relname) AS policies
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = 'public' AND c.relname IN ('voice_source_assets','line_voice_candidates','line_voice_candidate_revisions','line_voice_associations','line_voice_approvals','script_voice_clips')
+ORDER BY 1;
+\echo === E. legacy Script-tab recordings, aggregates only ===
+SELECT count(*) AS rows_total,
+       count(*) FILTER (WHERE deleted_at IS NULL) AS rows_live,
+       count(*) FILTER (WHERE deleted_at IS NOT NULL) AS rows_soft_deleted,
+       count(DISTINCT episode_id) FILTER (WHERE deleted_at IS NULL) AS episodes_with_live_clips,
+       count(DISTINCT episode_id) AS episodes_any,
+       min(created_at) AS earliest_surviving, max(created_at) AS latest_surviving,
+       min(created_at) FILTER (WHERE deleted_at IS NULL) AS earliest_live,
+       max(created_at) FILTER (WHERE deleted_at IS NULL) AS latest_live
+FROM script_voice_clips;
+\echo === F. legacy recordings by creation date ===
+SELECT created_at::date AS day, count(*) AS n_total, count(*) FILTER (WHERE deleted_at IS NULL) AS n_live, count(DISTINCT episode_id) AS episodes
+FROM script_voice_clips GROUP BY 1 ORDER BY 1;
+COMMIT;
+SQL
+)
+```
+
+Counts and dates only. It reads `script_voice_clips` plus `pg_class`, `pg_namespace`
+and `pg_policies`. No recording, transcript, media URL, user identity or credential is
+selected. Nothing is written, no configuration touched, no process started.
+
+### Status
+
+Phase 1B suspended. Neither flag changed. The recommendation on a product correction
+is held until the counts are in: if `rows_live` is 0 the open gate is hiding nothing
+and only the activation decision is at issue; if it is non-zero, that many recordings
+over that many episodes are currently unreachable from any UI.
