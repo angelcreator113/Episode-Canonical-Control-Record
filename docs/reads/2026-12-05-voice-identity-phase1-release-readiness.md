@@ -7826,3 +7826,234 @@ Read-only. No IAM, bucket policy, code, flag or infrastructure change. No upload
 delete, recording, worker, provider or deployment. Production flags unchanged:
 Voice Studio ON and ADMIN-only, Voice From Footage OFF. Development real-audio
 testing remains NO-GO.
+
+---
+
+## PRIVATE AUDIO DELIVERY: proposal for approval (2026-12-06)
+
+Evoni's decision: *"Voice Studio source recordings and approved takes must remain
+private. ADMIN playback should use authenticated access to obtain short-lived
+signed S3 URLs."* Read-only investigation and a targeted implementation proposal
+only. Nothing below is implemented.
+
+### Item 2 — every path that makes or consumes a voice audio URL
+
+**Three producers, not two.** The third is outside Voice Studio and a diff
+confined to `voiceStudioService.js` would miss it.
+
+| # | Producer | Line | Serves | Auth |
+|---|---|---|---|---|
+| P1 | `playableApprovals` | `voiceStudioService.js:924` | `/playable` → Teleprompter | `...admin` (`voiceStudioRoutes.js:106`) |
+| P2 | `listTakes` | `voiceStudioService.js:1013` | `/studio`, `/takes` → Voice Studio audition | `...admin` (`:96`, `:108`) |
+| P3 | **`loadEditIn`** | `episodeEditService.js:518-519` | the Episode Editor's own take list | `...admin` (`episodeEditRoutes.js:83`) |
+
+P1 and P2 both route through `sourceUrl` (`voiceStudioService.js:998`) →
+`media().url` (`:107`) → `rawClipMedia.publicUrl`. **P3 requires
+`rawClipMedia.publicUrl` directly** and does not pass through `sourceUrl` at all.
+
+Consumers:
+
+| Consumer | Code | Behaviour |
+|---|---|---|
+| Teleprompter | `useApprovedTakes.js` → `teleprompterVoiceStudio.js:36` → `useLineVoice.js` | seeks to `in_ms`, stops at `out_ms` |
+| Voice Studio audition | `useAudition.js:29-39` | `new Audio()`, `a.src = url` |
+| Episode Editor | the `edit` payload from P3 | plays takes in the edit timeline |
+
+**All three producers are already behind `requireAuth + authorize(['ADMIN'])`.**
+Item 4 therefore needs no new endpoint and no new authorization check: the
+existing ADMIN gates are exactly the right place to mint a signed URL, because
+they already guard every response that carries one.
+
+### Item 3 — what `getSignedUrl` actually is
+
+Two corrections to the premise, both worth stating before anything is built on it.
+
+**(a) The method Evoni named is a wrapper, and the wrapper is SDK v2.**
+`S3Service.js:61` exposes **`getPreSignedUrl(bucket, key, expiresIn = 3600, extraParams)`**;
+`getSignedUrl` at `:71` is the raw AWS SDK **v2** call inside it
+(`require('aws-sdk')` at `:5`). The voice path is SDK **v3**
+(`rawClipMedia.js:35`, `@aws-sdk/client-s3`). Reusing `S3Service` would drag a
+second, end-of-life SDK and a second S3 client — with its own credential
+resolution (`S3Service.js:10-14` passes `accessKeyId`/`secretAccessKey` from env
+rather than using the instance role) — onto a path that already has a working
+client.
+
+**(b) The repository already contains the pattern Evoni is asking for, in v3.**
+`rawClipMultipart.js:186`:
+
+```js
+const readLink = (key) => getSignedUrl(media.getS3(), new GetObjectCommand({ Bucket: requireAssetBucket(), Key: key }), { expiresIn: 10 * 60 });
+```
+
+Same bucket resolver, the same `getS3()` client `rawClipMedia` already uses to
+upload, `@aws-sdk/s3-request-presigner` (a declared dependency at
+`package.json:68`, installed), and a ten-minute expiry. `s3AIService.js:99` and
+`AssetService.js:1394` use it too.
+
+**Recommendation, against the stated preference and with the reason given:** use
+the **v3 presigner as `rawClipMultipart.js:186` already does**, not
+`S3Service.getPreSignedUrl`. It is not a second delivery system — it is the same
+one, already in this repository, already used on this bucket, already on the
+client that wrote the object. It is strictly less new code than the v2 route and
+it avoids a second credential chain. If Evoni prefers `S3Service` anyway, it
+works; this is a recommendation, not an objection.
+
+**Seeking:** a presigned GET signs the method, bucket, key and expiry — not the
+`Range` header. The browser's `currentTime` assignment issues a ranged GET to the
+same URL, which S3 honours. `useLineVoice.js:57` therefore keeps working
+unchanged. **One caveat that must be designed for:** when the signer holds
+*temporary* credentials (an instance role), the URL dies at
+`min(expiresIn, remaining session-token lifetime)`, which can be far shorter than
+requested. The expiry cannot be treated as guaranteed.
+
+### Item 8 — expiry during long sessions is already handled
+
+This was the part I expected to be hard, and the machinery already exists,
+written for a different reason and exactly right for this one.
+
+`useApprovedTakes.js:94-98`:
+
+```js
+const onFailed = useCallback((approvalId, url) => {
+  if (!approvalId || retriedRef.current.has(approvalId)) return;
+  retriedRef.current.add(approvalId);
+  if (url) failedUrlRef.current.add(url);
+  refresh();
+}, [refresh]);
+```
+
+An audio element that fails to load triggers `refresh()`, which re-fetches
+`/playable` and would mint a **fresh signed URL**. `:109` makes a take whose URL
+failed take the new object rather than keep the stale one. `:83` refreshes when
+the tab becomes visible again, and `:89-91` resets the retry guard on every Play.
+
+So an expired URL in the Teleprompter already self-heals on the next play attempt,
+with one retry per approval per cycle to prevent a loop. **No new refresh
+mechanism is needed.** Two residual gaps to cover in the proposal rather than
+assume away: a URL that expires *mid-playback* produces a stall rather than an
+`onerror` in some browsers, and the Voice Studio audition (`useAudition.js`) has
+no equivalent retry — it sets `error` and stops.
+
+### Item 5 — one line leaks a URL today
+
+`useAudition.js:39`:
+
+```js
+a.onerror = () => { console.error('[useAudition] audio failed to load:', url); … };
+```
+
+With unsigned URLs this logs a key. With signed URLs it would print a **working
+credential** to the browser console, where it persists in the log and in any
+console capture. It must become `console.error('[useAudition] audio failed to
+load')` with no second argument, or log `take.id` instead.
+
+`S3Service.js:72` logs `{ bucket, key, expiresIn }` and **not** the URL — already
+correct. No signed URL is persisted anywhere: `audio_url` is computed per
+response at P1/P2/P3 and never written to a column, so "not saved as media
+identity" holds by construction. `s3_key` remains the identity.
+
+### Item 6 — what must NOT change
+
+`publicUrl` has a wide blast radius and almost all of it is legitimately public:
+
+| Caller | Content | Must stay public |
+|---|---|---|
+| `episodePoseMedia.js:66,71` | character poses | yes |
+| `rawClipMedia.js:151` | raw clip media | yes |
+| `rawClipMultipart.js:145,248` | uploaded clip parts | yes |
+| `websiteSlotService.js:82…390` | website video, posters, captions | **yes — public site** |
+| `pulseRecap.js:229` | recap media | yes |
+| `voiceStudioService.js:107` | **voice sources** | **no — must become signed** |
+| `episodeEditService.js:519` | **voice takes in the editor** | **no — must become signed** |
+
+**A global replacement of `publicUrl()` would break the public website.** The
+change must be confined to the two voice call sites. No impact analysis of a
+global swap is offered because no global swap is proposed.
+
+### Items 1 and 7 — still unmeasured
+
+The production configuration checks have not been run; they need Evoni on the
+production read-only path. They do **not** gate the proposal's shape — signing is
+required whatever they return — but they decide one thing: whether the bucket
+must *also* be narrowed.
+
+- If anonymous `GetObject` is **denied** today, signing alone fixes playback and
+  nothing about the bucket changes.
+- If it is **allowed**, signing the voice URLs is not sufficient on its own —
+  anyone who already knows or can guess a voice key keeps direct access. The
+  narrow correction is then a bucket-policy `Deny` on
+  `arn:aws:s3:::episode-metadata-storage-dev/episodes/*/voice/*` for anonymous
+  principals only, which leaves poses, clips and website media untouched because
+  none of them live under a `/voice/` segment. That is a bucket-policy change and
+  is **not authorized**; it is recorded as the shape of the fix, for a separate
+  decision.
+
+### Item 9 — the minimal implementation proposal
+
+**Not authorized; this is the proposal.** Four files, no new module, no new
+endpoint, no new table, no new dependency.
+
+1. **`src/services/rawClipMedia.js`** — export a `signedReadUrl(key, { expiresIn })`
+   beside `publicUrl`, built exactly as `rawClipMultipart.js:186` builds
+   `readLink`. ~4 lines. Nothing existing changes.
+2. **`src/services/voiceStudioService.js:107`** — `url:` returns
+   `signedReadUrl(key)` instead of `publicUrl(key)`. `sourceUrl` (`:998`) and its
+   two callers (`:924`, `:1013`) become `await`-ing; both are already inside
+   `async` functions.
+3. **`src/services/episodeEditService.js:518-519`** — swap `publicUrl` for
+   `signedReadUrl` and await the map.
+4. **`frontend/src/components/VoiceStudio/useAudition.js:39`** — drop `url` from
+   the error log.
+
+Expiry: **15 minutes**, longer than `rawClipMultipart`'s 10 because an audition
+can sit open, short enough to be useless if copied. The real ceiling is the
+instance-role session token, so the refresh path matters more than the number.
+
+Optionally, and only if a mid-playback stall is observed in testing: give
+`useAudition` the same `onFailed` → refetch behaviour the Teleprompter already
+has. Left out of the minimal diff deliberately — it should be added on evidence,
+not on anticipation.
+
+**Regression tests**
+
+| Test | Asserts |
+|---|---|
+| `playable` returns a signed URL | the host is the bucket, the path is the key, and `X-Amz-Signature` and `X-Amz-Expires` are present |
+| the URL is never persisted | no column holds it; two successive reads of the same take return **different** URLs |
+| `listTakes` and `loadEdit` sign too | all three producers, so P3 cannot regress silently |
+| public media is untouched | poses, website slots and raw clips still return an unsigned `publicUrl` |
+| unauthenticated callers get nothing | `/playable`, `/studio`, `/takes` and the editor route still 401 without a session, 403 for a non-ADMIN |
+| expiry self-heals | `onFailed` re-fetches and the take takes the fresh URL (`useApprovedTakes.js:109`) |
+| no URL in logs | `useAudition`'s error path logs no URL |
+| seeking works | a ranged GET against a presigned URL succeeds |
+
+**Security checks:** no signed URL in any log, on either side; no signed URL in a
+database column or in `ids.json`-style artefacts; every producer behind ADMIN;
+expiry present and short; the `/voice/` prefix is the only thing that changes
+delivery; and a signed URL for one episode's key grants nothing for another.
+
+**Deployment and rollback:** ship through the Deploy workflow, which snapshots
+first. The change is read-path only — no migration, no data change, no flag — so
+rollback is a redeploy of the previous commit and takes effect immediately for
+every new request. Already-issued signed URLs continue to work until they expire,
+which is the desired behaviour during a rollback rather than a problem. If the
+bucket turns out to deny anonymous reads today, this change *restores* playback
+rather than risking it; if it allows them, playback is unaffected and only the
+exposure narrows.
+
+### Item 10 — the development blockers stand
+
+| Blocker | Status |
+|---|---|
+| **D1** no isolated development S3 bucket | open; `episode-metadata-storage-dev` is **production** and must never be chosen |
+| **D2** ffprobe missing on `i-016395bb5f7a51a0b` | open |
+
+Neither is affected by this proposal, and neither is authorized to be fixed.
+
+### Status
+
+Read-only. No code change, no IAM, no bucket policy, no infrastructure, no
+deployment, no flag change, no recording, no upload, no deletion, no worker, no
+provider. Production unchanged: Voice Studio ON and ADMIN-only, Voice From
+Footage OFF. **Phase 1C real-audio testing remains NO-GO** until the storage and
+delivery safeguards are in place.
