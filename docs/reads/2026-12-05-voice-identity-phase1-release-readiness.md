@@ -13166,3 +13166,82 @@ existing asset references.
 Architecture preserved: no new media-processing system, no second storage abstraction, no code
 change proposed. R1-R3 untouched. **D2 CLOSED.** **D1** awaiting the usage ruling and approval.
 Production untouched. Phase 1C **NO-GO**.
+
+---
+
+## VP9 ALPHA RESOLVED: the cutout preserves transparency; my test picked the wrong decoder
+
+Filed 2026-12-06. Read-only investigation on the development instance only, at Evoni's request.
+**The green-screen implementation was not modified.** Temp files only, deleted by the command.
+This never blocked Phase 1C and does not now.
+
+### The question
+
+Post-install check 4c at `826d8a7fb` reported `pix_fmt: yuv420p` from a chain that ends in
+`format=yuva420p` and encodes with `-pix_fmt yuva420p`. I recorded it as unresolved with two
+candidate explanations rather than calling it a pass.
+
+### First round: the two signals disagreed
+
+```
+=== metadata ===
+"codec_name": "vp9", "pix_fmt": "yuv420p", "tags": { "alpha_mode": "1" }
+=== decoded alpha (0=transparent, 255=opaque) ===
+255 255 255 255 255
+```
+
+A declared alpha layer and a fully opaque decode cannot both be the whole story, so neither was
+reported as the answer.
+
+### Second round: forcing the decoder separates them
+
+```
+=== vp9 decoders available ===
+ VFS..D vp9                  Google VP9
+ V..... libvpx-vp9           libvpx VP9 (codec vp9)
+ ...
+=== default decoder ===
+   (empty — stderr: "[Parsed_alphaextract_0] Requested planes not available.")
+=== forced libvpx-vp9 decoder ===
+   1   1   0   1   1   0   0   0   0   0   0   0   0   0   0   0
+```
+
+**Conclusive, in two ways at once.** Under ffmpeg's default native `vp9` decoder, `alphaextract`
+does not merely read opaque values — it **fails to configure**, reporting *"Requested planes not
+available"*, because that decoder hands downstream a frame with no alpha plane at all. Under the
+forced `libvpx-vp9` decoder the same file yields alpha bytes of `1, 1, 0, 1, 1, 0, 0 …` —
+essentially zero, i.e. **fully transparent**, which is exactly right for a frame of pure green
+that has been keyed out.
+
+### Finding
+
+**The existing green-screen output preserves alpha. No remediation issue is necessary.**
+
+`chromakeyArgs` (`rawClipsService.js:768-785`) produces a WebM that carries a real alpha layer,
+declared by `alpha_mode: "1"` and decodable to transparent pixels. Browsers decode VP9 through
+libvpx, so transparency reaches the viewer.
+
+**The defect was in my test, not in the pipeline.** Both earlier signals — `pix_fmt: yuv420p` in
+check 4c and the YAVG of 255 — were artifacts of ffmpeg selecting its native VP9 decoder, which
+ignores WebM alpha. Neither was evidence about the encoded file. Recorded plainly because check
+4c was filed as an open question against the green-screen feature, and that question is now
+answered in the feature's favour.
+
+A note on the probe convention, for anyone reading `pix_fmt` from a cutout later: **ffprobe will
+report `yuv420p` for a VP9-alpha WebM**. The alpha is in the `alpha_mode` stream tag, not in
+`pix_fmt`. Reading `pix_fmt` alone will always look like alpha is missing.
+
+### One residual, named but not a defect today
+
+Nothing in `rawClipMedia.js`, `rawClipsService.js` or `rawClipMultipart.js` re-decodes a stored
+cutout: the `.webm` is written once and served. So the decoder-selection trap is not currently
+reachable in application code. **If any future work re-encodes or re-processes a cutout
+server-side, it must pass `-c:v libvpx-vp9` on the input** or alpha will be silently dropped —
+exactly as it was in my test. Recorded as a hazard for future work, not as an issue to file, and
+deliberately not folded into R1-R4.
+
+### Standing
+
+No code modified, no green-screen behaviour changed, nothing installed, no production contact.
+**D2 CLOSED.** **D1** audited at `8321a4846`, proposal filed, awaiting the dev-box asset-usage
+ruling and approval. Phase 1C **NO-GO**.
