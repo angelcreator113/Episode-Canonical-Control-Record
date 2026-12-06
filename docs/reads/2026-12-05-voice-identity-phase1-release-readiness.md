@@ -12656,3 +12656,187 @@ finding above. **D3** measured. **D4 COMPLETE.** **D5a** unproven. **D5b-dev** u
 **D5b-prod** P1-P3 specified and unexecuted; **P4 NOT TESTED, residual by decision.**
 
 Phase 1C **NO-GO**.
+
+---
+
+## FINAL SAFETY CHECKS: all six pass, and the size measurement changes the A/B argument
+
+Filed 2026-12-06. Evoni ran the remaining read-only checks from her laptop. **Nothing was
+installed, downloaded, written or restarted.** All six of her checks are now answered by
+measurement or by code. The install is **not** performed and remains unauthorized.
+
+### 1. Complete simulation totals — measured
+
+`apt-get -s` on this apt version prints neither `Need to get` nor `After this operation`, so the
+figures were taken two other read-only ways:
+
+```
+=== download size ===
+64711213
+
+=== installed size KiB ===
+183472
+```
+
+- **Download: 64,711,213 bytes ≈ 61.7 MiB**, from `apt-get install --no-install-recommends
+  --print-uris -y ffmpeg`, which resolves and prints the download list without fetching
+  anything.
+- **Additional disk: 183,472 KiB ≈ 179 MiB**, summing `Installed-Size` from the metadata of the
+  exact pinned versions the simulation selected.
+- Transaction shape, from the earlier run: **123 newly installed, 0 upgraded, 0 to remove**,
+  31 unrelated packages held back untouched.
+
+**This corrects the audit in the opposite direction too.** At `5aa2bdfe8` I described the
+recommends set as "the difference between a few hundred MB and potentially over a gigabyte".
+The real transaction is **62 MiB down, 179 MiB on disk** — against 12 GB free, that is about
+**1.5% of available space**. The package *count* is large; the *footprint* is not. My earlier
+framing overstated the cost in both directions, and the decision should rest on these numbers.
+
+### 2. Space and inodes — PASS
+
+```
+/dev/root        20G  7.8G   12G  41% /
+/dev/root      2580480 257307 2323173   10% /
+apt cache now: 60M
+```
+
+12 GB free against a 179 MiB install, and **2,323,173 free inodes** against perhaps fifteen
+thousand new files. Neither is close to a constraint. `/tmp` is on this same filesystem, so the
+apt cache, the installed files and ffmpeg's future temp output share one pool — still ample,
+and `apt-get clean` reclaims the cache afterwards.
+
+### 3. Security updates for universe — answered, with a caveat against Option A
+
+```
+Package: unattended-upgrades / Status: install ok installed
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+  "${distro_id}:${distro_codename}";
+  "${distro_id}:${distro_codename}-security";
+  "${distro_id}ESMApps:${distro_codename}-apps-security";
+  "${distro_id}ESM:${distro_codename}-infra-security";
+pro: "attached": false
+```
+
+Automatic daily security updates are **on**, and the allowed origins include
+`jammy-security`, which `apt-cache policy` showed as a source for this package — so universe
+security updates will be applied automatically once installed.
+
+**But the instance is not attached to Ubuntu Pro**, so both ESM origins are configured and
+inert. Canonical's full security maintenance covers *main*; **`ffmpeg` is in universe, which is
+community best-effort without `esm-apps`.** Option A is therefore "automatically patched, on a
+best-effort basis" — not "Canonical-maintained". Recorded because Option A was preferred partly
+on maintenance grounds, and that ground is weaker than the audit implied. It is still
+materially better than an untracked static binary.
+
+### 4. Package hooks that could restart services — PASS, on structure rather than on mode
+
+`needrestart` **is installed** and its dpkg hook `99needrestart` is present. Its restart mode is
+**not configured**:
+
+```
+/etc/needrestart/needrestart.conf:38:#$nrconf{restart} = 'i';
+--- conf.d ---
+-rw-r--r-- 1 root root  241 Sep 10  2025 README.needrestart
+```
+
+Line 38 is **commented out**, and `/etc/needrestart/conf.d/` contains only its README — **no
+override anywhere**. So needrestart runs on its built-in default, which that commented line
+documents as `'i'`, interactive.
+
+**The mode does not decide the outcome here, and that is the stronger argument.** needrestart
+restarts services that are still mapping library files which an upgrade has **replaced or
+deleted**. This transaction installs **123 new packages and upgrades none** — no file any
+running process has open is touched. There is nothing for needrestart to detect, whatever mode
+it would use if there were.
+
+Belt and braces, if Evoni wants the mode removed from the equation entirely rather than argued
+away: prefixing the install with `NEEDRESTART_MODE=l` forces list-only behaviour. That is an
+environment variable on the one command, not a configuration change, and it would want a
+one-line read-only confirmation that this needrestart build honours it before being relied on.
+Not required by the evidence; offered because the evidence is an argument rather than a
+measurement.
+
+Other hooks in `/etc/apt/apt.conf.d/` are the stock set — `01autoremove`,
+`02autoremove-postgresql`, `10periodic`, `15update-stamp`, `20apt-esm-hook.conf`, `20archive`,
+`20auto-upgrades`, `20packagekit`, `20snapd.conf`, `50command-not-found`,
+`50unattended-upgrades`, `70debconf`, `99needrestart`, `99update-notifier`. None restarts a
+service on a plain `install` of new packages.
+
+### 5. No rendering job or worker can activate — PASS, measured and by code
+
+```
+=== worker gate ===
+GENERATION_WORKER_ENABLED-not-set
+```
+
+`workerStartup.js:59-62` requires the value to be exactly `"true"`:
+
+```js
+if (String(env.GENERATION_WORKER_ENABLED || '').trim().toLowerCase() !== 'true') {
+  return { action: 'disabled', message: 'Generation worker is disabled …' };
+```
+
+and `src/workers/start.js` reaches that decision **before** `videoRenderer` (Bull/Redis) or
+`sceneGenerationWorker` is required. The variable is unset, an install sets no variable and
+restarts nothing, so the gate cannot change state. `episode-worker` showing `online` in pm2 is
+the documented keep-alive, not activity.
+
+### 6. pm2 resolves `/usr/bin` without configuration changes — PASS, measured
+
+```
+episode-api    /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+episode-worker /home/ubuntu/.nvm/versions/node/v20.20.0/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+```
+
+**`/usr/bin` is on both processes' PATH.** With `rawClipMedia.js:40-41` defaulting to the bare
+names and `:93-97` spawning with no shell, Node resolves them per spawn against this PATH — so
+the running `episode-api` will find `/usr/bin/ffmpeg` and `/usr/bin/ffprobe` with **no
+environment variable and no restart**. Nothing in the pm2 environment needs to change, which is
+what the approval conditions require.
+
+Noted in passing: `/usr/local/bin` precedes `/usr/bin` in both, so Option B would also have
+satisfied the no-config constraint. Recorded for completeness, not as advocacy.
+
+### Where this leaves Option A versus Option B
+
+My earlier recommendation of Option B rested partly on footprint. **The measurement weakens
+that argument substantially**: 179 MiB is not a meaningful imposition on a 12 GB filesystem, and
+the live concern reduces to 123 unused libraries as attack surface versus a single untracked
+binary with no update path. With `unattended-upgrades` active and `jammy-security/universe`
+reaching the package automatically, **Option A is now the better-supported choice on the
+evidence**, which agrees with Evoni's stated preference. The one honest caveat remains item 3:
+universe is community best-effort without Ubuntu Pro.
+
+### Remaining blockers
+
+**None technical.** Every check Evoni specified passes:
+
+| Check | Result |
+|---|---|
+| 1 Download / disk | 61.7 MiB / 179 MiB — **measured** |
+| 2 Free space / inodes | 12 GB, 2.32M inodes — **PASS** |
+| 3 Security updates | automatic; universe is best-effort, no Pro — **answered, with caveat** |
+| 4 Restart hooks | needrestart present, no override; **0 upgrades means nothing to restart** |
+| 5 Worker / rendering | `GENERATION_WORKER_ENABLED` unset — **cannot activate** |
+| 6 pm2 PATH | `/usr/bin` present in both — **no config change needed** |
+
+What remains is **Evoni's authorization**, not evidence. No install command is given in this
+entry.
+
+### Standing
+
+No production modification, no credential added or exposed, no package installed, no service
+restarted, no new media-processing system, no code modified, no worker enabled. R1-R3 filed as
+[#4018](https://github.com/angelcreator113/Episode-Canonical-Control-Record/issues/4018),
+[#4019](https://github.com/angelcreator113/Episode-Canonical-Control-Record/issues/4019),
+[#4020](https://github.com/angelcreator113/Episode-Canonical-Control-Record/issues/4020); R4
+remains an observation.
+
+Blockers: **D1** proposal filed, unapproved. **D2** OPEN — all preconditions pass, awaiting
+authorization and post-install functional verification. **D3** measured. **D4 COMPLETE.**
+**D5a** unproven. **D5b-dev** unproven. **D5b-prod** P1-P3 specified and unexecuted; **P4 NOT
+TESTED, residual by decision.**
+
+Phase 1C **NO-GO**, and stays NO-GO until the install and the required functional verification
+are both completed and separately approved.
