@@ -13245,3 +13245,316 @@ deliberately not folded into R1-R4.
 No code modified, no green-screen behaviour changed, nothing installed, no production contact.
 **D2 CLOSED.** **D1** audited at `8321a4846`, proposal filed, awaiting the dev-box asset-usage
 ruling and approval. Phase 1C **NO-GO**.
+
+---
+
+## D1 ENVIRONMENT & ASSET OWNERSHIP AUDIT: the "dev website" was production until 2026-11-10
+
+Filed 2026-12-06 at `d1f2e0777`. **Strictly read-only.** No code, database, S3, IAM,
+environment-variable, deployment or FFmpeg change. No production media contents were accessed.
+No credential, connection string, signed URL or secret value appears here. Phase 1C **NO-GO**.
+
+This answers Evoni's question — *did I create wardrobe, scene, character or other assets through
+the development website?* — and it **supersedes the recommendation I filed at `8321a4846`**, for a
+reason given in §5 below. Reused from `8321a4846` and not repeated: the call-site inventory, the
+`publicUrl()` finding and the server-side self-fetch finding.
+
+### Answer first
+
+**The question has an answer, and it is not "inconclusive".**
+
+Until 2026-11-10, `dev.primepisodes.com` **was the production box**, running against the
+production database and the production S3 buckets from a single `.env`. So anything Evoni made
+through the "dev website" before that date **is production data** — not a dev copy of it.
+There is nothing to isolate and nothing at risk of being orphaned.
+
+From 2026-11-10 the name moved to a separate box whose IAM role **cannot write to S3 at all**.
+So no asset object can have been created there either. The only thing the dev site can have
+changed since is **rows in a local throwaway copy** of the database.
+
+**Consequence for D1: the proposed change cannot strand existing development assets, because no
+development-only asset objects exist to strand.** Three qualifications in §6.
+
+### 1. Environment mapping
+
+| | Production | Development |
+|---|---|---|
+| Public URL | `primepisodes.com`, `www`, `api`, **`staging`** — all Route 53 aliases to one ALB | `https://dev.primepisodes.com` |
+| Entry path | ALB `primepisodes-alb` → TG `primepisodes-backend` → box port 3000 | nginx on the box → `127.0.0.1:3002` |
+| Instance | `episode-backend`, `i-02ae7608c531db485`, `54.163.229.144` | `episode-dev-backend`, `i-016395bb5f7a51a0b` |
+| Account / region | 637423256673 / us-east-1 | same account, same region, same subnet `subnet-08be1e132edba5bc5` |
+| Database | RDS `episode-control-dev` (misnamed; it is canon), PostgreSQL 17 | **local** PostgreSQL on the box, `episode_metadata`, owner `episode_dev` — a restored copy |
+| Frontend API base | `VITE_API_BASE`/`VITE_API_URL` unset ⇒ **relative** `/api/v1` (`frontend/src/config/api.js:7`) | identical — same build, same relative base |
+| S3 buckets | set in the box's `.env` | **"Not configured"** (runbook line 70) |
+| CDN | `CLOUDFRONT_DOMAIN`, read at 2 sites only (`Thumbnail.js:203`, `youtubeThumbnailService.js:85`) | not configured |
+
+All VERIFIED from the filed register (`docs/runbooks/dev-environment.md`;
+`docs/reads/2026-11-10-load-balancer-targets.md`; `Session_PE_Roster.md` PE #31;
+`F-Deploy-1_Box_Repo_Reconciliation_Session1_Result.md:6`), except the two rows marked below.
+
+**Three findings from the mapping that are worth naming on their own.**
+
+1. **`staging.primepisodes.com` is production.** VERIFIED. It is a Route 53 alias to the same ALB,
+   and *no ALB rule has a host condition* — so every host name on that load balancer reaches
+   `primepisodes-backend`, the production app. A hostname that reads as non-production is
+   production. If Evoni ever worked at `staging.`, she was working in production.
+2. **The frontend has no environment identity.** VERIFIED. `API_BASE_URL` defaults to `''` and the
+   same `dist` is served by both boxes, so **nothing on screen distinguishes the two sites but the
+   address bar.** This is the mechanical reason the owner cannot tell which she used, and it is a
+   fair reason — not an oversight on her part.
+3. **The dev deploy stages artifacts in the production media bucket.** VERIFIED:
+   `deploy-dev.yml` sets `DEPLOY_BUCKET: episode-metadata-storage-dev`, prefix `deploys/dev`, and
+   the runbook states production keeps its media in that bucket. Deploy tarballs only, never asset
+   media, and the prefix is disjoint from every asset key shape in §2 — but it is a real shared
+   resource between the two environments and belongs in the risk list (§4).
+
+**Fallback behaviour that could point development at production services.** VERIFIED by reading
+the code; the ranked list is in §5. The short form: with no bucket name set, four code paths fall
+back to a **hardcoded production bucket name**, the worst being
+`wardrobeImageService.js:26` → `'episode-metadata-storage-dev'` and
+`videoRenderer.js:24` → the same. Cognito is production's pool by design (Evoni, 2026-11-10), so
+**dev sign-in is a production credential**, and user identity in the dev database is production's.
+
+### 2. Asset workflow and storage mapping
+
+Bucket resolvers and call sites are at `8321a4846`. New here: key conventions and replace-vs-new.
+
+| Workflow | Route / page | Service | Key convention | Update = ? |
+|---|---|---|---|---|
+| Wardrobe images | `wardrobeController`, `wardrobeLibraryController` | `wardrobeImageService:260` | `wardrobe/<character>/<uuid>.<ext>` | **new object** (uuid) |
+| Scene sets / stills | `sceneSetRoutes`, `sceneStudioController` | `sceneGenerationService:253,407` | `scene-sets/<id>/stills/<ms>-<n>.jpg`, `scenes/dalle-edit-<ms>.png` | **new object** (ms) |
+| Character photos | `characterRegistry:1419` | `storePulseImage` | `characters/<id>/<kind>…` | **new object** |
+| Raw clips / cutouts | `rawClips*` | `rawClipsService:730` | `<prefix>/cutout-<stamp>-<rand>.webm` | **new object** |
+| Voice Studio sources | Voice Studio → `LineDetail` | `voiceStudioService:332,379` | `episodes/<id>/voice/sources/<sha256><ext>` | **content-addressed** |
+| Generic assets | `assets.js` | `AssetService:306` | `<folder>/<ms>-<assetId><ext>` | **new object** |
+
+**No workflow overwrites a distinct object.** VERIFIED across all six. Every key carries a uuid,
+a millisecond stamp or a content hash. The single same-key rewrite is a voice source whose
+**bytes are identical by construction** (the key *is* the sha256). This matters twice: it means no
+historical asset can have been silently replaced by a later edit, and it means **S3 versioning
+buys protection against a hazard this codebase does not have** (§7).
+
+**Can development reference production assets? Yes, by design.** VERIFIED. Stored URLs are
+absolute, in TEXT columns, and the dev box role holds `s3:GetObject`/`s3:ListBucket` on the five
+`-dev` buckets. Dev renders production media and **that is the current, working behaviour** —
+which is exactly why acceptance criterion A7 exists.
+
+### 3. Historical usage — determined, with the discriminators separated
+
+**A. Which environment handled the request?** **VERIFIED: the production box, for everything
+before 2026-11-10.** The chain, each link from the filed register:
+
+- `dev.primepisodes.com. A 300 → 54.163.229.144` was **the zone's only direct A record**
+  (`F-Deploy-1_Fix_Plan_v1.40.md:74`; PE #31, filed 2026-05-12, still OPEN).
+- `54.163.229.144` **is** `i-02ae7608c531db485`, the production box
+  (`F-Deploy-1_Box_Repo_Reconciliation_Session1_Result.md:6` names both together).
+- On that box, nginx pinned `dev.primepisodes.com → localhost:3002` and
+  `primepisodes.com → localhost:3000` (`Track_B_PM2_Topology_Formalization_Plan.md:28` ff.;
+  `F-Deploy-1_Finding_PM2_ProcessIdentity_Inversion_2026-06-14.md:51`).
+- **"One EC2 instance (54.163.229.144 / dev.primepisodes.com), one `.env` file, two PM2
+  processes… No staging environment"** (`F-AUTH-1_Fix_Plan_v2.37.md:3016`).
+- Evoni retired that site on 2026-11-10 (runbook, "The prod box's old dev site").
+
+Two PM2 processes, **one `.env`**. The ports differed; the bucket names and the database URL could
+not. So the "dev" site was a second front door onto production.
+
+**B. Which database recorded the operation?** **VERIFIED: production RDS**, for the same period
+and by the same single-`.env` fact. From 2026-11-05 the dev app was repointed to the box's local
+Postgres, and from 2026-11-10 that is what the dev site writes to.
+
+**C. Which bucket received or served the object?** **VERIFIED: the production buckets**, before
+2026-11-10. After it: **none, for writes.** The box role holds only `GetObject`/`ListBucket` on
+the five `-dev` buckets and cannot write or delete, so *"uploads, generated thumbnails and media
+deletes fail on dev with `AccessDenied`; reading existing media works"* (runbook line 71, Evoni,
+2026-11-10). Isolation on the dev box today is enforced by **IAM, not by configuration** — a point
+§7 builds on.
+
+**D. Create, edit, or reference only?** **Create and edit — in production.** Before 2026-11-10 a
+dev-site action was a production action with production consequences. After it, an asset *create*
+cannot have succeeded (no write permission; AI features also return 503 for want of keys), while a
+**metadata-only edit — renaming a wardrobe item, recategorising a scene — could have succeeded in
+the local copy**. INFERRED, and the one live residual in this section.
+
+**E. Can the evidence establish the answer?** **For the pre-2026-11-10 period, yes — VERIFIED.**
+For the window since, **partly**, and three structural facts limit it:
+
+- **No model in `src/models/` carries an environment-provenance column.** VERIFIED — searched for
+  `origin_env`, `source_environment`, `created_in_env`, `deployment_env`: no match.
+- **`ActivityLog` deliberately stores no IP address and no user agent**
+  (`ActivityLog.js:19`: *"Never stored: IP addresses, user agents…"*). VERIFIED. The one
+  administrative audit trail cannot attribute a row to a host.
+- **A dev-data refresh replaces the whole local database and erases test records** (runbook
+  line 136). So post-11-10 dev-only rows are evidence that **expires**.
+
+I am following Evoni's two constraints exactly: I do **not** conclude an asset was dev-created
+because a row exists in the dev database — every row there arrived by restore from production —
+and I do **not** conclude an asset is production's because it sits in a production bucket. The
+conclusion rests on request routing and the single `.env`, which is the only evidence that
+actually separates A from B from C.
+
+### 4. Existing shared-resource risks
+
+| # | Shared resource | Status |
+|---|---|---|
+| S1 | **One `.env`, two ports** — the historical cause of all of this | VERIFIED, **closed** 2026-11-10 |
+| S2 | `staging.primepisodes.com` resolves to production, no host conditions on the ALB | **VERIFIED, OPEN** |
+| S3 | Dev signs in against **production's Cognito pool** | VERIFIED, OPEN by decision |
+| S4 | Dev deploy stages into `episode-metadata-storage-dev` (production media bucket) | VERIFIED, OPEN, prefix-disjoint |
+| S5 | Four hardcoded fallbacks to production bucket names when nothing is set | VERIFIED, OPEN, IAM-contained |
+| S6 | The dev database is a **copy of production**, including story and character data | VERIFIED, by design |
+| S7 | PE #31 — dev DNS still bypasses the ALB | VERIFIED, OPEN since 2026-05-12 |
+
+S2 is the one I would raise independently of D1: a hostname that reads as staging, serving
+production, with the owner already unsure which environment she used. Not filed as an issue in
+this read-only pass and not folded into R1–R3.
+
+### 5. Exact impact of the proposed change — **and a correction to `8321a4846`**
+
+At `8321a4846` I recommended setting **`AWS_S3_BUCKET`** rather than `S3_PRIMARY_BUCKET`, because
+`assetBucket.js:14` reads `AWS_S3_BUCKET` first. **That reasoning was too narrow, and the
+recommendation holds only under a precondition I did not state.**
+
+Measured across every bucket-resolving site in `src/`: **`assetBucket.js:14` is the only one that
+reads `AWS_S3_BUCKET` first.** About 35 others read **`S3_PRIMARY_BUCKET || AWS_S3_BUCKET || …`**.
+So `AWS_S3_BUCKET` redirects them **only while `S3_PRIMARY_BUCKET` is unset**. The runbook records
+dev bucket names as "Not configured", which makes that true today — but it is a *precondition to
+verify at runtime*, not a property of the change. If `S3_PRIMARY_BUCKET` is ever set on that box,
+setting `AWS_S3_BUCKET` silently stops isolating 35 call sites.
+
+And **five variable families `AWS_S3_BUCKET` never reaches at all**, whatever else is set:
+
+| Site | Reads | Falls back to |
+|---|---|---|
+| `videoRenderer.js:24` | `S3_PROCESSED_VIDEOS_BUCKET \|\| S3_PRIMARY_BUCKET` | **`episode-metadata-storage-dev`** (production media) |
+| `ImageProcessingService.js:25` | `S3_BUCKET_NAME` | **`episode-metadata-storage-dev`** (production media) |
+| `wardrobeLibraryController.js:20` | `AWS_BUCKET_NAME \|\| S3_BUCKET_NAME` | `episode-assets-dev` |
+| `AssetProcessingService.js` ×5 | `S3_BUCKET` | undefined |
+| `financialFrameGeneratorService.js:71` | `AWS_BUCKET \|\| S3_BUCKET` | undefined |
+| `FileValidationService` | `AWS_S3_BUCKET_EPISODES`, `_THUMBNAILS` | — |
+
+Against Evoni's six questions:
+
+1. **Break existing development asset references?** **No.** VERIFIED. Stored URLs are absolute, in
+   TEXT columns; the resolver is consulted only when writing a *new* object. No row is rewritten.
+2. **Cause development assets to appear missing?** **No** — *provided the role keeps its read on
+   the five `-dev` buckets.* Previews resolve through stored absolute URLs, not the setting.
+3. **Redirect uploads that previously targeted production storage?** **It redirects the
+   *attempts*. There were no successes to redirect.** Dev uploads have failed with `AccessDenied`
+   since 2026-11-10, so there is no working behaviour to take away.
+4. **Affect workflows beyond Voice Studio?** **Yes — families 1 and 2, so wardrobe, scenes,
+   characters, overlays, thumbnails and the rest.** All of them would attempt writes into the test
+   bucket instead of failing. That is a real behaviour change and the main thing to weigh.
+5. **Require object migration or database-reference changes?** **No.** VERIFIED. Nothing moves,
+   nothing is rewritten; this is additive.
+6. **Create opportunities for accidental production writes?** **It removes them, and does not add
+   any — if the IAM grant is scoped to the test bucket alone.** The five escape hatches above
+   still resolve to production bucket names, and must keep failing. **This is the crux: the
+   protection is the absence of a write grant, not the configuration.**
+
+### 6. Evidence gaps, and the exact read-only commands that close them
+
+This session holds no AWS credentials (`environment_variable_names: null`, `network_secrets: []`),
+and per Evoni's ruling of this session none will be added. So these are for her to run through the
+existing approved SSM/AWS workflow. **All six are read-only. None reads media contents. G1 prints
+bucket names, which are already in the register; none prints a credential.**
+
+| Gap | Resolves |
+|---|---|
+| G1 | Which bucket variables are actually set on the dev box — the §5 precondition |
+| G2 | Whether the dev role can write anywhere in S3 today, and whether it ever could |
+| G3 | When the dev database was last refreshed — how far back post-11-10 evidence survives |
+| G4 | Whether any dev-only asset rows exist in the local copy (gap D) |
+| G5 | Whether any object in the `-dev` buckets was written after 2026-11-10 |
+| G6 | Whether a CDN fronts any asset bucket |
+
+**G1 — inside the instance, via SSM.**
+
+```bash
+aws ssm send-command --instance-ids i-016395bb5f7a51a0b --region us-east-1 --document-name AWS-RunShellScript --comment "D1 G1 bucket vars" --parameters commands='cd /home/ubuntu/episode-metadata && node -e "const n=[\"AWS_S3_BUCKET\",\"S3_PRIMARY_BUCKET\",\"S3_ASSET_BUCKET\",\"S3_BUCKET_NAME\",\"S3_BUCKET\",\"AWS_BUCKET_NAME\",\"AWS_BUCKET\",\"S3_PROCESSED_VIDEOS_BUCKET\"]; require(\"dotenv\").config(); for (const k of n) console.log(k+\"=\"+(process.env[k]||\"(unset)\")); console.log(\"resolved=\"+require(\"./src/services/assetBucket\").ASSET_BUCKET);"' --query 'Command.CommandId' --output text
+```
+
+**G2 — AWS control plane, from her own session.**
+
+```bash
+aws iam list-attached-role-policies --role-name episode-dev-backend-role --region us-east-1
+```
+
+```bash
+aws iam list-role-policies --role-name episode-dev-backend-role --region us-east-1
+```
+
+**G3 — refresh history, metadata only.**
+
+```bash
+aws ssm list-command-invocations --region us-east-1 --details --filters Key=DocumentName,Values=EpisodeDevRefresh --query 'CommandInvocations[].[RequestedDateTime,Status]' --output table
+```
+
+**G4 — two steps, read-only SQL on the box's local database.** First, which asset tables carry a
+timestamp; then rows newer than the G3 refresh. Second command withheld until G3 gives the cutoff,
+so it is a single targeted query rather than a sweep.
+
+```bash
+aws ssm send-command --instance-ids i-016395bb5f7a51a0b --region us-east-1 --document-name AWS-RunShellScript --comment "D1 G4 asset tables" --parameters commands='sudo -u postgres psql -d episode_metadata -At -c "SELECT table_name FROM information_schema.columns WHERE table_schema=''public'' AND column_name=''created_at'' AND table_name IN (''assets'',''scene_sets'',''characters'',''wardrobe_items'',''raw_clips'',''voice_source_assets'') ORDER BY 1;"' --query 'Command.CommandId' --output text
+```
+
+**G5 — S3 metadata only, no `GetObject`.** Run once per bucket, substituting the name:
+
+```bash
+aws s3api list-objects-v2 --bucket episode-metadata-storage-dev --region us-east-1 --query 'sort_by(Contents,&LastModified)[-5:].[LastModified,Key,Size]' --output table
+```
+
+**G6 — CDN.**
+
+```bash
+aws cloudfront list-distributions --query 'DistributionList.Items[].[Id,DomainName,Origins.Items[0].DomainName,Enabled]' --output table
+```
+
+**If G1 shows `S3_PRIMARY_BUCKET` set, or G2 shows any S3 write grant, the §7 proposal changes and
+I will re-file before anything is applied.**
+
+### 7. Recommended smallest safe D1 solution
+
+Unchanged in shape from `8321a4846`, with the precondition now explicit and the justification
+moved from configuration to IAM. **No new bucket abstraction, no second media service, no code
+change** — the existing design supports this.
+
+1. **One new bucket** for synthetic fixtures only, private, **versioning disabled**, no lifecycle
+   rule. *Why not mirror production's versioning:* §2 shows no workflow overwrites a distinct
+   object, so versioning protects against a hazard that does not exist here, while making deletion
+   of a synthetic fixture a two-step operation. Expiry stays a **separately controlled cleanup
+   procedure** on an explicit prefix, per Evoni's Issue 2 ruling — not a blanket rule.
+2. **One IAM statement** on `episode-dev-backend-role`: `PutObject`/`GetObject` **scoped to that
+   bucket's ARN alone.** The five `-dev` buckets stay read-only. This is what makes the §5 escape
+   hatches safe by construction: they still resolve to production bucket names and still fail.
+3. **One line in `~/.config/episode-dev/app.env`**: `AWS_S3_BUCKET=<test bucket>`, **conditional on
+   G1 showing `S3_PRIMARY_BUCKET` unset**, then a pm2 restart (the bucket is captured at module
+   load — unlike ffprobe, which needed none).
+
+**Rollback:** remove the line, restart, detach the statement. The bucket can be emptied and deleted
+once D5b-dev is signed off — a delete, so separately gated. Nothing in production is touched;
+nothing existing is moved or rewritten.
+
+**Cost:** a few synthetic WAVs. Under storage and request minimums; effectively nil.
+
+### 8. Acceptance criteria A1–A7 against verified findings
+
+| # | Criterion | Status after this audit |
+|---|---|---|
+| A1 | Test bucket not publicly readable | unchanged; anonymous `GET` → 403 |
+| A2 | Dev role retrieves privately | unchanged; presigned `GET` → 200 |
+| A3 | Voice Studio upload works end to end | **now dependent on step 2** — the write grant is what makes this possible at all, since every dev upload fails today |
+| A4 | Private playback in a browser (D5b-dev) | unchanged; needs a synthetic episode + line in the local Postgres |
+| A5 | Expiry recovery bounded | unchanged |
+| A6 | No write reached production | **strengthened** — the scoped grant means production writes are impossible, not merely unused; still a configuration read, **no production listing** |
+| A7 | Existing dev previews still render | **now the criterion that protects §4 S5/§5 Q2** — a page holding `episode-metadata-storage-dev` URLs must still display, proving the role kept its read |
+| **A8** | **new** — resolved bucket for the five non-`AWS_S3_BUCKET` families | each still resolves to a bucket the role cannot write; one attempted write per family returns `AccessDenied`, read from the app's own error log |
+
+A8 is added because §5 found escape hatches my earlier criteria did not cover.
+
+### Standing
+
+**D1 audit complete.** No change applied, proposed only. **D2** closed. **D5b-dev** blocked on D1.
+**D5a**, **D5b-prod P1–P3** specified and unexecuted; **P4 NOT TESTED**, residual by decision.
+**PRE-1** (`command -v ffprobe` on production) still unmeasured. R1–R3 (#4018/#4019/#4020) filed,
+untouched. The signed-delivery plan and the `NotResource` proposal remain filed and unimplemented.
+Phase 1C **NO-GO**.
