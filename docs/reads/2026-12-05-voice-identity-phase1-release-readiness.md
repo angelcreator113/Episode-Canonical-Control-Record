@@ -8582,3 +8582,217 @@ or CloudFront distribution is proposed. The superseded key-only cleanup procedur
 `2634516ea` stays SUPERSEDED / DO NOT EXECUTE. Blockers: D1 no isolated development bucket,
 D2 ffprobe missing on `i-016395bb5f7a51a0b`, D3 the bucket-wide anonymous grant. Phase 1C
 remains NO-GO pending the account-level Block Public Access reading and approved remediation.
+
+---
+
+## EFFECTIVE ACCESS ESTABLISHED, AND THE VALIDATION PACKAGE (2026-12-06)
+
+Authorized by Evoni, 2026-12-06: design direction approved for further validation only.
+No bucket policy was changed, no IAM touched, nothing uploaded, deleted, migrated or
+deployed. Phase 1C remains NO-GO. Private audio delivery is **not** declared verified.
+
+### The determination that was pending is now made
+
+Evoni inspected the account-level S3 Block Public Access settings: **all four individual
+settings OFF, Block All Public Access OFF.** Measured, not assumed.
+
+Combined with the earlier measurements — bucket-level Block Public Access OFF, and a single
+bucket policy statement granting anonymous object read across every key — nothing remains
+that could override the grant. Account BPA is the only control that can neutralise a
+permissive bucket policy, and it is off at both levels.
+
+**Anonymous read of objects under that grant is therefore effective, not merely permitted
+by policy.** Earlier entries in this document deliberately withheld that conclusion while
+account-level controls were unmeasured; the condition that justified withholding it no
+longer holds. Production Voice Studio audio privacy risk is substantiated.
+
+Two things this does *not* establish, and the distinction matters for what follows:
+
+- **Exposure is established.** The grant is effective.
+- **Sufficiency of the fix is not.** Whether removing voice objects from the policy grant
+  actually closes the exposure depends on whether any *other* grant path reaches them. That
+  is what items 1 and 2 ask, and it is why the `NotResource` change cannot be called a fix
+  until they are answered.
+
+### Item 1: Object Ownership and ACLs — the pivotal question
+
+With account and bucket Block Public Access both fully off, **object ACLs are not being
+ignored.** `IgnorePublicAcls` off means a public ACL on an object is honoured. So ACLs are a
+second, independent grant path, and the answer turns on one console value:
+
+| Object Ownership | What it means here |
+|---|---|
+| **BucketOwnerEnforced** | ACLs are disabled bucket-wide and cannot grant anything. The bucket policy is the only grant path, so the `NotResource` change **is sufficient** |
+| **BucketOwnerPreferred** or **ObjectWriter** | ACLs are live. An object ACL granting `AllUsers` READ would allow anonymous reads regardless of the policy, and `NotResource` **would not close the exposure** |
+
+If ACLs are live, the next question is whether any voice object actually carries a public
+ACL. Code suggests not: `rawClipMedia.uploadFile` (`:137-152`) issues `PutObjectCommand`
+with `Bucket`, `Key`, `Body`, `ContentLength` and `ContentType` and no `ACL` parameter, so
+uploads take the bucket default rather than setting `public-read`. That is an argument, not a
+measurement, and `GetBucketAcl` was `AccessDenied` to the production role. Per-object ACL
+checks on the two voice prefixes would be needed, and that requires listing objects — which
+is not authorized and which I am not proposing.
+
+**This is the single highest-value remaining observation.** If Object Ownership reads
+BucketOwnerEnforced, items 1 and 2 largely collapse and the design is sufficient on its own.
+
+### Item 2: access points and organization-level restrictions
+
+- **S3 Access Points.** Each has its own policy and its own network origin, and an access
+  point policy can grant access the bucket policy does not. Any access point on this bucket
+  must be enumerated (console → bucket → Access Points), and for each one its policy and its
+  own Block Public Access settings read. An access point left permissive would bypass the
+  `NotResource` exclusion entirely.
+- **Multi-Region Access Points**, same reasoning, listed separately in the console.
+- **Organization-level restrictions (SCPs).** These can only *restrict*, never grant, so they
+  are not a sufficiency risk for anonymous access. They matter in exactly one direction worth
+  checking: an SCP denying `s3:GetObject` to the production role would break the presigned
+  path, since presigned requests are evaluated as that role. Worth confirming only if item 4's
+  simulator test comes back denied for a reason the role's own policy does not explain.
+
+### Item 3: the policy against current and versioned voice objects
+
+**Key shapes match the proposed ARNs.** Voice Studio writes
+`episodes/<episodeId>/voice/sources/<sha><ext>` (`voiceStudioService.js:332`), Script-tab
+writes `episodes/<episodeId>/voice-clips/<id><ext>` (`scriptVoiceClipsService.js:227`).
+Episode ids contain no `/`, and `*` in an S3 ARN matches any sequence including `/`, so
+`episodes/*/voice/*` and `episodes/*/voice-clips/*` match every key either path produces.
+
+**Current versions.** An anonymous `GetObject` with no `versionId` returns the current
+version and is authorized by the statement being excluded — so it falls to default deny.
+Covered.
+
+**Prior versions.** Versioning is Enabled, so prior versions are separately addressable by
+`?versionId=`. Reading one requires `s3:GetObjectVersion`, which is a distinct action from
+`s3:GetObject`. The statement grants only `s3:GetObject`, to anyone. Therefore prior versions
+of *every* object in the bucket — voice or not — are already not anonymously readable today,
+and the change does not alter that. Covered, and covered structurally rather than by adding a
+second action to a deny list.
+
+**Delete markers** are not objects and carry no readable content; no handling required.
+
+**One gap worth naming.** `episodes/*/voice/*` does not match an object stored at exactly
+`episodes/<id>/voice` with no trailing path. No code path produces such a key, but the
+exclusion is pattern-based and so is only as complete as the key shapes it was written
+against. If a future path writes voice audio elsewhere, the exclusion will not cover it
+silently. That argues for the write paths and the policy being reviewed together whenever
+either changes.
+
+### Item 4: confirming signed requests with the production role stay authorized
+
+Testable before any change, in the IAM console's **Policy Simulator**, which accepts a
+resource policy alongside a caller principal and touches no bucket:
+
+1. Select the principal `episode-prod-backend-role`.
+2. Service S3, action `GetObject`.
+3. Paste the proposed policy as the resource policy.
+4. Resource `arn:aws:s3:::<BUCKET>/episodes/<any-id>/voice/sources/test.webm` → expect
+   **allowed**, authorized by the role's own IAM policy with no `Deny` to override.
+5. Repeat for `.../episodes/<any-id>/voice-clips/test.webm` → expect **allowed**.
+6. Repeat for a public key such as `.../wardrobe/anything.jpg` → expect **allowed**
+   (unchanged behaviour).
+
+I cannot run this: this session's AWS credentials are rejected (`InvalidClientTokenId`) and
+the agent proxy refuses both domains. It is Evoni's to run.
+
+**The limit restated, because it is the crux.** The simulator cannot represent an anonymous
+caller — there is no principal ARN to simulate. The anonymous half of the design rests on the
+base evaluation rule (no Allow ⇒ default deny), not on any measurement, and can only be
+confirmed empirically after the change. This is why private audio delivery must not be
+declared verified on the strength of the policy design alone.
+
+### Item 5: the legacy clip compatibility change, with no migration
+
+Two measurements settle this. Evoni measured the production `script_voice_clips` table as
+**empty**. And the column is `url: { type: Sequelize.TEXT, allowNull: false }`
+(`src/migrations/20261020120000-create-teleprompter-remote-and-voice-clips.js:76`).
+
+So: **no database migration is necessary, and none is proposed.** The `NOT NULL` constraint
+means the column cannot simply be left unset, but it does not require a URL — and since the
+table is empty, there are no legacy rows whose format must be tolerated.
+
+The compatibility change is confined to two seams, both in existing code:
+
+- **Read.** `useLineVoice.js:21` currently takes `clip?.url`. The row already carries
+  `s3_key` (`scriptVoiceClipsService.js:37` `COLUMNS`), so the API response should carry a
+  freshly signed URL derived from `s3_key`, and the stored column should not be consulted.
+- **Write.** `scriptVoiceClipRoutes.js:106` currently persists `uploadFile`'s return, which
+  is `publicUrl(key)` (`rawClipMedia.js:151`). It should persist the key rather than a URL,
+  satisfying `NOT NULL` without storing a URL as recording identity.
+
+Dropping or renaming the now-vestigial column is optional, separate, and not proposed.
+
+**The coupling is the operational point:** restricting the prefix without the read-path
+change would break new Teleprompter recordings, because a stored unsigned URL would no longer
+resolve. Policy and code must ship in a defined order — see item 7.
+
+### Item 6: tests that public media access is unchanged
+
+Design, to be run by Evoni; no listing and no private content retrieval.
+
+1. **Before the change**, assemble one representative object URL per public prefix. Take them
+   from the application's own API responses and existing pages rather than from a bucket
+   listing — wardrobe, poses, scene-studio, scene-sets, thumbnails, overlays, shows, final
+   renders, characters, exports, ui, youtube, training-videos, template-studio-assets.
+2. Record an **unauthenticated HEAD** for each: status and `content-length`.
+3. **After the change**, repeat identically. Every public URL must return the same status and
+   the same `content-length`. Any change is a regression and triggers rollback.
+4. For the two voice prefixes, use **HEAD, not GET**, on one voice object: expect 200 before
+   and 403 after. HEAD establishes the authorization outcome without retrieving any audio,
+   which is the point — the test must not be a reason to download someone's recording.
+5. **Authenticated control**: an ADMIN session plays one approved take before and after. It
+   must work in both, which is what distinguishes "voice is private" from "voice is broken".
+
+Step 5 is the test that the previous entries' matrices kept failing to include, and it is the
+one that would catch a `NotResource` typo denying the role as well as the public.
+
+### Item 7: deployment sequence, rollback, verification matrix
+
+**Sequence.** Each step is separately gated; none is authorized now.
+
+1. Answer item 1 (Object Ownership) and item 2 (access points). If ACLs are live or a
+   permissive access point exists, **stop** — the policy change would not close the exposure
+   and a different remedy is needed.
+2. Run item 4's simulator checks. All three must come back allowed.
+3. Capture the current bucket policy document verbatim and store it outside the repository.
+   The production role cannot read the policy (`AccessDenied`, measured), so this is the only
+   recovery copy.
+4. Collect item 6's "before" baseline.
+5. Ship the **code** change (item 5) first, so the read path no longer depends on a stored
+   unsigned URL. Ordering matters: policy first would break new Teleprompter recordings in the
+   window between the two.
+6. Apply the policy change.
+7. Run the full verification matrix below.
+
+**Rollback.** Paste the captured policy document back: one statement, immediate, no object or
+version touched, no data involved. Rollback restores the bucket-wide anonymous grant including
+voice — so it is the correct response to broken public media and the wrong response to a voice
+object still being readable. The code change (item 5) is independently revertable and need not
+be rolled back with the policy, since signed URLs keep working under the broader grant.
+
+**Post-change access-verification matrix.**
+
+| # | Check | Expected |
+|---|---|---|
+| 1 | Anonymous HEAD, Voice Studio source key | 403 |
+| 2 | Anonymous HEAD, Script-tab voice-clips key | 403 |
+| 3 | Anonymous HEAD + `?versionId=` on a prior voice version | 403 |
+| 4 | Anonymous HEAD, each public prefix from item 6 | identical status and content-length to baseline |
+| 5 | ADMIN plays an approved take (Voice Studio) | plays |
+| 6 | ADMIN plays a Teleprompter line recording | plays |
+| 7 | ADMIN Episode Editor take list playback | plays |
+| 8 | Teleprompter `/playable` during a long session | plays, and recovers after URL expiry |
+| 9 | Public website media loads in a logged-out browser | unchanged |
+
+Private audio delivery is verified only when 1, 2 and 3 fail closed **and** 5 through 8
+succeed. Either half alone is insufficient, per Evoni's distinction 6.
+
+### Unchanged
+
+SDK v3 presigning (`@aws-sdk/s3-request-presigner`, the `rawClipMultipart.js:186` pattern)
+remains the delivery mechanism. No new audio service, recorder, bucket, approval mechanism,
+CloudFront distribution or database structure is proposed. The key-only cleanup procedure at
+`2634516ea` stays SUPERSEDED / DO NOT EXECUTE. The raw footage and deploy artifact finding
+stays open and is not addressed by this design. Blockers: D1 no isolated development bucket,
+D2 ffprobe missing on `i-016395bb5f7a51a0b`, D3 the effective anonymous grant — now measured
+rather than suspected.
