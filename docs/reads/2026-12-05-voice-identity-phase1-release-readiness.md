@@ -8057,3 +8057,148 @@ deployment, no flag change, no recording, no upload, no deletion, no worker, no
 provider. Production unchanged: Voice Studio ON and ADMIN-only, Voice From
 Footage OFF. **Phase 1C real-audio testing remains NO-GO** until the storage and
 delivery safeguards are in place.
+
+---
+
+## PRODUCTION STORAGE CONFIGURATION: what the instance role could and could not read (2026-12-06)
+
+Authorized by Evoni, 2026-12-06, as seven read-only production storage checks, then
+accepted with six distinctions to preserve. Read-only throughout: no object was listed,
+no object content was retrieved, nothing was written, no IAM or bucket setting was changed.
+
+### How the checks were actually run, and why not with the AWS CLI
+
+The first attempt used `aws s3api` on the production box. It failed with
+`Command 'aws' not found` for every call. Installing the CLI was not authorized and was
+not requested. One line of that attempt was nonetheless a real result, from the local
+env file rather than from AWS:
+
+```
+AWS_ACCESS_KEY_ID: unset (instance role)
+AWS_SECRET_ACCESS_KEY: unset (instance role)
+```
+
+Everything else in that output is the shell's `aws: not found` text passing through the
+pipeline, including the line reading `no policy or unreadable: Expecting value: line 1
+column 1 (char 0)`. That line is `python3` being handed an error message, **not** a
+finding about the bucket policy. It is recorded here only so a later reader does not
+mistake it for evidence.
+
+The second attempt used the SDK the production API already loads. The production box has
+`@aws-sdk/client-s3` installed (`package.json:65`) and signs with the EC2 instance role,
+so a 69-line read-only Node probe needed no installation and no new credentials. It was
+transferred as gzip+base64 with hash verification at both ends
+(payload `56cf1184fa14b89b`, script `b99a43c56726fd1e`).
+
+One transfer-mechanics correction worth keeping, because it cost a cycle: Node resolves
+bare `require` from the **script's** directory upward, not from the working directory.
+`cd ~/episode-metadata && node ~/stor/S-storage.js` therefore still failed with
+`Cannot find module '@aws-sdk/client-s3'`. Run 4's `B-fixtures.js` worked from
+`~/voice-ident-test` only because it required app files by absolute path, and *their*
+requires resolved inside the app tree. The fix was
+`NODE_PATH=/home/ubuntu/episode-metadata/node_modules`.
+
+### Measured
+
+```
+bucket: episode-metadata-storage-dev  region: us-east-1(default)
+signing principal (instance profile): episode-prod-backend-role
+--- 1. bucket Block Public Access ---
+BPA: ERR AccessDenied
+--- 3. policy: public status, then statements ---
+IsPublic: ERR AccessDenied
+policy: ERR AccessDenied
+--- 4. ownership and ACL ---
+Ownership: ERR AccessDenied
+ACL grants: ERR AccessDenied
+--- 5. versioning, object lock, lifecycle ---
+Versioning: Enabled mfa=Disabled
+ObjectLock: ERR AccessDenied
+Lifecycle: ERR AccessDenied
+--- done ---
+```
+
+| Check | Result |
+|---|---|
+| signing principal | `episode-prod-backend-role`, instance profile; no static keys in the production env |
+| 1. bucket Block Public Access | not readable by this principal |
+| 2. account Block Public Access | not attempted; needs `@aws-sdk/client-s3-control`, not installed |
+| 3. bucket policy / `IsPublic` | not readable by this principal |
+| 4. Object Ownership / ACL | not readable by this principal |
+| 5. versioning | **Enabled**; MFA delete Disabled |
+| 5. Object Lock / lifecycle | not readable by this principal |
+| 6. `/voice/` prefix scoping | unanswerable; depends on item 3 |
+| 7. signed `GetObject` capability | open — see distinction 4 below |
+
+### The six distinctions Evoni directed be preserved
+
+**1. Insufficient permission is not misconfiguration.** `episode-prod-backend-role` is
+scoped to object operations and not to bucket-configuration reads. That is correct least
+privilege. It also means the production API can never read, and therefore never
+accidentally weaken, its own bucket's access configuration. No IAM permission was
+requested to complete this audit, and none should be: the remaining values are readable
+through Evoni's own console.
+
+**2. Versioning is enabled, so a key-only delete is not permanent removal.** This
+corrects the exact-key cleanup procedure filed at `2634516ea`, which assumed
+`DeleteObject` on a verified key removes the object. With versioning on, a keyless
+`DeleteObject` writes a delete marker and the audio persists as a prior version,
+retrievable by version id. Permanent removal requires `DeleteObjectVersion` against a
+specific version — a second gated action on a second identifier. As filed, that procedure
+would have reported a successful cleanup while the test recording remained in the bucket.
+Any future exact-object cleanup must enumerate and account for versions, and must account
+for whatever lifecycle and Object Lock controls apply (both still unmeasured).
+
+**3. Do not assume a future development bucket inherits these settings.** Versioning
+Enabled is a fact about `episode-metadata-storage-dev` only. A development bucket, if one
+is ever authorized, must have its own versioning, retention and public-access
+configuration measured before any cleanup procedure is written against it.
+
+**4. Successful signed-URL generation is not successful authorized playback.** This
+sharpens, and partly corrects, how item 7 was framed earlier in this document.
+Presigning is a local cryptographic operation over the credential and the request: it
+performs no permission check and succeeds whether or not the signer may read the object.
+So "can the role sign a `GetObject`?" is not the question — it always can. The only
+evidence that counts is an actual authorized retrieval returning the object. Item 7
+therefore remains open, and the `iam simulate-principal-policy` approach sketched earlier
+would have been weaker evidence than it appeared.
+
+**5. The console Access indicator is supporting evidence, not the determination.**
+Effective access is the composition of account-level Block Public Access, bucket-level
+Block Public Access, the bucket policy, Object Ownership, ACLs and any delivery path in
+front of the bucket. The console's per-bucket Access column summarises; it does not
+substitute for reading those settings.
+
+**6. Private Voice Studio playback is not verified until both sides are established.**
+Two independent conditions: authorized ADMIN retrieval demonstrably works, *and* the
+intended anonymous-access restriction is demonstrably in place. Either alone is
+insufficient. Neither has been established.
+
+### Still outstanding
+
+Items 1, 2, 3, 4, 6 and the retention half of 5 are to be read by Evoni in the S3 console
+for `episode-metadata-storage-dev`: Permissions tab for Block Public Access, bucket
+policy statements, Object Ownership and ACL; the Buckets list Access column; Management
+tab for lifecycle rules. Item 7 awaits evidence of an actual authorized retrieval.
+
+The probe withdrawn at `5126552d2` is not reintroduced. S3 answers 403 rather than 404 for
+a missing key whenever the caller lacks `s3:ListBucket`, so a nonexistent-key response
+distinguishes nothing about readability, authenticated or anonymous.
+
+### Unchanged
+
+The delivery proposal filed at `7c0990654` stands: the existing AWS SDK v3 presigner
+(`@aws-sdk/s3-request-presigner`, the `rawClipMultipart.js:186` pattern), not the SDK v2
+`S3Service`; all three voice URL producers covered (`/playable` for Teleprompter,
+source and take audition, and the Episode Editor take list at
+`episodeEditService.js:518-519`); public website media and all unrelated `publicUrl()`
+behaviour preserved. Instance-role signing means presigned lifetime is
+`min(expiresIn, remaining session-token lifetime)`, so expiry is a ceiling rather than a
+guarantee, which is why the existing `useApprovedTakes.js:94-98` `onFailed → refresh`
+matters and why `useAudition`, which has no equivalent, is likely to need one.
+
+No code change, IAM change, bucket change, recording, upload, deletion or deployment was
+performed or is authorized. Phase 1C remains NO-GO pending configuration evidence.
+The two development blockers stand: D1 no isolated development S3 bucket
+(`episode-metadata-storage-dev` is production and must never be selected as a development
+upload destination), D2 ffprobe missing on `i-016395bb5f7a51a0b`.
