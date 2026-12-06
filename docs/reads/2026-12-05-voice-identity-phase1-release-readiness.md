@@ -7355,3 +7355,206 @@ uploaded, started, called, changed or deployed. The existing Voice Studio needs
 real-audio test. Readiness turns on three unmeasured facts — the bucket, ffprobe
 and S3 write permission — and on one decision Evoni has not yet been asked to
 make, about the single S3 object a real recording will leave behind.
+
+---
+
+## PHASE 1C INFRASTRUCTURE VERIFICATION: items 8-10 settled, 1-7 pending measurement (2026-12-06)
+
+Evoni's authorization: *"Phase 1C Readiness: Approve Infrastructure Verification
+Only."* Cleanup policy chosen: **option 2** — delete only the exact, identified
+development test object after successful acceptance testing. A preference, not an
+authorization to upload or delete.
+
+Items 8, 9 and 10 are code questions and are answered here. Items 1-7 are
+measurements that cannot be taken from this session (the agent proxy refuses both
+domains; this session's AWS credentials are rejected with `InvalidClientTokenId`)
+and are prepared as read-only commands for Evoni to run.
+
+### Item 8 — does part D handle records made by the real browser recorder?
+
+**Yes, and by design rather than by luck.** Part D's row cleanup is
+**discovery-based, not fixture-id-based**:
+
+```
+D-rows.js:86   SELECT id, slug, name FROM shows WHERE slug = :s     -- the marker slug
+D-rows.js:100  SELECT id FROM episodes WHERE show_id = :s
+D-rows.js:101  SELECT id FROM character_registries WHERE show_id = :s
+D-rows.js:103  SELECT id FROM registry_characters WHERE registry_id IN (:r)
+```
+
+It then deletes every voice row scoped by the **discovered** episode ids, not by
+anything `ids.json` recorded:
+
+```
+D-rows.js:122  DELETE FROM line_voice_approvals            WHERE episode_id IN (:e)
+D-rows.js:123  DELETE FROM line_voice_candidate_revisions  WHERE candidate_id IN (SELECT id FROM line_voice_candidates WHERE episode_id IN (:e))
+D-rows.js:125  DELETE FROM line_voice_associations         WHERE episode_id IN (:e)
+D-rows.js:126  DELETE FROM line_voice_candidates           WHERE episode_id IN (:e)
+D-rows.js:127  DELETE FROM voice_source_assets             WHERE episode_id IN (:e)
+```
+
+A recording made in the browser on the synthetic episode writes to exactly those
+five tables, all carrying that `episode_id`. So it is discovered and removed even
+though part B never knew it would exist. The `left behind` census (`:149-157`)
+re-counts the same five by the same scope, so a browser-created row that escaped
+would be reported rather than silently missed.
+
+**One caveat, and it is the operator's to respect, not the script's:** this holds
+only for a recording made on the **synthetic** episode. A recording made on a real
+dev episode is outside the marker-slug scope, would not be discovered, and would
+not be cleaned up. Run 3 already showed this is an easy mistake — Evoni opened a
+real dev episode by id that time. The retest instructions must name the synthetic
+episode id explicitly and say why.
+
+### Item 8b — the ordering defect that would break option 2
+
+**Part D destroys the only record of the S3 key before anyone can read it.**
+
+`voice_source_assets.s3_key` is the single place the object's key is stored.
+Part D deletes those rows at `D-rows.js:127` and **never prints them**: the
+`before` census at `:111-115` counts sources (`AS sources`) but selects no key,
+and nothing else in the script reads `s3_key`.
+
+So in the order currently proposed — record, test, part D, then clean up the
+object — the key is gone by the time it is needed, and what remains in the bucket
+is an orphan identifiable only by guessing at a prefix. **That is precisely the
+wildcard-shaped deletion Evoni's item 9 forbids.**
+
+The fix is read-only and needs no change to any authorized file: **capture the key
+before part D runs.** The procedure in item 9 does this.
+
+### Item 9 — proposed exact-key cleanup procedure
+
+Five steps. No wildcard, no prefix deletion, no bucket-wide operation, and a
+destination check that fails closed.
+
+**Step 1 — capture, while the rows still exist (read-only).**
+
+```sql
+SELECT id, episode_id, s3_key, sha256, file_size_bytes, duration_ms, content_type
+FROM voice_source_assets
+WHERE episode_id = '<SYNTHETIC_EPISODE_ID>';
+```
+
+Expect exactly one row for a one-recording test. Record `s3_key` and `sha256`
+verbatim. **If this returns zero rows, or more than one, stop** — the test did not
+do what was expected and nothing should be deleted.
+
+**Step 2 — verify the object's identity against the row, before part D
+(read-only).**
+
+```bash
+aws s3api head-object --bucket "$DEV_BUCKET" --key "<S3_KEY>"
+```
+
+`ContentLength` must equal `file_size_bytes` and `ContentType` must equal
+`content_type`. The key already contains the sha256, so a key that matches the
+row's `sha256` and a size that matches its `file_size_bytes` is the object that
+test created, not another.
+
+**Step 3 — part D as normal.** Rows go, including the source row. The key is
+already in hand from step 1.
+
+**Step 4 — confirm the destination is not production.** The deletion command must
+name `$DEV_BUCKET` as measured in item 1, and that value must have been shown to
+differ from the production bucket measured in item 2. If items 1 and 2 returned
+the **same** bucket, step 5 does not run at all and the object is reported as
+left behind for a separate decision.
+
+**Step 5 — one object, named in full, under the standing gate.**
+
+```bash
+aws s3api delete-object --bucket "<DEV_BUCKET_LITERAL>" --key "<S3_KEY_LITERAL>"
+```
+
+Both values written literally, neither interpolated from a variable at the moment
+of the call. No `--recursive`, no `s3 rm` with a prefix, no `--include/--exclude`.
+This is an irreversible deletion, so under CLAUDE.md it needs Evoni's explicit yes
+in that session for that one command, with the key named — which is why step 1
+must come first.
+
+**Step 6 — verify removal (read-only).**
+
+```bash
+aws s3api head-object --bucket "<DEV_BUCKET_LITERAL>" --key "<S3_KEY_LITERAL>"
+```
+
+Expect `404 Not Found`.
+
+### Item 10 — does deleting conflict with the retention rule?
+
+**No, and the distinction is worth stating precisely because the rule is real.**
+
+The rule appears three times in the service
+(`voiceStudioService.js:347`, `:361`, `:404`) and says sources are *never replaced
+or deleted*. Reading what it protects:
+
+- Sources are **content-addressed** (`:331`, key = sha256) and **shared**: the same
+  bytes uploaded twice for one episode is one source (`:333-334`, returns
+  `existed: true`).
+- Takes, revisions and approvals all point at a source. Deleting one while
+  anything references it would break playback for an approval that is still in
+  force.
+- The rule is therefore an **application data-integrity invariant**: the service
+  must not delete a source out from under its own references. It is not an
+  archival or compliance retention policy, and nothing in the code expresses a
+  duration, a lifecycle or an audit requirement.
+
+Test-data cleanup is outside that invariant entirely:
+
+| | Production retention | Test cleanup |
+|---|---|---|
+| Who deletes | the application — **never** | an operator, once, by hand |
+| What references it | live takes and approvals | nothing — part D removed every row first |
+| Episode | a real episode | a synthetic episode that no longer exists |
+| Scope | n/a | one key, named in full |
+
+By the time step 5 runs, no row references the object, the episode is gone, and
+the application has no path that could reach it. Removing it restores the bucket
+to its pre-test state; leaving it would create exactly the orphan the service's
+own error branch at `:347` describes as undesirable. **Deleting a test object
+honours the rule's purpose rather than breaking it.**
+
+### Items 1-7 — prepared, not yet measured
+
+Cannot be taken from this session. Prepared as read-only commands; results to be
+filed when Evoni runs them. The three that decide GO/NO-GO are the bucket
+comparison (1-3), ffprobe (5), and the public-access finding (6-7).
+
+Item 6 carries a question beyond readiness: if `publicUrl`
+(`rawClipMedia.js:65`) is genuinely fetchable without credentials, then **every
+voice recording is readable by anyone holding the URL**, and that is a privacy
+property of the existing production configuration, not something Phase 1C would
+introduce. If it is *not* fetchable, then playback cannot work as written and
+that is a functional blocker. Both answers matter; they are measured the same way.
+
+### GO/NO-GO
+
+**NO-GO at present, on insufficient evidence rather than on a fault.** Nothing
+found in items 8-10 argues against a real-audio test; the row cleanup is sound and
+the retention rule does not obstruct it. But four facts remain unmeasured — the
+dev bucket, the production bucket, ffprobe, and whether a stored object is
+retrievable without credentials — and a GO given before they are read would be a
+guess wearing a recommendation's clothes.
+
+The recommendation becomes **GO** when all of the following hold, and not
+otherwise:
+
+1. The dev bucket and the production bucket are **different names**.
+2. `ffprobe -version` runs on `i-016395bb5f7a51a0b`.
+3. An existing object in the dev bucket is either retrievable unsigned (playback
+   works, and the privacy consequence is accepted and recorded) or the finding is
+   escalated as a functional blocker before any recording is made.
+4. The exact-key cleanup procedure above is accepted, **including** that step 1
+   runs before part D.
+
+If the two buckets turn out to be the **same**, the recommendation stays NO-GO
+regardless of the other three, and the next decision is Evoni's: a dev bucket is
+new infrastructure, which this authorization forbids.
+
+### Status
+
+Read-only. No upload, recording, deletion or configuration change. Voice Studio
+ADMIN-only, Voice Identity acceptance, and production flags (Voice Studio ON,
+Voice From Footage OFF) all preserved and untouched. Phase 1C is not running and
+will not run until the infrastructure and cleanup plan has been reviewed.
