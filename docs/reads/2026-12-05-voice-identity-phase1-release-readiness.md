@@ -10490,3 +10490,91 @@ The `NotResource` proposal and the application plan are preserved unchanged: 13 
 1 test file, application before policy, two ordered steps. Both voice prefixes in scope, public
 website media and all existing recording systems preserved. No IAM permission is proposed, and
 the withdrawn contingency grant stays withdrawn.
+
+---
+
+## MANAGED-POLICY INVENTORY: complete, and the residual is withdrawn (2026-12-06)
+
+Evoni, 2026-12-06. Corrects the residual raised at `2f4ecbd43`. No IAM change, no duplicate
+grant. Phase 1C remains NO-GO.
+
+### Measured — the complete policy inventory for `episode-prod-backend-role`
+
+| Policy | Type |
+|---|---|
+| `AmazonSSMManagedInstanceCore` | **AWS managed** |
+| `episode-prod-application-access` | customer inline |
+| `episode-prod-deny-secret-reads` | customer inline |
+
+Permissions boundary: **not set.**
+
+**The managed-policy inventory is complete and is not to be recorded as unknown.** The
+residual I raised at `2f4ecbd43` — that an attached managed policy might exist and might carry
+a `Deny` — was already answered by the earlier console evidence, which I had read as covering
+inline policies only. An AWS managed policy **is** present, and the inventory is three
+policies in total.
+
+What remains strictly open from that residual is narrower than I framed it: whether
+`AmazonSSMManagedInstanceCore` contains any statement affecting S3 voice-object reads. My
+recollection is that this policy is `Allow`-only — it grants the SSM agent its channel and
+related permissions — but that is training recollection, not measurement, and it is visible in
+the console if confirmation is wanted. **No inference beyond the evidence:** what is measured
+is that the inventory is complete and that the reviewed inline policies allow `s3:GetObject`
+and deny no S3 action.
+
+No IAM permission is proposed. The contingency grant withdrawn at `ddfac7657` stays withdrawn,
+and `S3DevBucketObjects` is not to be duplicated.
+
+### Next evidence: bucket default encryption, and the distinction Evoni drew
+
+**Bucket default encryption and per-object encryption are different facts, and the register
+should not conflate them.**
+
+- **Bucket default encryption** is applied at PUT time to objects written *after* it was set.
+  Reading it tells you what a **new** object will get.
+- **Existing objects keep the encryption they were written with.** A bucket whose default is
+  SSE-KMS today can hold objects stored under SSE-S3, and the reverse.
+
+Which one matters depends on which question is being asked, and they are not the same question:
+
+| Question | Which fact answers it |
+|---|---|
+| Would a **new** voice recording be KMS-encrypted, and so need `kms:Decrypt` for playback? | **Bucket default.** And since the production voice tables are empty, there are no existing voice objects — so for voice, the default is the whole answer |
+| Would the **Option A** public object retrieve successfully? | **That object's own encryption**, not the bucket default. A pre-existing object may differ |
+| Could a 403 in Option A be a KMS failure rather than an authorization failure? | That object's own encryption, which is why the 403 diagnostics at `a52d467a8` list KMS as a distinct branch |
+
+A useful consequence for the Option A specification: `HeadObject` reports an object's
+`x-amz-server-side-encryption` and, for KMS, its key id — **without retrieving the object's
+contents.** So the Option A script can report the chosen object's actual encryption alongside
+its status and content-length, at no additional privacy cost and with no new request type. That
+is added to the specification rather than left to be inferred from a 403.
+
+The outcome table for the bucket default stands as filed at `ddfac7657`: SSE-S3 needs nothing
+further; the AWS managed `aws/s3` key ordinarily works without a separate IAM `kms` grant but
+should be confirmed rather than assumed; a customer managed key requires `kms:Decrypt` permitted
+by **both** the key policy and IAM.
+
+### Standing
+
+Effective authorization, by link:
+
+1. Identity-policy `Allow` — **confirmed** (`ddfac7657`).
+2. Inline identity `Deny` — **none** (`2f4ecbd43`).
+3. Managed-policy inventory — **complete**; one AWS managed policy present, its S3 relevance
+   not separately read.
+4. Resource-policy `Deny` — **none** (`723123913`).
+5. Permissions boundary — **not set.**
+6. Organization controls — open.
+7. Encryption — open; bucket default is the next evidence.
+8. Runtime conditions — not reachable by policy reading.
+
+**D5b stays open until actual authorized private-object retrieval succeeds.** Links 6, 7 and 8
+are why, and no amount of policy reading substitutes for exercising the chain.
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`. **D3** effective anonymous read, measured. **D4** reduced to MRAP
+inventory. **D5a** signing mechanism unproven. **D5b** unproven.
+
+The `NotResource` proposal and the application plan are unchanged — 13 source files, 1 test
+file, application before policy, two ordered steps. Both voice prefixes in scope, public
+website media and all existing recording systems preserved.
