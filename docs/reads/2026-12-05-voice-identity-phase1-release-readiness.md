@@ -14296,3 +14296,74 @@ one-liner's string literals inside single-quoted shell so the only escaping is J
 only remaining mutation, and the first one that changes application behaviour. Rollback from here
 is still just removing the line and restarting. Deleting the bucket or its objects remains gated.
 **D5b-dev needs D1 *and* signed delivery.** Phase 1C **NO-GO**.
+
+---
+
+## D1 STEP 4 EXECUTED: episode-api restarted, worker untouched, app healthy — D1 implementation complete
+
+Filed 2026-12-06. Executed by Evoni on her authorization of Step 4. Dev instance only;
+**production untouched.** Phase 1C **NO-GO**.
+
+### Before and after, same instrument both times
+
+| | Baseline (21:47 UTC) | After (21:53 UTC) | Expected? |
+|---|---|---|---|
+| `episode-api` pid | 337126 | **345103** | yes — re-exec |
+| `episode-api` restarts | 13 | **14** | yes — exactly +1 |
+| `episode-api` status | online | **online** | yes |
+| `episode-worker` pid | 332545 | **332545** | yes — **untouched** |
+| `episode-worker` restarts | 1 | **1** | yes — **untouched** |
+| `/health` status | healthy | **healthy** | yes |
+| `/health` environment | production | **production** | yes — the deploy gate's requirement |
+| `/health` database | connected | **connected** | yes |
+| `/health` uptime | 63,505 s | **209 s** | yes — consistent with a restart at ~21:50 |
+
+**Exactly one process restarted, exactly once, and it came back healthy.** The worker's pid and
+restart count are identical across the two readings, so "untouched" is a comparison and not an
+assertion. The baseline was taken while the app was already healthy, so a failure afterwards could
+only have been the change — it did not fail.
+
+### Two process notes, both mine
+
+**The restart invocation was unreadable.** `pm2 restart` prints a `✓`, and PowerShell's console
+encoding could not decode it (`'charmap' codec can't encode character '✓'`) — the same class
+of failure as the `pm2 list` box characters earlier in this session. **It was a display failure, not
+a command failure:** `Status` read `Success`, and the ASCII verification re-run shows the intended
+end state.
+
+**The cause was my sequencing.** I put the mutation and its verification in one invocation, so a
+single decorative glyph made the whole result unreadable. The ffmpeg verification earlier in this
+session deliberately kept them separate, and I did not carry that forward. Keeping them apart also
+means the verification can be re-run any number of times without touching anything — which is what
+recovered this one.
+
+### What is now true on the dev box
+
+Voice Studio's upload path resolves to `episode-voice-fixtures-sandbox` instead of failing 503, and
+that bucket is writable by the dev role and by nothing else. The five existing media buckets remain
+`GetObject`-only; the `-prod` pair remains ungranted; the role still cannot delete anything
+anywhere. Existing previews are unaffected because every stored URL is absolute.
+
+**D1's four implementation steps are complete.** What D1 does *not* deliver, restated so it is not
+assumed: **A4, browser playback, still needs the signed-delivery plan**, because
+`voiceStudioService.js:109` serves an unsigned `publicUrl` that a private bucket answers with 403.
+
+### A better instrument for A8 than the one I specified
+
+I specified A8's negative control as a real `PutObject` against `episode-metadata-storage-dev`,
+expecting `AccessDenied`. **That is the wrong instrument.** If the expectation were somehow wrong,
+the test itself would write an object into production media — a test whose failure mode is the
+harm it is checking for.
+
+**`aws iam simulate-principal-policy` proves the same thing and writes nothing.** It evaluates the
+role's policies against an action and a resource ARN and returns the decision, so a production
+write is never attempted. Recorded as a correction to the specification at `735b200cc`; the
+acceptance pass below uses the simulator.
+
+### Standing
+
+**Steps 1-4 COMPLETE and verified.** D1 implementation done. Remaining: the acceptance pass (A6
+and A8 readable now; A1, A2, A3, A5, A7 need the synthetic fixture, which is D5b-dev and separately
+authorized). Rollback is still two lines removed plus one restart, with the bucket and IAM
+statement independent. Deleting the bucket or its objects remains gated. **D5b-dev needs D1 *and*
+signed delivery.** D2 closed. VP9 alpha verified. Production untouched. Phase 1C **NO-GO**.
