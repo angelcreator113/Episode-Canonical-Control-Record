@@ -9421,3 +9421,124 @@ observations, and nothing in the implementation plan can be approved until D4 cl
 Blockers: **D1** no isolated development bucket, **D2** ffprobe missing on
 `i-016395bb5f7a51a0b`, **D3** effective anonymous read (measured), **D4** sufficiency
 unestablished pending 1-4 above, **D5** authorized retrieval unproven pending constraint 3.
+
+---
+
+## RETRIEVAL TEST DECISION AND REGRESSION SPEC (2026-12-06)
+
+Authorized by Evoni, 2026-12-06: Option A accepted as a limited read-only smoke-test
+**proposal**, not for execution. Nothing was executed. Phase 1C remains NO-GO for real-audio
+acceptance; the production recording test stays blocked.
+
+### Correction: D5 does not close on Option A
+
+The previous entry said Option A "satisfies D5 as you worded it". That was wrong, and Evoni's
+correction is recorded as the governing reading: retrieving a public object establishes that
+the signing role can sign and that S3 accepts the signature. It establishes nothing about
+retrieving a **private** voice object, because the object retrieved is one anonymous callers
+can already read — the signature is not what grants access to it. The two claims were
+collapsed and they are distinct.
+
+D5 is therefore split:
+
+- **D5a — signing mechanism.** The role can presign, the signature is accepted, the object
+  returns, range requests work. Closable by Option A.
+- **D5b — authorized retrieval of a private voice object.** Only closable by Option B, under
+  separate authorization, against isolated development storage, after **D1** and **D2** are
+  resolved.
+
+Neither is closed. D5b remains the acceptance requirement; D5a is a prerequisite that happens
+to be cheap.
+
+### Option A: the smoke-test proposal
+
+Read-only. No upload, no deletion, no policy or IAM change. Not authorized to run.
+
+**Object selection.** Evoni names the exact key. Criteria: an existing object that is already
+publicly readable, is not a voice recording, is not raw footage, and is not a deploy artifact
+— a wardrobe or thumbnail image. I am not selecting it and am not listing the bucket to find
+one; retrieving it discloses nothing that the current grant does not already disclose, which
+is the whole reason this object is safe to use.
+
+**Mechanism.** The production box already has `@aws-sdk/client-s3` and
+`@aws-sdk/s3-request-presigner`, and signs with the instance role. A short read-only script —
+transferred the same way as the storage probe, gzip+base64 with hash verification — would:
+
+1. Presign a `GetObject` for the approved key with a short expiry.
+2. Request it and report **status and content-length only**.
+3. Repeat with a `Range: bytes=0-1023` header and report the status, to confirm **206 Partial
+   Content**. This is the browser-seeking question, answered deterministically rather than by
+   observing a player.
+4. Optionally sign a second URL with a 60-second expiry, wait for it to lapse, request it
+   again and report the status. A 403 there demonstrates expiry behaviour on a nonsensitive
+   object, which is evidence the matrix otherwise has to gather from voice objects.
+
+**The script must never print the signed URL.** A presigned URL carries `X-Amz-Signature` and
+`X-Amz-Credential` in its query string, so printing it into a terminal or a transcript
+discloses a usable credential for the life of the URL. Output is restricted to status codes,
+content-length and booleans.
+
+**STOP conditions.** A 403 on step 2 means the role cannot sign a working `GetObject` and the
+entire signed-delivery design needs rethinking before anything else proceeds. A 200 on step 2
+with a 200 rather than 206 on step 3 means range requests are not being served, and seeking
+will not work regardless of expiry handling.
+
+**What it proves:** D5a. **What it does not prove:** D5b, anonymous denial, or anything
+prefix-specific.
+
+### Regression test specification
+
+Five tests, mapping one to one onto Evoni's list. All reuse the existing fetch owners; no
+second refresh service is created.
+
+**1. Repeated failure on the same URL.** Mount the fetch owner, fail playback, assert exactly
+one refresh. Fail the *same* URL again, assert the refresh count is still one. Asserted by
+call count on the existing fetch, so a loop fails the test rather than merely being slow.
+
+**2. Switching between dialogue lines and remounting panels.** Mount, fail, change the line so
+`<VoiceRecordPanel key={voiceFor}>` (`TeleprompterReader.jsx:1888`) remounts, fail again, and
+assert the refresh count stays bounded. This is the test that distinguishes a guard held by the
+fetch owner from one held inside the panel, and it is the reason the guard placement is a
+requirement and not a preference. Run it for both call sites, since `EpisodeScriptTab.jsx:603`
+renders the same panel without a `key` and so remounts on a different trigger.
+
+**3. Refreshing the same recording without changing identity or approval.** After a refresh,
+assert the same `approval_id`, the same `speaker_identity`, the same take association and the
+same selected recording, with only the URL differing. Assert by spy that **no write endpoint
+was called** during recovery — the structural guarantee is that every refresh path is a GET,
+and this is where that stops being an argument.
+
+**4. Missing object or revoked access without infinite retries.** Fail, allow the single
+refresh, then fail again on the fresh URL. Assert: no further refresh, the existing error
+message is surfaced, and the player stops. Covers revoked authorization, a deleted object and
+a network failure together, because an `<audio>` error event cannot distinguish them — that
+indistinguishability is why one retry is the whole policy.
+
+**5. No signed URLs exposed.** Spy on `console.error`, `console.warn` and `console.log`, and
+assert that **no argument in any call** contains the URL or the substrings `X-Amz-Signature`
+or `X-Amz-Credential`. Checking every argument rather than the first is deliberate: the risk
+is a serialized error or object in a later position. Includes the `useLineVoice.js:33` and
+`:41` paths once they log `err?.name` and `err?.message` instead of the raw error.
+
+Each test targets an existing component and an existing fetch. No new hook, no new service, no
+global audio-refresh layer.
+
+### Next priority, unchanged
+
+The `NotResource` policy is not approvable until **D4** closes, and D4 is three console
+observations plus two confirmations:
+
+1. **Object Ownership** — `BucketOwnerEnforced` means ACLs are disabled and the bucket policy
+   is the only grant path, which closes most of D4. `BucketOwnerPreferred` or `ObjectWriter`
+   leaves ACLs live as an independent anonymous grant path that `NotResource` would not close.
+2. **Bucket ACL grants** — any `AllUsers` or `AuthenticatedUsers` grant.
+3. **S3 Access Points** and Multi-Region Access Points, each with its own policy and Block
+   Public Access settings.
+4. Confirmation that `PublicRead` is the only statement and carries no `Condition`.
+5. Whether any AWS Organizations SCP applies — relevant only in the direction of denying the
+   production role `s3:GetObject`.
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`. **D3** effective anonymous read, measured. **D4** sufficiency
+unestablished. **D5a** signing mechanism unproven. **D5b** private voice object retrieval
+unproven, and reserved for isolated development storage after D1 and D2.
