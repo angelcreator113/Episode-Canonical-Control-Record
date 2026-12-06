@@ -11840,3 +11840,119 @@ measured. **D4 COMPLETE.** **D5a** unproven. **D5b-dev** unproven, blocked by D1
 **D5b-prod** P1-P3 specified and unexecuted; **P4 NOT TESTED, residual by decision.**
 
 Phase 1C **NO-GO**.
+
+---
+
+## CORRECTION: the ffmpeg install has a real blast radius, and it costs resources
+
+Filed 2026-12-06. Two qualifications from Evoni against `709287099`, both correct, both recorded
+with the reasoning rather than quietly softened. Step 0 was approved and **could not be
+executed** — see the last section. Nothing was installed, updated, restarted or configured.
+
+### Correction 1: "blast radius is nil" was wrong
+
+I wrote that installing ffprobe "changes no application behaviour" and that the blast radius is
+"nil", on the reasoning that every caller also needs an S3 bucket. Evoni's qualification:
+
+> Installing FFmpeg may activate previously failing application code paths, so do not describe
+> its blast radius as zero.
+
+That is right, and the code is more specific than the qualification needed to be. My claim
+assumed every path fails *before* doing work. One does not:
+
+**`rawClipMedia.js:188-196` tolerates a missing ffprobe.** The raw-clip path catches the failure,
+logs `ffprobe missing; keeping the clip without its length`, and **carries on** with a null
+duration. So the pipeline does not stop today — it degrades. With ffmpeg present it would stop
+degrading and start doing the work it was written to do:
+
+- **Thumbnail generation** (`:201-209`) — an ffmpeg seek-and-extract, currently impossible.
+- **Green-screen cutout** (`:358`) — an ffmpeg transcode producing a WebM, then an upload. A
+  transcode is CPU-bound and can run until `JOB_TIMEOUT_MS`, which is **four hours**
+  (`:46`), writing output under `TMP_DIR` (`:47`), swept only after six hours.
+- **Probing** in `episodeEditService.js:93` and the Voice Studio path, both of which currently
+  fail immediately.
+
+So the corrected statement: **installing ffmpeg converts several fast failures into real work
+that then fails at the S3 step.** On a 1.9 GiB box that work is CPU saturation (mitigated by
+`low: true`, `os.setPriority(pid, 15)` at `:103-104`) and temp files on the same 20 GB root
+filesystem. The bound is that the **dev worker is off by default** (runbook; issue #3714), so
+these paths run only when a request drives them — but "only when someone uses the box" is a
+bound, not an absence.
+
+The original claim is withdrawn. The install is still low-risk and still independent of D1; it
+is **not** behaviourally inert, and the register should not be read as saying so.
+
+### Correction 2: the install itself consumes resources
+
+I wrote that "an install does not consume RAM". Evoni's qualification:
+
+> Package installation consumes resources; assess the measured memory and swap before
+> implementation.
+
+Also right. apt downloads `.deb` files into `/var/cache/apt/archives`, dpkg unpacks them, and
+both hold memory and disk while they run. Assessed against the measurements rather than waved
+through:
+
+- **Memory.** 1,253 MiB available was measured. apt and dpkg for a package set this size peak in
+  the low hundreds of MiB — comfortable, with the caveat that *available* was a single reading
+  at one moment, not a floor. The thing to avoid is running the install while something else is
+  working the box.
+- **Swap: still the open number.** The runbook's 1 GiB `/swapfile` gives RAM+swap ≈ 2,934 MiB
+  against `install-dev-app.sh`'s 2,800 MiB guard — **134 MiB of margin**. It is in Step 0 for
+  exactly this reason, and the install should not proceed until it reads back as active.
+- **Disk, transiently doubled.** The download cache and the unpacked files coexist. Both fit
+  easily in 12 GB, and `sudo apt-get clean` afterwards reclaims the cache — added to the Step 1
+  procedure.
+- **Timing, added as a precondition.** Do not install during a deploy or a dev-database refresh.
+  `install-dev-app.sh` and `refresh-dev-db.sh` both have their own memory and disk guards, and an
+  apt run competing with either is how a thin margin becomes a failed deploy.
+
+### Step 0: approved, and blocked on credentials
+
+Evoni approved the read-only verification on the development instance only. It could not be run
+from this session:
+
+```
+$ aws sts get-caller-identity
+An error occurred (InvalidClientTokenId) when calling the GetCallerIdentity operation:
+The security token included in the request is invalid.
+```
+
+This is the third consecutive attempt with the same result; the environment's AWS credentials
+are not valid. The authorization exists under F-Tools-5 and from Evoni directly — the
+credentials do not. The command is unchanged from `709287099` and is restated here so it can be
+run without scrolling back:
+
+```bash
+aws ssm send-command \
+  --instance-ids i-016395bb5f7a51a0b \
+  --document-name AWS-RunShellScript \
+  --comment "Phase 1C D2 read-only package verification" \
+  --parameters 'commands=[". /etc/os-release; echo \"$PRETTY_NAME | $VERSION_CODENAME | $(dpkg --print-architecture)\"","dpkg -s ffmpeg 2>/dev/null | head -2 || echo ffmpeg-not-installed","apt-cache policy ffmpeg","apt-get install -s --no-install-recommends ffmpeg 2>&1 | tail -15","awk \"/^MemTotal|^SwapTotal/\" /proc/meminfo","swapon --show || echo no-swap-active"]'
+```
+
+```bash
+aws ssm get-command-invocation --command-id <id> --instance-id i-016395bb5f7a51a0b --query StandardOutputContent --output text
+```
+
+The four things it must answer, as Evoni listed them: **operating system and version**;
+**ffmpeg package availability** (and whether universe is enabled, since there is no candidate
+without it); **active swap and the RAM-plus-swap total**; and the **simulated dependency list
+with the authoritative disk estimate** from apt's own `After this operation…` line. None of the
+six commands writes anything; `apt-get update` is deliberately absent.
+
+If the credentials are not going to be fixed in this session, the register carries these
+measurements the same way it has carried every other console reading: Evoni runs it, pastes the
+raw output, and it is filed as measured evidence.
+
+### Standing
+
+**No package installation is authorized**, and none was attempted. D1 remains separately gated
+and still waits on the dev-box asset-usage ruling. Production is untouched; PRE-1 on the
+production host remains unmeasured and blocked by the same credentials.
+
+Blockers: **D1** proposal filed, unapproved. **D2** OPEN; Step 0 approved and blocked on
+credentials. **D3** measured. **D4 COMPLETE.** **D5a** unproven. **D5b-dev** unproven, blocked by
+D1 and D2. **D5b-prod** P1-P3 specified and unexecuted; **P4 NOT TESTED, residual by decision.**
+
+Phase 1C **NO-GO**.
