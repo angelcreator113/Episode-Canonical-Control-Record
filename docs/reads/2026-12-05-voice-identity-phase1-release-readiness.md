@@ -3243,6 +3243,11 @@ Production Voice Studio activation remains unauthorized and is not part of this.
 
 ## Package v2 — the configuration path corrected (2026-12-05)
 
+> **SUPERSEDED by package v3 (2026-12-06). DO NOT PASTE the v2 payload below.**
+> v2's `A-enable.sh` let an unreadable production status endpoint continue, and
+> v2's `D-cleanup.sh` claimed "production unchanged" on no measurement. Both are
+> corrected in v3. v2's `B-fixtures.js` and `D-rows.js` are byte-identical in v3.
+
 ### What was wrong
 
 `A-enable.sh` and `D-cleanup.sh` in v1 both began:
@@ -3702,3 +3707,628 @@ B64
 
 The operator run order is unchanged from the review section above, with these hashes in
 place of v1's.
+
+## Unexpected production Voice Studio gate, and package v3 (2026-12-06)
+
+### Why this section exists
+
+Part A of package v2 refused on 2026-12-05 at 23:57Z. Its section 4 read the
+production Voice Studio gate as `401 AUTH_REQUIRED` where the baseline says
+`404 VOICE_STUDIO_OFF`, and stopped before its single write. **No dev flag was set,
+no process restarted, no fixture row written, no backup file created.** Nothing is
+owed in cleanup. Evoni suspended Phase 1B and directed a read-only investigation
+plus a correction to the package's failure behaviour. This section files the
+correction and the evidence that is measurable from the repository; the live
+production readings are hers to take and are recorded separately when they arrive.
+
+### Measured readings, 2026-12-05
+
+Two independent readings of the same route, one from Evoni's laptop and one from
+part A's own check on the dev box, agreed:
+
+```
+voice-studio/status -> 401 AUTH_REQUIRED               want 404 VOICE_STUDIO_OFF
+voice-footage/00000000-0000-0000-0000-000000000000/status -> 404 VOICE_FROM_FOOTAGE_OFF   correct
+```
+
+The dev box at the same moment: instance `i-016395bb5f7a51a0b`, HEAD
+`b12526fe8586c3cb6b75dad9de7aacca133a0803`, 0 modified paths, `dev.env` sha256
+`76e3666aa6ea4de7214fc59ca0dbfb472b72a5c9188e8b44f4bac99598de3ec1`, `VOICE_STUDIO`
+ABSENT from both `dev.env` and `app.env`, both dev gates closed, pm2
+`episode-api:online episode-worker:online`. Dev was and is at its baseline.
+
+### What a 401 on that route means, from the code
+
+`src/routes/voiceStudioRoutes.js` at `f5b203fb8`:
+
+- `:52` `const enabled = () => String(process.env.VOICE_STUDIO || '').toLowerCase() === 'on';`
+- `:53` `router.use((req, res, next) => { if (enabled()) return next(); ... 404 VOICE_STUDIO_OFF })`
+- `:95` `router.get('/status', requireAuth, ...)`
+
+The gate is `router.use`, so it runs before `requireAuth` on every route, `/status`
+included. With the flag off, an unauthenticated request can only ever receive
+`404 VOICE_STUDIO_OFF`. Reaching `requireAuth` at all means `next()` ran, which means
+`enabled()` returned true. **The reading is consistent with `VOICE_STUDIO` being `on`
+in the running production API process environment, and with nothing else the code
+supports.** A proxy, redirect or routing artifact would have to affect
+`voice-footage` on the same host in the same second, and that gate answered its
+correct 404. That reasoning is not a substitute for the loopback measurement in the
+investigation command set, which is what settles it.
+
+### How the variable reaches the process
+
+`src/server.js:7` is `require('dotenv').config();` — the entrypoint pm2 starts. dotenv
+resolves `.env` from the process working directory, which on the box is a symlink to
+the real configuration file, and it is re-read at **every** process start.
+`ecosystem.config.js` does not declare `VOICE_STUDIO` anywhere, so the variable cannot
+arrive through its `sharedEnv` whitelist. Two consequences:
+
+1. The configuration file is the expected source, and a plain `pm2 restart` is enough
+   for a change in that file to take effect.
+2. `scripts/deploy/workflow-deploy.sh:946` runs `pm2 restart "$API_APP"` with **no
+   `--update-env`** (there is no `--update-env` anywhere in that script). So a value
+   already saved in pm2's own environment for the process would persist across every
+   Deploy workflow run and would take precedence over the file, because dotenv does
+   not overwrite an existing `process.env` entry. The running value and the declared
+   value can therefore differ in either direction, which is why both must be read.
+
+`scripts/deploy/workflow-deploy.sh:68` confirms the production process name is
+`API_APP="episode-api-prod-hotfix"`, with `WORKER_APP="episode-worker"` (`:69`) and
+`VOICE_WORKER_APP="episode-voice-worker"` (`:73`). That name is the Deploy workflow's
+own managed process, not a hand-started one.
+
+### Deploy history (read from the Actions API, 2026-12-06)
+
+The `Deploy` workflow (`.github/workflows/deploy.yml`, id 222068756), last six runs:
+
+```
+2026-12-05T18:54:04Z  success  main  b12526fe8
+2026-12-05T07:58:23Z  success  main  5e056ac75
+2026-12-03T15:43:07Z  success  main  ad2f6235d
+2026-12-03T14:44:12Z  success  main  f6626c335
+2026-12-03T12:17:59Z  success  main  f81b91761
+2026-12-03T05:26:49Z  success  main  361638222
+```
+
+This bounds when a restart could have made a file change take effect, but it does not
+establish when the setting changed: the workflow does not write configuration files,
+and a value saved in pm2's environment would survive all of these runs. The
+configuration file's mtime against the process start time is what narrows it.
+
+### Script-tab recording mode (investigation item 6), from the code
+
+`frontend/src/components/Episodes/EpisodeScriptTab.jsx:1501`:
+
+```js
+voiceStudioMode().then((mode) => (mode === 'off' && live ? voiceClipsApi.list(episodeId) : null))
+```
+
+The legacy voice clips are loaded **only** when the mode reads `off`. The comment
+above it (`:1496`) states the intent: "With Voice Studio on (or its status unknown)
+the old clips are neither listed, played nor recorded here: lines are recorded in
+Voice Studio (B2b)."
+
+`frontend/src/lib/voiceStudioApi.js:33` resolves that mode from
+`GET /api/v1/voice-studio/status`, once per page load, and only `{ on: true }` reads
+as `on`. That route is `requireAuth` and **not** `authorize(['ADMIN'])` (`:95` above),
+so **any signed-in user** receives `{ on: true }` while the flag is on.
+
+So if the flag is on in production, then for every signed-in user the Script tab is
+in Voice Studio mode: the legacy clips are not listed, not played and not recordable
+there. For an admin, `ScriptReadActions.jsx:83` and `EpisodeDetail.jsx:141` also
+surface the Voice Studio entry points, and the whole feature is reachable. For a
+signed-in non-admin the legacy path is withdrawn while Voice Studio itself refuses
+them 403 on every route except `/status` — they lose the old clips and gain nothing.
+That is the designed consequence of activation, in force without the activation
+decision. It is a code reading, to be confirmed by observing the Script tab in
+production without creating or modifying any recording.
+
+### Package v3 — failure behaviour corrected
+
+Evoni's ruling: "An unreachable production status endpoint must be a STOP, not a
+permitted continuation. Require the exact expected HTTP status and gate code."
+Reviewing for that family of defect found three, not one.
+
+**Defect 1 — `A-enable.sh`, an unreadable production continued.** v2 was:
+
+```bash
+prodok() { # prodok "<reading>" "<want>" ; 000 = no egress from this box, recorded not fatal
+  case "$1" in
+    "$2") printf 'CLOSED\n' ;;
+    '000 NO_CODE') printf 'UNREACHABLE FROM BOX - verify from your laptop (step P below)\n' ;;
+    *) return 1 ;;
+  esac
+}
+```
+
+That arm returns 0, so part A would have gone on to enable the dev flag with
+production's state unknown. v3 passes on exact equality and nothing else, and says
+why it failed:
+
+```bash
+prodok() { # prodok "<reading>" "<want>"
+  [ "$1" = "$2" ] || return 1
+  printf 'CLOSED\n'
+}
+prodwhy() { # prodwhy <gate> <reading> <want> - why it failed, in words
+  case "$2" in
+    '000 NO_CODE') printf 'production %s gate could not be read from this box (%s). That is UNVERIFIED, not closed, so it is a STOP: this test may not enable the dev flag while production state is unknown. Read it from your laptop (step P) and run this again only once it reads exactly %s.' "$1" "$2" "$3" ;;
+    *) printf 'production %s gate is not closed: it answered %s, want exactly %s. STOP.' "$1" "$2" "$3" ;;
+  esac
+}
+```
+
+String equality replaces the `case "$2")` arm so that no want string can ever match
+as a glob. Exercised against eight readings:
+
+```
+404 VOICE_STUDIO_OFF        -> CLOSED
+000 NO_CODE                 -> FATAL (UNVERIFIED, not closed; STOP)
+401 AUTH_REQUIRED           -> FATAL (not closed)
+200 NO_CODE                 -> FATAL (not closed)
+404 NO_CODE                 -> FATAL (not closed)
+404 NOT_FOUND               -> FATAL (not closed)
+(empty)                     -> FATAL (not closed)
+404 VOICE_STUDIO_OFF extra  -> FATAL (not closed)
+```
+
+`404 NO_CODE` mattering is the point: a generic route-not-found, from a build where
+the route is absent, is not the gate reporting itself closed.
+
+**Defect 2 — `A-enable.sh`, a glob accepted any 401 on the dev gate.** v2 line 162 was
+`case "$G1b" in 401*) ;;`, which would accept `401` with any code or none. v3:
+
+```bash
+[ "$G1b" = "401 AUTH_REQUIRED" ] || { restore; fatal "dev voice-studio gate did not open as expected: it answered $G1b, want exactly 401 AUTH_REQUIRED."; }
+```
+
+The exact string is the one the same route returned in production on 2026-12-05, so
+the expectation is measured rather than assumed.
+
+**Defect 3 — `D-cleanup.sh` claimed production unchanged on no measurement.** v2:
+
+```bash
+case "$P2" in '404 VOICE_FROM_FOOTAGE_OFF') printf 'production voice-footage: CLOSED\n' ;;
+  '000 NO_CODE') : ;; *) bad "production voice-footage answered $P2" ;; esac
+```
+
+A bare `:` — silent — and the final line then printed "production unchanged". v3 adds
+a counter separate from `bad()`, because dev can be perfectly restored while
+production could not be read, and those are different facts:
+
+```bash
+UNVERIFIED=0
+unver() { printf 'NOT VERIFIED: %s\n' "$*"; UNVERIFIED=1; }
+```
+
+All four end states, exercised:
+
+```
+FAILED=0 UNVERIFIED=0 -> DEV RESTORED. ... production measured unchanged.          exit 0
+FAILED=0 UNVERIFIED=1 -> DEV RESTORED, PRODUCTION UNVERIFIED. ...                   exit 2
+FAILED=1 UNVERIFIED=0 -> RESTORATION INCOMPLETE. ...                                exit 1
+FAILED=1 UNVERIFIED=1 -> RESTORATION INCOMPLETE. ...                                exit 1
+```
+
+`unver()` records and continues, as `bad()` does, so every remaining restoration step
+still runs. No end state claims production unchanged without having measured it.
+
+**Step P** in `C-browser.md` now stops on no answer, not only on a wrong answer.
+
+The flag expectations themselves are deliberately unchanged: the package still
+requires both production gates closed. It was not relaxed to make the preflight pass.
+
+### v3 hashes
+
+```
+A-enable.sh    3a119634deac9ad1da50aaf8252e417ee24504cb7fd35bf0a7aaab0cb2f59b5e   changed
+B-fixtures.js  e9e2d36f934ec17880fd5d5691bfa90bc27192941834eaf0f31f4adbf207ec42   byte-identical to v2
+C-browser.md   898afad85ef026d5b81074c8b790b9bbfc14759b02a8d8a04ae19671201d7eb2   changed
+D-cleanup.sh   4eb3f89253638ed89e0f7db441dad2581e22e90abc171d5cd4662220d79cc21e   changed
+D-rows.js      6aab2337b6b5494d8b7f80c8b436093a331e503b001a603cc0812d3ccb6c584c   byte-identical to v2
+archive        4dae8baf426a58add07bc78befd4728ae2a1c8188b05366a5bb49db5cfc59dec
+```
+
+`B-fixtures.js` and `D-rows.js` are unchanged, so the PostgreSQL dry-run evidence for
+the fixture run and the FK-safe row removal still stands as filed. `bash -n` and
+`node --check` pass on all four executables.
+
+### v3 delivery payload
+
+Nine parts of at most 36 lines. The manifest first, then each part, then
+`sha256sum -c` after every part rather than after all of them — four corruption
+events in this delivery have each been caught only by a hash, and one was caught late
+because the checks were batched.
+
+```bash
+mkdir -p /home/ubuntu/voice-ident-test && cd /home/ubuntu/voice-ident-test
+rm -f phase1b.b64 phase1b.tgz part*.b64 parts.sha256 v3part*.b64 v3parts.sha256
+```
+
+```bash
+cat > /home/ubuntu/voice-ident-test/v3parts.sha256 <<'MAN'
+7de7eba7996da0247db5e73cc012e8579e7cde7ad6ae9bdbe825dc7cb6367ecc  v3part00.b64
+d7bb1a3a57188fade7b373d3228222d504784fc5582541c2e2f325a896e32832  v3part01.b64
+f4bbc83a5ec496272f7b505669dfd65caa34a93e475f4e67f681966366771bb2  v3part02.b64
+67ee9e05801abc1758393d1279d0880fc026c6c9a759043def914e8264c2b3b8  v3part03.b64
+157ad89bebf899aa1cb8754e75a648d9b88822b7309e87d970c0c90909a16edc  v3part04.b64
+293bb3cc4b016707675d474f871db933b431dafeb1a7e6319237f000a9b276f6  v3part05.b64
+292850c09d171a0491a531232e520917cedac61b52c5c2660dc7151e78c79e3d  v3part06.b64
+f2ed0f36266797c13c637630d48c6ddc940ed977f4d7076caf97af10f1df572c  v3part07.b64
+eb878953a219e171d502a35b4f3972a5532fc99e82cec7256a5be822d05708aa  v3part08.b64
+MAN
+```
+
+#### v3part00.b64  `7de7eba7996da0247db5e73cc012e8579e7cde7ad6ae9bdbe825dc7cb6367ecc`
+
+```bash
+cat > /home/ubuntu/voice-ident-test/v3part00.b64 <<'B64'
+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
+B64
+```
+
+#### v3part01.b64  `d7bb1a3a57188fade7b373d3228222d504784fc5582541c2e2f325a896e32832`
+
+```bash
+cat > /home/ubuntu/voice-ident-test/v3part01.b64 <<'B64'
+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
+B64
+```
+
+#### v3part02.b64  `f4bbc83a5ec496272f7b505669dfd65caa34a93e475f4e67f681966366771bb2`
+
+```bash
+cat > /home/ubuntu/voice-ident-test/v3part02.b64 <<'B64'
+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
+B64
+```
+
+#### v3part03.b64  `67ee9e05801abc1758393d1279d0880fc026c6c9a759043def914e8264c2b3b8`
+
+```bash
+cat > /home/ubuntu/voice-ident-test/v3part03.b64 <<'B64'
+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
+B64
+```
+
+#### v3part04.b64  `157ad89bebf899aa1cb8754e75a648d9b88822b7309e87d970c0c90909a16edc`
+
+```bash
+cat > /home/ubuntu/voice-ident-test/v3part04.b64 <<'B64'
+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
+B64
+```
+
+#### v3part05.b64  `293bb3cc4b016707675d474f871db933b431dafeb1a7e6319237f000a9b276f6`
+
+```bash
+cat > /home/ubuntu/voice-ident-test/v3part05.b64 <<'B64'
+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
+B64
+```
+
+#### v3part06.b64  `292850c09d171a0491a531232e520917cedac61b52c5c2660dc7151e78c79e3d`
+
+```bash
+cat > /home/ubuntu/voice-ident-test/v3part06.b64 <<'B64'
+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
+B64
+```
+
+#### v3part07.b64  `f2ed0f36266797c13c637630d48c6ddc940ed977f4d7076caf97af10f1df572c`
+
+```bash
+cat > /home/ubuntu/voice-ident-test/v3part07.b64 <<'B64'
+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
+B64
+```
+
+#### v3part08.b64  `eb878953a219e171d502a35b4f3972a5532fc99e82cec7256a5be822d05708aa`
+
+```bash
+cat > /home/ubuntu/voice-ident-test/v3part08.b64 <<'B64'
+cQRMXG4PREkA+HwmjlywSznmtB3hgJuZ6Jn5WqSWGWmJ7dqp+eNiOha9AX45E7hGcxg5MXtHCCA7
+IF5ynZ4Lcklrju5alS7X0R+03CfxTrQzV8MobFpZqqmMFGxzh0GyDAaMnjAdVnE4TnmXKpWyVDPZ
+w9gXV5SsIuXbs7t7Np4b2NkfIhJEuaxADxY0C5V0+ssikxg/zrjMA0SyuSyNgZm3DwD0EJYlEmMa
+Zul+qA/iSwzWkf5/E0FXIib93lrAl0vQBPsuy1RrnlBdw27Cv3hLwf3pjLJaEF+ZzVDtmBZAt0Dk
+ZiKvepGnJZruljrkUOshjXsaJ7pgyAd5lcqAtWHJwcI/OMe2m9t9OAFav3z1CG4+c438CkvCJVX3
++RcuhV+J8n8xgft0XBBV27oVD4Y3BXQi82lVM7eq0IsX//r4x4OTN82T1o56e/jDsXrb3D/8vrmb
+jXd9fLjfFKNi61gdn7RInj6id82DE+vt0psg8o3v0+JEvf6K2/6F4a7ZnPnuKB/yelEQ62Dhjut4
+6/T8CGlmFCbkGB/2Bv9fx6Z+/Dx+Hj+Pn8fP4+fx8/h5/Dx+Hj+Pn8fP4+fx8/h5/Dx+Hj+/7PP/
+ANO5hnoA8AAA
+B64
+```
+
+Then reassemble and verify:
+
+```bash
+cd /home/ubuntu/voice-ident-test && sha256sum -c v3parts.sha256 && cat v3part*.b64 > phase1b-v3.b64 \
+  && base64 -d phase1b-v3.b64 > phase1b-v3.tgz && sha256sum phase1b-v3.tgz | cut -d' ' -f1 \
+  && tar xzf phase1b-v3.tgz && sha256sum A-enable.sh B-fixtures.js C-browser.md D-cleanup.sh D-rows.js
+```
+
+### Status
+
+Phase 1B remains suspended. The package is not to be run until the production gate
+investigation is reviewed and a new explicit decision is made. Neither flag has been
+changed, on either box.
