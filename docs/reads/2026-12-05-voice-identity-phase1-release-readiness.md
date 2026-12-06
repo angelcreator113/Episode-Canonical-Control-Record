@@ -13646,3 +13646,87 @@ There is correspondingly less to look for in G5, though G5 still stands for the 
 
 **G1 CLOSED.** The §5/§7 precondition is satisfied and the three-part proposal is unchanged.
 **G2–G6 open.** No change applied. Phase 1C **NO-GO**.
+
+---
+
+## D1 G2 MEASURED: the role holds no S3 write at all, and AWS's own Sid confirms the bucket naming
+
+Filed 2026-12-06. Read-only — three `aws iam get-role-policy` reads. IAM policy documents carry no
+credential. Phase 1C **NO-GO**.
+
+### The decisive result
+
+`episode-dev-backend-role` has **no managed policies** (`AttachedPolicies: []`) and three inline
+policies. Across all three:
+
+- **No `s3:PutObject`. No `s3:DeleteObject`. No `s3:*`. No `s3:AbortMultipartUpload`.**
+- **No wildcard resource ARN.** All five buckets are named individually; there is no
+  `arn:aws:s3:::episode-*`.
+
+Both halves matter. The first confirms the premise the whole proposal rests on. The second means
+**a new test bucket inherits nothing** — so step 2's scoped statement is both necessary and
+sufficient, and cannot accidentally widen access to the existing five.
+
+The grants, in full:
+
+| Sid | Action | Resource |
+|---|---|---|
+| `S3DevBucketsListAndAccess` | `s3:ListBucket`, `s3:GetBucketLocation` | the five bucket ARNs (no `/*`) |
+| `S3ProdMediaReadOnly` | **`s3:GetObject` only** | `/*` of the same five |
+| `SQSThumbnailQueue` | `SendMessage`, `ReceiveMessage`, `DeleteMessage`, + 3 reads | `episode-metadata-thumbnail-queue-dev` |
+| `CloudWatchLogsWrite` | 4 log actions | `/aws/ec2/episode-dev-backend:*` |
+| `CloudWatchMetricsPut` | `PutMetricData` | `*`, conditioned to namespaces `CWAgent`, `EpisodeMetadata/Dev` |
+| `ECRPull…` ×2 | token + 5 pull actions | `repository/episode-metadata-api` |
+| `episode-dev-backend-ssm-agent` | agent plane only; `GetDocument` limited to `AWS-RunShellScript` | **no S3** |
+| `dev-refresh-readonly-secret-read` | `GetSecretValue`, `DescribeSecret` | `episode-metadata/dev/refresh-readonly-??????` only |
+
+### Independent corroboration of the naming trap
+
+The second statement's Sid is **`S3ProdMediaReadOnly`** — on buckets whose names all end `-dev`.
+AWS's own configuration therefore records what the runbook records: **these `-dev`-named buckets
+are production media.** That is a second, independent source for the claim underpinning Evoni's
+instruction *"don't assume any existing bucket is isolated merely because its name contains
+'dev'"*, and it is the clearest single artefact in the register for why that instruction was
+right.
+
+### One grant not in my earlier risk list, run down to ground
+
+`SQSThumbnailQueue` is a **write** capability (`sqs:SendMessage`) and I had not listed it. A dev
+app that can enqueue work a production consumer performs would be a cross-environment write path
+that the absence of S3 write does not close. So I traced it:
+
+- **`THUMBNAIL_QUEUE_URL` has exactly one reader** — `src/config/environment.js:29`, into a config
+  object.
+- **Nothing in `src/` requires `src/config/environment.js`.** Measured: zero matches for
+  `config/environment`. The whole object is dead, `primaryBucket` and `thumbnailQueueUrl` included.
+- **`src/services/sqsService.js` has zero callers**, and reads a *different* variable
+  (`SQS_VIDEO_PROCESSING_QUEUE_URL`, line 15), not `THUMBNAIL_QUEUE_URL`.
+
+**Conclusion: the SQS grant is unreachable from application code.** Not a live risk — an
+over-provisioned permission left from the Phase B G2 provisioning plan, which specified "S3 dev
+bucket access, CloudWatch Logs write, ECR pull". Recorded as a tightening opportunity for whenever
+IAM is next revised; **not** filed as an issue, **not** proposed as part of D1, and no change to
+R1–R3. Narrowing it is itself an IAM change and would be separately gated.
+
+A small refinement while I was there: `config/environment.js:24` reads `S3_PRIMARY_BUCKET`, and I
+listed it in the family inventory at `8321a4846`. Being unrequired, **it never participates in
+bucket resolution.** It changes no conclusion; the inventory was over-inclusive by one.
+
+### What is now settled, and what is not
+
+**The two gates on the design are closed.**
+
+- **G1** — no bucket variable holds a value, so `AWS_S3_BUCKET` is an effective lever (`f4abd261a`).
+- **G2** — the role cannot write to S3 anywhere, and no wildcard would extend to a new bucket.
+
+**So the three-part proposal at `517dc7385` §7 is evidence-complete and needs no further
+measurement before a decision.** G3–G6 remain open, but none of them gates the design: they
+corroborate the *historical* picture, which §3 already settles on routing evidence — the single
+`.env` behind two ports until 2026-11-10. If Evoni wants that corroboration before deciding, G3
+(last refresh) and G5 (newest objects) are the two that would add most; neither can change the
+recommendation, only the confidence attached to the history.
+
+### Standing
+
+**G2 CLOSED.** Proposal unchanged and evidence-complete. G3–G6 open and non-blocking. No change
+applied. Phase 1C **NO-GO**.
