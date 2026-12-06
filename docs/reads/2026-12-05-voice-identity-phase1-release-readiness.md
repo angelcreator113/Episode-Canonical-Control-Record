@@ -9900,3 +9900,105 @@ The `NotResource` change stays unimplemented. Both voice prefixes stay in scope
 (`episodes/*/voice/*` and `episodes/*/voice-clips/*`), public-media paths stay untouched, and
 the 13-file inventory with the application-before-policy rollout order stands as filed and
 unexecuted. No code investigation is outstanding.
+
+---
+
+## CORRECTION: the role's independent permission is unverified, and is a prerequisite (2026-12-06)
+
+Evoni, 2026-12-06. Overturns a claim made in the entry at `c8533e818`. No implementation, no
+infrastructure change. Phase 1C remains NO-GO.
+
+### What was claimed, and why it does not hold
+
+The previous entry stated that `episode-prod-backend-role` "never depended on the `PublicRead`
+statement for its own access", and concluded that the exclusion "cannot fail in that
+direction" — the direction being breaking authorized ADMIN playback.
+
+That conclusion does not follow. `Principal: "*"` in a resource policy includes **authenticated
+principals**, not only anonymous ones. So the existing `PublicRead` statement may itself be a
+source of the role's `s3:GetObject` authorization. The same-account rule — allowed if *either*
+the identity policy or the resource policy permits — cuts both ways: it means the role *can* be
+authorized by IAM alone, not that it *is*.
+
+**Consequence.** If the `PublicRead` statement is the role's only source of `GetObject`
+authorization on those keys, then excluding the voice prefixes from it removes the role's
+authorization as well, and ADMIN playback breaks along with anonymous access. The failure mode
+I described the design as structurally incapable of is in fact available to it. It remains
+true that an exclusion is safer than an explicit `Deny` — a `Deny` overrides an IAM `Allow`,
+whereas an exclusion merely withdraws a grant that may or may not have been load-bearing — but
+"safer" is not "incapable", and the claim as filed was too strong.
+
+### Recorded, as Evoni specified
+
+1. **`NotResource` removes the specified voice objects from the existing public `Allow`.** That
+   is the whole of what it does: it withdraws a grant. It adds no prohibition.
+2. **Presigned private-object retrieval remains dependent on independently verified
+   permissions of the signing role.** Not on the authorization model, and not on the exclusion
+   design. On a measurement that has not been taken.
+3. **D5b remains open until actual private-object retrieval succeeds.** No argument from the
+   evaluation model closes it.
+
+### This also weakens Option A further
+
+A presigned request for a *public* object is evaluated as the role, and would be allowed by the
+`PublicRead` statement whether or not the role holds independent IAM permission. So a
+successful Option A establishes that the signing mechanism works end to end — signature
+accepted, object returned, range honoured — and establishes **nothing** about whether the role
+is independently authorized. D5a keeps its original meaning and no more.
+
+### The new prerequisite observation
+
+Verifying the role's independent permission is now a **prerequisite to implementation
+approval**, not a nice-to-have, because the design's safety for ADMIN playback depends on it.
+Two console routes, either sufficient, both read-only:
+
+- **IAM Policy Simulator, identity-only.** Evaluate `s3:GetObject` for
+  `episode-prod-backend-role` against a voice key **without supplying a resource policy**. The
+  simulator then evaluates the identity policies alone, which is exactly the question: does the
+  role have the permission independently of the bucket policy? An `allowed` answer there is the
+  evidence. (The earlier simulator step at `051e7e315` supplied the proposed resource policy,
+  so it answers a different question and cannot substitute.)
+- **Read the role's attached policies** in the IAM console and confirm an `s3:GetObject` grant
+  covering `episodes/*` or the bucket.
+
+If the role turns out **not** to have independent permission, the implementation plan changes:
+the exclusion alone would break ADMIN playback, and an IAM grant to the role would have to
+accompany it. That would be an IAM change, which is separately gated and not authorized — and
+it is better discovered now than from check 5 of the verification matrix.
+
+### Retained: policy-validation requirement for `Allow` + `NotResource`
+
+AWS warns that combining `Allow` with `NotResource` can unintentionally broaden resource scope,
+and that warning is retained as a standing requirement rather than dismissed because this
+particular use is narrowing. The mechanism of the risk here is specific and worth naming:
+`NotResource` means *allow everything except the listed ARNs*, so the policy is **fail-open by
+construction**. Any prefix added to the bucket in future is anonymously readable unless someone
+remembers to extend the exclusion list. The current bucket-wide `Allow` has the same property,
+so this is not a regression — but it is a property the design inherits rather than fixes.
+
+Validation requirements:
+
+1. Before the change, confirm the exclusion ARNs match the key shapes both voice writers
+   actually produce (`voiceStudioService.js:332`, `scriptVoiceClipsService.js:227`).
+2. After the change, the post-change matrix checks 1-4 are the validation: voice keys denied,
+   every public prefix unchanged against its baseline.
+3. A standing review rule: any new private-media prefix must be added to the exclusion list at
+   the time it is introduced, because the policy will not fail closed on its own. This belongs
+   with the write paths, which is why the earlier entry noted that the policy and the write
+   paths should be reviewed together whenever either changes.
+4. The longer-term alternative remains a narrowed `Allow` enumerating public prefixes, which
+   fails closed. It was excluded for Phase 1C because the enumeration cannot be proven complete
+   (20+ top-level prefixes, and `episodes/` mixing public and private). That trade-off is
+   recorded, not resolved.
+
+### Standing
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b`. **D3** effective anonymous read, measured. **D4** open on full
+bucket-policy verification, with MRAP inventory outstanding. **D5a** signing mechanism
+unproven. **D5b** private-object retrieval unproven and not closable by argument. **New
+prerequisite:** the signing role's independent `s3:GetObject` permission, unverified.
+
+The `NotResource` change stays unimplemented. Both voice prefixes stay in scope, public-media
+paths stay untouched, and the 13-file inventory with the application-before-policy rollout
+order stands as filed and unexecuted.
