@@ -7009,3 +7009,138 @@ No production writes, no production configuration change, no deployment, no code
 change, no new component, no worker, no ElevenLabs, no AI Gateway, no Voice From
 Footage, no further attempt. Dev restored byte-for-byte with zero synthetic rows
 remaining.
+
+---
+
+## ACCEPTED: Voice Identity Phase 1B, with one documented test limitation (2026-12-06)
+
+Evoni's decision: *"Official Voice Identity Phase 1B Acceptance."* Phase 1B is
+**ACCEPTED WITH ONE DOCUMENTED TEST LIMITATION**, on the final report at
+`6654abc1c`. The identity acceptance workstream is **CLOSED**. The broad
+investigation is not to be reopened and the tests are not to be repeated without
+a new reason.
+
+### The final matrix, exactly as measured
+
+| Result | Count |
+|---|---|
+| **PASS** | **18** |
+| **PARTIAL** | **1** |
+| **FAIL** | **0** |
+| **NOT TESTED** | **0** |
+
+Service layer: **24/24**, on three independent fixture sets (runs 2, 3 and 4).
+Development restoration and synthetic-data cleanup: **complete**.
+
+**Item 6 remains PARTIAL and is not to be reclassified as a full pass.** The
+reason, preserved verbatim from `6654abc1c`:
+
+> The check asks for a picker labelled *Which character* listing exactly the two
+> "lala" characters. That variant renders only for an unrecorded take on an
+> ambiguous line (`DialogueLibrary.jsx:167`), and part B deliberately
+> disambiguates the only such take in order to prove item 11. Beat 8's Lala line
+> ends the run with no take at all, and `IDENTITY_ALREADY_SET` (B6d) forbids
+> undoing the recorded one. So the two checks are mutually exclusive in this
+> fixture, and the narrower form was unreachable.
+
+What was observed instead — the two same-key characters told apart by registry in
+the open picker — covers the property item 6 exists to protect, but it is **not**
+the labelled-variant check and must never be recorded as though it were. Proving
+the narrower form would need a fixture carrying an ambiguous line whose take is
+left unrecorded, which this package deliberately does not build.
+
+### Production operating state: unchanged
+
+| Gate | State | Last measured |
+|---|---|---|
+| Voice Studio | **ON**, ADMIN-only | `401 AUTH_REQUIRED`, part D, 04:09 UTC 2026-12-06 |
+| Voice From Footage | **OFF** | `404 VOICE_FROM_FOOTAGE_OFF`, same reading |
+
+No application change, deployment, feature-flag change, worker or provider call is
+authorized by this acceptance.
+
+### Backlog: Needs Attention → Dialogue Library context preservation
+
+Recorded as a **separate, non-blocking UX improvement**. Not a defect, not a
+condition of acceptance, not scheduled.
+
+**What it is.** `choose()` (`VoiceStudio.jsx:101-105`) merges URL parameters, so
+switching to the Dialogue Library keeps `beat` and `line` in the URL. The Library
+reads neither: its `open` state is `useState(null)` (`DialogueLibrary.jsx:233`) and
+its filters start at `all`/`all`/`''`. The tab switch therefore lands on the full,
+unfiltered, all-collapsed episode list. Observed live in run 4.
+
+**The preferred shape, per Evoni's instruction.** Reuse the existing `beat` and
+`line` URL parameters and the existing Dialogue Library state: seed `open` from
+those parameters, using the `lineKey()` already defined at
+`voiceStudioView.js:30`. One component.
+
+**Explicitly out of scope for it.** Do not duplicate the character picker, the
+chip components, the identity resolver or the recording workflow. No new API, no
+new table. The three-file `LineDetail` rendering change proposed at `cc6597308`
+stays on hold and is a separate decision; nothing here depends on it.
+
+A second, related observation is recorded but **not** recommended: nothing in
+Needs Attention names identity or points to the Library, and every Library line
+carries `Open in Needs Attention →` while nothing goes the other way. Run 4 could
+not test discoverability honestly — Evoni had read the investigation first — so
+there is no measurement to justify an affordance, and none should be added on a
+guess.
+
+### Remaining dependencies for the next Voice Studio production milestone
+
+Phase 1B proved **who a take belongs to**. It proved nothing about **audio**.
+Everything below is outstanding, listed so the next milestone starts from what is
+true rather than from what feels done.
+
+**1. No audio has ever been exercised, at any point in this effort.** Every take
+in every run was a JSON stub; `B8` confirms 0 of 4 objects reached S3, and part C
+forbids pressing play. Untested end to end: microphone capture, media upload,
+S3 writes, trim and level, playback, duration and waveform handling. The first
+real recording will be the first time any of it runs.
+
+**2. Production holds no recordings at all, on either path.** Established at
+`bec90ef07`: both the Voice Studio tables and the legacy Script-tab clip tables
+contain zero records, RLS-unfiltered. The consequence is worth stating plainly,
+because it is a present fact about production and not a prediction:
+
+- `useApprovedTakes.js:44` asks `voiceStudioMode()`. Production answers **on**, so
+  the Teleprompter takes the Voice Studio path and uses `studioVoice(playable)`.
+- With zero approved takes, every line falls to `SILENT.none` —
+  *"No approved take for this line, so it stays silent."*
+- `EpisodeScriptTab.jsx:1501` loads the legacy clips **only** when the mode is
+  `off`, so the old Script-tab path is dormant in production too.
+
+So the production Teleprompter plays no voice today. **This is not a regression**
+— there was never any audio in either table to lose — but it does mean the next
+milestone's real content is *getting the first approved recording into
+production*, and that single act is what will first exercise every item in (1).
+
+**3. Identity is not voice readiness.** Every test character reported
+`voice_configured: false`, and the UI said so on every chip. Whether the real
+LalaVerse characters have speech voices configured is unverified and is a
+precondition for anything that speaks.
+
+**4. `/playable` is ADMIN-only** (`voiceStudioRoutes.js:106`, since 2026-11-16).
+Fine for a solo operator. A dependency the moment anyone who is not an ADMIN is
+meant to hear a Teleprompter.
+
+**5. No provider has been called.** ElevenLabs and the AI Gateway were never
+contacted in any run, so there is no measured cost exposure for voice and the
+budget gate in `aiCostTracker.js` has never seen voice traffic.
+
+**6. Voice From Footage is closed and untested**, by instruction, in every run.
+
+**7. The legacy import path (`voiceStudioRoutes.js:173`) is untested.** Its purpose
+is migrating old Script-tab clips; production has none, so it may be dead weight
+rather than a dependency. Worth a decision, not work.
+
+**8. The item 6 fixture limitation** carries forward: proving the *Which character*
+picker label needs a fixture with an ambiguous line whose take stays unrecorded.
+
+### Status
+
+**Voice Identity Phase 1B: ACCEPTED WITH ONE DOCUMENTED TEST LIMITATION.**
+Identity acceptance workstream **CLOSED**. Dev restored byte-for-byte, zero
+synthetic rows remaining, production unchanged at Voice Studio ON / Voice From
+Footage OFF.
