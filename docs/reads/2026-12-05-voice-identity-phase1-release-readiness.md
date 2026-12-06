@@ -7558,3 +7558,129 @@ Read-only. No upload, recording, deletion or configuration change. Voice Studio
 ADMIN-only, Voice Identity acceptance, and production flags (Voice Studio ON,
 Voice From Footage OFF) all preserved and untouched. Phase 1C is not running and
 will not run until the infrastructure and cleanup plan has been reviewed.
+
+---
+
+## PHASE 1C MEASUREMENTS: dev has no bucket, no ffprobe, and production's bucket is named "-dev" (2026-12-06)
+
+Read-only. Blocks 1 and 2 run; blocks 4-7 not yet, because there is no dev bucket
+to inspect.
+
+### What was measured
+
+**Development instance** (`i-016395bb5f7a51a0b`), config
+`/home/ubuntu/.config/episode-dev/dev.env`:
+
+```
+AWS_S3_BUCKET          <unset>
+S3_PRIMARY_BUCKET      <unset>
+S3_ASSET_BUCKET        <unset>
+AWS_REGION             us-east-1
+FFPROBE_PATH           <unset>
+VOICE_SOURCE_MAX_MB    <unset>
+DEV_BUCKET=<NONE>
+ffprobe: not on PATH, not in /usr/bin, /usr/local/bin or /snap/bin
+```
+
+**Production instance** (`ip-172-31-26-1`), read-only:
+
+```
+PROD_BUCKET=episode-metadata-storage-dev
+PROD_REGION=us-east-1
+```
+
+A first attempt at block 1 ran in a shell where `~` was not `/home/ubuntu`;
+`readlink` returned empty and every `grep` was handed an empty filename. Nothing
+was measured by it and it is recorded only so the empty output above is not
+mistaken for that run. The reading above is from the corrected block, run as
+`ubuntu` with absolute paths.
+
+### Finding 1 — development has no S3 bucket at all
+
+`assetBucket.js:14` reads three variables in order and defaults to `null`. All
+three are unset on dev, and `ecosystem.dev.config.js:27-29` passes them through as
+empty strings rather than supplying a value, so `ASSET_BUCKET` is `null` and
+`requireAssetBucket()` (`:19-24`) throws a **503, "No S3 bucket is set on the
+server (S3_PRIMARY_BUCKET)"**.
+
+A real recording on dev today cannot be stored. The upload would fail after the
+microphone work was done.
+
+### Finding 2 — ffprobe is not installed on the development instance
+
+`voiceStudioService.js:95` resolves `FFPROBE_PATH || 'ffprobe'`; `FFPROBE_PATH` is
+unset and no binary exists in any usual location. Every upload calls it at `:322`
+and a failure becomes a flat `400 UNREADABLE`, *"That file is not audio we can
+read"* — a message that blames the file for a missing tool.
+
+Independently of Voice Studio, `rawClipMedia.js:40-41` needs `ffmpeg` and
+`ffprobe` for raw clips and green removal, so this box cannot do that work either.
+
+### Finding 3 — the production bucket is named `episode-metadata-storage-dev`
+
+This is the finding that outlasts Phase 1C, and it is a hazard rather than a
+readiness item.
+
+The bucket that production writes to carries a **`-dev` suffix**. It is the same
+trap already documented for the database in `CLAUDE.md`, where the canon RDS
+instance is misleadingly named `episode-control-dev`. The pattern has now appeared
+twice in this project's infrastructure:
+
+| Resource | Name | What it actually is |
+|---|---|---|
+| RDS instance | `episode-control-dev` | **production** database |
+| S3 bucket | `episode-metadata-storage-dev` | **production** asset storage |
+
+The practical danger is specific. Development currently names no bucket. The
+obvious way to "fix" that is to look at what buckets exist and pick the one whose
+name says dev — which would point **development writes at production storage**.
+Every safeguard built across Phase 1B guards the database and the feature flags;
+none of them would catch this, because `assetBucket.js` has no notion of
+environment and `createSource` has no destination check.
+
+Recorded so that whoever sets dev's bucket, whenever that happens, is warned
+before they choose.
+
+### The comparison (item 3)
+
+Dev and production do **not** name the same bucket — but only because dev names
+none. There is no separate development bucket in existence. So the isolation
+question is not "are they different" but "**where would a development recording
+go, and does that place exist?**" Today the answer is nowhere.
+
+Three ways forward, all Evoni's to choose and none authorized:
+
+1. **Point dev at `episode-metadata-storage-dev`.** Rejected on its face: that is
+   writing development test audio into production storage, which is the exact
+   contamination this phase exists to prevent.
+2. **Create a development bucket.** New infrastructure, which this authorization
+   forbids. It is the clean answer and needs its own decision.
+3. **Do not run a real-audio test on dev yet.** No cost, no risk, nothing gained.
+
+### GO/NO-GO
+
+**NO-GO, now on measured fault rather than on missing evidence.** Two hard
+blockers, both on the development instance:
+
+1. No S3 bucket is configured — a recording cannot be stored (503).
+2. ffprobe is absent — a recording could not be validated even if storage existed.
+
+Both have clean remedies, and both are changes this authorization does not cover:
+installing `ffmpeg` on the dev box, and deciding where development audio should
+live. Neither should be done on my initiative.
+
+Items 4 and 7 (dev IAM, unsigned retrieval from dev) are **not measurable** until
+a dev bucket exists. Items 5, 6 and 7 against the production bucket remain
+worth measuring read-only, and for a reason independent of Phase 1C: production
+Voice Studio is ON, so if Evoni ever records in production the audio lands in
+`episode-metadata-storage-dev` and is served from an unsigned
+`publicUrl` (`rawClipMedia.js:65`). Whether that URL is anonymously fetchable is a
+live privacy question about the current production configuration, not a
+hypothetical about a test.
+
+### Status
+
+Read-only throughout. No upload, recording, deletion, restart, IAM change,
+configuration change or paid call. Voice Studio ADMIN-only, Voice Identity
+acceptance and the production flags (Voice Studio ON, Voice From Footage OFF) are
+untouched. Phase 1C is not running.
