@@ -8982,3 +8982,122 @@ half alone, per Evoni's distinction 6.
 The versioning-aware cleanup plan stays a test-data procedure, separate from any production
 retention policy, and the key-only procedure at `2634516ea` stays SUPERSEDED / DO NOT EXECUTE.
 The raw footage and deploy artifact finding stays open and is not addressed by this design.
+
+---
+
+## AFFECTED-FILE INVENTORY AND EXPIRY BEHAVIOUR (2026-12-06)
+
+Authorized by Evoni, 2026-12-06, as read-only resolution of two details before implementation
+authorization. Nothing was implemented. Phase 1C remains NO-GO; the `NotResource` policy
+stays unimplemented pending security sufficiency.
+
+### Item 1: complete affected-file inventory
+
+The earlier "four backend files" summary was incomplete. It omitted the signing helper and
+the `useAudition` logging correction, and it did not account for test assertions that break.
+Complete inventory:
+
+**The signing helper — `src/services/rawClipMedia.js`.** This is the change the previous
+summary failed to name. `publicUrl` lives here (`:65`), and so do the two things a signer
+needs: `getS3()` (`:54`) and the bucket resolver. Both `voiceStudioService` and
+`episodeEditService` already import from this module, so a sibling `signedUrl(key)` is reused
+rather than duplicated:
+
+```js
+const readLink = (key) => getSignedUrl(media.getS3(), new GetObjectCommand({ Bucket: requireAssetBucket(), Key: key }), { expiresIn: 10 * 60 });
+```
+
+That is `rawClipMultipart.js:186` verbatim — the existing SDK v3 pattern, not a new one.
+`publicUrl` stays exactly as it is, because every non-voice caller still needs it.
+
+| # | File | Change |
+|---|---|---|
+| 1 | `src/services/rawClipMedia.js` | add `signedUrl(key)` beside `publicUrl` (`:65`); export it. `publicUrl` untouched |
+| 2 | `src/services/voiceStudioService.js` | `sourceUrl` (`:998`), `listTakes` `audio_url` (`:1013`), `playableApprovals` `audio_url` (`:924`); add the signer to the `defaultMedia()` injection seam (`:93-110`) so tests can substitute a fake, as they already do for the uploader |
+| 3 | `src/services/episodeEditService.js` | `:518-519`, which requires `publicUrl` directly and never passes through `sourceUrl` |
+| 4 | `src/services/scriptVoiceClipsService.js` | add `s3_key` to `COLUMNS` (`:36-37`); `shape()` computes `url` from it and drops `s3_key`; `listClips`'s `.map(shape)` becomes `await Promise.all(...)`; `saveClip`'s returned row takes the same path |
+| 5 | `src/routes/scriptVoiceClipRoutes.js` | `:106` — persist `s3Key` in the `url` column instead of `uploadFile`'s returned URL |
+| 6 | `frontend/src/components/VoiceStudio/useAudition.js` | `:39` — stop logging the URL on playback failure |
+| 7 | `tests/integration/voiceStudio.integration.test.js` | two assertions, below |
+
+**Test assertions in scope**, measured rather than assumed:
+
+- `:883` — `expect(play.takes[0].audio_url).toBe(require('../../src/services/rawClipMedia').publicUrl(play.takes[0].s3_key));` — **breaks.** It asserts the exact unsigned form.
+- `:913` — `expect(...audio_url).toMatch(/^https:\/\/.*\/voice\/sources\/[0-9a-f]{64}\.wav$/);` — **breaks.** A presigned URL carries a query string, so the `\.wav$` anchor fails.
+- `:809` — `expect(tied.audio_url).toContain(t.source.s3_key);` — **passes unchanged.** A presigned URL still contains the key in its path.
+- `:952` — the negative assertion that a non-ADMIN response leaks no `audio_url`/`s3_key` — **unaffected**, and worth keeping exactly as it is.
+
+So: **five backend files, one frontend file, one test file.** No schema change, no migration,
+no new endpoint, service, bucket, recorder, approval mechanism or CloudFront distribution.
+Voice Studio stays ADMIN-only. No frontend component changes beyond the logging line, because
+the response field keeps its name and keeps holding a playable URL.
+
+### Item 2: expiry behaviour across the four consumers
+
+Measured by reading each player. One refresh mechanism already exists — re-fetch the list
+that carries the URLs — and it is present in some form in every one of the four areas. What
+is missing in three of them is the **edge from an audio error to that existing refresh**, not
+a refresh system.
+
+| Consumer | Player | On audio error today | Refresh wired? |
+|---|---|---|---|
+| Teleprompter `/playable` | `useApprovedTakes` + `TeleprompterReader.jsx:755` | `onFailed(approval_id, url)` → `refresh()`; the failed URL is remembered (`useApprovedTakes.js:109`) so the stale one is not re-kept, plus a visibility refresh (`:83`) | **Yes — preserve exactly as is** |
+| Voice Studio audition | `useAudition.js:39` | logs the URL, sets an error message, `stop()` | **No** |
+| Episode Editor preview | `usePreviewPlayback.js:52-53` | logs the sound's label, marks `failed[...]` | **No** — though `EpisodeEditor.jsx:196-203` `reloadAll` already re-fetches sources |
+| Legacy Script-tab clip | `useLineVoice.js:45` `onError → fail()` | sets `failedKey`; the consumer shows a failure state | **No** — `TeleprompterReader.jsx:755` is gated on `studio && activeClip?.approval_id`, and a legacy clip has no `approval_id`, so that path never fires for it |
+
+**Genuinely missing behaviour**, stated without inflating it: three error→refresh edges.
+
+1. `useAudition` — the take list it plays from was fetched when the page loaded. Audition a
+   take 20 minutes later and it fails permanently until a manual reload. The fix is to surface
+   the failure to the component that owns the list, which already has a fetch.
+2. `usePreviewPlayback` — a long editing session, then pressing play, and the sounds fail.
+   `reloadAll` already exists in `EpisodeEditor.jsx` and already reloads `sources`; the audio
+   error simply does not reach it.
+3. `useLineVoice` for legacy clips — same shape, and the clip list comes from
+   `voiceClipsApi.list(episodeId)`, which the Script tab already calls.
+
+In all three the refresh exists and the wiring does not. **No second refresh system is
+needed, and none is proposed.**
+
+**Two properties of presigned expiry worth recording, because they shape what the test must
+check.** First, expiry is evaluated per request, so a file already fully buffered keeps
+playing — what breaks is a *seek* that issues a new range request, and any *replay* after the
+deadline. The symptom is therefore intermittent and position-dependent, which is exactly the
+kind of thing a single happy-path test passes. Second, production signs with the EC2 instance
+role, so lifetime is `min(expiresIn, remaining session-token lifetime)`: the number chosen for
+`expiresIn` is a ceiling, not a guarantee, and a URL can die earlier than configured for
+reasons no code controls.
+
+That second property is why I do not recommend simply raising `expiresIn` instead of wiring
+the three edges. A longer expiry cannot be relied upon, and it weakens the privacy property
+that is the whole point of the change — a leaked URL stays usable for as long as it is valid.
+
+### Verification this adds to the matrix
+
+The post-change matrix already has check 8 (Teleprompter across an expiry boundary). Two more
+belong with it, and together they cover all four consumers:
+
+| # | Check | Expected |
+|---|---|---|
+| 8 | Teleprompter `/playable` across a session longer than the expiry | plays, recovers via existing refresh |
+| 10 | Voice Studio audition of a take after the expiry, then a seek within it | recovers if edge 1 is wired; fails until reload if not |
+| 11 | Episode Editor preview play after the expiry | recovers if edge 2 is wired |
+| 12 | Legacy Script-tab clip replay after the expiry | recovers if edge 3 is wired |
+
+Checks 10-12 are the evidence that decides whether the three edges ship. If Evoni prefers to
+authorize the signing change alone first, 10-12 will fail and that is a known, recorded
+outcome rather than a regression — the behaviour is no worse than today's, where the URL never
+expires because it never had to.
+
+### Blockers unchanged
+
+**D1** no isolated development S3 bucket. **D2** ffprobe missing on `i-016395bb5f7a51a0b`.
+**D3** effective anonymous read of voice objects, measured. **D4** sufficiency unestablished
+pending Object Ownership, ACL grants, access points and any Organizations policy. **D5**
+authorized retrieval unproven — a simulator result is authorization, not acceptance.
+
+The `NotResource` policy stays unimplemented until D4 is closed. The key-only cleanup
+procedure at `2634516ea` stays SUPERSEDED / DO NOT EXECUTE, and the versioning-aware
+replacement stays a test-data procedure separate from production retention. The raw footage
+and deploy artifact finding stays open and is not addressed by this design.
