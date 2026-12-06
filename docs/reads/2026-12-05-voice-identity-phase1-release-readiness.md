@@ -14072,3 +14072,94 @@ so *if* S3 data events are enabled, CloudTrail could name the exact principal be
 historical object write — a definitive answer to §3C/§3D where G3 and G5 only infer. Offered for
 Evoni's decision; it is read-only, it does not gate D1, and it is not proposed as part of it.
 Production untouched. Phase 1C **NO-GO**.
+
+---
+
+## D1 STEP 1 EXECUTED: the sandbox bucket exists, private and encrypted
+
+Filed 2026-12-06. Executed by Evoni on her approval of Step 1, under the existing AWS workflow.
+**Dev-side only; production untouched.** Phase 1C **NO-GO**.
+
+### What was created
+
+```
+{
+    "Location": "/episode-voice-fixtures-sandbox",
+    "BucketArn": "arn:aws:s3:::episode-voice-fixtures-sandbox"
+}
+```
+
+`arn:aws:s3:::episode-voice-fixtures-sandbox`, `us-east-1`, empty. This is the exact ARN the Step 2
+statement scopes to.
+
+### The mandatory control passed — verified, not assumed
+
+```
+"BlockPublicAcls": true, "IgnorePublicAcls": true,
+"BlockPublicPolicy": true, "RestrictPublicBuckets": true
+```
+
+All four. Since Step 0c found **no account-level block**, this is the only thing keeping the bucket
+private, so the read-back matters more than it would otherwise. **A1 can now be tested against a
+real control.**
+
+### Versioning: off, measured
+
+```
+(empty output)
+```
+
+`get-bucket-versioning` returning nothing is what never-enabled looks like. That is the evidence
+for the versioning-off decision rather than my assertion of it.
+
+### Encryption: the command failed and the requirement is met anyway
+
+`put-bucket-encryption` was **rejected**:
+
+```
+Error parsing parameter '--server-side-encryption-configuration': Invalid JSON …
+JSON received: {Rules:[{ApplyServerSideEncryptionByDefault:{SSEAlgorithm:AES256},BucketKeyEnabled:true}]}
+```
+
+PowerShell stripped the double quotes out of the inline JSON before `aws` ever saw it. **My
+quoting error — the third of this session in the same class** (after the `--parameters` string and
+the bash heredoc). The lesson, now applied to Step 2 below: *never* put JSON inline in a command
+line for her to run; write it to a file with a here-string and pass `file://`.
+
+The command applied nothing, and the read-back shows the requirement is satisfied regardless:
+
+```
+"SSEAlgorithm": "AES256", "BucketKeyEnabled": false,
+"BlockedEncryptionTypes": { "EncryptionType": ["SSE-C"] }
+```
+
+**SSE-S3/AES256 is in force** — S3's own default, which has been unconditional for new buckets
+since January 2023. There is no unencrypted state to correct, and no "unset" state to assert:
+`get-bucket-encryption` always returns a configuration now, so the explicit-assertion argument I
+made in the spec had nothing to assert against.
+
+**Re-running it is not needed, and the only difference would have been pointless.**
+`BucketKeyEnabled: true` reduces **KMS** request costs; with SSE-S3 there are no KMS requests, so
+the flag has no cost or functional effect. **Asking for it in the spec was a spec error** — a
+KMS-shaped setting carried into an SSE-S3 design. Recorded rather than quietly dropped, because the
+spec is what Evoni approved.
+
+`BlockedEncryptionTypes: ["SSE-C"]` is a newer S3 default refusing customer-provided keys. The
+application sends no encryption header at all (`grep ServerSideEncryption src/` → nothing), so it
+is unaffected.
+
+### Outstanding before Step 2
+
+`put-bucket-ownership-controls` returned no error, which means it applied — but **no error is not
+evidence.** One read-back is owed:
+`aws s3api get-bucket-ownership-controls`, expecting `BucketOwnerEnforced`. That setting is what
+disables ACLs, and it is the reason the single `ACL: 'public-read'` in the codebase
+(`financialFrameGeneratorService.js:80`) could never make a sandbox object public — though that
+service reads `AWS_BUCKET || S3_BUCKET` and so cannot target this bucket anyway.
+
+### Standing
+
+**Step 1 COMPLETE**: bucket created, private (verified), AES256 (verified), versioning off
+(verified), ACLs pending one read-back. No IAM change, no settings edit, no restart. The bucket is
+unreferenced and unreachable: the dev role has **no** grant on it until Step 2. Deleting it or any
+object in it remains gated. Production untouched. Phase 1C **NO-GO**.
