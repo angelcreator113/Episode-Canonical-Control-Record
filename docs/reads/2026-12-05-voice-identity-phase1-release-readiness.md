@@ -10115,3 +10115,83 @@ role's independent `s3:GetObject` authorization, unverified, specification above
 
 The `NotResource` change stays unimplemented. Both voice prefixes stay in scope, public-media
 paths stay untouched, and the 13-file inventory stands as filed and unexecuted.
+
+---
+
+## AMENDMENT: SCPs are supported by the simulator, and implicitDeny proves less than claimed (2026-12-06)
+
+Evoni, 2026-12-06. Amends the specification at `b90299131`. Specification update only — no
+investigation, no execution, no IAM change. Phase 1C remains NO-GO.
+
+### Correction 1: service control policies are supported
+
+The previous entry stated that "service control policies are generally not evaluated by the
+IAM Policy Simulator". Evoni reports that AWS expanded the simulator to support SCPs on
+**30 July 2026**, per
+`https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_testing-policies.html`.
+
+That statement is withdrawn. It reflected behaviour that was accurate before that date and is
+no longer current — this session's model knowledge ends in May 2026, and the agent proxy
+refuses outbound fetches, so I could not have checked it and did not flag it as unverified
+when I should have. Recorded as Evoni's documentation-verified correction; I cannot
+independently confirm it from this session.
+
+**Amended specification:** include applicable SCPs in the simulation where the available
+interface supports them. Document explicitly:
+
+- whether the interface used offered SCP evaluation, and whether it was enabled for the run;
+- any context the simulation could not model — resource-policy interaction (deliberately
+  omitted here), session policies, tags or condition keys that depend on live request context;
+- that an `allowed` with SCPs evaluated is stronger evidence than one without, and still not
+  proof of live retrieval.
+
+The SCP residual previously recorded against D5a and D5b is narrowed accordingly, but not
+removed: a simulation with SCPs included addresses the org-control question, while live
+retrieval remains the only evidence that the whole authorization chain works in practice.
+
+### Correction 2: `implicitDeny` does not identify the current authorization source
+
+The previous entry's result table said `implicitDeny` means "the role's current access comes
+from `PublicRead`". That overreaches. `implicitDeny` establishes only that **no identity
+statement grants the action in the simulated model.** It does not establish where live
+authorization comes from, or that any live authorization exists at all — the role may never
+have retrieved an object under those prefixes, since the production voice tables are empty.
+
+**Amended result distinctions**, as Evoni specified:
+
+| Decision | What it establishes | What it does not |
+|---|---|---|
+| `allowed` | simulated independent authorization exists | **not proof of live retrieval.** D5a and D5b both stay open |
+| `implicitDeny` | no sufficient simulated `Allow` | **does not establish that `PublicRead` is the current authorization source.** The exclusion becomes a risk to investigate, not a diagnosis |
+| `explicitDeny` | something actively denies the action | **identify the responsible policy or restriction before proposing any remediation.** A `Deny` will also override a grant added later |
+
+An `implicitDeny` therefore changes the question rather than answering it: it means the role's
+authorization for these prefixes is not established by identity policy, and the next step is to
+determine what — if anything — currently authorizes it, before the exclusion is approved. The
+inference recorded at `b90299131` (that an S3 identity policy granting `PutObject` must exist,
+since production uploads work and `PublicRead` grants only `GetObject`) remains an inference
+and is not promoted by either outcome.
+
+### Unchanged in the specification
+
+Principal `episode-prod-backend-role`. Action `s3:GetObject`. **Both** voice prefixes, with
+representative ARNs under a non-existent episode id so nothing is enumerated:
+`episodes/*/voice/*` and `episodes/*/voice-clips/*`. **No resource-policy grant supplied** —
+that omission is the purpose of the check and distinguishes it from the simulator step at
+`051e7e315`. Identity policies, permissions boundaries, and now SCPs where supported. The
+responsible policy and its type are reported alongside the decision.
+
+The contingency correction at `b90299131` stands as proposed-for-separate-approval only:
+`s3:GetObject` on exactly the two voice prefixes, excluding bucket-wide and `episodes/*` scope,
+`s3:ListBucket`, `s3:GetObjectVersion` and all write actions. If needed it lands before the
+policy change, making the rollout three ordered steps.
+
+### Standing
+
+**D5a** and **D5b** stay open until their own acceptance tests succeed; neither closes on a
+simulation result. Blockers: **D1**, **D2**, **D3** (measured), **D4** open on full
+bucket-policy verification with MRAP inventory outstanding, **D5a**, **D5b**, and the
+independent-authorization prerequisite.
+
+The `NotResource` change stays unimplemented. Both voice prefixes stay in scope, public-media
+paths stay untouched, and the 13-file inventory stands as filed and unexecuted.
