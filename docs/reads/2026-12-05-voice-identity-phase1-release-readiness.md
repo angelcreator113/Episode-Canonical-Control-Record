@@ -10822,3 +10822,96 @@ and blocked additionally by the absence of a production test object.
 The signed-delivery plan and the `NotResource` proposal stay unimplemented — 13 source files, 1
 test file, application before policy, two ordered steps. No IAM permission proposed. Both voice
 prefixes in scope, public website media and all existing recording systems preserved.
+
+---
+
+## D5b-PROD ACCEPTANCE SEQUENCE (2026-12-06)
+
+Evoni's decision, 2026-12-06. Governing sequence for closing D5b-prod. No implementation, no
+AWS change, no listing, no upload. Phase 1C remains NO-GO. The existing Voice Studio
+architecture is preserved.
+
+### Decision
+
+**Lala's first real production recording is not the acceptance test.** Option 3 from
+`026c99986` is rejected. D5a, D5b-dev and D5b-prod stay separate requirements, and **D5b-prod
+is not markable complete using development evidence.**
+
+### The sequence
+
+1. Finish the remaining read-only AWS configuration evidence.
+2. Resolve **D1** and **D2**, and validate the application changes using isolated development
+   storage.
+3. Prepare a narrowly scoped, **separately authorized** production-object availability check
+   for the two existing voice prefixes. **No listing is authorized yet.**
+4. If a suitable existing object is found, evaluate whether it can be used **without accessing
+   private content** or compromising ownership, retention or authorization.
+5. If none is suitable, propose **one** minimal synthetic, nonpersonal production fixture, with
+   separate approval, exact-object tracking and verified version-aware cleanup.
+6. After the approved production security change, verify authenticated private retrieval,
+   anonymous denial, and unchanged public-media access **before** approving real production
+   voice recording.
+
+**An orphan object's existence is not permission to retrieve or play it.** Recorded as a
+standing constraint on steps 3 and 4.
+
+### Design note for step 4: the authorization boundary can be exercised without hearing anything
+
+A presigned URL is signed for a specific method, so a URL signed for `GetObject` cannot be used
+for `HEAD`. But a **`HeadObject` request can itself be presigned**, and `HeadObject` is
+authorized by the same `s3:GetObject` action. So:
+
+- A successful presigned **HEAD** on a private voice object proves the signing role holds
+  `s3:GetObject` authorization on that key, and returns **metadata only — no audio**.
+- An anonymous **HEAD** on the same key after the policy change proves anonymous denial, also
+  without transferring content.
+
+That gives a division of labour across the tests that keeps private audio untouched:
+
+| Requirement | Method | Object |
+|---|---|---|
+| **D5a** | full presigned `GET` plus a `Range` request | an approved nonsensitive **public** object — stream and seek mechanics proven here |
+| **D5b-prod**, authenticated half | presigned **`HEAD`** | the private voice object — authorization proven, content never retrieved |
+| **D5b-prod**, anonymous half | anonymous **`HEAD`** | the same key — denial proven, content never retrieved |
+
+Stream and range mechanics do not need to be re-proven on a private object, because they are
+not properties of the object — D5a establishes them. What D5b-prod must establish is the
+authorization outcome at the boundary, and HEAD establishes exactly that. This is how step 4's
+"without accessing private content" can be satisfied even if the object found turns out to be
+someone's actual voice.
+
+### Design note for step 5: the smaller-footprint fixture
+
+If a fixture is needed, driving it through the application recorder is the larger option: it
+needs ffprobe on the production host (`defaultMedia().probe`, `voiceStudioService.js:96-99` —
+and whether ffprobe exists on the production box has **not** been measured; **D2** concerns the
+development box only), and it creates database rows across the voice tables that then need the
+discovery-based cleanup.
+
+The smaller option is a **direct `PutObject` of one tiny nonpersonal file under a voice
+prefix** — no application involvement, no database rows, no ffprobe dependency, and the exact
+key known by construction rather than recovered from a table before Part D destroys it. It
+tests exactly what D5b-prod is about: whether the authorization boundary behaves correctly for a
+key under the excluded prefix. It does **not** test the recording pipeline, which is D5b-dev's
+job.
+
+Either way the fixture inherits the version-aware cleanup in full: exact key recorded first,
+`ListObjectVersions` filtered to exact key equality including delete markers, per-object
+retention and legal hold checked, each version deleted by its own `VersionId`, re-listed to
+confirm zero versions and zero markers. Never a prefix or wildcard. Each deletion is separately
+gated.
+
+**Nothing in this note is authorized.** It is the proposal shape for step 5 if step 4 finds
+nothing suitable.
+
+### Standing
+
+Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
+`i-016395bb5f7a51a0b` (and ffprobe on the production host unmeasured). **D3** effective
+anonymous read, measured. **D4** reduced to MRAP inventory. **D5a** unproven. **D5b-dev**
+unproven, blocked by D1 and D2. **D5b-prod** unproven, and gated behind steps 3-6 above.
+
+The signed-delivery plan and the `NotResource` proposal stay unimplemented — 13 source files, 1
+test file, application before policy, two ordered steps. No IAM permission proposed. Both voice
+prefixes in scope, public website media and all existing recording systems preserved. No new
+audio system, recorder, endpoint, worker, migration or infrastructure.
