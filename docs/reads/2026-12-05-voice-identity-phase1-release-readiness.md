@@ -12329,3 +12329,136 @@ unproven. **D5b-dev** unproven. **D5b-prod** P1-P3 specified and unexecuted; **P
 residual by decision.**
 
 Phase 1C **NO-GO**.
+
+---
+
+## R1-R3 FILED, AND THE ORDERED STEP 0 SEQUENCE
+
+Filed 2026-12-06. No implementation code was modified, no credential added, no package
+installed, no service restarted, no infrastructure created.
+
+### Remediation issues
+
+Filed separately from Phase 1C, each citing the exact file, the failure mode and the audit
+evidence at `5aa2bdfe8`. All three are unlabeled: the intake gate fires on
+`claude-intake-approved`, so they sit as records until Evoni chooses to dispatch them.
+
+- **R1** — [#4018](https://github.com/angelcreator113/Episode-Canonical-Control-Record/issues/4018):
+  `websiteSlotService.js:100` reads `FFPROBE_BIN` while six other sites read `FFPROBE_PATH`.
+  Latent today; becomes active the moment ffprobe is relocated, which the D2 fallback
+  contemplates.
+- **R2** — [#4019](https://github.com/angelcreator113/Episode-Canonical-Control-Record/issues/4019):
+  `VideoProcessingService.js:17-21` points at a `bin/ffmpeg.exe` that does not exist, has no
+  fallback despite its comment, and swallows the spawn failure at `:47-56` so a caller cannot
+  tell missing metadata from an uninvoked binary. Reachable from `sceneLibraryController.js:10`.
+  **Not fixed by installing ffmpeg.**
+- **R3** — [#4020](https://github.com/angelcreator113/Episode-Canonical-Control-Record/issues/4020):
+  `ffmpegService.js:7-11` defaults to `C:\ffmpeg\bin\...`. Throws rather than failing silently,
+  so less dangerous than R2. **Also not fixed by installing ffmpeg.**
+
+**R4 stays an observation.** Four abstractions over two binaries is the root cause of R1-R3. No
+consolidation is proposed, no fifth abstraction is introduced, and no ffmpeg service is created
+or duplicated.
+
+### Step 0, in order, and where each command runs
+
+Five commands. **1, 2, 3 and 5 are AWS API calls** made from Evoni's laptop with her own
+credentials. **4 is the only one that runs inside the development instance**, carried there by
+SSM; its payload is read-only shell. Nothing writes, installs or restarts.
+
+Run them one at a time, in this order, and stop if any answer differs from the audit.
+
+**1 — AWS. Who am I, and in which account?**
+
+```bash
+aws sts get-caller-identity
+```
+
+Establishes the account id and the calling principal. Also confirms the region in use via the
+profile/env, which `2` and `3` then depend on.
+
+**2 — AWS. Is this instance the one we think, and what OS does it run?**
+
+```bash
+aws ssm describe-instance-information \
+  --filters "Key=InstanceIds,Values=i-016395bb5f7a51a0b" \
+  --query "InstanceInformationList[].{Id:InstanceId,Ping:PingStatus,Platform:PlatformName,Version:PlatformVersion,Agent:AgentVersion}"
+```
+
+`PingStatus` must be `Online` or command `4` cannot be delivered. **`PlatformName` and
+`PlatformVersion` answer the operating-system question without a shell**, and settle whether the
+4.4.2/jammy assumption holds before anything else is attempted.
+
+**3 — AWS. Instance identity by tag, not by name convention.**
+
+```bash
+aws ec2 describe-instances --instance-ids i-016395bb5f7a51a0b \
+  --query "Reservations[].Instances[].{Type:InstanceType,State:State.Name,Tags:Tags}"
+```
+
+Expect `Name=episode-dev-backend`. This check is not ceremony: in this estate the production
+storage bucket is named `-dev`, so a name has already proven not to be an identity.
+
+**4 — INSIDE the instance, via SSM. The host measurements.**
+
+Written to a file rather than inlined, because the quoting is where these go wrong:
+
+```bash
+cat > step0.json <<'JSON'
+{"commands":[
+". /etc/os-release; echo \"OS: $PRETTY_NAME | $VERSION_CODENAME | $(dpkg --print-architecture)\"",
+"echo '--- memory and swap ---'; free -m; swapon --show || echo 'no swap active'",
+"echo '--- disk ---'; df -h /; df -h /tmp",
+"echo '--- load and top processes ---'; uptime; ps -eo pcpu,pmem,etime,comm --sort=-pcpu | head -8",
+"echo '--- pm2 ---'; sudo -u ubuntu -H bash -lc 'pm2 list' || echo 'pm2 not readable'",
+"echo '--- ffmpeg present? ---'; command -v ffmpeg || echo FFMPEG_ABSENT; command -v ffprobe || echo FFPROBE_ABSENT; dpkg -s ffmpeg 2>/dev/null | head -2 || echo ffmpeg-not-installed",
+"echo '--- candidate ---'; apt-cache policy ffmpeg",
+"echo '--- simulation ---'; apt-get install -s --no-install-recommends ffmpeg 2>&1 | grep -vE '^Conf ' | tail -40",
+"echo '--- removals/upgrades planned ---'; apt-get install -s --no-install-recommends ffmpeg 2>&1 | grep -E '^Remv |upgraded,' || echo 'none reported'"
+]}
+JSON
+
+aws ssm send-command \
+  --instance-ids i-016395bb5f7a51a0b \
+  --document-name AWS-RunShellScript \
+  --comment "Phase 1C D2 read-only Step 0" \
+  --parameters file://step0.json \
+  --query "Command.CommandId" --output text
+```
+
+Every line reads. There is no `apt-get update`, no install, no file written outside the JSON on
+the laptop, and no service touched. `apt-get install -s` is a **simulation**: it resolves the
+transaction and prints it without changing the system.
+
+**5 — AWS. Collect the output.**
+
+```bash
+aws ssm get-command-invocation \
+  --command-id <the id from 4> \
+  --instance-id i-016395bb5f7a51a0b \
+  --query StandardOutputContent --output text
+```
+
+### What each answer decides, and the stop conditions
+
+| Reading | Expected | Stop if |
+|---|---|---|
+| Account / principal | Evoni's account | anything unexpected |
+| `PingStatus` | `Online` | not Online — command 4 will not run |
+| `PlatformVersion` | a release whose ffmpeg is 4.4.2 (22.04) | a different release — the capability analysis was written against 4.4 |
+| `Name` tag | `episode-dev-backend` | any other instance |
+| Swap | active, ≈1 GiB | inactive — RAM alone is 1,910 MiB, under the 2,800 MiB deploy guard |
+| Disk | ≫2 GB free | under the installer's `MIN_FREE_MIB` 2,048 |
+| Load / processes | idle | a deploy, refresh or render in flight |
+| pm2 | `episode-api` online | unexpected process state |
+| `apt-cache policy` | a candidate from universe | **none** — the apt route dies and the decision reopens |
+| Simulation | `Inst` lines only | **any `Remv` line, or any upgrade of an unrelated package** |
+
+Per Evoni's instruction the install command is **not given here as an instruction to execute**.
+It is held until the Step 0 output has been reviewed and explicitly approved.
+
+### Standing
+
+No production modification, no credential added or exposed, no package installed, no service
+restarted, no duplicate infrastructure or ffmpeg service, R1-R3 filed separately. D1 remains
+separately gated. Phase 1C **NO-GO**.
