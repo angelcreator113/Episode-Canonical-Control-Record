@@ -6055,3 +6055,168 @@ decision, and the parts are only needed once it is made.
 v5 exists and is validated. Not executed, not transferred. No second test run. Neither
 flag changed, no process restarted, no production database access, no application code
 change, no deployment, no worker, no provider, no new framework.
+
+## RUN 2: Phase 1B v5, service layer PASSED, browser checklist NOT TESTED (2026-12-06)
+
+The second authorized development-only session, dev box `i-016395bb5f7a51a0b`,
+02:47-02:52 UTC.
+
+### Acceptance matrix (condition 10)
+
+| # | Condition | Result |
+|---|---|---|
+| 1 | Transfer and verify against the published v5 manifest | **PASS** |
+| 2 | Step P against production | **NOT REPORTED this run** - see below |
+| 3 | Part A on the verified dev instance, isolation preserved | **PASS** |
+| 4 | Temporarily enable development Voice Studio | **PASS** |
+| 5 | Part B with the new instance and database guards | **PASS - 24/24** |
+| 6 | ADMIN browser checklist, 375px | **NOT TESTED** |
+| 7 | Part D restoration and synthetic-data removal | **PASS - both** |
+| 8 | Report residual synthetic ids if cleanup fails | **not applicable** - cleanup succeeded |
+| 9 | Production gates, dev health and PM2 after restoration | **PASS** |
+| 10 | Return this matrix | this section |
+
+### Condition 2, stated honestly
+
+No step P output was pasted for run 2. It is **not** recorded as passed. What exists
+instead: step P passed about forty minutes earlier for run 1 (`401 AUTH_REQUIRED`,
+`404 VOICE_FROM_FOOTAGE_OFF`), and run 2 made four independent on-box readings of
+both production gates - part A before the dev write, part A after, and part D twice -
+all AS APPROVED. That is strong corroboration from inside AWS; it is not the
+independent outside-AWS reading the condition asks for.
+
+### Condition 5: the guard correction worked
+
+```
+=== 0. isolation guards ===
+instance-id: i-016395bb5f7a51a0b   want: i-016395bb5f7a51a0b
+db host: 127.0.0.1   database: episode_metadata
+current_database: episode_metadata
+version: PostgreSQL 17.11
+population (evidence only, not a gate): {"shows":"10","episodes":"77","registry_characters":"157","registries":"4","takes":"0"}
+```
+
+The same 10 shows that stopped run 1, now printed as evidence and gating nothing.
+Identity is asserted by instance id and database name instead.
+
+### Voice Identity behaviour actually tested: 24 assertions, all PASS
+
+Through the real `voiceStudioService`, so no association, revision, approval or
+supersession invariant was bypassed.
+
+**Resolution, ambiguity, no match.** A single in-show character keyed `guest`
+resolves automatically (B1). Two characters keyed `lala` record **nothing** and
+surface as `ambiguous` with exactly the two options (B2, B2b). A speaker key
+`mrs. dubois` that is not the key `mrs-dubois` records nothing and surfaces as
+`not_found` with no options - **no slug coercion** (B3, B3b). In both unresolved
+cases the stored take column is `unset`, so the page must read the diagnosis from
+`identity_by_speaker` rather than from the empty column (B2c, B3c). The picker still
+offers all four characters on the not-found line, because an admin may record a
+character the script does not key (B3d).
+
+**Independence.** Three takes, three different claims, none inherited from another
+(B4).
+
+**The mismatch path.** An explicit choice whose key contradicts the script is refused
+with `409 IDENTITY_KEY_MISMATCH` and an acknowledge block, and records nothing (B5,
+B5b). Acknowledged, it is accepted and fills the existing row **in place** - one
+association row, `superseded_at` null - rather than creating a supersession (B5c,
+B5d).
+
+**Approval preservation, the load-bearing one.** An approved ambiguous take is
+disambiguated by the admin, and the approval row is **column-for-column identical
+afterwards**, still `current` (B6, B6b, B6c). Recording who the speaker was does not
+disturb an approval. A second, different character is then refused with
+`409 IDENTITY_ALREADY_SET` and does not overwrite (B6d, B6e).
+
+**Re-association invalidates.** Ambiguity is a property of the registry, not of what
+another take recorded: beat 8 `Lala:` is ambiguous too (B7). Moving the take
+supersedes the old association with `superseded_by` pointing at the new row (B7b),
+and its approval goes `invalid` with reason `take_reassigned` (B7c).
+
+**Isolation after the run.** Four media keys held in memory, **zero sent** - the media
+layer was replaced in that process only, and the running API kept the real one (B8).
+The source rows are JSON stubs whose keys point at nothing real, and are not evidence
+about audio (B8b).
+
+### Condition 6: NOT TESTED, and now unrecoverable for this run
+
+Part D was run straight after part B, and part D deletes the synthetic episode, so
+`2c7da6ff-70b6-4c02-8c88-4c601e129a3e` no longer exists. No browser observation was
+reported, so none is recorded.
+
+What this does and does not leave unverified matters, because part B covered more of
+condition 6 than it first appears:
+
+| | status |
+|---|---|
+| the data the page is given for each case (`identity_by_speaker`, options, display names, picker availability) | **verified** at API level - B1b, B2b, B3b, B3d |
+| the approval states the page renders (`current`, `invalid`, `take_reassigned`) | **verified** at service level - B6c, B7c |
+| what the page actually renders from that data | **unverified** |
+| 375px layout: chip wrapping, no horizontal scroll, the long mismatch sentence readable, picker reachable and tappable | **unverified** |
+| the line-chip versus take-chip distinction as presented | **unverified** |
+| the moved take showing no chip at all | **unverified** |
+
+The page's data contract is proven. The page is not. That is the whole remaining gap.
+
+### Conditions 7, 8, 9: restoration and cleanup, measured
+
+```
+dev.env sha256: 76e3666aa6ea4de7214fc59ca0dbfb472b72a5c9188e8b44f4bac99598de3ec1
+          want: 76e3666aa6ea4de7214fc59ca0dbfb472b72a5c9188e8b44f4bac99598de3ec1
+VOICE_STUDIO in dev.env: ABSENT (want ABSENT)
+dev  voice-studio  gate: 404 VOICE_STUDIO_OFF      dev voice-footage: 404 VOICE_FROM_FOOTAGE_OFF
+health: healthy, database connected      pm2: episode-api:online episode-worker:online
+production voice-studio: ENABLED, as approved      production voice-footage: CLOSED, as approved
+
+rows removed: approvals 2, take revisions 4, associations 5, takes 4,
+              source assets 4, episodes 1, characters 4, registries 2, the show 1
+left behind: {"marker_shows":0,"episodes":0,"characters":0,"registries":0,"takes":0,"approvals":0,"sources":0}
+database now: {"shows":10,"episodes":77,"registry_characters":157,"registries":4,"takes":0,"approvals":0}
+RESULT: SYNTHETIC ROWS REMOVED.      RESULT: DEV RESTORED.
+```
+
+The cleanup is **independently confirmed** rather than asserted: the final population
+is identical to the population part B printed before writing anything - 10 shows, 77
+episodes, 157 registry characters, 4 registries, 0 takes. Condition 8 does not arise:
+there are no residual synthetic ids.
+
+Residual delta: `episode-api` restarted twice more (pm2 counter 7 -> 9).
+`episode-worker` was never restarted across either run - counter 1, uptime 5h.
+
+### Does Phase 1B meet its acceptance criteria?
+
+**Not yet. The service layer does; the presentation layer is untested.**
+
+Everything Voice Identity Phase 1 does to data is now proven on the real development
+database through the real service: resolution, ambiguity, no-match, no slug coercion,
+independent take identities, the two-step mismatch acknowledgement, fill-in-place
+rather than supersession, approval preservation under disambiguation, refusal to
+overwrite a set identity, and invalidation on re-association. Twenty-four assertions,
+no failures, no defects found.
+
+What is not proven is that an ADMIN on a phone-width screen can read and act on any of
+it. That was the point of the checklist, and it is the one thing neither run has
+touched.
+
+### Residual limitations
+
+- **The browser checklist, in full** - the only gap that needs a further session.
+- **Audio of any kind.** The source assets are JSON stubs. Nothing here is evidence
+  about upload, playback, ffprobe, microphone capture or ElevenLabs, and B8 confirms
+  zero objects were sent.
+- **Voice From Footage** stayed closed on both environments throughout.
+- **Workers.** `episode-voice-worker` was never started; the pm2 list was identical
+  before and after every script.
+- **Production behaviour.** Production was read eight times across both runs and
+  written zero times. Voice Identity Phase 1 has still never been exercised there,
+  and both voice tables remain empty.
+- **Scale.** One synthetic show, four characters, one episode, four takes. Nothing
+  here speaks to behaviour at real volume.
+
+### Status
+
+One authorized session, complete and closed. Dev restored byte-for-byte with zero
+synthetic rows left. Production untouched and at its approved state. No production
+writes, no deployment, no code change, no workers, no providers, no recordings, no
+third attempt.
