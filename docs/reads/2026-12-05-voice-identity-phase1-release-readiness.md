@@ -14736,3 +14736,207 @@ delivery ships — the fixture is what makes A1, A2, A3, A5 and A7 testable.
 needs no migration. **13 source files, 1 test, three refinements (R-A, R-B, R-C).** The sandbox is
 still private; no IAM, S3 or configuration change was made. D1 closed. D2 closed. VP9 alpha
 verified. Production untouched. Phase 1C **NO-GO**.
+
+---
+
+## D5b DESIGN POINTS RESOLVED + FINAL IMPLEMENTATION PLAN (read-only; nothing written yet)
+
+Filed 2026-12-06 at `55b3ff47b`, on Evoni's conditional approval. **Read-only.** No code written,
+nothing deployed, no AWS change, no fixture records. Phase 1C **NO-GO**.
+
+### Headline: one of my own recommendations is withdrawn
+
+**R-C is wrong and is withdrawn.** I proposed stopping `playableApprovals` from emitting `s3_key`,
+calling the asymmetry with `listTakes` an inconsistency to fix. Evoni's point 5 asked me to confirm
+no legitimate consumer breaks. **One does:**
+
+```
+frontend/src/lib/editTimeline.js:46
+ * source_asset_id, s3_key } } (every playable approval, and each
+frontend/src/lib/editTimeline.js:395
+   beat: item.line_beat, line_index: item.line_index,
+   source_asset_id: take.source_asset_id || null, s3_key: take.s3_key || null,
+```
+
+`s3_key` goes into a **cut event** — the render manifest that records which stored object each
+dialogue cut comes from. Removing it would emit `s3_key: null` into every dialogue cut.
+
+**The asymmetry is deliberate and load-bearing, not an oversight:** `listTakes` feeds the Voice
+Studio UI, which needs no key and correctly strips it; `playableApprovals` feeds the editor and the
+timeline, which do. Had R-C shipped it would have broken the render manifest silently — a `null`
+where a key belongs, with no error. This is exactly what point 5 was for.
+
+**Consequence for acceptance:** criterion S2 as I wrote it ("no payload from any voice endpoint
+contains `s3_key`") is **wrong and replaced** (§S2 below).
+
+### 1. Can `readLink`'s signing be reused without changing raw-clip behaviour? **Yes — verified**
+
+```
+src/services/rawClipMultipart.js:42   const media = require('./rawClipMedia');
+src/services/rawClipMultipart.js:186  const readLink = (key) => getSignedUrl(media.getS3(),
+    new GetObjectCommand({ Bucket: requireAssetBucket(), Key: key }), { expiresIn: 10 * 60 });
+```
+
+Four facts make the reuse safe:
+
+1. **No new dependency and no import cycle.** `rawClipMultipart` **already** imports
+   `rawClipMedia` (`:42`). The shared helper's home is a module it already depends on, so the
+   dependency direction is unchanged.
+2. **The parameters are already identical** to what a shared helper takes: the same client
+   (`media.getS3()`), the same bucket resolver (`requireAssetBucket()`), the same command. Nothing
+   about `readLink` is raw-clip-specific **except its 10-minute expiry**, which the delegation
+   passes explicitly.
+3. **One caller.** `readLink` is consumed at `rawClipRoutes.js:288` and nowhere else, so the
+   behaviour surface to preserve is one call site.
+4. **It is not FFmpeg or green-screen code.** `readLink` mints a link; `rawClipMedia`'s spawn
+   logic, `chromakeyArgs` and the VP9 path are untouched. Evoni's "no changes to the existing
+   FFmpeg or green-screen pipeline" is not engaged.
+
+**Determination: safe, provided the delegation passes `10 * 60` explicitly** so the raw-clip expiry
+is unchanged by the voice path's choice of 15 minutes. That is the whole behavioural risk, and it
+is a visible argument in one line.
+
+### 2. Avoiding two signing implementations — **adopted**
+
+`signedUrl` goes in `rawClipMedia.js` beside `publicUrl` (`:65`), and `readLink` becomes a
+delegation. **One implementation, two callers with different expiries.** This adds
+`src/services/rawClipMultipart.js` to the change list — **14 source files, up from 13** — and I am
+flagging it as a delta rather than absorbing it quietly, because it edits a raw-clip module on
+Evoni's "preserve the existing architecture" list.
+
+The alternative I rejected: leave `readLink` alone and accept two helpers. It is one file smaller
+but leaves exactly the duplication point 2 asks to avoid.
+
+### 3. Does every signing route enforce ADMIN and record-level access **before** signing? **Yes**
+
+| Surface | Route authorization | Record-level check before any row is read |
+|---|---|---|
+| `playableApprovals` | `voiceStudioRoutes.js:106` `...admin` | → `summary()` (`:868`) → **`await episodeState(sequelize, episodeId, t)`** at `:871`, before the approvals SELECT |
+| `listTakes` | `voiceStudioRoutes.js:108` `...admin` | **`await episodeState(sequelize, episodeId, t)`** at `:1001`, first statement |
+| `loadEdit` | `episodeEditRoutes.js:83` `...admin` | **`await episodeRow(sequelize, episodeId, t)`** at `episodeEditService.js:514`, first statement |
+| script voice clips | `scriptVoiceClipRoutes.js:80` `requireAuth, authorize(['ADMIN'])` | `findEpisode` / `checkMayRecord` on the write path; the list is episode-scoped by its route parameter |
+
+`voiceStudioRoutes.js:50` — `const admin = [requireAuth, authorize(['ADMIN'])];`
+
+**Already satisfied; no middleware changes anywhere in this plan.** The signer is called inside a
+`.map()` over rows that an episode-scoped query returned, which is strictly after both checks. The
+test in §Testing asserts *the signer was not called* on an unauthorized request, so a future
+refactor cannot reorder this.
+
+### 4. Keeping signed URLs out of writes, logs, analytics, error reports — **three of four already hold**
+
+- **Database writes: satisfied by construction, and it stays that way.** The stored
+  `script_voice_clips.url` is written at `scriptVoiceClipRoutes.js:106` from
+  `media.uploadFile(...)`, which returns **`publicUrl`** (`rawClipMedia.js:151`) — an **unsigned**
+  URL. The column keeps its NOT NULL value, that value is never a credential, and the signed URL is
+  computed only on read. Nothing in the plan touches an INSERT.
+- **Analytics and error reports: satisfied by absence.** No third-party SDK is wired into the
+  frontend — searched for Sentry, Datadog, Mixpanel, Amplitude and PostHog: no match. The hits for
+  "analytics" are in-app features (`DecisionAnalyticsDashboard`, `societySummary`). **The plan adds
+  none.**
+- **Logs: one real site, and it is in scope.**
+  ```
+  frontend/src/components/VoiceStudio/useAudition.js:39
+    a.onerror = () => { console.error('[useAudition] audio failed to load:', url); … };
+  ```
+  Dropping `url` from that message is plan file #6's first change.
+- **Adopted as a rule for the change:** no signed URL in any `console.*`, thrown message, or
+  response field other than the playback field itself.
+
+### 5. Does removing `s3_key` break a consumer? **Yes — see the headline. R-C withdrawn.**
+
+### 6. Expiry behaviour, precisely
+
+A URL is minted when the **list** is fetched, so its 15 minutes run from the fetch, not from the
+press of play. Four cases:
+
+| Case | What happens |
+|---|---|
+| **Immediate playback** | plays; expiry never reached |
+| **Delayed playback** — page open past the expiry, then play | the request 403s, `<audio>` raises `error`, the owning component re-fetches its list (a **GET**), the player receives a fresh URL and plays. One attempt |
+| **Paused playback, resumed after expiry** | **two sub-cases, and both are correct.** If the remainder is already buffered, the browser resumes from the buffer with no request and nothing expires. If it seeks or needs unbuffered bytes, that request 403s and the delayed-playback path above runs |
+| **Retry** | **one refresh per (identifier, URL) pair** — the `retriedRef`/`failedUrlRef` discipline at `useApprovedTakes.js:94-98`, with the identifier recorded *before* the refresh is issued, so no loop is possible. A second failure of the same identifier shows the existing message and stops |
+
+**Position** is read in the error handler and restored after the fresh URL loads, where the hook
+owns the element (`useAudition`, `usePreviewPlayback`). For `VoiceRecord.jsx:122` — a
+browser-controlled `<audio controls>` — the position can be read the same way but the element
+reloads visibly; that case is "where feasible" and may not be.
+
+**The limitation, restated because it bounds all of the above:** an `<audio>` `error` event does
+not expose the HTTP status, so expired (403), revoked (403), missing (404) and network failure are
+one event. All four consume the single retry and then surface the existing message. A `HEAD` probe
+would distinguish them and I continue to recommend against it.
+
+### 7. No signing for assets the caller may not access — **satisfied, and it costs nothing**
+
+Signing happens inside a `.map()` over rows returned by an **episode-scoped** query, strictly after
+the §3 checks. No row outside the caller's authorized episode is ever passed to the signer.
+
+On whether list-wide signing is wasteful: **`getSignedUrl` is a local SigV4 computation — no AWS
+API call.** The client is created once (`rawClipMedia.js:60`, memoized by `getS3()`), so signing 50
+takes costs 50 HMACs and no network. Signing lazily per play would need a new endpoint, i.e. new
+delivery machinery. **Per-row signing is both correct and cheap**, measured rather than assumed.
+
+### 8. Production behaviour and rollback
+
+**Preserved structurally: a presigned GET works against a public bucket too.** Production media is
+unsigned-readable today, and signing a request a bucket would have allowed anyway returns the same
+bytes. So this ships safely before, after, or without any bucket-policy change. `publicUrl` stays,
+untouched, for the raw-clip and thumbnail paths.
+
+**Rollback: revert the code. There is no data step** — no migration, no backfill, no column added,
+no row changed, and the one stored URL column keeps the unsigned value it has always had. Reverting
+restores byte-identical behaviour.
+
+### Final change list — 14 source files, 1 test file
+
+**Backend (6):**
+
+| # | File | Change |
+|---|---|---|
+| 1 | `src/services/rawClipMedia.js` | add `signedUrl(key, expiresIn = 15*60)` beside `publicUrl` (`:65`), reusing `getS3()` and `requireAssetBucket()`; import `getSignedUrl`. **`publicUrl` untouched** |
+| 2 | **`src/services/rawClipMultipart.js`** | **NEW IN SCOPE** — `readLink` delegates to `media.signedUrl(key, 10 * 60)`, preserving its expiry exactly. One implementation |
+| 3 | `src/services/voiceStudioService.js` | `defaultMedia().url` (`:107`) returns `media.signedUrl(key)`; `sourceUrl` (`:998`) and its two callers `:924`, `:1013` become `await`. **`s3_key` still emitted at `:924`** (R-C withdrawn) |
+| 4 | `src/services/episodeEditService.js` | `:518-519` sign instead of `publicUrl`; `loadEditIn`'s map awaits |
+| 5 | `src/services/scriptVoiceClipsService.js` | `s3_key` into `COLUMNS` (`:36-37`); `shape()` computes a signed `url` from it and drops `s3_key` from the response; `listClips` and `saveClip` await |
+| 6 | `src/routes/scriptVoiceClipRoutes.js` | **no change** — `:106` keeps persisting `url` (NOT NULL) and `s3_key`. Listed to record that the plan's original file #5 change is **cancelled** |
+
+**Frontend (8):** unchanged from `55b3ff47b` — `useAudition.js` (drop the URL from the log; accept
+`onFailed`), `VoiceStudio.jsx`, `usePreviewPlayback.js`, `EpisodeEditor.jsx`,
+`TeleprompterReader.jsx`, `EpisodeScriptTab.jsx`, `VoiceRecord.jsx`, `useLineVoice.js` (optional).
+
+**Tests (1 file + new cases):** `tests/integration/voiceStudio.integration.test.js` — `:883`,
+`:913` updated for the signed shape; `:809` and `:952` unaffected.
+
+**Note on async.** Signing is synchronous in effect but `getSignedUrl` returns a promise, so three
+read paths gain an `await` in a `.map()`. That is the only structural change to existing code, and
+it is why the test file's two assertions move.
+
+### Testing — Evoni's eight requirements, all through `setMedia()`; **no test contacts S3**
+
+| # | Requirement | Test |
+|---|---|---|
+| T1 | successful authorized signing | injected signer returns a marked URL; `listTakes` and `playableApprovals` return it as `audio_url`, derived from `s3_key` |
+| T2 | unauthorized never invokes the signer | request without a token, and as non-ADMIN: refused, and **`signer.callCount === 0`** |
+| T3 | missing media → controlled error | absent/`null` `s3_key` yields `audio_url: null`, no signer call, existing message in the UI |
+| T4 | expired URL recovered by a fresh authorized request | first signer call returns an expired URL, second a valid one; exactly **one** refresh per (identifier, URL); third failure stops |
+| **T5** | **database constraints remain satisfied** | a clip upload still writes non-null `url` **and** `s3_key`; asserted against the insert, so a later "cleanup" cannot drop the column and violate NOT NULL |
+| **T6** | **no signed URL persisted** | the value written to `url` equals `publicUrl(key)` and contains **no** `X-Amz-Signature` |
+| T7 | existing production delivery compatible | `publicUrl` returns byte-identical output; the raw-clip path still gets a 10-minute link (asserts the §1 delegation) |
+| T8 | existing Voice Studio UI preserved | `VoiceStudio.test.jsx` and `Teleprompter.voiceStudio.test.jsx` pass with signed fixtures; **`editTimeline` still receives `s3_key`** (guards the R-C withdrawal) |
+
+T5, T6 and T8's second half are new, and each exists because a specific requirement of Evoni's
+turned out to be load-bearing rather than already true.
+
+### Revised acceptance criteria
+
+S1, S3-S8 stand as filed. **S2 is replaced:** *"`listTakes` emits no `s3_key`; `playableApprovals`
+continues to emit it, and `editTimeline` cut events still carry a non-null key."*
+
+### Standing
+
+**All eight design points resolved; one of my own recommendations withdrawn on the evidence.** Two
+deltas against what Evoni approved: **14 source files, not 13** (the `rawClipMultipart` delegation
+her points 1-2 ask for), and **R-C cancelled** (her point 5). Nothing written. No deploy, no merge,
+no restart, no AWS change, no fixture records. D1 closed, D2 closed, VP9 alpha verified. Production
+untouched. Phase 1C **NO-GO**.
