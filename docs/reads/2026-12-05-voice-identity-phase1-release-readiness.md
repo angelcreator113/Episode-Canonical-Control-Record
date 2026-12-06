@@ -14006,3 +14006,69 @@ Step 3 a settings edit, Step 4 a service restart — each separately authorized,
 expected result and stop condition. Deleting the bucket or its objects stays gated and
 unauthorized. **D1 unblocks the upload half of D5b-dev; A4 additionally needs signed delivery.**
 D2 closed. VP9 alpha verified. Production untouched. Phase 1C **NO-GO**.
+
+---
+
+## D1 STEP 0 MEASURED: all three preconditions pass, and one Step 1 setting is load-bearing
+
+Filed 2026-12-06. Read-only — three AWS control-plane reads. Nothing created, changed or
+restarted. Phase 1C **NO-GO**.
+
+### 0a — the name is free
+
+Eleven buckets, as the account screenshot showed. **`episode-voice-fixtures-sandbox` is not among
+them**, and it shares no prefix with any of them (`episode-deploy-*`, `episode-metadata-*`), so no
+wildcard written for an existing family could reach it. **PASS.**
+
+```
+episode-deploy-builds                     episode-metadata-storage-dev
+episode-deploy-builds-637423256673        episode-metadata-storage-prod
+episode-metadata-cloudtrail-637423256673  episode-metadata-thumbnails-dev
+episode-metadata-processed-videos-dev     episode-metadata-thumbnails-prod
+episode-metadata-production-packages      episode-metadata-training-data-dev
+episode-metadata-raw-footage-dev
+```
+
+The `-prod` pair is **already an open item in this register** (lines 8241, 8342-8422): the
+production template sets `AWS_S3_BUCKET=episode-metadata-storage-prod` while the runbook and the
+IAM Sid both say production's media is in the `-dev` buckets, and nothing is known about the
+`-prod` buckets' contents or history. Not re-opened here, and **not touched by D1** — the dev role
+has no grant on either `-prod` bucket, so neither is reachable from the dev box at all.
+
+### 0b — no permissions boundary
+
+```
+null
+```
+
+**PASS**, and this was the one result that could have stopped the plan. With no boundary, the Step 2
+inline policy takes effect as written rather than being silently capped.
+
+### 0c — no account-level Block Public Access
+
+```
+An error occurred (NoSuchPublicAccessBlockConfiguration) … The public access block
+configuration was not found
+```
+
+**PASS, with a consequence.** There is no account-wide block, so **the bucket-level block in Step 1
+is the only thing keeping the sandbox private.** I had written it as asserting a default; it is
+load-bearing. Two notes follow:
+
+- **Step 1's `put-public-access-block` is now mandatory, not hygiene.** If it is skipped or fails,
+  stop: a bucket policy could later make the bucket public with nothing above it to refuse.
+- A1 (anonymous `GET` returns 403) therefore tests a real control rather than a redundant one.
+
+An observation, recorded and deliberately not acted on: the same absence applies to every other
+bucket in the account, including the two `-prod` ones. That is an account-level posture question,
+outside D1's scope, and narrowing it would be its own gated change.
+
+### Standing
+
+**Step 0 CLOSED, all three PASS.** Step 1 is ready as filed at `735b200cc`, with
+`put-public-access-block` reclassified as mandatory. Steps 1-4 remain unexecuted and separately
+authorized. **One better evidence route noticed in passing:** the account has a CloudTrail bucket,
+so *if* S3 data events are enabled, CloudTrail could name the exact principal behind each
+historical object write — a definitive answer to §3C/§3D where G3 and G5 only infer. Offered for
+Evoni's decision; it is read-only, it does not gate D1, and it is not proposed as part of it.
+Production untouched. Phase 1C **NO-GO**.
