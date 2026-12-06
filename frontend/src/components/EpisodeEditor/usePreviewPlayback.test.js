@@ -129,6 +129,28 @@ describe('usePreviewPlayback', () => {
     expect(hook.result.current.player.failed['dialogue:d1']).toBe(true);
   });
 
+  test('a fresh Play restores the budget: a counter from an earlier run cannot silence a sound for good', async () => {
+    let n = 0;
+    const onFailed = vi.fn(() => { n += 1; });
+    const { hook, advance, made } = setup({ sounds: voice, onFailed });
+    act(() => hook.result.current.player.play());
+    advance(1500);
+    const el = made[0];
+    const boom = errorOf(el);
+
+    await boomed(boom);
+    await boomed(() => { el.dataset.src = `https://cdn/ap1.webm?sig=${n}`; boom(); });
+    await boomed(() => { el.dataset.src = `https://cdn/ap1.webm?sig=${n}`; boom(); });
+    expect(onFailed).toHaveBeenCalledTimes(2); // capped within this run
+
+    // The producer presses Play again: a deliberate retry, budget restored.
+    onFailed.mockClear();
+    act(() => hook.result.current.player.pause());
+    act(() => hook.result.current.player.play());
+    await boomed(() => { el.dataset.src = 'https://cdn/ap1.webm?sig=later'; boom(); });
+    expect(onFailed).toHaveBeenCalledTimes(1);
+  });
+
   test('with no onFailed a sound that will not load is marked failed at once, as before D5b', () => {
     const { hook, advance, made } = setup({ sounds: voice });
     act(() => hook.result.current.player.play());

@@ -148,6 +148,12 @@ export default function usePreviewPlayback({
 
   const play = useCallback(() => {
     if (!(latest.current.duration > 0)) return;
+    // A fresh Play is the editor's deliberate retry: every sound's refresh
+    // budget goes back, so a counter left over from an earlier run cannot
+    // silence a sound for the rest of the session. Safe against a loop
+    // because nothing but the user calls this -- the refresh path re-reads the
+    // edit and lets the running clock pick the new URLs up.
+    refreshes.current.clear();
     const from = latest.current.playhead >= latest.current.duration ? 0 : latest.current.playhead;
     startAt(from);
   }, [startAt]);

@@ -60,6 +60,9 @@ export default function VoiceRecordPanel({ episodeId, line, clip = null, onSaved
   const triedRef = useRef(new Set());
   const retriesRef = useRef(new Map());
   const [clipFailed, setClipFailed] = useState(false);
+  // Playing a clip to its end proves the object is there, so its refresh
+  // budget goes back (onEnded below). A clip that dies part-way never refills,
+  // so a run of failures still terminates.
   const clipError = () => {
     // Never log the url: a signed link is a credential.
     const pair = `${clip?.id}\u0000${clip?.url || ''}`;
@@ -144,7 +147,8 @@ export default function VoiceRecordPanel({ episodeId, line, clip = null, onSaved
         <>
           {clip && (
             <>
-              <audio className="vr-audio" src={clip.url} controls data-testid="vr-clip-audio" onError={clipError} />
+              <audio className="vr-audio" src={clip.url} controls data-testid="vr-clip-audio" onError={clipError}
+                onEnded={() => retriesRef.current.delete(clip.id)} />
               <p className="vr-meta">{stale ? <span className="vr-stale" data-testid="vr-stale"><AlertTriangle size={14} aria-hidden="true" /> The line changed since this was recorded. It was: “{clip.line_text}”</span> : <>Saved clip{len ? ` · ${clock(len)}` : ''}</>}</p>
             </>
           )}

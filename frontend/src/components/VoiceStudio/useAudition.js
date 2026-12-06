@@ -57,8 +57,14 @@ export default function useAudition(onFailed = null) {
     if (!a) { a = new window.Audio(); audioRef.current = a; }
     a.src = url;
     endRef.current = toMs;
-    a.ontimeupdate = () => { if (endRef.current != null && a.currentTime * 1000 >= endRef.current) stop(); };
-    a.onended = () => stop();
+    // Reaching the end (or the out point) is proof the object is there and
+    // readable, so the take's refresh budget goes back. Only a take that plays
+    // THROUGH gets it back: one that dies part-way never refills, so a run of
+    // failures still terminates, while a take that played an hour ago can
+    // still be recovered when its link later expires.
+    const playedThrough = () => { countRef.current.delete(id); stop(); };
+    a.ontimeupdate = () => { if (endRef.current != null && a.currentTime * 1000 >= endRef.current) playedThrough(); };
+    a.onended = playedThrough;
     a.onerror = () => {
       // Never log the URL: a signed link is a credential.
       const pair = pairKey(id, url);
@@ -96,7 +102,12 @@ export default function useAudition(onFailed = null) {
     try { a.load?.(); } catch (err) { console.error('[useAudition] load failed:', err); }
     setPlayingId(id);
   }, [stop, onFailed]);
-  playRef.current = play;
+  // Kept current in an effect, not during render: writing a ref while
+  // rendering is what react-hooks/refs forbids, and it is unsafe if a render
+  // is thrown away. By the time any error handler can fire, the effect for the
+  // render that produced this `play` has flushed, so the retry never sees a
+  // stale one.
+  useEffect(() => { playRef.current = play; }, [play]);
 
   return { playingId, play, stop, error };
 }

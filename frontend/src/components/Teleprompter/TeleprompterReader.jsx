@@ -776,6 +776,12 @@ export default function TeleprompterReader({ source, startBeat = null, onClose, 
       .catch((err) => console.error('[Teleprompter] re-reading the voice clips failed:', err?.message || err));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [studio, legacyVoice, lineVoice.failed, activeClip?.id]);
+  // A clip that played to its end is demonstrably there, so its budget goes
+  // back: a counter from earlier in the read-through cannot silence it later.
+  useEffect(() => {
+    if (lineVoice.ended && !lineVoice.failed && activeClip?.id) clipRetries.current.delete(activeClip.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lineVoice.ended, lineVoice.failed, activeClip?.id]);
 
   const voice = useVoiceFollow(voiceOn && playing, { onHeard, recording });
   useEffect(() => {

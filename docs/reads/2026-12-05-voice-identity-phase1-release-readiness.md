@@ -15038,3 +15038,208 @@ Implementation complete on `claude/voice-identity-phase1-release-readiness`, loc
 One departure (the per-identifier cap) and one unnamed behaviour change (503 with no bucket),
 both above. Not deployed, not merged, no PR. D1 closed, D2 closed, VP9 alpha verified.
 Production untouched. Phase 1C **NO-GO**.
+
+---
+
+## D5b implementation review (2026-12-06) — two defects found in my own commit
+
+Asked to verify `44d28ac6f` before a deployment recommendation. Two of the four verification
+areas turned up defects in what I had already reported as complete. Both are fixed here; one
+of them is a behaviour I had asserted and not measured.
+
+### 1. Playback and the missing-bucket path — the controlled error is NOT controlled
+
+`requireAssetBucket()` sets `err.status = 503`. Whether that reaches the client depends on the
+route's error sender, and **two of the three senders discard it**:
+
+| Path | Sender | Status with no bucket | Intended? |
+|---|---|---|---|
+| `GET /api/v1/script-voice-clips/:ep` | `scriptVoiceClipRoutes.js:63` — `if (err.status)` | **503**, message names the setting | yes |
+| `GET /api/v1/voice-studio/:ep/{studio,playable,takes}` | `voiceStudioRoutes.js:78-82` — only `VoiceStudioError` | **500** "Something went wrong" | **no** |
+| `GET /api/v1/episode-edit/:ep` | `episodeEditRoutes.js:66-69` — only its typed error | **500** (same shape) | **no** |
+
+**Blast radius, measured.** `studioView` signs inside `boundTakes` → `listTakes`
+(`voiceStudioService.js:1161`), so one unsignable key rejects the promise that also carries the
+beats: with no bucket, `/studio` returns **nothing** — no beats, no lines, no approvals. Before
+D5b `publicUrl` returned a dead string and the metadata came through. This is a **real widening
+of failure**, and it is the answer Evoni's question anticipated.
+
+What is *not* affected, also measured: `/summary`, `/approvals/history`, `GET /episodes/:id`,
+and `/studio` for an episode with **no takes** — all 200. Nothing to sign, nothing to fail.
+
+Per the instruction — *"report the exact affected path rather than silently changing
+architecture"* — **I changed nothing here.** The tests assert the behaviour **as it actually is**
+(500, not 503), with a comment saying so, so the record is honest and a later fix fails the test
+loudly. Two options for separate decision, neither taken:
+
+- **(a) one line per sender** — `if (err.status) return res.status(err.status)…` in
+  `voiceStudioRoutes.sendError` and `episodeEditRoutes`. Makes the error controlled. Does not
+  narrow the blast radius.
+- **(b) fail soft per row** — `audio_url: null` when signing fails, so the beats survive. Narrows
+  the blast radius but hides misconfiguration, which is why I did not choose it unasked.
+
+No signed link and no `s3_key` appears in any error body (asserted), and none reaches
+`console.log`/`console.error` on the success path (asserted with both spied).
+
+### 2. Refresh bound — the per-id counter was permanent, which is itself a defect
+
+Six situations required. Five behaved. The sixth **failed**:
+
+> *a stale counter does not silence a take that has since played*
+> `expected "spy" to be called 1 times, but got 0 times`
+
+A take that failed twice had its budget spent **for the life of the page**. It would then play
+perfectly from a fresh URL, and when *that* link expired an hour later it was silenced with no
+attempt to recover — exactly the "stale counters prevent legitimate later playback" case.
+
+**Fixed, by restoring the budget only on proof the object is readable.** A take that plays
+*through* (`onended`, or reaching the out point) gets its budget back. A take that dies part-way
+never refills, so a failure run still terminates — both halves of the requirement hold at once.
+
+| Site | Budget restored when | Covered by |
+|---|---|---|
+| `useAudition.js` | the take plays to its end or its out point | `useAudition.test.js` (11 tests) |
+| `usePreviewPlayback.js` | the producer presses **Play** again (nothing else calls it, so no loop) | `usePreviewPlayback.test.js` (8 tests) |
+| `VoiceRecord.jsx` | the clip's `<audio>` fires `onEnded` | **not test-covered** — same pattern, no harness |
+| `TeleprompterReader.jsx` | `lineVoice.ended && !lineVoice.failed` | **not test-covered** — same pattern, no harness |
+
+The six situations, all now passing: missing object (bounded at 2, no loop); expired URL
+(recovered, resumes at position); fresh URL that succeeds; **another take** (own budget — a
+capped take does not silence the rest); **deliberate retry of the same URL** (not re-asked, by
+the pair bound — says so at once); **unmount and reopen** (new refs, budget restored).
+No new playback service and no new endpoint.
+
+### 3. Validation and environment integrity
+
+**The authoritative frontend lint gate does not exist.** CI's `ESLint` job
+(`.github/workflows/validate.yml:62-78`) runs `npm run lint` = `eslint src/ tests/` — **backend
+only**. `frontend-tests` (`:269-286`) runs `npx vitest run` and nothing else. So the frontend's
+gates are **Vitest and the build**, both of which pass.
+
+**The JSX error is pre-existing and has a cause.** `frontend/.eslintrc.cjs` is **0 bytes**.
+eslintrc precedence puts `.cjs` ahead of `.eslintrc.json`, so the real frontend config — which
+enables JSX and the browser env — is never read; the empty one declares no `root`, so resolution
+walks up to the repo-root Node config. Hence `Parsing error: Unexpected token <` on every `.jsx`,
+including files this diff never touched. **Pre-existing, not a CI gate, not fixed here** (deleting
+a committed file is outside the approved scope).
+
+**So I ran the frontend lint properly**, with `--no-eslintrc -c .eslintrc.json`, against the
+**same files at `facbde012`** as a control, and compared per (file, rule):
+
+```
+base total 458 | head total 459
++1  src/components/Teleprompter/VoiceRecord.jsx  react/prop-types
+```
+
+One attributable finding: the new `onFailed` prop is not in `propTypes` — in a file that declares
+**no** `propTypes` at all (26 such findings pre-exist in it). Not fixed: adding a block there is
+out of scope and would change 27 findings. An earlier run also flagged
+`useAudition.js react-hooks/refs` — *"Cannot access refs during render"* — a **real** violation I
+introduced by assigning `playRef.current` during render. **Fixed** (assigned in a `useEffect`);
+the count above is after the fix.
+
+**Database integrity.** Two databases were written to, both local and disposable:
+`episode_metadata_test` (migrated forward 3: `20261130120000`, `20261204120000`,
+`20261205120000`) and `episode_metadata_test_migrations` (created by
+`npm run test:migrations:setup`). The cluster is `listen_addresses=localhost`, port 5432, and
+`pg_stat_activity` shows **only local** connections. Non-test databases on it: `postgres` and one
+stale `scene_idx_audit_k4q9` from an earlier session — **neither touched**. `.env` contributed
+**zero** variables (`[dotenv] injecting env (0) from .env` on every run), so no `DATABASE_URL` or
+`DB_*` was ever in scope, and every suite self-skips unless `DATABASE_URL` contains
+`episode_metadata_test` *and* refuses any host containing `amazonaws.com`
+(`voiceStudio.integration.test.js:43`). **No development or production database was modified.**
+The network guard's final report: `attempts: {total: 0, hosts: []}`. An earlier multi-suite run
+logged one attempt to `198.51.100.9` — RFC 5737 documentation space, a deliberately unroutable
+test fixture, not an AWS endpoint, and the guard was in report-only mode.
+
+**One disclosure:** I set a password on the **local container's** `postgres` role
+(`ALTER ROLE postgres PASSWORD …`) so Jest could connect over TCP. It affects this ephemeral
+container's cluster only — not RDS, not any credential in the environment secrets.
+
+**Scope.** Approved: 5 backend + 8 frontend source files. Changed: **5 backend + 7 frontend = 12**.
+Two approved files deliberately untouched, both reported: `hooks/useLineVoice.js` (#13, marked
+*optional* — unnecessary, because its effect already keys on `url`, so a refreshed link rebuilds
+the element and `setFailedKey` clears the failure by itself) and `src/routes/scriptVoiceClipRoutes.js`
+(must keep writing the `NOT NULL` column). Nothing outside the approved list was changed, except
+that `episodeEditService.js` signs through **its own `setMedia` seam** rather than an inline
+`require` — a deviation already filed, and the reason tests never sign for real.
+
+### 4. Delivery
+
+**Changed files — 12 source, 7 test, 1 register**
+
+```
+src/services/rawClipMedia.js              signedUrl + SIGNED_URL_SECONDS (15 min), exported
+src/services/rawClipMultipart.js          readLink delegates, keeps 10 min; duplicate signer removed
+src/services/voiceStudioService.js        seam signs; playableApprovals/listTakes await
+src/services/episodeEditService.js        signs through its own setMedia seam
+src/services/scriptVoiceClipsService.js   s3_key in COLUMNS; async shape, signed url, key dropped
+frontend .../VoiceStudio/useAudition.js   resolver, bounded refresh, budget restore, ref in effect
+frontend .../pages/VoiceStudio.jsx        refreshTakeUrl via voiceStudioApi.view
+frontend .../EpisodeEditor/usePreviewPlayback.js  onFailed option, bound, restore on Play
+frontend .../pages/EpisodeEditor.jsx      onFailed: reloadAll
+frontend .../Teleprompter/VoiceRecord.jsx onError + onEnded, onFailed prop, failure line
+frontend .../Teleprompter/TeleprompterReader.jsx  legacy refresh edge + restore (studio edge untouched)
+frontend .../Episodes/EpisodeScriptTab.jsx        voice.onFailed via voiceClipsApi.list
+tests/unit/services/signedDelivery.test.js            NEW   4 tests (expirations, one signer)
+tests/integration/voiceSignedDelivery.integration.test.js NEW 6 tests (T5/T6, 503, authz, logs)
+frontend .../useAudition.test.js                      NEW  11 tests (six situations)
+frontend .../usePreviewPlayback.test.js               +3 tests
+tests/integration/voiceStudio.integration.test.js     +3 blast-radius tests, url stub
+tests/integration/{voiceStudioIdentity,scriptVoiceClipsOwnership,episodeEdit}.integration.test.js  stubs gain a signer
+```
+
+**Commands and results**
+
+```
+jest --selectProjects migrations --runInBand                     52 passed, 4 suites
+jest --selectProjects default (12 affected suites)              124 passed, 12 suites
+cd frontend && npx vitest run                                  8689 passed, 1063 files
+cd frontend && npx vite build                                   built in 16.25s
+npx eslint <backend services + all integration + new unit>      exit 0, no output
+validate-routes / silent-catches / cost / root-junk             exit 0, 0, 0, 0
+schema agreement step 1    131 entries, 0 new, 5 no longer occur       exit 0
+schema agreement step 2     85 entries, 0 new, 0 no longer occur       exit 0
+frontend eslint, real config, vs facbde012      458 -> 459, +1 react/prop-types
+```
+
+**Remaining validation gaps** — stated, not papered over:
+
+1. **No browser acceptance.** Every playback claim is JSDOM with a fake `Audio`. A real expiry
+   against a real presigned URL in a real browser is untested.
+2. **The signature itself is never computed.** Every test stubs the signer; `expiresIn` is read
+   from the stub's arguments, so AWS's own behaviour on an expired link (403) is assumed.
+3. **`VoiceRecord` and `TeleprompterReader` budget restore are not test-covered** (no harness).
+4. **No test proves `requireAssetBucket` is what throws in production.** The 503 is simulated by
+   a stub throwing the same error; the real module-load capture of `ASSET_BUCKET` is unexercised.
+5. **PRE-1 still unmeasured** (`command -v ffprobe` on the box) — unchanged, unrelated.
+
+**Rollback.** Nothing is deployed, so rollback is `git` only. The branch is not merged and the
+commits touch no migration, no AWS resource and no row:
+
+```bash
+git revert --no-commit 44d28ac6f..HEAD && git commit -m "Revert D5b signed delivery [skip-automerge]"
+```
+
+Or, to abandon the branch entirely, delete it locally and leave `origin` alone (a remote branch
+delete is irreversible and needs Evoni's yes). Had it been deployed, rollback would **also** be
+the Deploy workflow's own `.prev` swap — but there is nothing to swap. The one piece of state
+outside git is the **dev sandbox bucket** from D1, which this change neither reads nor writes.
+
+### Recommendation
+
+**Not ready for a development-only deployment review — one decision is needed first.**
+
+The code is sound and the gates are green, but the missing-bucket blast radius (§1) is a
+behaviour change I introduced and did not measure until asked, and it currently surfaces as a
+generic 500 that tells the operator nothing. On a dev box where `S3_PRIMARY_BUCKET` is set, none
+of this fires and the change is invisible — so the risk is *configuration*, not code. Still, I
+would not recommend review of a release whose failure mode is "the Voice Studio page shows
+nothing and the log says *Something went wrong*".
+
+**Recommended before a deployment review:** option **(a)** — the one-line `err.status` mapping in
+both senders, so an unconfigured bucket says what is wrong. ~2 lines, 2 tests, no architecture
+change. With that, I would recommend the branch for development-only deployment review.
+
+Not deployed, not merged, no PR. PM2 untouched, AWS untouched, no fixture records, no migration,
+production untouched. D1 closed, D2 closed, VP9 alpha verified. Phase 1C **NO-GO**.

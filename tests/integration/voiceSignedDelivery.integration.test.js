@@ -138,6 +138,45 @@ const SIG = 'X-Amz-Signature';
     expect(media.signedUrl).not.toHaveBeenCalled();
   });
 
+  test('an unavailable bucket: the clip path DOES give the intended controlled 503, with the setting named and no link in it', async () => {
+    const ep = await makeEpisode();
+    expect((await upload(ep, admin)).status).toBe(201);
+    const [row] = await stored(ep);
+
+    // What requireAssetBucket throws when no bucket is configured.
+    media.signedUrl.mockImplementationOnce(async () => {
+      const e = new Error('No S3 bucket is set on the server (S3_PRIMARY_BUCKET)');
+      e.status = 503;
+      throw e;
+    });
+    const res = await request(app).get(`/api/v1/script-voice-clips/${ep}`).set('Authorization', `Bearer ${admin}`);
+
+    // scriptVoiceClipRoutes.js:63 honours err.status, so this path answers 503
+    // -- unlike the Voice Studio and episode-edit routes, which flatten it to
+    // 500 because their senders only map their own typed errors.
+    expect(res.status).toBe(503);
+    expect(res.body.error).toContain('No S3 bucket is set');
+    const body = JSON.stringify(res.body);
+    expect(body).not.toContain(SIG);
+    expect(body).not.toContain(row.s3_key);
+
+    // Nothing was written, and the row still holds its unsigned url.
+    expect((await stored(ep))[0].url).toBe(row.url);
+  });
+
+  test('no signed link reaches the application log on the success path', async () => {
+    const spyErr = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const spyLog = jest.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const ep = await makeEpisode();
+      expect((await upload(ep, admin)).status).toBe(201);
+      const list = await request(app).get(`/api/v1/script-voice-clips/${ep}`).set('Authorization', `Bearer ${admin}`);
+      expect(list.status).toBe(200);
+      const written = [...spyErr.mock.calls, ...spyLog.mock.calls].flat().map(String).join(' ');
+      expect(written).not.toContain(SIG);
+    } finally { spyErr.mockRestore(); spyLog.mockRestore(); }
+  });
+
   test('a non-admin is refused before anything is signed, and an unknown episode signs nothing', async () => {
     const ep = await makeEpisode();
     expect((await upload(ep, admin)).status).toBe(201);

@@ -142,6 +142,86 @@ describe('useAudition over signed links', () => {
     expect(onFailed).not.toHaveBeenCalled();
   });
 
+  // ── The six situations the refresh bound has to survive ───────────────────
+
+  test('selecting another take: each take has its own budget, and one capped take does not silence the rest', async () => {
+    let n = 0;
+    const onFailed = vi.fn(async (id) => `https://signed/${id}-${++n}`);
+    const { result } = renderHook(() => useAudition(onFailed));
+
+    // take-1 burns its whole budget.
+    act(() => result.current.play('take-1', 'https://signed/one'));
+    await fail();
+    await fail();
+    await fail();
+    expect(onFailed).toHaveBeenCalledTimes(2);
+
+    // take-2 is a different take: its own two attempts, unaffected.
+    onFailed.mockClear();
+    act(() => result.current.play('take-2', 'https://signed/two'));
+    await fail();
+    expect(onFailed).toHaveBeenCalledWith('take-2');
+    expect(onFailed).toHaveBeenCalledTimes(1);
+  });
+
+  test('a deliberate retry of the SAME url does not re-ask (the pair bound), and says so at once', async () => {
+    const onFailed = vi.fn(async () => null);
+    const { result } = renderHook(() => useAudition(onFailed));
+    act(() => result.current.play('take-1', 'https://signed/stale'));
+    await fail();
+    expect(onFailed).toHaveBeenCalledTimes(1);
+
+    // The user presses play again on the same (still stale) url.
+    act(() => result.current.play('take-1', 'https://signed/stale'));
+    await fail();
+    expect(onFailed).toHaveBeenCalledTimes(1); // not asked again for a url already known bad
+    expect(result.current.error).toMatch(/couldn.t be played/);
+  });
+
+  test('unmounting and reopening the page starts the budget over', async () => {
+    let n = 0;
+    const onFailed = vi.fn(async () => `https://signed/fresh-${++n}`);
+    const first = renderHook(() => useAudition(onFailed));
+    act(() => first.result.current.play('take-1', 'https://signed/stale'));
+    await fail();
+    await fail();
+    await fail();
+    expect(onFailed).toHaveBeenCalledTimes(2);
+    first.unmount();
+
+    // Reopened: new refs, so the same take may be recovered again.
+    made = [];
+    onFailed.mockClear();
+    const again = renderHook(() => useAudition(onFailed));
+    act(() => again.result.current.play('take-1', 'https://signed/stale-2'));
+    await fail();
+    expect(onFailed).toHaveBeenCalledTimes(1);
+  });
+
+  test('a stale counter does not silence a take that has since played: playing through restores its budget', async () => {
+    let n = 0;
+    const onFailed = vi.fn(async () => `https://signed/url-${++n}`);
+    const { result } = renderHook(() => useAudition(onFailed));
+
+    // Two failures exhaust the budget.
+    act(() => result.current.play('take-1', 'https://signed/url-0', 0, 2000));
+    await fail();
+    await fail();
+    expect(onFailed).toHaveBeenCalledTimes(2);
+
+    // The take then plays all the way through: the object is demonstrably
+    // there and readable, so the earlier failures are history.
+    act(() => el().onended());
+    expect(result.current.playingId).toBeNull();
+
+    // Much later its link expires. This is legitimate later playback, and it
+    // must be recoverable -- otherwise the counter has outlived its reason.
+    onFailed.mockClear();
+    act(() => result.current.play('take-1', 'https://signed/url-2', 0, 2000));
+    await fail();
+    expect(onFailed).toHaveBeenCalledTimes(1);
+  });
+
   test('a signed link is never logged', async () => {
     const onFailed = vi.fn(async () => null);
     const { result } = renderHook(() => useAudition(onFailed));

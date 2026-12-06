@@ -55,7 +55,8 @@ const stored = new Map();
 // The query parameter a presigned GET carries. Named here once so the tests can
 // say "signed" and "not signed" without a real signature anywhere near them.
 const SIG = 'X-Amz-Signature';
-studio.setMedia({
+// Held in a name so a test can swap one function and put the rest back.
+const MEDIA = {
   async probe(p) {
     const j = JSON.parse(fs.readFileSync(p, 'utf8'));
     return { hasAudio: !!j.audio, duration_ms: j.ms || null, sample_rate: j.audio ? 48000 : null, channels: j.audio ? 1 : null };
@@ -68,7 +69,15 @@ studio.setMedia({
   async download(key, p) { if (!stored.has(key)) throw new Error(`no such key ${key}`); fs.writeFileSync(p, stored.get(key)); },
   tmpPath: async (name) => path.join(TMP, `${name}-${uuid()}`),
   removeFile: async (p) => { try { fs.unlinkSync(p); } catch (err) { if (err.code !== 'ENOENT') console.error('remove', err.message); } },
-});
+};
+studio.setMedia(MEDIA);
+// What assetBucket.requireAssetBucket throws when no bucket is configured: the
+// only way signing fails before it reaches AWS.
+const noBucket = () => { const e = new Error('No S3 bucket is set on the server (S3_PRIMARY_BUCKET)'); e.status = 503; throw e; };
+const withNoBucket = async (fn) => {
+  studio.setMedia({ ...MEDIA, url: async () => noBucket() });
+  try { return await fn(); } finally { studio.setMedia(MEDIA); }
+};
 const audioFile = (ms, { audio = true, name = 'take.wav', salt = uuid() } = {}) => {
   const p = path.join(TMP, `${uuid()}${path.extname(name)}`);
   fs.writeFileSync(p, JSON.stringify({ audio, ms, salt }));
@@ -977,6 +986,97 @@ const SCRIPT = [
     const ep = await makeEpisode();
     await run('UPDATE episodes SET deleted_at = NOW() WHERE id = :ep', { ep });
     await expectRefusal(summaryOf(ep), 404);
+  });
+
+  // ── D5b: what an unconfigured bucket costs (measured, not assumed) ──────────
+  //
+  // signedUrl calls requireAssetBucket, which throws 503 when no bucket is set.
+  // publicUrl never threw: it returned a dead string and the payload came
+  // through. These tests measure the blast radius of that difference rather
+  // than reasoning about it, because the answer decides whether the shape of
+  // the change is acceptable, and it is NOT the narrow answer.
+  test('D5b blast radius: with no bucket, /studio, /playable and /takes fail whole (500, not the intended 503) and the beats go with the audio', async () => {
+    const ep = await makeEpisode(beat(6, 'Lala: "Hi."', 'Guest: "Hello."'));
+    const t = await takeAt(ep, 6, 0);
+    await approveTake(ep, t);
+    const prev = process.env.VOICE_STUDIO;
+    process.env.VOICE_STUDIO = 'on';
+    try {
+      // With the bucket configured: beats, lines and approvals, as always.
+      const ok = await request(app).get(`/api/v1/voice-studio/${ep}/studio`).set('Authorization', `Bearer ${adminToken}`);
+      expect(ok.status).toBe(200);
+      expect(ok.body.data.beats[0].lines).toHaveLength(2);
+
+      await withNoBucket(async () => {
+        const view = await request(app).get(`/api/v1/voice-studio/${ep}/studio`).set('Authorization', `Bearer ${adminToken}`);
+        // The whole read fails. studioView signs inside boundTakes
+        // (voiceStudioService.js:1161 -> boundTakes -> listTakes), so one
+        // unsignable key rejects the promise that also carries the beats.
+        // MEASURED, and not what the design intended: requireAssetBucket sets
+        // err.status = 503, but sendError (voiceStudioRoutes.js:78-82) honours
+        // only VoiceStudioError, so the 503 is flattened to a generic 500.
+        // Asserted as it actually behaves. If this is ever mapped properly the
+        // test fails loudly, which is the point: it is a record, not approval.
+        expect(view.status).toBe(500);
+        expect(view.body.data).toBeUndefined();
+        expect(JSON.stringify(view.body)).not.toContain('beats');
+
+        const play = await request(app).get(`/api/v1/voice-studio/${ep}/playable`).set('Authorization', `Bearer ${adminToken}`);
+        expect(play.status).toBe(500);
+
+        const takes = await request(app).get(`/api/v1/voice-studio/${ep}/takes`).set('Authorization', `Bearer ${adminToken}`);
+        expect(takes.status).toBe(500);
+      });
+
+      // And it is only the signer: with the bucket back, the same reads answer.
+      const back = await request(app).get(`/api/v1/voice-studio/${ep}/studio`).set('Authorization', `Bearer ${adminToken}`);
+      expect(back.status).toBe(200);
+      expect(back.body.data.beats[0].lines).toHaveLength(2);
+    } finally {
+      if (prev === undefined) delete process.env.VOICE_STUDIO; else process.env.VOICE_STUDIO = prev;
+    }
+  });
+
+  test('D5b blast radius: reads that carry no audio are unaffected by a missing bucket', async () => {
+    const ep = await makeEpisode(beat(6, 'Lala: "Hi."'));
+    const prev = process.env.VOICE_STUDIO;
+    process.env.VOICE_STUDIO = 'on';
+    try {
+      await withNoBucket(async () => {
+        // /summary and the approval history never sign: they carry no key.
+        expect((await request(app).get(`/api/v1/voice-studio/${ep}/summary`).set('Authorization', `Bearer ${adminToken}`)).status).toBe(200);
+        expect((await request(app).get(`/api/v1/voice-studio/${ep}/approvals/history`).set('Authorization', `Bearer ${adminToken}`)).status).toBe(200);
+        // The episode itself is untouched by any of this.
+        const page = await request(app).get(`/api/v1/episodes/${ep}`).set('Authorization', `Bearer ${adminToken}`);
+        expect(page.status).toBe(200);
+        expect(page.body.script_revision).toBeDefined();
+        // An episode with no takes has nothing to sign, so /studio still answers.
+        const view = await request(app).get(`/api/v1/voice-studio/${ep}/studio`).set('Authorization', `Bearer ${adminToken}`);
+        expect(view.status).toBe(200);
+        expect(view.body.data.beats[0].lines).toHaveLength(1);
+      });
+    } finally {
+      if (prev === undefined) delete process.env.VOICE_STUDIO; else process.env.VOICE_STUDIO = prev;
+    }
+  });
+
+  test('D5b: a missing bucket leaks no link and no key into the error body', async () => {
+    const ep = await makeEpisode();
+    const t = await takeAt(ep, 6, 0);
+    await approveTake(ep, t);
+    const prev = process.env.VOICE_STUDIO;
+    process.env.VOICE_STUDIO = 'on';
+    try {
+      await withNoBucket(async () => {
+        const res = await request(app).get(`/api/v1/voice-studio/${ep}/playable`).set('Authorization', `Bearer ${adminToken}`);
+        expect(res.status).toBe(500);
+        const body = JSON.stringify(res.body);
+        expect(body).not.toContain(SIG);
+        expect(body).not.toContain('s3.example');
+      });
+    } finally {
+      if (prev === undefined) delete process.env.VOICE_STUDIO; else process.env.VOICE_STUDIO = prev;
+    }
   });
 });
 
