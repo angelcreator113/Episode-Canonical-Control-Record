@@ -5888,3 +5888,170 @@ This authorized session is complete and closed: one run, blocked, fully restored
 Production untouched throughout and measured at its approved state four times - step P,
 part A before, part A after, part D. No production data, no deployment, no recordings,
 no Voice From Footage, no workers, no paid providers, no new system, no second attempt.
+
+## RUN 1 CLASSIFICATION: SAFE STOP — NOT ACCEPTED (2026-12-06)
+
+Evoni, 2026-12-06, on the run filed at `f65391aed`. Her classification, recorded as
+the register's own finding and not softened:
+
+> **SAFE STOP — NOT ACCEPTED.** The first run did not complete Voice Identity
+> acceptance. The stop and restoration were successful.
+
+This is **not** a Voice Identity test pass and must never be cited as one. No identity
+assertion was executed. What run 1 established is narrower and should be stated as
+exactly that much:
+
+- the package's isolation and restoration machinery works under a real failure;
+- the dev flag opens the dev gate to exactly `401 AUTH_REQUIRED` and the deletion
+  path restores `dev.env` byte-for-byte;
+- production stayed at its approved state across four independent readings.
+
+Every Voice Identity acceptance row — resolved, ambiguous, unmatched, mismatched,
+independent takes, approval preservation, the invalid moved take, the 375px layout —
+remains **untested**.
+
+## Package v5: the correction, and its validation (2026-12-06)
+
+Authorized as package revision only. Not executed.
+
+### What changed: two files, 75 insertions, 5 deletions
+
+`A-enable.sh`, `C-browser.md` and `D-cleanup.sh` are **byte-identical to v4**, so the
+approved production gate expectations (condition 6) and the dev flag restoration,
+configuration hash and PM2 safeguards (condition 7) are preserved by construction
+rather than by review:
+
+```
+A-enable.sh    IDENTICAL to v4
+C-browser.md   IDENTICAL to v4
+D-cleanup.sh   IDENTICAL to v4
+```
+
+**Condition 1 — the heuristic is gone.** `B-fixtures.js:97` is deleted. The population
+query is kept but demoted to evidence, with no threshold applied to any of its
+numbers, and the log line now says so in as many words:
+`population (evidence only, not a gate)`.
+
+**Condition 2 — IMDSv2 instance identity in both JS scripts**, the same assertion
+`A-enable.sh` and `D-cleanup.sh` already make, written in Node with no new
+dependency: a PUT for the token, a GET for the instance id, 5-second timeout, and
+`null` on any error. An unreadable id is UNVERIFIED and stops; it is never assumed.
+
+**Condition 3 — four independent database checks**, in this order, so the most
+specific failure names itself:
+
+| check | failure |
+|---|---|
+| host matches `rds.amazonaws.com` | "is an RDS endpoint, not the local development cluster" |
+| host not `127.0.0.1`/`localhost`/`::1` | "is not a local database" |
+| `cfg.database` not `episode_metadata` | "the configured database is X" |
+| `current_database()` not `episode_metadata` | "the open connection is on X" |
+| `version()` not `^PostgreSQL 17\.` | "not PostgreSQL 17 (X)" |
+
+The RDS test is strictly redundant behind the local-host allowlist. It is there
+because Evoni asked for it by name, and because a production endpoint naming itself
+in the error is worth more than a generic non-local failure. `D-rows.js` gained the
+database-name and version checks it did not have, so cleanup is held to the same
+standard as creation.
+
+**Conditions 4, 5** — every check runs before any write, and all of them throw into
+the existing catch, which closes the connection and refuses to improvise. The ids
+tracking, the marker-slug scoping, the idempotent "nothing to clean up" path and
+every voice-identity assertion are untouched.
+
+### Validation
+
+**Syntax.** `node --check` on both changed files: OK.
+
+**Isolation failure matrix — 13 cases.** The IMDS helper and the whole guard body were
+extracted *verbatim* from the shipped `pkg5/B-fixtures.js`, with only the IMDS endpoint
+redirected to a local fake server, so the code under test is the code that ships:
+
+```
+IMDS not answering at all          -> STOP  identity UNVERIFIED, stops rather than guessing
+IMDS token endpoint returns 403    -> STOP  same
+IMDS id endpoint returns 404       -> STOP  same
+IMDS returns a different instance  -> STOP  "i-0deadbeef... is not the development box"
+IMDS sleeps 9s (limit 5s)          -> STOP  after exactly 5s
+IMDS returns i-016395bb5f7a51a0b   -> pass
+host = ...rds.amazonaws.com        -> STOP  "is an RDS endpoint"
+host = 10.0.4.22                   -> STOP  "is not a local database"
+cfg.database = episode_prod        -> STOP  "the configured database is episode_prod"
+current_database() = postgres      -> STOP  "the open connection is on postgres"
+version = PostgreSQL 15.8          -> STOP  "not PostgreSQL 17 (PostgreSQL 15.8)"
+version = PostgreSQL 7.4           -> STOP  prefix not matched loosely
+host = localhost, all else correct -> pass
+```
+
+**The case that mattered.** With the real dev box's values — the ones that stopped
+run 1 — the guard now passes. The 10 shows are printed as evidence and gate nothing.
+The same matrix was re-run against `D-rows.js`'s copy of the guard, which produced
+identical decisions with "Nothing was deleted." in place of "Nothing was written.",
+including stopping when IMDS is unreachable: cleanup also refuses to guess.
+
+**SQL safety.** Every row-removing statement in `D-rows.js` is scoped, and the last is
+double-scoped by id and marker slug:
+
+```
+line_voice_approvals            WHERE episode_id IN (:e)
+line_voice_candidate_revisions  WHERE candidate_id IN (SELECT id FROM line_voice_candidates WHERE episode_id IN (:e))
+line_voice_associations         WHERE episode_id IN (:e)
+line_voice_candidates           WHERE episode_id IN (:e)
+voice_source_assets             WHERE episode_id IN (:e)
+episodes                        WHERE id IN (:e)
+registry_characters             WHERE id IN (:c)
+character_registries            WHERE id IN (:r)
+shows                           WHERE id = :s AND slug = :slug
+```
+
+No unscoped row removal; no destructive DDL anywhere in the package; no SQL built by
+string interpolation — every value goes through a `:named` binding; no `Model.sync()`
+and no inline table creation.
+
+**Transport.** Only the two changed files need to move. Archive
+`26cc62e1dfd2bbf1...`, six base64 parts, round-trip verified: reassembled base64
+equal to the original, extracted files byte-identical to the originals, and the
+decoded copies re-passing `node --check`.
+
+### v5 hashes
+
+```
+8e561358264997bee6b0e60f7df54da791bb2d47979464f125145fc787bd6815  A-enable.sh    (identical to v4)
+4a6584d2f0885d9a9f6e48d8cf019ff027726c2138bd5898f57e5a89a2e0fdcb  B-fixtures.js  (changed)
+c6f137dc7a2d33c7cde5eadfb87f71a867083adf490bd2503f1b59b4b0d26ead  C-browser.md   (identical to v4)
+efff4d7afce397829f8fd40abdf72f251b236b7f882337a3037e28e0bb3084a2  D-cleanup.sh   (identical to v4)
+e81246d5e90ff0fe8c463e9a9c33b99e0bce14e2835f99fbf195778fd08c8f61  D-rows.js      (changed)
+26cc62e1dfd2bbf1db35758a075a2973ea27bc288339e61d06a11bed41dc9c22  delta archive
+```
+
+### Execution-readiness recommendation
+
+**Ready, with one honest caveat that run 1 should make us careful about.**
+
+The case for readiness: the defect that stopped run 1 is removed rather than tuned;
+the replacement is an identity assertion already proven on this exact box by parts A
+and D; the guard is measured across thirteen cases including five ways of failing to
+read IMDS; cleanup now refuses to guess on the same terms as creation; and the three
+files carrying the production and restoration safeguards did not change at all.
+
+The caveat: **run 1 failed on the one condition that could not be dry-run**, because
+the agent container's throwaway PostgreSQL was not the dev database. The same limit
+still applies. Everything downstream of the guard — the fixtures, the real
+`voiceStudioService` calls, the identity assertions — has been exercised only against
+that throwaway cluster, never against the real dev database with its 10 shows, 77
+episodes and 157 registry characters. I expect it to work; I cannot evidence it. A
+second stop downstream of the guard is a realistic outcome, and if it happens the
+right response is the same as last time: stop, run part D, report.
+
+What makes that acceptable rather than reckless is that the cost of being wrong is
+bounded and measured: run 1 proved the stop-and-restore path end to end under a real
+failure, with `dev.env` byte-identical afterwards and zero rows written.
+
+The transport is built and verified but not handed over: execution is a separate
+decision, and the parts are only needed once it is made.
+
+### Status
+
+v5 exists and is validated. Not executed, not transferred. No second test run. Neither
+flag changed, no process restarted, no production database access, no application code
+change, no deployment, no worker, no provider, no new framework.
