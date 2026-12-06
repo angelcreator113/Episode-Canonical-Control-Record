@@ -8132,15 +8132,28 @@ Lifecycle: ERR AccessDenied
 
 ### The six distinctions Evoni directed be preserved
 
-**1. Insufficient permission is not misconfiguration.** `episode-prod-backend-role` is
-scoped to object operations and not to bucket-configuration reads. That is correct least
-privilege. It also means the production API can never read, and therefore never
-accidentally weaken, its own bucket's access configuration. No IAM permission was
-requested to complete this audit, and none should be: the remaining values are readable
-through Evoni's own console.
+**1. Insufficient permission is not misconfiguration.** The six denials measured are
+`GetBucketPublicAccessBlock`, `GetBucketPolicy`, `GetBucketPolicyStatus`,
+`GetBucketOwnershipControls`, `GetBucketAcl`, `GetObjectLockConfiguration` and
+`GetBucketLifecycleConfiguration`, for the principal `episode-prod-backend-role` against
+`episode-metadata-storage-dev`. That is the whole of what was measured, and it is not a
+misconfiguration. No IAM permission was requested to complete this audit, and none should
+be: the remaining values are readable through Evoni's own console.
 
-**2. Versioning is enabled, so a key-only delete is not permanent removal.** This
-corrects the exact-key cleanup procedure filed at `2634516ea`, which assumed
+**Correction, 2026-12-06 (Evoni).** An earlier wording of this distinction said the role
+was "scoped to object operations and not to bucket-configuration reads", called that
+"correct least privilege", and concluded the production API "can never read, and
+therefore never accidentally weaken, its own bucket's access configuration". All three
+claims overreach the evidence. AWS evaluates read and write permissions independently: a
+principal denied every `Get*` configuration action may still hold `PutBucketPolicy`,
+`PutPublicAccessBlock`, `PutBucketAcl` or `PutBucketOwnershipControls`. No write action
+was tested, so nothing here establishes what the role can modify, and nothing here
+establishes comprehensive least privilege. Record only the denied actions listed above.
+No IAM investigation to settle the write question is requested at this stage.
+
+**2. Versioning is enabled, so a key-only delete is not permanent removal.**
+The exact-key cleanup procedure filed at `2634516ea` is **SUPERSEDED / DO NOT EXECUTE**
+until a versioning-aware replacement has been written and reviewed. It assumed
 `DeleteObject` on a verified key removes the object. With versioning on, a keyless
 `DeleteObject` writes a delete marker and the audio persists as a prior version,
 retrievable by version id. Permanent removal requires `DeleteObjectVersion` against a
