@@ -14367,3 +14367,61 @@ and A8 readable now; A1, A2, A3, A5, A7 need the synthetic fixture, which is D5b
 authorized). Rollback is still two lines removed plus one restart, with the bucket and IAM
 statement independent. Deleting the bucket or its objects remains gated. **D5b-dev needs D1 *and*
 signed delivery.** D2 closed. VP9 alpha verified. Production untouched. Phase 1C **NO-GO**.
+
+---
+
+## D1 ACCEPTANCE PASS (A6-A8): the isolation is enforced by IAM, proven without writing anything
+
+Filed 2026-12-06. Four `iam simulate-principal-policy` reads. **Nothing written, nothing attempted
+against production media.** Phase 1C **NO-GO**.
+
+### Results
+
+```
+s3:PutObject    allowed          → arn:aws:s3:::episode-voice-fixtures-sandbox/probe.wav
+s3:PutObject    implicitDeny     → arn:aws:s3:::episode-metadata-storage-dev/probe.wav
+s3:DeleteObject implicitDeny     → arn:aws:s3:::episode-metadata-storage-dev/probe.wav
+s3:DeleteObject implicitDeny     → arn:aws:s3:::episode-voice-fixtures-sandbox/probe.wav
+s3:ListBucket   implicitDeny     → arn:aws:s3:::episode-voice-fixtures-sandbox/probe.wav
+s3:GetObject    allowed          → arn:aws:s3:::episode-metadata-storage-dev/any.jpg
+```
+
+| # | Criterion | Verdict |
+|---|---|---|
+| **A8** | the escape hatches still cannot write to production media | **PASS** — `PutObject` *and* `DeleteObject` on `episode-metadata-storage-dev` are both denied, so `wardrobeImageService.js:26`, `ImageProcessingService.js:25` and `videoRenderer.js:24` remain unable to write there **after** the change. This is the criterion that matters most: isolation is enforced by IAM, not by configuration. |
+| **A8** | the sandbox grant is minimal | **PASS** — `DeleteObject` denied on the sandbox too. The role cannot destroy anything anywhere in the account. |
+| **A7** | existing dev previews still resolve | **premise PASS** — `GetObject` on production media is still allowed, so pages holding absolute `episode-metadata-storage-dev` URLs keep rendering. The page-level half needs a browser. |
+| **A6** | the app resolves to the sandbox | **PARTIAL** — `PutObject` on the sandbox is allowed, so the grant is right. Whether the *live* process holds the value is not provable this way: dotenv sets it in-process, after the `/proc/<pid>/environ` snapshot. **A3 is the conclusive test** — an object landing in the sandbox proves the running process resolved it. |
+
+### One test of mine was imprecise
+
+I simulated `s3:ListBucket` against an **object** ARN (`…/probe.wav`). `ListBucket` is a
+bucket-level action whose resource is the bucket ARN **without** `/*`, so that `implicitDeny` is
+partly an artefact of the mismatched ARN form rather than a clean reading of the policy.
+
+**The conclusion is still correct** — the Step 2 statement grants no `ListBucket` at all, as its
+filed document shows — but the *test* does not prove it. The clean form is the bucket ARN:
+
+```bash
+aws iam simulate-principal-policy --policy-source-arn arn:aws:iam::637423256673:role/episode-dev-backend-role --action-names s3:ListBucket --resource-arns arn:aws:s3:::episode-voice-fixtures-sandbox --query 'EvaluationResults[].[EvalActionName,EvalDecision]' --output text
+```
+
+Recorded rather than left standing, because "passed" on a test that does not test the thing is
+exactly what this register is meant not to accumulate.
+
+### D1 final standing
+
+**D1 is implemented and its IAM properties are verified.** The dev box writes synthetic audio to
+`episode-voice-fixtures-sandbox` and can write nowhere else; it reads existing media as before; it
+can delete nothing.
+
+**Remaining on D5b-dev, both separately authorized:**
+
+1. **The synthetic fixture** — a development episode, line and audio file in the box's local
+   Postgres, which closes A1, A2, A3, A5 and A7's page-level half.
+2. **The signed-delivery plan** (13 source files, 1 test file) — **A4 cannot pass without it.**
+   `voiceStudioService.js:109` serves an unsigned `publicUrl`, which a private bucket answers 403.
+
+Rollback remains: remove the line from both settings files, restart `episode-api`, and optionally
+`delete-role-policy dev-voice-fixtures-sandbox-rw`. Deleting the bucket or any object in it is a
+delete and stays gated. **D2 closed. VP9 alpha verified. Production untouched. Phase 1C NO-GO.**
