@@ -4761,3 +4761,196 @@ non-admin without creating or modifying any recording.
 
 Phase 1B suspended. Package v3 must not be executed. No flag change is recommended and
 none will be until this inventory has been read and reviewed.
+
+## Voice Studio production inventory, corrected and hardened (2026-12-06)
+
+Evoni accepted the preparation at `54871fd5e` subject to three corrections and
+authorized the corrected read-only inventory only. All three are applied and
+demonstrated below on a throwaway PostgreSQL 16 cluster, which was removed afterwards.
+
+### Correction 1 — zero approvals in force does not mean nothing depends on it
+
+The earlier wording was wrong and is withdrawn. Sources, candidates, revisions and
+associations are themselves work, and `router.use` 404s **every** Voice Studio route,
+not only `/playable`. With the gate closed an operator loses access to:
+
+| what | reached through | lost when the gate closes |
+| --- | --- | --- |
+| uploaded or recorded audio (`voice_source_assets`) | `/:episodeId/studio` | yes |
+| takes, approved or not (`line_voice_candidates`) | `/:episodeId/takes`, `/studio` | yes |
+| trims, gain, fades (`line_voice_candidate_revisions`) | `/studio` | yes |
+| which line a take is tied to (`line_voice_associations`) | `/studio` | yes |
+| approvals and their history (`line_voice_approvals`) | `/summary`, `/approvals/history` | yes |
+| the current approved audio list | `/playable` | yes |
+
+So a count of 0 in force tells us only that no *approved* audio is being served. Any
+non-zero count in any of the five tables means work would become inaccessible. The
+inventory was re-run against a fixture built with **zero approvals in force but live
+rows in every other table**, precisely to prove it distinguishes the two:
+
+```
+ line_voice_approvals in force      | 0 |                        |
+ line_voice_approvals invalidated   | 1 | 2026-11-04 10:11:00+00 | 2026-11-04 10:11:00+00
+ line_voice_approvals revoked       | 1 | 2026-11-04 10:12:00+00 | 2026-11-04 10:12:00+00
+ line_voice_approvals superseded    | 1 | 2026-11-04 10:10:00+00 | 2026-11-04 10:10:00+00
+ line_voice_associations current    | 1 | 2026-11-04 10:07:00+00 | 2026-11-04 10:07:00+00
+ line_voice_associations superseded | 1 | 2026-11-04 10:08:00+00 | 2026-11-04 10:08:00+00
+```
+
+### Correction 2 — earliest timestamps date the earliest surviving record only
+
+`created_at` dates a row, not the feature's first use. It cannot see a hard-deleted
+row, and a live-only filter also hides soft-deleted history. The query now reports
+`earliest_surviving` over every row present and `earliest_live` separately, and the
+by-date rollup carries both `n_total` and `n_live` so soft-deleted days remain
+visible. The fixture included a soft-deleted source six days older than any live row:
+
+```
+ voice_source_assets |  4 | 3 | earliest_surviving 2026-10-29 | earliest_live 2026-11-04
+
+ 2026-10-29 | voice_source_assets | n_total 1 | n_live 0
+```
+
+A live-only reading would have dated first activity to 2026-11-04 and been wrong by six
+days. Even `earliest_surviving` is a floor, not the activation date: it is the oldest
+row that still exists.
+
+### Correction 3 — read-only transaction, timeouts, guaranteed credential cleanup
+
+Every statement runs inside `BEGIN READ ONLY`, with `statement_timeout = '30s'` (the
+same bound `scripts/diagnostics/db-check.js` uses) and
+`idle_in_transaction_session_timeout = '60s'`. The read-only transaction was proved to
+refuse a write, and to do so **independently of the role** — the same INSERT was
+refused as the cluster superuser:
+
+```
+BEGIN
+ERROR:  cannot execute INSERT in a read-only transaction
+ROLLBACK
+```
+
+Credential cleanup is by **subshell scoping, not a trap**: the connection variables are
+exported inside `( ... )` and never exist in the operator's shell at all. A `trap ...
+EXIT` with `unset` can be skipped by a signal or an early exit; a subshell cannot leak,
+because the variables die with it. Proved on four exit paths:
+
+```
+parent before:                SECRET=UNSET  USER=UNSET
+parent after normal exit:     SECRET=UNSET  USER=UNSET
+parent after inner failure:   SECRET=UNSET  USER=UNSET
+parent after hard exit 7:     SECRET=UNSET  USER=UNSET
+parent after SIGTERM:         SECRET=UNSET  USER=UNSET   (rc 143)
+```
+
+### Preflight: verify the target and that the role cannot write
+
+Run before the inventory, in the same hardened form. It names no privilege itself —
+`information_schema.table_privileges` reports whatever is actually granted, so a write
+grant could not be missed by my choosing the wrong thing to test. Measured against a
+SELECT-only role:
+
+```
+ database | role | txn_read_only 
+ postgres | zzro | on
+
+ superuser | createdb | createrole | bypassrls 
+ f         | f        | f          | f
+
+ privileges_granted_on_line_voice_approvals 
+ SELECT
+
+ can_select | can_insert | can_update | can_delete 
+ t          | f          | f          | f
+```
+
+On production, expect `database` to be the production database, `role` to be the
+read-only role from `~/.episode-readonly.env`, `txn_read_only` = `on`, all four role
+attributes `f`, privileges `SELECT` only, and `can_insert`/`can_update`/`can_delete`
+all `f`. **Anything else: stop and report rather than continue.** The instance
+identity check establishes the box; the connection is then built from that box's own
+app `.env`, so it is by construction the production application's database.
+
+### The authorized procedure
+
+On the production instance as `ubuntu`, after the IMDS instance-identity check and
+after comparing the printed id with `EC2_INSTANCE_ID`.
+
+**Preflight.**
+
+```bash
+(
+set -u
+v() { sed -n "s/^$1=//p" "$2" | head -1 | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"; }
+cd /home/ubuntu/episode-metadata || exit 1
+export PGHOST=$(v DB_HOST .env) PGPORT=$(v DB_PORT .env) PGDATABASE=$(v DB_NAME .env)
+export PGPORT=${PGPORT:-5432}
+export PGUSER=$(v DB_USER /home/ubuntu/.episode-readonly.env)
+export PGPASSWORD=$(v DB_PASSWORD /home/ubuntu/.episode-readonly.env)
+[ "$(v DB_SSL .env)" = "false" ] || export PGSSLMODE=require
+psql -X -v ON_ERROR_STOP=1 -P pager=off <<'SQL'
+SET statement_timeout = '30s';
+SET idle_in_transaction_session_timeout = '60s';
+BEGIN READ ONLY;
+SELECT current_database() AS database, current_user AS role, current_setting('transaction_read_only') AS txn_read_only;
+SELECT rolsuper AS superuser, rolcreatedb AS createdb, rolcreaterole AS createrole, rolbypassrls AS bypassrls FROM pg_roles WHERE rolname = current_user;
+SELECT string_agg(privilege_type, ', ' ORDER BY privilege_type) AS privileges_granted_on_line_voice_approvals FROM information_schema.table_privileges WHERE table_name = 'line_voice_approvals' AND grantee IN (current_user, 'PUBLIC');
+SELECT has_table_privilege('line_voice_approvals','SELECT') AS can_select, has_table_privilege('line_voice_approvals','INSERT') AS can_insert, has_table_privilege('line_voice_approvals','UPDATE') AS can_update, has_table_privilege('line_voice_approvals','DELETE') AS can_delete;
+COMMIT;
+SQL
+)
+```
+
+**Inventory.** Same wrapper; only the SQL differs. Sections A, B and C.
+
+```bash
+(
+set -u
+v() { sed -n "s/^$1=//p" "$2" | head -1 | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"; }
+cd /home/ubuntu/episode-metadata || exit 1
+export PGHOST=$(v DB_HOST .env) PGPORT=$(v DB_PORT .env) PGDATABASE=$(v DB_NAME .env)
+export PGPORT=${PGPORT:-5432}
+export PGUSER=$(v DB_USER /home/ubuntu/.episode-readonly.env)
+export PGPASSWORD=$(v DB_PASSWORD /home/ubuntu/.episode-readonly.env)
+[ "$(v DB_SSL .env)" = "false" ] || export PGSSLMODE=require
+psql -X -v ON_ERROR_STOP=1 -P pager=off <<'SQL'
+SET statement_timeout = '30s';
+SET idle_in_transaction_session_timeout = '60s';
+BEGIN READ ONLY;
+\echo === A. counts and surviving-record date range ===
+SELECT 'voice_source_assets' AS table_name, count(*) AS rows_total, count(*) FILTER (WHERE deleted_at IS NULL) AS rows_live, min(created_at) AS earliest_surviving, max(created_at) AS latest_surviving, min(created_at) FILTER (WHERE deleted_at IS NULL) AS earliest_live, max(created_at) FILTER (WHERE deleted_at IS NULL) AS latest_live FROM voice_source_assets
+UNION ALL SELECT 'line_voice_candidates', count(*), count(*) FILTER (WHERE deleted_at IS NULL), min(created_at), max(created_at), min(created_at) FILTER (WHERE deleted_at IS NULL), max(created_at) FILTER (WHERE deleted_at IS NULL) FROM line_voice_candidates
+UNION ALL SELECT 'line_voice_candidate_revisions', count(*), count(*) FILTER (WHERE deleted_at IS NULL), min(created_at), max(created_at), min(created_at) FILTER (WHERE deleted_at IS NULL), max(created_at) FILTER (WHERE deleted_at IS NULL) FROM line_voice_candidate_revisions
+UNION ALL SELECT 'line_voice_associations', count(*), count(*) FILTER (WHERE deleted_at IS NULL), min(created_at), max(created_at), min(created_at) FILTER (WHERE deleted_at IS NULL), max(created_at) FILTER (WHERE deleted_at IS NULL) FROM line_voice_associations
+UNION ALL SELECT 'line_voice_approvals', count(*), count(*) FILTER (WHERE deleted_at IS NULL), min(created_at), max(created_at), min(created_at) FILTER (WHERE deleted_at IS NULL), max(created_at) FILTER (WHERE deleted_at IS NULL) FROM line_voice_approvals
+ORDER BY 1;
+\echo === B. current associations and approvals in force ===
+SELECT 'line_voice_associations current' AS state, count(*) AS n, min(created_at) AS earliest, max(created_at) AS latest FROM line_voice_associations WHERE superseded_at IS NULL AND deleted_at IS NULL
+UNION ALL SELECT 'line_voice_associations superseded', count(*), min(created_at), max(created_at) FROM line_voice_associations WHERE superseded_at IS NOT NULL AND deleted_at IS NULL
+UNION ALL SELECT 'line_voice_approvals in force', count(*), min(approved_at), max(approved_at) FROM line_voice_approvals WHERE superseded_at IS NULL AND invalidated_at IS NULL AND revoked_at IS NULL AND deleted_at IS NULL
+UNION ALL SELECT 'line_voice_approvals superseded', count(*), min(approved_at), max(approved_at) FROM line_voice_approvals WHERE superseded_at IS NOT NULL AND deleted_at IS NULL
+UNION ALL SELECT 'line_voice_approvals invalidated', count(*), min(approved_at), max(approved_at) FROM line_voice_approvals WHERE invalidated_at IS NOT NULL AND deleted_at IS NULL
+UNION ALL SELECT 'line_voice_approvals revoked', count(*), min(approved_at), max(approved_at) FROM line_voice_approvals WHERE revoked_at IS NOT NULL AND deleted_at IS NULL
+ORDER BY 1;
+\echo === C. surviving records by creation date ===
+SELECT day, table_name, n_total, n_live FROM (
+  SELECT created_at::date AS day, 'voice_source_assets' AS table_name, count(*) AS n_total, count(*) FILTER (WHERE deleted_at IS NULL) AS n_live FROM voice_source_assets GROUP BY 1
+  UNION ALL SELECT created_at::date, 'line_voice_candidates', count(*), count(*) FILTER (WHERE deleted_at IS NULL) FROM line_voice_candidates GROUP BY 1
+  UNION ALL SELECT created_at::date, 'line_voice_candidate_revisions', count(*), count(*) FILTER (WHERE deleted_at IS NULL) FROM line_voice_candidate_revisions GROUP BY 1
+  UNION ALL SELECT created_at::date, 'line_voice_associations', count(*), count(*) FILTER (WHERE deleted_at IS NULL) FROM line_voice_associations GROUP BY 1
+  UNION ALL SELECT created_at::date, 'line_voice_approvals', count(*), count(*) FILTER (WHERE deleted_at IS NULL) FROM line_voice_approvals GROUP BY 1
+) x ORDER BY day, table_name;
+COMMIT;
+SQL
+)
+```
+
+The whole procedure returns counts and dates and nothing else: no id, no media path, no
+dialogue, no personal data, no credential value. It reads only the five Voice Studio
+tables plus `pg_roles` and `information_schema.table_privileges` for the role check.
+Nothing is created, no application code or configuration is touched, and no process is
+started or restarted.
+
+### Status
+
+Phase 1B suspended; package v3 not to be executed. No flag change is recommended and
+none will be proposed until the production readings are in and reviewed.
