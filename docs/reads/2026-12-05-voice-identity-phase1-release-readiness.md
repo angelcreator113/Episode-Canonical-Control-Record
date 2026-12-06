@@ -5336,3 +5336,59 @@ production-gate expectation needs correcting to match whatever is then true.
 
 Phase 1B suspended. Neither flag changed by any session. No code change made or
 proposed. Package v3 unrun.
+
+## CLOSED: the hidden-recordings investigation (2026-12-06)
+
+Evoni, 2026-12-06, accepting `bec90ef07`: both Voice Studio and legacy Script-tab
+recording tables contain zero records; the RLS checks confirm the counts are
+unfiltered. **The investigation into potentially hidden existing recordings is
+closed.** No frontend compatibility change and no duplicate recording functionality
+are required on this evidence. Production configuration stays unchanged.
+
+This closes items 1 to 7 of the legacy-visibility scope. It does **not** close the
+activation question, which is held open below.
+
+### Held open: the production gate state
+
+Phase 1B remains on hold until Evoni confirms whether the existing production Voice
+Studio activation is intentional. Until that confirmation:
+
+- package v3 is not to be executed, and its production safety checks are not to be
+  weakened or bypassed;
+- neither production nor development feature flags change;
+- no code change, deployment or production configuration change is authorized.
+
+### Standing instruction for when the decision arrives
+
+Once Evoni decides the intended production gate state, the session is to propose the
+**smallest** adjustment to the existing package so that it verifies that explicitly
+approved state, with these constraints carried forward unchanged from the original
+authorization:
+
+- the test stays restricted to development;
+- all original dev restoration requirements are preserved;
+- no workers, no ElevenLabs, no Voice From Footage.
+
+### Where that adjustment would land (readiness note, not a proposal)
+
+Recorded now so the decision is cheap to act on. The package reads the production
+gate in exactly two places, both of which compare a reading against an expected
+literal:
+
+- `A-enable.sh` step 1, the preflight: `prodok "$G1" "<want>"` for voice-studio and
+  `prodok "$P1" "<want>"` for voice-footage, with `prodwhy` supplying the failure
+  text. `prodok` as corrected in v3 is an exact-match test and nothing else
+  (`[ "$1" = "$2" ] || return 1`), so a changed expectation is a changed argument,
+  not changed logic.
+- `D-cleanup.sh` step 4, the closing re-check, and step P in `C-browser.md`, which
+  carry the same two literals.
+
+The voice-footage expectation does not move: that gate is measured closed and is to
+stay closed. Only the voice-studio literal is in question, and only Evoni's decision
+fixes its value. No values are proposed here, and no file has been edited.
+
+What must not change in any adjustment: the v3 failure behaviour filed at `aabc00768`
+— an unreadable production gate is a STOP, not a permitted continuation, and the dev
+gate must open to exactly `401 AUTH_REQUIRED` or the run aborts and restores. An
+adjustment that made an unexpected production reading non-fatal would reintroduce
+the defect this investigation was opened by.
