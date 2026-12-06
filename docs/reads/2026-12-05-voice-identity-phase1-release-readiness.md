@@ -10657,3 +10657,86 @@ inventory. **D5a** signing mechanism unproven. **D5b** unproven.
 The `NotResource` proposal and application plan are unchanged — 13 source files, 1 test file,
 application before policy, two ordered steps. No IAM grant proposed. Both voice prefixes in
 scope, public website media and all existing recording systems preserved.
+
+---
+
+## DEFAULT ENCRYPTION: SSE-S3, so no KMS permission is involved (2026-12-06)
+
+Evoni inspected the production bucket's Properties tab, 2026-12-06. Added to this register; no
+new document. No IAM or encryption change. Phase 1C remains NO-GO.
+
+### Measured
+
+- **Default encryption: SSE-S3** (Amazon S3 managed keys)
+- S3 Bucket Key: **Disabled**
+- Blocked encryption types: **SSE-C**
+- Default storage class: Standard
+
+### What this closes
+
+Combined with the measured upload behaviour at `7017fad70` — no `ServerSideEncryption` anywhere
+in `src/`, and both voice writers routing through `rawClipMedia.uploadFile`'s five-parameter
+`PutObjectCommand` — **new recordings through the current production paths take SSE-S3, and no
+separate `kms:Decrypt` permission is required for presigned retrieval.**
+
+The **default-encryption configuration item is closed.** Two consequences:
+
+1. **The KMS branch is eliminated from the 403 diagnostics** for any object encrypted under this
+   default, voice included. The diagnostic list at `a52d467a8` reduces from six causes to four:
+   signing (`SignatureDoesNotMatch`, `RequestTimeTooSkewed`), credential (`ExpiredToken`,
+   `InvalidAccessKeyId`), region mismatch, and authorization (`AccessDenied`). A 403 on a voice
+   object is therefore materially easier to read than it would have been under KMS — the
+   remaining ambiguity is between signing and authorization, not three-way.
+2. **Bucket Key disabled is immaterial.** It is a KMS request-cost optimisation and has no
+   bearing on SSE-S3 or on authorization.
+
+**SSE-C blocked is also immaterial to these paths**, and recorded only so it is not read as a
+constraint on them: no application path supplies a customer-provided key, which the same search
+at `7017fad70` established. It would refuse an SSE-C upload if one were ever attempted.
+
+### What this does not close
+
+- **Existing objects.** The default governs objects written under it; an object written when a
+  different default was in force would keep that mode. For **voice** this is moot — the
+  production voice tables are empty, so there are no historical voice objects. For the **Option
+  A** object, its own encryption still governs rather than the bucket default, and `HeadObject`
+  reports it without retrieving contents (`9a19a6033`).
+- **D5b.** Encryption was one of three open links in the effective-authorization chain.
+  Organization controls and runtime conditions remain, and neither is reachable by reading
+  configuration. **D5b stays untested until actual authorized private-object retrieval
+  succeeds.**
+
+### Effective authorization: the chain as it now stands
+
+| Link | Status |
+|---|---|
+| Identity-policy `Allow` | **Confirmed** (`ddfac7657`) |
+| Inline identity `Deny` | **None** (`2f4ecbd43`) |
+| Managed-policy inventory | **Complete** (`9a19a6033`) |
+| Resource-policy `Deny` | **None** (`723123913`) |
+| Permissions boundary | **Not set** |
+| Encryption | **Closed — SSE-S3, no KMS permission involved** |
+| Organization controls | Open |
+| Runtime conditions | Not reachable by reading; only live retrieval exercises them |
+
+Six of eight closed by measurement. The two that remain are the two that policy reading cannot
+settle, which is the whole argument for D5b existing as a separate requirement rather than a
+formality.
+
+### Remaining tasks, as Evoni listed them
+
+1. **MRAP inventory** — open; per the documentation-verified model it cannot bypass the bucket
+   policy, so inventory rather than a sufficiency risk.
+2. **D5a** — signing mechanism, by the Option A smoke test, unexecuted and pending separate
+   authorization.
+3. **D5b** — actual authorized retrieval of a private voice object, by Option B, after D1 and
+   D2, against isolated development storage.
+4. **D1** — no isolated development S3 bucket.
+5. **D2** — ffprobe missing on `i-016395bb5f7a51a0b`.
+
+**D3** stands as measured. **D4** is reduced to item 1.
+
+The signed-delivery implementation plan and the `NotResource` policy proposal both stay
+unimplemented — 13 source files, 1 test file, application before policy, two ordered steps. No
+IAM permission is proposed. Both voice prefixes in scope, public website media and all existing
+recording systems preserved.
