@@ -13004,3 +13004,165 @@ and unexecuted; **P4 NOT TESTED, residual by decision.** Open question: VP9 alph
 4c, outside Phase 1C.
 
 Phase 1C **NO-GO**.
+
+---
+
+## D1 AUDIT: one bucket, three variable families, and a better single lever than I proposed
+
+Filed 2026-12-06. Read-only repository audit. **No S3 setting changed, no bucket created, no
+environment variable modified, no asset moved, nothing deployed.** Production untouched.
+
+### Which workflows use `assetBucket.js`
+
+Seven direct importers of `requireAssetBucket` / `ASSET_BUCKET`:
+
+- `src/services/rawClipMedia.js` — raw clips: probe, thumbnail, chromakey cutout, upload,
+  `publicUrl`
+- `src/services/rawClipMultipart.js` — multipart clip uploads and presigned reads
+- `src/services/episodePoseMedia.js` — character poses
+- `src/services/youtubeThumbnailService.js` — saved thumbnails
+- `src/controllers/sceneLibraryController.js` — scene library
+- `src/controllers/episodeController.js`
+- `src/models/SceneLibrary.js`
+
+**Voice Studio is in this group indirectly:** `voiceStudioService.defaultMedia()` delegates to
+`rawClipMedia.uploadFile` / `publicUrl`, so it inherits `ASSET_BUCKET` without importing it.
+
+### Do wardrobe, scene, character and the rest share one bucket? Yes — but through three
+different variable families
+
+**Family 1 — `assetBucket.js:14`**, the only one with a hard failure rather than a fallback:
+
+```js
+const ASSET_BUCKET = process.env.AWS_S3_BUCKET || process.env.S3_PRIMARY_BUCKET || process.env.S3_ASSET_BUCKET || null;
+```
+
+**Family 2 — ~25 services and controllers reading the same two variables directly**, in the
+opposite order, each building `https://<bucket>.s3…` by hand: `wardrobeController`,
+`wardrobeLibraryController`, `wardrobeImageService`, `sceneGenerationService`,
+`sceneStudioController`, `sceneLibraryController`, `objectGenerationService`,
+`venueGenerationService`, `segmentationService`, `depthEstimationService`, `inpaintingService`,
+`ImageProcessingService`, `invitationGeneratorService`, `socialChecklistService`,
+`todoListService`, `ThumbnailService`, `episodeTitleCardService`, `episodeTitleOverlayService`,
+`eventDocumentOverlayService`, `uiOverlayService`, `statsPanelService`, `pulseImageService`,
+`showLogoService`, `CompositionService`, `financialFrameGeneratorService`.
+
+So **wardrobe, scene, character/pose, thumbnails, overlays and the rest do share one bucket** —
+whichever of `AWS_S3_BUCKET` / `S3_PRIMARY_BUCKET` is set.
+
+**Family 3 — separate variables, NOT reached by either of the above:**
+
+- `src/services/AssetService.js:38` —
+  `AWS_S3_BUCKET || S3_ASSET_BUCKET || 'episode-metadata-assets-dev'`. **Does not read
+  `S3_PRIMARY_BUCKET` at all.**
+- `src/services/FileValidationService.js:143-147` — `AWS_S3_BUCKET_EPISODES`,
+  `AWS_S3_BUCKET_THUMBNAILS`. Reached from `fileController` and `uploadValidation`; returns
+  `undefined` when unset.
+- `src/config/environment.js:25` — `S3_THUMBNAIL_BUCKET`, reported but not a writer.
+
+**Four hardcoded fallbacks exist when nothing is set**, and one of them is the reason this audit
+matters:
+
+| Site | Fallback | What it is |
+|---|---|---|
+| `wardrobeImageService.js:26` | `episode-metadata-storage-dev` | **production media storage** |
+| `AssetService.js:38` | `episode-metadata-assets-dev` | not among the account's eleven buckets |
+| `CompositionService.js:361` | `episode-metadata-assets` | not among the eleven |
+| `assetBucket.js:14` | `null` → 503 | the correct behaviour |
+
+### Which paths would change on the dev box
+
+Today the dev box sets **no** bucket variable, so: family 1 throws 503; family 2 either throws
+or falls back; `wardrobeImageService` **currently aims at the production bucket**; and the box
+role cannot write to any `-dev` bucket, so every write fails with `AccessDenied` regardless.
+
+Setting one variable would change **all of families 1 and 2 at once** — there is no per-feature
+lever, and adding one would be a new abstraction, which is excluded. The honest characterisation
+of the change, unchanged from `e43f46c01`: **nothing that currently works breaks**, because
+nothing currently writes; a clean failure becomes a silent half-success for non-voice uploads
+(object stored, unreadable URL persisted, failing later at preview or at
+`sceneGenerationService`'s own `axios.get` of the URL it just wrote).
+
+### Would it affect production data or existing asset references? No
+
+Three independent reasons, all verifiable from the code already filed:
+
+1. **Stored references are absolute URLs**, written at upload time into `TEXT` columns
+   (`still_image_url`, `image_url`, `s3_url`, `thumbnail_url`, …). Changing a variable does not
+   rewrite a row. The dev box's restored database keeps pointing at
+   `episode-metadata-storage-dev` objects, which stay publicly readable, so **existing dev
+   previews keep working**.
+2. **Production servers read their own environment.** A line in
+   `/home/ubuntu/.config/episode-dev/app.env` is not visible to production.
+3. **It reduces production exposure rather than adding to it.** `wardrobeImageService`'s
+   hardcoded fallback currently names the production bucket; setting a variable overrides it.
+
+One behaviour to state rather than discover: the dev app would **read** production media (it
+already does, via the absolute URLs in the restored database, including
+`sceneGenerationService`'s server-side `axios.get`) while **writing** only to the isolated
+bucket. That asymmetry is correct for a development box and is not a new exposure.
+
+### Correction to my earlier proposal: set `AWS_S3_BUCKET`, not `S3_PRIMARY_BUCKET`
+
+At `f6e522460` I proposed `S3_PRIMARY_BUCKET` "because it is the documented name". **The audit
+shows that is the weaker lever**, and the difference is a safety difference, not a style one:
+
+- `S3_PRIMARY_BUCKET` does **not** reach `AssetService.js:38`, which would keep falling through
+  to `episode-metadata-assets-dev`.
+- `AWS_S3_BUCKET` is **first** in `assetBucket.js:14`, **first** in `AssetService.js:38`, and
+  wins in every family-2 reader when `S3_PRIMARY_BUCKET` is unset.
+- It therefore neutralises **all three** dangerous hardcodes at once — including
+  `wardrobeImageService`'s production-bucket fallback.
+
+Still not reached by either variable: `FileValidationService`'s `AWS_S3_BUCKET_EPISODES` /
+`AWS_S3_BUCKET_THUMBNAILS`, which are unset and return `undefined`. Recorded as a known gap, not
+proposed for change: it is a validation helper, and setting more variables to isolate a path
+nothing writes through would be scope creep.
+
+### Can development-only configuration isolate testing without a new abstraction? Yes
+
+**One line in one file on one host, using the precedence the application already implements.**
+No new service, no new variable name, no code change, no second storage path. That is the whole
+proposal.
+
+### The smallest safe proposal
+
+1. **One bucket**, `us-east-1`, named so it cannot be mistaken for either environment — e.g.
+   `episode-voice-testfixtures`. **Block Public Access: all four ON at creation** (the account's
+   are off, so nothing is inherited). **SSE-S3**, matching production. **Versioning off**, per
+   the filed argument. **No lifecycle rule.** **No bucket policy** — an anonymous GET then fails
+   because nothing grants it.
+2. **One inline IAM statement** on `episode-dev-backend-role`: `s3:PutObject`, `s3:GetObject`,
+   `s3:DeleteObject` on `arn:aws:s3:::episode-voice-testfixtures/*`, `s3:ListBucket` on the
+   bucket. No existing statement edited. Evoni's to run.
+3. **One configuration line** in `/home/ubuntu/.config/episode-dev/app.env`:
+   `AWS_S3_BUCKET=episode-voice-testfixtures`, then `pm2 restart episode-api --update-env`
+   (required: `ASSET_BUCKET` and `publicUrl`'s base are captured at module load — unlike
+   ffprobe, which needed no restart).
+4. **Cleanup by exact recorded keys**, never an automatic rule.
+
+Gated, as before, on Evoni's ruling about whether she does wardrobe, scene or other asset work
+on the dev box — because this is one knob for every asset path.
+
+### Acceptance criteria
+
+| # | Criterion | How it is shown |
+|---|---|---|
+| A1 | The test bucket is not publicly readable | anonymous `GET` of a test object returns 403 |
+| A2 | The dev role can retrieve privately | presigned `GET` signed by `episode-dev-backend-role` returns 200 — the same identity-only model the production `NotResource` change relies on |
+| A3 | The Voice Studio upload path works end to end | a synthetic WAV through the existing **Upload** button creates a `voice_source_assets` row and an object at `episodes/<id>/voice/sources/<sha256>.wav` |
+| A4 | Private playback works in a browser | synthetic episode + line in the box's **local** Postgres, approved through the normal ADMIN flow, played from Teleprompter and Voice Studio — the D5b-dev property |
+| A5 | Expiry recovery is bounded | one refresh attempt, no request loop, including across a component remount |
+| A6 | **No write reached production** | the app's resolved bucket read back from the process configuration equals the test bucket — deliberately a configuration read; **no production listing is performed** |
+| A7 | Existing dev previews still render | a page whose rows hold `episode-metadata-storage-dev` URLs still displays — proving absolute stored references were unaffected |
+
+A1 and A2 are runnable as soon as the bucket and grant exist. A3 needs only D2, now closed.
+A4-A6 need the signed-delivery application change, still unimplemented. **A7 is new** and comes
+directly out of this audit: it is the check that the configuration change did not disturb
+existing asset references.
+
+### Standing
+
+Architecture preserved: no new media-processing system, no second storage abstraction, no code
+change proposed. R1-R3 untouched. **D2 CLOSED.** **D1** awaiting the usage ruling and approval.
+Production untouched. Phase 1C **NO-GO**.
