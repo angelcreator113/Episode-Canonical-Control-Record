@@ -11223,3 +11223,245 @@ unproven and now carrying the browser-playback burden, blocked by D1 and D2. **D
 specified and unexecuted; **P4 NOT TESTED, residual by decision.**
 
 Next work: the MRAP inventory, and a separately approved solution to D1/D2. Phase 1C **NO-GO**.
+
+---
+
+## D4 COMPLETE, AND A MINIMAL DEVELOPMENT-READINESS PLAN FOR D1/D2
+
+Filed 2026-12-06. Nothing was created, installed, configured, deployed or uploaded. Everything
+below the D4 section is a proposal for separate approval.
+
+### D4 closed
+
+Evoni inspected the Multi-Region Access Points inventory in the AWS console, scope **All AWS
+Regions**: **0 MRAPs** exist in the account. With the documentation-verified model already filed
+at `c8533e818` — an MRAP is evaluated alongside the underlying bucket policy and cannot override
+missing bucket authorization — the inventory question is answered twice over: there is no MRAP,
+and an MRAP would not have been a bypass.
+
+**D4 is complete for the scoped bucket-policy assessment.** The six findings it rests on, all
+preserved:
+
+1. Complete production bucket policy verified — one statement, `PublicRead`, Allow, Principal
+   `*`, `s3:GetObject`, all objects, **no Condition, no second Allow, no explicit Deny**.
+2. Object Ownership **bucket owner enforced**; ACLs disabled; no public or Authenticated Users
+   grants.
+3. No general-purpose access points (0, us-east-1).
+4. No Multi-Region Access Points (0, all Regions).
+5. Independent production IAM `s3:GetObject` Allow verified on `episode-prod-backend-role`
+   (inline `episode-prod-application-access`, statement `S3DevBucketObjects`), no permissions
+   boundary, and the only Deny policy covers Secrets Manager and SSM, not S3.
+6. Default encryption **SSE-S3**, Bucket Key disabled, SSE-C blocked — so no KMS permission is
+   involved for new objects.
+
+What D4 does **not** establish, and never could from configuration reading: organization-level
+controls, and any condition that applies only at request time. Those are what D5a and D5b exist
+to exercise.
+
+### D1/D2: what the dev box actually is
+
+The plan below is built on measured, already-filed facts rather than assumption, and one of them
+is the reason Evoni's warning about `dev`-named buckets is exactly right.
+
+From `docs/runbooks/dev-environment.md` (Evoni, 2026-11-10; Tasks #3715/#3716):
+
+- The dev box is `episode-dev-backend`, `i-016395bb5f7a51a0b`, SSM-managed, pm2 running
+  `episode-api` on **127.0.0.1:3002** and `episode-worker` (off by default).
+- It runs **its own PostgreSQL**, a restored copy of production's `episode_metadata`. Production
+  and RDS are only ever read. **This is what makes D5b-dev safe:** a synthetic episode, line and
+  approval created there touch no production row.
+- Settings live in `/home/ubuntu/.config/episode-dev/app.env`, preserved across deploys and
+  symlinked into the app tree as `.env`.
+- **S3 bucket names are "Not configured"** on the box (runbook settings table).
+- The box role `episode-dev-backend-role` can **read** (`s3:GetObject`, `s3:ListBucket`) the five
+  `-dev` buckets and **cannot write or delete** in them.
+- **Production keeps its media in `episode-metadata-storage-dev` and
+  `episode-metadata-thumbnails-dev`** — the runbook says so in those words.
+
+So D1 is worse than "no isolated bucket": there are **two independent reasons** a Voice Studio
+upload cannot currently work on dev, and a third hazard underneath them.
+
+1. **No bucket is configured.** `assetBucket.js:14` resolves `AWS_S3_BUCKET || S3_PRIMARY_BUCKET
+   || S3_ASSET_BUCKET || null`, and `requireAssetBucket()` throws **503** when null. `publicUrl`
+   (`rawClipMedia.js:65`) is built from the same constant, captured at require time — so any
+   bucket change needs a process restart, not just a file edit.
+2. **The role cannot write.** Even with a name configured, `PutObject` against any `-dev` bucket
+   returns `AccessDenied`.
+3. **The latent hazard.** `wardrobeImageService.js:26` falls back to a hardcoded
+   `'episode-metadata-storage-dev'` — which the runbook identifies as **production media
+   storage**. (`CompositionService.js:361` similarly defaults to `'episode-metadata-assets'`, a
+   bucket not in the account's eleven.) These are not on the Voice Studio path and are not
+   proposed for change here, but they are recorded because they are precisely the failure Evoni's
+   instruction anticipates: a `-dev` name that is production.
+
+**None of the five `-dev` buckets is a candidate for isolated test storage.** Two are named by
+the runbook as production media. `episode-metadata-storage-dev` additionally carries the dev
+deploy staging prefix `deploys/dev/` (deploy-dev.yml; runbook line 120), so dev tooling already
+writes into production storage by design on that one path. The remaining three
+(`episode-metadata-raw-footage-dev`, `episode-metadata-processed-videos-dev`,
+`episode-metadata-training-data-dev`) are **unverified**, and in any case sit under the same
+account posture — account-level Block Public Access is **OFF on all four settings**, as measured
+at D3.
+
+That last point drives the single most important line of the plan: **a new bucket inherits no
+protection from the account.** Account-level BPA being off means an isolated test bucket must
+set **bucket-level BPA ON explicitly** at creation, or it is born with the same exposure shape
+the whole investigation is about.
+
+### Prerequisites — read-only, cheap, and first
+
+None of these creates, installs or changes anything. All are SSM/console reads.
+
+- **PRE-D2a.** On `i-016395bb5f7a51a0b`: `command -v ffprobe; command -v ffmpeg; ffprobe -version
+  2>&1 | head -1`. Confirms D2 and distinguishes "absent" from "present but not on PATH" (the app
+  honours `FFPROBE_PATH`, `voiceStudioService.js:96`).
+- **PRE-D2b.** On the same box: `df -h /` and `free -m`. The box is disk-tight by design — up to
+  four app trees, a local Postgres, and `install-dev-app.sh` refuses below RAM+swap 2800 MiB. The
+  install option chosen below depends on what this returns.
+- **PRE-1 (carried).** The same `command -v ffprobe` on the **production** host, still
+  unmeasured, still a prerequisite to the pre-recording readiness review.
+- **PRE-D1a.** Confirm the identity of the three unclassified `-dev` buckets, by purpose rather
+  than by listing contents. Not strictly required if a new bucket is approved; required if reuse
+  is ever reconsidered.
+
+### Proposed change D1 — one new isolated bucket
+
+Reuse was considered first, per the instruction to reuse existing infrastructure where safe, and
+**rejected on evidence**: two of the five are production media, one of those also holds deploy
+artifacts, three are unverified, the box role cannot write to any of them, and all of them live
+under an account with BPA off. "Safe to reuse" is not available here.
+
+Proposed, for separate approval:
+
+- **Create one bucket**, `us-east-1`, named without a `dev`/`prod` suffix so it cannot be
+  mistaken for either — e.g. **`episode-voice-testfixtures`**.
+- **Block Public Access: all four settings ON**, at the bucket, at creation. This is the whole
+  point of the bucket and is not optional.
+- **Default encryption SSE-S3**, matching production, so the D5b-dev flow exercises the same
+  encryption shape.
+- **Versioning OFF** — a deliberate divergence from production, recorded as such per Evoni's
+  earlier instruction not to assume the development bucket shares production's versioning. It
+  makes teardown a plain delete rather than a per-version enumeration. If D5b-dev is ever
+  extended to cover version behaviour, versioning becomes a separate decision.
+- **No bucket policy at all.** Authorization comes from the box role's identity policy only.
+  This is the cleanest possible control for the test: an anonymous GET must fail because nothing
+  grants it, not because something denies it.
+- **Lifecycle rule: expire objects after 30 days** — cheap insurance that forgotten fixtures do
+  not accumulate.
+
+### Proposed change D1b — the minimum IAM grant (Evoni's to run)
+
+One inline statement on `episode-dev-backend-role`, scoped to the new bucket and nothing else:
+`s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` on `arn:aws:s3:::episode-voice-testfixtures/*`,
+and `s3:ListBucket` on `arn:aws:s3:::episode-voice-testfixtures`. `DeleteObject` is included
+deliberately so cleanup needs no further grant. **No existing statement is modified**, and the
+role's read-only posture toward the five `-dev` buckets is untouched. This is an IAM change and
+therefore Evoni's to run under the standing gate.
+
+### Proposed change D1c — one line of configuration
+
+Add to `/home/ubuntu/.config/episode-dev/app.env` (mode 600, preserved across deploys):
+
+```
+S3_PRIMARY_BUCKET=episode-voice-testfixtures
+```
+
+`S3_PRIMARY_BUCKET` rather than `AWS_S3_BUCKET`: it is the name the rest of the app and
+`docs/ENV_VARIABLES.md` use, and `assetBucket.js` reads `AWS_S3_BUCKET` first, so leaving that
+one unset keeps a single obvious lever. Then `pm2 restart episode-api --update-env` — required,
+because `ASSET_BUCKET` and `publicUrl`'s base are captured at module load.
+
+A side effect worth stating plainly rather than discovering later: this configures the bucket for
+**every** asset path on the dev box, not just Voice Studio. That is an improvement on the current
+state — those paths presently 503 or, in `wardrobeImageService`'s case, aim at production — but
+it means dev uploads of any kind will land in the test bucket and be swept by the 30-day
+lifecycle rule. That is the intended behaviour for a development box; it is recorded so nobody
+reads a swept wardrobe image as data loss.
+
+### Proposed change D2 — ffprobe on the dev box
+
+Decide from PRE-D2b, not in advance:
+
+- **If disk is comfortable (≳3 GB free):** `sudo apt-get install -y ffmpeg`, which supplies both
+  binaries on PATH and needs no `FFPROBE_PATH`. Simplest to review and to undo.
+- **If disk is tight:** a static build unpacked to `/usr/local/bin/ffprobe`, with
+  `FFPROBE_PATH=/usr/local/bin/ffprobe` in `app.env`. Smaller, but it is a third-party binary
+  fetched over the network and should be checksum-verified before use.
+
+The first option is preferred unless PRE-D2b says otherwise. Note that `rawClipMedia.js:40-41`
+and `episodeEditService.js:93` want **ffmpeg** as well as ffprobe for the raw-clip paths, so the
+apt option incidentally unblocks more of the dev box than Voice Studio alone; the static option
+deliberately does not.
+
+### Expected cost
+
+Effectively nil, and worth stating in full so it is not re-litigated:
+
+- Bucket creation: **$0**. S3 charges for storage and requests, not for existence.
+- Fixture storage: a handful of WAV files, well under 100 MB. At $0.023/GB-month that is **under
+  $0.01/month**, and the lifecycle rule caps it.
+- Requests: a few hundred PUT/GET during testing, **well under $0.01**.
+- Data transfer: in-region, between the dev box and S3 — **$0**.
+- ffmpeg: **$0**. Apt ingress is free; the cost is disk, which is why PRE-D2b comes first.
+- Compute: the dev box is already running. **No new instance, no new hours.**
+
+The honest total is pennies per month. The real cost of this plan is the IAM change and the
+review attention, not the AWS bill.
+
+### Rollback
+
+Each step undoes independently, in reverse order, and none of them touches production:
+
+1. **Config.** Remove the `S3_PRIMARY_BUCKET` line from `app.env`, `pm2 restart episode-api
+   --update-env`. The box returns to 503-on-upload, exactly where it is today.
+2. **ffmpeg.** `sudo apt-get remove ffmpeg` (or delete `/usr/local/bin/ffprobe` and the
+   `FFPROBE_PATH` line).
+3. **IAM.** Delete the one added inline statement. Nothing else was edited, so nothing else is at
+   risk.
+4. **Bucket.** Empty and delete it — a destructive S3 action, Evoni's to run under the standing
+   gate, and trivially safe here because the bucket contains only fixtures she approved and
+   versioning is off.
+
+No step requires a production change, and failure at any step leaves the previous steps valid.
+
+### Acceptance checks for D1/D2
+
+Each names what it proves and what it does not:
+
+- **A1 — isolation.** An anonymous `GET` of a test object in the new bucket returns 403.
+  *Proves:* the bucket is not public. *Does not prove:* anything about production.
+- **A2 — authorization.** A presigned `GET` signed with the dev box role returns 200 for the same
+  object. *Proves:* the identity grant works without any bucket policy — the model the production
+  `NotResource` change relies on.
+- **A3 — upload path.** A synthetic WAV uploaded through the **existing** Voice Studio Upload
+  button creates a `voice_source_assets` row and an object at
+  `episodes/<id>/voice/sources/<sha256>.wav`. *Proves:* ffprobe, hashing, S3 write and the dedupe
+  path. This is where D2 is actually closed.
+- **A4 — the D5b-dev property.** Create a synthetic episode and line in the box's **local**
+  Postgres, approve the take through the normal ADMIN flow, and play it in a browser from the
+  Teleprompter and from Voice Studio. *Proves:* end-to-end private playback through the real
+  workflow. This is the check that now carries the browser-playback burden, P4-prod being NOT
+  TESTED by decision.
+- **A5 — expiry recovery.** Let a signed URL expire, attempt playback, confirm exactly **one**
+  refresh attempt and no request loop, including across a component remount. *Proves:* the
+  bounded-retry design under the failure it exists for.
+- **A6 — production untouched.** The dev app's resolved bucket is read back from `/health` or the
+  process environment and is the test bucket. *Proves:* no dev write reached production storage.
+  Deliberately framed as a configuration read: **no production listing is performed.**
+
+A1 and A2 are runnable as soon as the bucket and grant exist. A3 needs D2. A4-A6 need the
+signed-delivery application change, which stays unimplemented.
+
+### Standing
+
+The `NotResource` bucket-policy proposal and the signed-delivery implementation (13 source files,
+1 test file, application before policy) remain **unexecuted and unchanged**. No new audio
+service, endpoint, table, worker or upload mechanism is proposed here; D1/D2 add one bucket, one
+IAM statement, one configuration line and one package.
+
+Blockers: **D1** proposed above, unapproved. **D2** proposed above, unapproved; PRE-1 (ffprobe on
+the production host) still unmeasured. **D3** effective anonymous read, measured. **D4**
+**COMPLETE**. **D5a** unproven. **D5b-dev** unproven, unblocked only by D1/D2. **D5b-prod** P1-P3
+specified and unexecuted; **P4 NOT TESTED, residual by decision**.
+
+Phase 1C **NO-GO**.
