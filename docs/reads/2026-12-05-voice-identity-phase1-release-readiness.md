@@ -14241,3 +14241,58 @@ before and after, so the append is shown to have added one line and changed noth
 role alone. No settings edit, no restart, no code change. Voice Studio still resolves to `null` and
 still returns its 503 until Step 3. Deleting the bucket or its objects remains gated. Production
 untouched. **D5b-dev needs D1 *and* signed delivery.** Phase 1C **NO-GO**.
+
+---
+
+## D1 STEP 3 EXECUTED: one line added to each settings file, nothing else touched
+
+Filed 2026-12-06. Executed by Evoni on her authorization of Step 3, over SSM to the dev instance
+only. **No service restarted. Production untouched.** Phase 1C **NO-GO**.
+
+### The evidence
+
+```
+=== before ===
+  11 /home/ubuntu/.config/episode-dev/app.env
+  18 /home/ubuntu/.config/episode-dev/dev.env
+=== after ===
+  12 /home/ubuntu/.config/episode-dev/app.env
+  19 /home/ubuntu/.config/episode-dev/dev.env
+=== count of the new line in each ===
+/home/ubuntu/.config/episode-dev/app.env:1
+/home/ubuntu/.config/episode-dev/dev.env:1
+```
+
+`Success`, empty stderr. **Exactly +1 line in each file, exactly one occurrence of
+`^AWS_S3_BUCKET=` in each.** The before/after counts are why the append is *shown* not to have
+disturbed the other 11 and 18 lines — which matter, since both files are mode 600 and hold the
+local database login and `JWT_SECRET`. No value from either file was printed.
+
+The duplicate-line hazard is also closed by the same measurement: had `dev.env` already carried an
+`AWS_S3_BUCKET=` line, the count would read `2` and dotenv's last-wins parse would have decided
+silently. G1 had predicted `none-in-files`; this confirms it from the other direction.
+
+### What is live, and what is not
+
+**Nothing changed in the running application.** `assetBucket.js:14` is a module-level `const`,
+captured at module load, so the live `episode-api` still resolves to `null` and Voice Studio still
+answers its 503. The new value reaches the app only at the Step 4 re-exec.
+
+**Persistence is already secured, though.** `install-dev-app.sh:111` rebuilds `dev.env` from
+`app.env`, dropping only comments, blanks, `DB_`, `DATABASE_URL`, `HOST=` and `NODE_ENV=`.
+`AWS_S3_BUCKET` is none of those, so every future deploy carries it — this does not need re-adding
+after the next install, which is the reason both files were written rather than just the live one.
+
+### A correction carried into Step 4
+
+The Step 4 baseline command filed at `735b200cc` embeds a `python3 -c "…"` with escaped double
+quotes inside a single-quoted `--parameters` argument. **PowerShell would strip them**, the fourth
+instance of the same class in this session. Reissued as `--cli-input-json`, with the Python
+one-liner's string literals inside single-quoted shell so the only escaping is JSON's own.
+
+### Standing
+
+**Steps 1, 2 and 3 COMPLETE and verified.** Step 4 — a restart of `episode-api` alone — is the
+only remaining mutation, and the first one that changes application behaviour. Rollback from here
+is still just removing the line and restarting. Deleting the bucket or its objects remains gated.
+**D5b-dev needs D1 *and* signed delivery.** Phase 1C **NO-GO**.
