@@ -4954,3 +4954,106 @@ started or restarted.
 
 Phase 1B suspended; package v3 not to be executed. No flag change is recommended and
 none will be proposed until the production readings are in and reviewed.
+
+## MEASURED: production Voice Studio holds no data (2026-12-06)
+
+Run by Evoni on the production instance `ip-172-31-26-1` through the corrected
+procedure at `6064e55ce`.
+
+### Preflight — target and role verified
+
+```
+     database     |      role      | txn_read_only
+------------------+----------------+---------------
+ episode_metadata | prime_readonly | on
+
+ superuser | createdb | createrole | bypassrls
+ f         | f        | f          | f
+
+ privileges_granted_on_line_voice_approvals:  SELECT
+
+ can_select | can_insert | can_update | can_delete
+ t          | f          | f          | f
+```
+
+Database `episode_metadata`, role `prime_readonly`, transaction read-only, no
+superuser, createdb, createrole or bypassrls, `SELECT` the only privilege granted and
+no insert, update or delete. The inventory ran under those conditions.
+
+### The inventory
+
+```
+           table_name           | rows_total | rows_live | earliest_surviving | latest_surviving | earliest_live | latest_live
+--------------------------------+------------+-----------+--------------------+------------------+---------------+-------------
+ line_voice_approvals           |          0 |         0 |                    |                  |               |
+ line_voice_associations        |          0 |         0 |                    |                  |               |
+ line_voice_candidate_revisions |          0 |         0 |                    |                  |               |
+ line_voice_candidates          |          0 |         0 |                    |                  |               |
+ voice_source_assets            |          0 |         0 |                    |                  |               |
+
+               state                | n | earliest | latest
+------------------------------------+---+----------+--------
+ line_voice_approvals in force      | 0 |          |
+ line_voice_approvals invalidated   | 0 |          |
+ line_voice_approvals revoked       | 0 |          |
+ line_voice_approvals superseded    | 0 |          |
+ line_voice_associations current    | 0 |          |
+ line_voice_associations superseded | 0 |          |
+
+=== C. surviving records by creation date ===   (0 rows)
+```
+
+**All five Voice Studio tables are empty.** No sources, no takes, no revisions, no
+associations, no approvals, in any state, live or soft-deleted. No dates, because there
+are no rows.
+
+The queries completed under `ON_ERROR_STOP=1`, so all five tables exist: the migrations
+have run on production. The feature is deployed and switched on, and unused.
+
+### Row-level security ruled out
+
+A read-only role can be shown zero rows by a restrictive RLS policy, and
+`rolbypassrls` is `f`. That alternative is excluded: `ROW LEVEL SECURITY` appears
+**nowhere** in `src/migrations/`, `src/` or `scripts/` (0 files). The role sees
+everything these tables hold. Zero is zero.
+
+### What zero does and does not prove (correction 2, applied)
+
+It proves no Voice Studio record survives in production today.
+
+It does not prove the feature was never used. A hard `DELETE` leaves nothing behind,
+and `created_at` cannot date a row that no longer exists. Two things make silent prior
+use unlikely rather than impossible: these tables are soft-delete (`deleted_at`), which
+the inventory counts, and the services only ever soft-delete, so removing the evidence
+would have taken a manual DELETE against production. No such action is in the register.
+
+### THE RISK INVERTS
+
+The concern this inventory was authorized to test — that disabling the gate would hide
+a month of production work — **does not hold. There is no work to hide.** Disabling
+Voice Studio would make no production record inaccessible, because no production record
+exists in any of the five tables.
+
+The live harm runs the other way. With the gate **open**,
+`EpisodeScriptTab.jsx:1501` does not call `voiceClipsApi.list` at all, and that call is
+not admin-gated — it is the same code path for every signed-in user. The legacy clips
+live in `script_voice_clips`, which **exists in production** (`latest-db-snapshot.md`
+line 3858). So while the flag is on:
+
+- no signed-in user sees legacy voice clips on the Script tab, admins included;
+- admins are offered Voice Studio instead, and it is empty;
+- non-admins are offered nothing, since every route but `/status` refuses them 403.
+
+If `script_voice_clips` holds rows, then the open gate has been hiding real recorded
+work from everyone since the flag went on. That table is **outside** the five this
+inventory was authorized to count, so it was not counted and no inference about its
+contents is made here. It is the obvious next read and needs its own authorization.
+
+`line_voice_reconfirmations` (snapshot line 2391) is also part of the feature and was
+not in the authorized set. With candidates and approvals at zero its own rows would
+have nothing to reference, but it was not measured.
+
+### Status
+
+Phase 1B suspended. Package v3 unrun. No flag change recommended or proposed; the
+finding is filed for review. Nothing on either box has been changed by any session.
