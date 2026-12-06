@@ -9542,3 +9542,79 @@ Blockers: **D1** no isolated development S3 bucket. **D2** ffprobe missing on
 `i-016395bb5f7a51a0b`. **D3** effective anonymous read, measured. **D4** sufficiency
 unestablished. **D5a** signing mechanism unproven. **D5b** private voice object retrieval
 unproven, and reserved for isolated development storage after D1 and D2.
+
+---
+
+## AMENDMENT: the two Option A STOP conditions were over-determined (2026-12-06)
+
+Evoni, 2026-12-06. Both corrections accepted; they replace the STOP conditions filed at
+`8cfd55581`. Option A remains unexecuted and unapproved pending identification of an exact
+nonsensitive public object. Phase 1C remains NO-GO.
+
+### Correction 1: a 403 is a failed retrieval, not a permission finding
+
+The earlier wording — "a 403 on step 2 means the role cannot sign a working `GetObject`" —
+infers one cause from a status that has many. A presigned `GetObject` can return 403 for at
+least these reasons, and they are not the same problem:
+
+| Error code in the response body | Cause | What it says about `s3:GetObject` |
+|---|---|---|
+| `SignatureDoesNotMatch` | signing error — wrong region in the signer, altered query string, clock skew on the signing host | nothing |
+| `AccessDenied` | authorization — the role's IAM policy, or a bucket-policy `Deny` | this is the permission case |
+| `ExpiredToken` / `InvalidToken` | the instance-role session token lapsed, or was omitted from the signature | nothing |
+| `InvalidAccessKeyId` | credential resolution picked up something unexpected | nothing |
+| `AccessDenied` naming KMS | the object is SSE-KMS encrypted and the role lacks `kms:Decrypt` | `s3:GetObject` may be fine |
+| `RequestTimeTooSkewed` | host clock drift | nothing |
+
+**Amended procedure.** On a 403, print the response body's `<Code>` element — not the status
+alone — and diagnose in this order: signing (`SignatureDoesNotMatch`,
+`RequestTimeTooSkewed`), credential (`ExpiredToken`, `InvalidAccessKeyId`), region (confirm
+the signer's region matches the bucket's `us-east-1`), encryption (a KMS mention in the
+message), and only then authorization. The conclusion "the role lacks `s3:GetObject`" may be
+drawn **only** from a plain `AccessDenied` with the other four excluded. SSE-KMS is worth
+naming explicitly: bucket encryption configuration has not been read in this investigation,
+and a KMS-encrypted object would fail for a reason that has nothing to do with the policy
+design.
+
+### Correction 2: a 200 to a Range request does not disprove seeking
+
+The earlier wording — "a 200 rather than 206 on step 3 means range requests are not being
+served" — assumes the header reached S3. A 200 with a full body is equally consistent with
+the header never being sent, or being stripped in transit.
+
+**Amended procedure.** Before interpreting the status:
+
+1. Log the request headers the script actually set, so "the header was sent" is observed
+   rather than assumed. The script constructs the request, so this is available to it.
+2. Check the plain response from step 2 for `Accept-Ranges: bytes`. Its presence establishes
+   that the endpoint advertises range support independently of whether one request honoured it.
+3. On a 206, confirm `Content-Range` and that the body length matches the requested window —
+   a 206 without a correct `Content-Range` is not a working range response.
+4. On a 200, report it as **inconclusive** and record which of the three possibilities is
+   unexcluded: header not sent, header stripped in transit, or range not honoured. Do not
+   conclude seeking is impossible.
+
+### Status of the test structure
+
+Unchanged and accepted as governing: **D5a** the signing mechanism, establishable by Option A.
+**D5b** authorized retrieval of a private voice object, establishable only by Option B, under
+separate authorization, against isolated development storage, after **D1** and **D2**. Option
+A cannot close D5b.
+
+### Next priority
+
+The remaining AWS console evidence for **D4**, in the order Evoni set:
+
+1. **Object Ownership.** `BucketOwnerEnforced` disables ACLs bucket-wide and makes the bucket
+   policy the only grant path, which closes most of D4. `BucketOwnerPreferred` or
+   `ObjectWriter` leaves ACLs live as an independent anonymous grant path that the
+   `NotResource` change would not close.
+2. **ACL configuration** — any `AllUsers` or `AuthenticatedUsers` grant on the bucket.
+3. **S3 Access Points** and Multi-Region Access Points, each with its own policy and Block
+   Public Access settings.
+4. Confirmation that `PublicRead` is the only statement and carries no `Condition`.
+5. Any AWS Organizations SCP, relevant only in the direction of denying the production role
+   `s3:GetObject`.
+
+No further code investigation is outstanding. Blockers: **D1**, **D2**, **D3** (measured),
+**D4**, **D5a**, **D5b**.
