@@ -7144,3 +7144,214 @@ picker label needs a fixture with an ambiguous line whose take stays unrecorded.
 Identity acceptance workstream **CLOSED**. Dev restored byte-for-byte, zero
 synthetic rows remaining, production unchanged at Voice Studio ON / Voice From
 Footage OFF.
+
+---
+
+## PHASE 1C: audio readiness investigation, read-only (2026-12-06)
+
+Evoni's authorization: *"Voice Identity Closed; Begin Phase 1C Audio Readiness
+Investigation."* Bounded, read-only. No recording, upload, worker, provider, code
+change, deployment or configuration change. The question is whether the existing
+Voice Studio is ready for one safely isolated real-audio development test.
+
+### 1. The existing audio flow, with code references
+
+**Nine steps, one request each, no background work anywhere.**
+
+| # | Step | Code |
+|---|---|---|
+| 1 | ADMIN presses Record | `LineDetail.jsx:216-221` → `useVoiceRecorder.js` (`start`/`stop`/`discard`) |
+| 1b | Microphone opened on press, released on stop | `useVoiceRecorder.js:1-8`, `stopTracks` at `:13` |
+| 1c | Container chosen from what the browser supports | `voiceClipsApi.js:23` `VOICE_TYPES = ['audio/mp4','audio/webm;codecs=opus','audio/webm','audio/ogg;codecs=opus']`, picked at `:24` |
+| 2 | Three calls in order, each once | `LineDetail.jsx:152` `saveTake` → `useTakeSave` → `uploadSource` → `createTake` → `associate` |
+| 2b | Upload request | `voiceStudioApi.js:53-60`, `POST /sources`, `FormData` field `audio`, `timeout: 0`, `keepSession: true` |
+| 3 | Server accepts the file | `voiceStudioRoutes.js:110`, `multer` disk storage at `:58-68` |
+| 3b | Extension allow-list | `voiceStudioService.js:61` `AUDIO_EXTS = ['.webm','.ogg','.oga','.opus','.m4a','.mp4','.mp3','.wav','.aac']` |
+| 3c | Size cap | `voiceStudioRoutes.js:48` `VOICE_SOURCE_MAX_MB`, default **50 MB**; over it → 413 |
+| 4 | Validation by **ffprobe** | `voiceStudioService.js:322` → `defaultMedia().probe` at `:96-99`; rejects `UNREADABLE`, `NO_AUDIO`, `NO_DURATION`, `TOO_LONG` |
+| 5 | Content hash and key | `:330` sha256 of the file; `:331` key = `episodes/<episodeId>/voice/sources/<sha256><ext>` |
+| 5b | Deduplication | `:333` same key → returns the existing row, **uploads nothing** (HTTP 200 rather than 201) |
+| 6 | S3 write | `:337` `media().upload` → `rawClipMedia.uploadFile`, bucket from `assetBucket.js:14` |
+| 7 | Rows | `voice_source_assets` at `:338-344`; then candidate (`createCandidate` `:457`) and revision 1 (`:450`) |
+| 8 | Trim and level | `LineDetail.jsx:52-76` form → `reviseCandidate` `:472`; validated at `:441-444` |
+| 9 | Association and identity | `POST /candidates/:id/associate` (`voiceStudioRoutes.js:136`) — the same call Phase 1B proved |
+| 10 | Approval | `POST /candidates/:id/approve` (`:151`), sends `revisionId`, `scriptRevision`, `expectedApprovalId` (`LineDetail.jsx:183`) |
+| 11 | Teleprompter selection | `useApprovedTakes.js:44` asks `voiceStudioMode()`; on → `voiceStudioApi.playable` → `studioVoice` (`teleprompterVoiceStudio.js:36`) |
+| 12 | Playback | `useLineVoice.js:23-24` seeks to `in_ms`, stops at `out_ms` (`:72`) |
+
+**Three findings from the map that change what a test must assume.**
+
+**(a) There is no audio processing anywhere.** No ffmpeg render, no derived
+file, no job. `playableApprovals` serves `audio_url = sourceUrl(take.s3_key)`
+(`voiceStudioService.js:924`) — the **original uploaded file**. Trim is metadata
+the player applies by seeking. One consequence: **no worker and no queue is
+involved in any audio step**. The only voice worker in the tree is
+`voiceFootageWorker.js`, which is Voice From Footage and out of scope.
+
+**(b) Playback URLs are public and never expire.** `rawClipMedia.js:65`:
+
+```js
+const publicUrl = (key) => `https://${BUCKET}.s3.${REGION}.amazonaws.com/${key}`;
+```
+
+No pre-signing, no expiry, no auth on the object itself. The *list* of approved
+takes is ADMIN-only (`/playable`, `voiceStudioRoutes.js:106`), but the audio each
+entry points at is served directly by S3 under whatever that bucket's policy is.
+So Evoni's error case "expired URLs" does not exist in this design, and the real
+question in its place is **what the bucket's public-access policy is** — which is
+infrastructure, not code, and must be read rather than assumed.
+
+**(c) "Trim and level" trims but does not level.** `gain_db`, `fade_in_ms`,
+`fade_out_ms` and `normalise` are collected (`LineDetail.jsx:70-73`), validated
+(`voiceStudioService.js:441-444`), stored on the revision (`:450`) and included in
+the settings hash (`:303`) — but nothing in the playback path reads them.
+`useLineVoice.js` honours `in_ms` and `out_ms` only; a search of `frontend/src`
+finds no `GainNode`, no `audio.volume` and no other consumer of `gain_db` outside
+the Episode Editor, which is a different system. Recorded as an open question for
+acceptance criteria, not as a Phase 1C blocker: a one-line test does not need
+level.
+
+### 2. Verified dependencies, and the isolation blockers
+
+**What is settled from the code:**
+
+| Dependency | Status |
+|---|---|
+| Worker | **Not needed.** No voice-studio step enqueues anything |
+| Paid provider | **Not needed.** No ElevenLabs, no AI Gateway, no `aiCostTracker` call on any audio path |
+| Database structures | **All exist.** Phase 1B exercised every table involved |
+| ADMIN gating | **Already enforced** on every endpoint (`voiceStudioRoutes.js:50`) |
+| Feature flags | Only `VOICE_STUDIO`. Teleprompter playback needs **no additional flag or service** — `useApprovedTakes.js:44` reads the same gate |
+
+**Three things that must be MEASURED on the dev box before any test is proposed
+for execution. None can be answered from this session, and none should be
+guessed.**
+
+**Blocker 1 — the bucket. This is the isolation question, and the code cannot
+answer it.** `assetBucket.js:14`:
+
+```js
+const ASSET_BUCKET = process.env.AWS_S3_BUCKET || process.env.S3_PRIMARY_BUCKET || process.env.S3_ASSET_BUCKET || null;
+```
+
+The bucket is **whatever dev's environment says it is**. There is no separate dev
+bucket in code, no prefix separating environments, and no guard that would stop a
+dev write landing in a production bucket if both environments name the same one.
+Until the two values are read and compared, "development uploads cannot
+contaminate production assets" is **unverified**, and unverified is not confirmed.
+
+What limits the damage even in the worst case, and what does not:
+
+- Keys are `episodes/<episodeId>/voice/sources/<sha256><ext>`. A synthetic episode
+  has a UUID no production episode has, so a dev write **cannot overwrite** a
+  production object. Collision would need the same episode id *and* the same file
+  bytes.
+- But it would still **place objects in a production bucket**, and
+  `voiceStudioService.js:347` is explicit that **sources are never deleted** —
+  the code says so in a comment about orphaned keys. Nothing in part D removes S3
+  objects; run 4's cleanup deleted rows only, and `B8` passed precisely because no
+  object was ever sent.
+
+So the realistic risk is not corruption. It is **permanent litter in a production
+bucket that this project's own rules make gated to remove** (deleting S3 objects
+needs Evoni's explicit yes per CLAUDE.md). That is the thing to settle first.
+
+**Blocker 2 — ffprobe on the dev box.** `voiceStudioService.js:95` resolves
+`FFPROBE_PATH || 'ffprobe'`. Every upload calls it (`:322`) and a failure is a
+flat `400 UNREADABLE`. Whether the binary exists on `i-016395bb5f7a51a0b` is
+unknown here. If it is absent, no real-audio test can pass and the symptom will
+look like a rejected file rather than a missing tool.
+
+**Blocker 3 — S3 write permission from dev.** The dev box's instance role may or
+may not allow `PutObject` on the bucket it names. Unknown from here, and a failure
+would surface only after a recording has already been made.
+
+These three are read-only checks. They need no flag change and no fixtures.
+
+### 3. The minimal end-to-end development test, proposed
+
+Not authorized to run. Proposed for a separate decision, and **only** if all three
+blockers clear.
+
+Shape: **one line, one recording, a few seconds, one episode.** It reuses the
+existing package's parts A and D unchanged and the existing ADMIN browser
+workflow. It adds no recorder, no pipeline, no bucket, no table, no approval
+mechanism.
+
+| Step | What | Who |
+|---|---|---|
+| 0 | Read the three blockers (bucket both sides, `ffprobe -version`, a dry S3 permission check) | script, read-only |
+| 1 | Part A unchanged — production preflight, dev flag on | existing `A-enable.sh` |
+| 2 | Part B unchanged — synthetic show, episode, characters | existing `B-fixtures.js` |
+| 3 | In the browser, on the synthetic episode's Guest line: **Record ~3 seconds, Stop, Save take** | Evoni, ADMIN |
+| 4 | Audition it — the first time audio has ever played in this effort | Evoni |
+| 5 | Optionally set a trim and save it (exercises `reviseCandidate`) | Evoni |
+| 6 | Confirm the character on the take in the Dialogue Library | Evoni |
+| 7 | Approve the take | Evoni |
+| 8 | Open the Teleprompter on that episode and confirm the line speaks | Evoni |
+| 9 | Part D, plus the S3 object question below | existing `D-cleanup.sh` + a decision |
+
+Everything in steps 3–8 is the existing ADMIN workflow. No new UI is needed.
+
+### 4. Cleanup and rollback
+
+**Rows and configuration: already solved.** `D-cleanup.sh` and `D-rows.js` restore
+`dev.env` to its baseline hash, close both dev gates, and remove every synthetic
+row scoped to the tracked ids. Proven four times.
+
+**S3 objects: not solved, and this needs a decision before the test, not after.**
+
+- Part D deletes **no** S3 objects. It never had to: `B8` proved 0 objects were
+  ever sent.
+- A real recording puts **one object** in the bucket at
+  `episodes/<synthetic-uuid>/voice/sources/<sha256>.webm`.
+- `voiceStudioService.js:347` states sources are never deleted; there is no
+  delete path in the service for a source asset.
+- Removing it afterwards is an S3 object deletion, which CLAUDE.md gates behind
+  Evoni's explicit yes for that one action.
+
+Three honest options, for Evoni to choose between rather than for me to pick:
+
+1. **Leave it.** One small object under a synthetic episode id, in a bucket that
+   is confirmed to be development-only. Cleanest if blocker 1 clears in dev's
+   favour; unacceptable if it does not.
+2. **Delete it, with a named, pre-agreed command.** The key is known in advance in
+   shape and exactly after step 3, so the gate can be satisfied properly: command,
+   target, what is lost, how to undo (nothing — it is a three-second test
+   recording), explicit yes.
+3. **Do not run the test** until a development bucket exists. Rejected unless
+   blocker 1 fails, because it would mean creating infrastructure, which this
+   authorization forbids.
+
+**Rollback if anything fails mid-test:** identical to runs 1–4. Part D is run
+whatever happens; it is idempotent and has been exercised against both a populated
+and an empty fixture set.
+
+### 5. Proposed acceptance criteria
+
+| Area | Criterion |
+|---|---|
+| **Recording** | The microphone opens on Record and is released on Stop (`useVoiceRecorder` `stopTracks`); elapsed time counts; the take is reviewable before saving; Discard leaves nothing behind |
+| **Storage** | One object at `episodes/<episodeId>/voice/sources/<sha256><ext>`; a `voice_source_assets` row whose `sha256`, `file_size_bytes`, `duration_ms`, `sample_rate` and `channels` all come from ffprobe and are non-null; re-uploading the same bytes returns **200 with `existed: true`** and writes no second object |
+| **Isolation** | The object is in the bucket dev names, and that bucket is confirmed not to be production's; no production key is touched |
+| **Playback** | The take auditions in Voice Studio; it plays from `in_ms` and stops at `out_ms`; a saved trim changes both audibly |
+| **Character association** | The take carries its registry character exactly as Phase 1B proved, now on a take with real audio; the chip reads the character's display name |
+| **Approval** | Approving sets state `current`; the approval survives the identity being recorded (the Phase 1B property, re-confirmed with audio); a new trim after approval makes it `outdated_take` as `STATE_INFO` promises |
+| **Teleprompter selection** | With Voice Studio on and one approved take, the Teleprompter plays that line and **only** that line; every other line reports `SILENT.none`; the `held`/`stale` paths still fail closed |
+| **Errors** | A non-audio file → `400 UNREADABLE`; a silent file → `NO_AUDIO`; over 50 MB → `413`; over `MAX_SECONDS` → `TOO_LONG`; a failed upload leaves no row; an unreachable `/playable` leaves the Teleprompter silent with a reason, never falling back to old clips |
+
+**Out of scope by instruction and confirmed absent from every path above:**
+ElevenLabs speech-to-speech, the AI Gateway, Voice From Footage.
+
+**Not an acceptance criterion, recorded as an open question:** whether `gain_db`,
+the fades and `normalise` should be applied at playback. They are stored and
+never read. A one-line test does not settle it and should not pretend to.
+
+### Status
+
+Phase 1C investigation **complete and read-only**. Nothing was recorded,
+uploaded, started, called, changed or deployed. The existing Voice Studio needs
+**no worker, no provider, no new flag, no new table and no new component** for a
+real-audio test. Readiness turns on three unmeasured facts — the bucket, ffprobe
+and S3 write permission — and on one decision Evoni has not yet been asked to
+make, about the single S3 object a real recording will leave behind.
