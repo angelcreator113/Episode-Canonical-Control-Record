@@ -7684,3 +7684,145 @@ Read-only throughout. No upload, recording, deletion, restart, IAM change,
 configuration change or paid call. Voice Studio ADMIN-only, Voice Identity
 acceptance and the production flags (Voice Studio ON, Voice From Footage OFF) are
 untouched. Phase 1C is not running.
+
+---
+
+## PRODUCTION STORAGE: the bucket named "-dev", and a correction to my own probe design (2026-12-06)
+
+Evoni's authorization: *"Phase 1C: Production Audio Privacy Investigation."*
+Narrowly scoped, read-only, production read-only path only.
+
+### Recorded explicitly, as instructed
+
+> **`episode-metadata-storage-dev` is PRODUCTION STORAGE.**
+> Despite the `-dev` suffix, this bucket is what the production API writes every
+> asset to. It must **never** be selected as a development upload destination.
+> It is the second resource in this project whose name says dev and whose
+> contents are production, after the RDS instance `episode-control-dev`
+> (`CLAUDE.md`). Anyone configuring a development bucket must not choose by name.
+
+### Item 7 — my nonexistent-key probe does not establish what I claimed
+
+Evoni asked whether a nonexistent-key response can establish anything beyond
+endpoint reachability. Checked properly, **it cannot**, and the block 7 I proposed
+at `2634516ea` rested on a false premise. Stating the error rather than quietly
+replacing it:
+
+I claimed a public bucket answers `404 NoSuchKey` to a missing key while a private
+one answers `403 AccessDenied`. The real rule is that S3 returns 403 instead of
+404 for a missing object when the caller lacks **`s3:ListBucket`** — and a typical
+public-read policy grants `s3:GetObject` on `arn:…:*/*` and **not** `ListBucket`.
+So a bucket that serves every object to the world anonymously still answers
+**403** to a missing key, exactly as a fully private bucket does.
+
+What the probe can therefore establish:
+
+| Response | What it means |
+|---|---|
+| `404` | anonymous **ListBucket** is granted — a worse exposure than the one being tested |
+| `403` | **ambiguous**: either fully private, or public-read without ListBucket |
+| timeout / DNS failure | endpoint unreachable |
+
+Since 403 is the expected answer in both the safe and the unsafe case, the probe
+answers nothing about anonymous `GetObject`. It is withdrawn as evidence. The
+authoritative answer comes from reading the configuration — Block Public Access,
+the bucket policy, Object Ownership — which is deterministic, read-only, and does
+not touch an object at all.
+
+### Item 4 and 5 — there is no CloudFront, and the URL cannot be ADMIN-scoped
+
+No CloudFront, CDN domain, origin access identity or signing exists on the voice
+path. Searched: no `cloudfront`, `CDN_` or `cdnDomain` anywhere in `src/` or
+`.env.example`. `S3Service.js:70-71` does have a `getSignedUrl` capability, but
+nothing on the voice path uses it — `voiceStudioService.js:998` resolves
+`sourceUrl` to `media().url`, which is `rawClipMedia.publicUrl`
+(`rawClipMedia.js:65`), an unsigned
+
+```
+https://<bucket>.s3.<region>.amazonaws.com/<key>
+```
+
+**This produces a structural result that no bucket configuration can fix.** The
+audio is fetched by the browser's own `<audio>` element
+(`useLineVoice.js`), which sends the application's session to
+`primepisodes.com` and **no AWS credentials at all** to `s3.amazonaws.com`. Every
+retrieval of a voice object is therefore an **anonymous** request, whether the
+person driving the browser is an ADMIN or not.
+
+So there are exactly two possible states, and ADMIN-only playback is not among
+them:
+
+| Bucket state | Playback | Privacy |
+|---|---|---|
+| anonymous `GetObject` allowed | works for everyone | **every recording is readable by anyone holding the URL** |
+| anonymous `GetObject` denied | **fails for everyone, ADMIN included** | private |
+
+The ADMIN gate on `/playable` (`voiceStudioRoutes.js:106`) protects the *list* of
+URLs. It does not protect the audio, because the audio is not fetched through the
+API.
+
+### What this means for the questions asked
+
+**Whether anonymous audio-object access is possible** — determined entirely by the
+bucket's configuration, measured by the commands below, not by a probe.
+
+**Whether authenticated ADMIN playback is expected to work** — only if anonymous
+access is allowed. "Authenticated ADMIN playback" is not a state this design can
+be in. That is the finding, independent of what the measurements return.
+
+**An inference worth testing rather than trusting:** production serves character
+poses, raw clips and thumbnails from this same bucket through the same
+`publicUrl`. If those images display in production today, the bucket is already
+anonymously readable, and the privacy question is already answered in the
+uncomfortable direction. Worth confirming from the configuration rather than from
+a page that might be using a different path.
+
+**Whether production should remain restricted from real voice recording pending a
+correction** — **yes, on this evidence.** Production Voice Studio is ON and holds
+zero recordings (`bec90ef07`). Whichever way the measurements fall, recording a
+real voice into production now would either publish it to anyone with a URL, or
+store something that cannot be played back. Neither is a state to enter by
+accident, and both are reversible only by not having started.
+
+### Item 6 — is there a safe nonsensitive object to test with?
+
+Not without enumerating the bucket, which Evoni forbade and which is unnecessary.
+Finding a "known nonsensitive" object would require listing objects to pick one,
+and the configuration read answers the question deterministically anyway. **No
+object-read test is proposed.**
+
+### The development blockers, documented separately as instructed
+
+| # | Blocker | Evidence | Remedy (NOT authorized) |
+|---|---|---|---|
+| D1 | No configured isolated S3 bucket | all three variables unset in `/home/ubuntu/.config/episode-dev/dev.env`; `ecosystem.dev.config.js:27-29` passes empty strings; `assetBucket.js:14` resolves `null`; `requireAssetBucket()` throws 503 | a development bucket must exist and be named in dev's config. **Never `episode-metadata-storage-dev`.** |
+| D2 | ffprobe missing | not on `PATH`, absent from `/usr/bin`, `/usr/local/bin`, `/snap/bin`; `FFPROBE_PATH` unset; called at `voiceStudioService.js:322`, failure surfaces as `400 UNREADABLE` | `apt-get install -y ffmpeg` on `i-016395bb5f7a51a0b`, which also unblocks raw clips (`rawClipMedia.js:40-41`) |
+
+Neither is to be done without separate authorization.
+
+### Minimal remediation proposal, using existing systems
+
+Ordered by what each unblocks. No new systems, no code, nothing authorized here.
+
+1. **Measure the production bucket's access configuration** (commands below,
+   read-only). Until this is known, every other decision is a guess.
+2. **If anonymous read is allowed:** this is a privacy finding about the existing
+   production configuration, not about Phase 1C, and it applies today to poses,
+   clips and thumbnails as much as to any future recording. The correction is a
+   delivery change — signed URLs via the `getSignedUrl` already present at
+   `S3Service.js:70`, or a CloudFront distribution with an origin access identity
+   — and it is a design decision of its own, not a Phase 1C step.
+3. **If anonymous read is denied:** playback is broken for everyone and the same
+   delivery change is required before any recording is worth making.
+4. **Either way, production stays restricted from real voice recording** until a
+   delivery path exists that serves audio only to a signed-in ADMIN.
+5. **Development, separately:** D2 is a package install; D1 needs a bucket that
+   does not exist. Both wait for their own authorizations, and neither is urgent
+   while (4) stands.
+
+### Status
+
+Read-only. No IAM, bucket policy, code, flag or infrastructure change. No upload,
+delete, recording, worker, provider or deployment. Production flags unchanged:
+Voice Studio ON and ADMIN-only, Voice From Footage OFF. Development real-audio
+testing remains NO-GO.
