@@ -103,8 +103,9 @@ function defaultMedia() {
       fs.createReadStream(localPath).on('error', reject).on('data', (d) => h.update(d)).on('end', () => resolve(h.digest('hex')));
     }),
     upload: (localPath, key, contentType) => media.uploadFile(localPath, key, contentType),
-    // Where a stored source is played from (the asset bucket's public URL, as the raw takes and the old voice clips are).
-    url: (key) => media.publicUrl(key),
+    // Where a stored source is played from: a short-lived signed GET, so the
+    // bucket needs no public read. Returns a promise; sourceUrl's callers await.
+    url: (key) => media.signedUrl(key),
     download: (key, localPath) => media.downloadFile(key, localPath),
     tmpPath: (name) => media.tmpPath(name),
     removeFile: (p) => media.removeFile(p),
@@ -919,9 +920,14 @@ async function playableApprovals(sequelize, { episodeId }) {
       JOIN line_voice_candidates c ON c.id = a.candidate_id
       JOIN voice_source_assets s ON s.id = c.source_asset_id
       WHERE a.id IN (:ids) ORDER BY a.beat_number, a.line_index`, { ids }, t);
+    // s3_key stays in this payload: editTimeline's cut events carry it into the
+    // render manifest (frontend/src/lib/editTimeline.js:395). listTakes below
+    // strips it because the Voice Studio page has no use for it.
     return {
       script_revision: sum.script_revision,
-      takes: takes.map((take) => ({ ...take, audio_url: take.s3_key ? sourceUrl(take.s3_key) : null })),
+      takes: await Promise.all(takes.map(async (take) => ({
+        ...take, audio_url: take.s3_key ? await sourceUrl(take.s3_key) : null,
+      }))),
       held,
     };
   });
@@ -994,8 +1000,9 @@ async function removeCandidate(sequelize, { episodeId, candidateId }) {
   });
 }
 
-// Where a take's source is played from.
-const sourceUrl = (key) => (media().url ? media().url(key) : require('./rawClipMedia').publicUrl(key));
+// Where a take's source is played from: a signed link, awaited by its callers.
+// The fallback signs as well, so no voice response can carry an unsigned URL.
+const sourceUrl = (key) => (media().url ? media().url(key) : require('./rawClipMedia').signedUrl(key));
 
 /** The episode's takes: candidate, source (with the URL it plays from), latest revision and current association. */
 async function listTakes(sequelize, { episodeId }, t = null) {
@@ -1010,7 +1017,7 @@ async function listTakes(sequelize, { episodeId }, t = null) {
     LEFT JOIN line_voice_associations a ON a.candidate_id = c.id AND a.superseded_at IS NULL AND a.deleted_at IS NULL
     WHERE c.episode_id = :episodeId AND c.deleted_at IS NULL
     ORDER BY a.beat_number NULLS LAST, a.line_index NULLS LAST, c.created_at, c.id`, { episodeId }, t);
-  return found.map(({ s3_key: key, ...take }) => ({ ...take, audio_url: sourceUrl(key) }));
+  return Promise.all(found.map(async ({ s3_key: key, ...take }) => ({ ...take, audio_url: await sourceUrl(key) })));
 }
 
 /** listTakes, each with where its current tie stands in the script now (null when untied). */

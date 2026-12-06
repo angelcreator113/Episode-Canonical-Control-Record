@@ -96,6 +96,9 @@ function defaultMedia() {
       const { stdout } = await media.run(FFPROBE, ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', url], { timeoutMs: PROBE_TIMEOUT_MS });
       return readVideoProbe(stdout.toString());
     },
+    // Where a stored take is played from: a short-lived signed GET from the one
+    // signer in rawClipMedia. Through the seam, so tests never sign for real.
+    url: (key) => media.signedUrl(key),
   };
 }
 let mediaImpl = null;
@@ -514,9 +517,13 @@ async function loadEditIn(sequelize, episodeId, t) {
   await episodeRow(sequelize, episodeId, t);
   const live = await liveRows(sequelize, episodeId, t);
   const takes = await voiceTakesFor(sequelize, episodeId, live, t);
-  // Each take carries the URL it plays from (P4), so the editor needs no second list.
-  const { publicUrl } = require('./rawClipMedia');
-  const withUrls = Object.fromEntries(Object.entries(takes).map(([id, k]) => [id, { ...k, audio_url: k.s3_key ? publicUrl(k.s3_key) : null }]));
+  // Each take carries the URL it plays from (P4), so the editor needs no second
+  // list. The URL is a short-lived signed GET, computed on every read and never
+  // stored: k.s3_key is the only durable reference.
+  const signed = media().url || ((key) => require('./rawClipMedia').signedUrl(key));
+  const withUrls = Object.fromEntries(await Promise.all(Object.entries(takes).map(
+    async ([id, k]) => [id, { ...k, audio_url: k.s3_key ? await signed(k.s3_key) : null }],
+  )));
   // c1b: whether this server has the Gate 2a columns, so the editor offers only what it can save.
   return { edit_revision: await currentRevision(sequelize, episodeId, t), c1b: await c1bReady(sequelize, t), rows: live, edit: editFrom(live, withUrls) };
 }

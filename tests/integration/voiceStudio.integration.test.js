@@ -52,6 +52,9 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'voice-b1-'));
 // ── fake media: a file's JSON says whether it has audio and how long it is ──
 const uploads = [];
 const stored = new Map();
+// The query parameter a presigned GET carries. Named here once so the tests can
+// say "signed" and "not signed" without a real signature anywhere near them.
+const SIG = 'X-Amz-Signature';
 studio.setMedia({
   async probe(p) {
     const j = JSON.parse(fs.readFileSync(p, 'utf8'));
@@ -59,6 +62,9 @@ studio.setMedia({
   },
   sha256File: async (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex'),
   async upload(p, key) { uploads.push(key); stored.set(key, fs.readFileSync(p)); return `https://s3.example/${key}`; },
+  // Sources play from a short-lived signed GET (D5b). The stub stands in for the
+  // signature so no test signs for real; it is async, as the real signer is.
+  url: async (key) => `https://s3.example/${key}?${SIG}=stub`,
   async download(key, p) { if (!stored.has(key)) throw new Error(`no such key ${key}`); fs.writeFileSync(p, stored.get(key)); },
   tmpPath: async (name) => path.join(TMP, `${name}-${uuid()}`),
   removeFile: async (p) => { try { fs.unlinkSync(p); } catch (err) { if (err.code !== 'ENOENT') console.error('remove', err.message); } },
@@ -880,7 +886,11 @@ const SCRIPT = [
     expect(play.script_revision).toBe((await stateOf(ep)).revision);
     expect(play.takes).toHaveLength(1);
     expect(play.takes[0]).toMatchObject({ approval_id: a0, beat_number: 6, line_index: 0, revision_id: trimmed.id, in_ms: 1200, out_ms: 3700 });
-    expect(play.takes[0].audio_url).toBe(require('../../src/services/rawClipMedia').publicUrl(play.takes[0].s3_key));
+    // D5b: a signed GET computed on every read, not the bucket's public URL.
+    expect(play.takes[0].audio_url).toBe(`https://s3.example/${play.takes[0].s3_key}?${SIG}=stub`);
+    // ...and s3_key stays in this payload: the render manifest carries it
+    // (frontend/src/lib/editTimeline.js:395), so it is not stripped here.
+    expect(play.takes[0].s3_key).toEqual(expect.any(String));
     expect(play.held).toEqual([expect.objectContaining({ approval_id: a1, beat_number: 6, line_index: 1, state: 'revoked' })]);
     expect(Object.keys(play.held[0]).sort()).toEqual(['approval_id', 'beat_number', 'line_index', 'reason_text', 'state']);
   });
@@ -910,7 +920,7 @@ const SCRIPT = [
       expect((await request(app).get(`/api/v1/voice-studio/${ep}/playable`).set('Authorization', `Bearer ${userToken}`)).status).toBe(403);
       const res = await request(app).get(`/api/v1/voice-studio/${ep}/playable`).set('Authorization', `Bearer ${adminToken}`);
       expect(res.status).toBe(200);
-      expect(res.body.data.takes[0].audio_url).toMatch(/^https:\/\/.*\/voice\/sources\/[0-9a-f]{64}\.wav$/);
+      expect(res.body.data.takes[0].audio_url).toMatch(new RegExp(`^https://.*/voice/sources/[0-9a-f]{64}\\.wav\\?${SIG}=`));
       const page = await request(app).get(`/api/v1/episodes/${ep}`).set('Authorization', `Bearer ${adminToken}`);
       expect(page.status).toBe(200);
       expect(page.body.script_revision).toBe(res.body.data.script_revision);

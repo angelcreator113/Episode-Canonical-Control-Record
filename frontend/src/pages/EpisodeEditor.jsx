@@ -252,6 +252,10 @@ export default function EpisodeEditor() {
   const onVideoFailed = useCallback((src) => { if (src) setFailedVideo((cur) => ({ ...cur, [src]: true })); }, []);
   const player = usePreviewPlayback({
     duration: model?.duration || 0, playhead, setPlayhead, soundsAt, masterVolume: previewMuted ? 0 : volume,
+    // A take's audio_url is a short-lived signed link. reloadAll is the read the
+    // editor already uses; re-reading the edit hands the player fresh URLs, and
+    // usePreviewPlayback bounds this to one attempt per (sound, URL).
+    onFailed: reloadAll,
   });
   const sounds = useMemo(() => soundsAt(playhead).map((s) => ({ ...s, failed: Boolean(player.failed[s.key]) })), [soundsAt, playhead, player.failed]);
 

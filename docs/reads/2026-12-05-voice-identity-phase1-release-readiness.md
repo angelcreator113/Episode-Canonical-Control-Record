@@ -14940,3 +14940,101 @@ deltas against what Evoni approved: **14 source files, not 13** (the `rawClipMul
 her points 1-2 ask for), and **R-C cancelled** (her point 5). Nothing written. No deploy, no merge,
 no restart, no AWS change, no fixture records. D1 closed, D2 closed, VP9 alpha verified. Production
 untouched. Phase 1C **NO-GO**.
+
+---
+
+## D5b signed delivery — implemented on the branch, local tests only (2026-12-06)
+
+Authorized: *"Proceed with implementation on the development branch and run local tests only."*
+Nothing deployed, merged, restarted; no AWS or S3 change; no fixture records; no migration.
+
+### What changed — 14 files, plus 6 test files
+
+**Backend (5)**
+
+| File | Change |
+|---|---|
+| `src/services/rawClipMedia.js` | `signedUrl(key, expiresIn = SIGNED_URL_SECONDS)` — the one signer; `SIGNED_URL_SECONDS = 15 * 60`; both exported |
+| `src/services/rawClipMultipart.js` | `readLink` delegates: `media.signedUrl(key, 10 * 60)`. Its own `getSignedUrl` import and the now-unused `GetObjectCommand` removed, so there is exactly one signing implementation |
+| `src/services/voiceStudioService.js` | the `defaultMedia()` seam's `url` is `media.signedUrl`; `sourceUrl` falls back to the same; `playableApprovals` and `listTakes` await per row |
+| `src/services/episodeEditService.js` | takes signed **through the service's own `setMedia` seam** (a new `url` in `defaultMedia()`), not by requiring `rawClipMedia` inline |
+| `src/services/scriptVoiceClipsService.js` | `s3_key` added to `COLUMNS`; `shape` is async, drops `s3_key`, and returns a signed `url` |
+
+`src/routes/scriptVoiceClipRoutes.js` is **deliberately untouched**: it still writes
+`s3_key` *and* the unsigned `url`, which migration `20261020120000:76` declares `TEXT NOT NULL`.
+
+**Frontend (6)** — `useAudition.js` (resolver + bounded refresh + resume at position),
+`VoiceStudio.jsx` (`refreshTakeUrl` through `voiceStudioApi.view`), `usePreviewPlayback.js`
+(`onFailed` option), `EpisodeEditor.jsx` (`onFailed: reloadAll`), `VoiceRecord.jsx` (an
+`onError` on the saved-clip player, with its own failure line), `TeleprompterReader.jsx` +
+`EpisodeScriptTab.jsx` (each wires the panel's `onFailed` to its own `voiceClipsApi.list`).
+The studio refresh edge at `TeleprompterReader.jsx:755` is unchanged.
+
+### Correction to the approved plan: the bound was not actually bounded
+
+The filed plan bounded refreshes to **one per (identifier, URL) pair**. That is not a bound.
+Every read signs a *new* URL, so a missing or forbidden object produces a different pair each
+time and the page would re-read for ever — exactly what *"do not retry indefinitely when the
+object is missing or access is denied"* forbids. Every refresh site now carries **both** the
+pair set and a per-identifier cap of **two**, each recorded *before* the resolver is called.
+Two, not one, so a link that expires twice in a long session still recovers.
+
+This is a departure from what was approved, in the direction the requirement asked for.
+It is in `useAudition.js`, `usePreviewPlayback.js`, `TeleprompterReader.jsx`, `VoiceRecord.jsx`.
+
+### A behaviour change the plan did not name
+
+`publicUrl` returned a string with no bucket configured (`https://null.s3…`). `signedUrl`
+calls `requireAssetBucket()`, which **throws 503**. So on a server with no bucket set, reading
+Voice Studio takes now fails loudly instead of returning dead URLs. Correct, but it is a change:
+it surfaced as three suites failing, whose media stubs had no `url`. Those stubs now have one.
+
+### Raw results
+
+```
+migrations project (4 suites):                      49 passed, 49 total
+affected default suites + unit (12 suites):        122 passed, 122 total
+frontend vitest (whole suite):            8684 passed, 1063 files
+frontend production build:                           built in 17.73s
+node scripts/validate-routes.js                      exit 0 (1602 handlers, 14 warnings)
+bash scripts/lint-silent-catches.sh                  exit 0 (no new silent handlers)
+bash scripts/audit-cost-exposure.sh                  exit 0
+node scripts/check-root-junk.js                      exit 0
+check-schema-agreement (step 1)   131 entries, 0 new, 5 no longer occur   exit 0
+check-schema-agreement (step 2)    85 entries, 0 new, 0 no longer occur   exit 0
+npx eslint <11 changed backend/test files>           no output, exit 0
+```
+
+Postgres was not available at the start: no docker daemon, but a local PG 16 cluster existed
+and was started (`pg_ctlcluster 16 main start`), `episode_metadata_test` migrated forward three
+migrations, and `episode_metadata_test_migrations` provisioned with `npm run test:migrations:setup`.
+So `npm test` is **not** NOT RUN here: the suites that touch this diff ran for real.
+
+**Frontend ESLint could not run** — it resolves the root `.eslintrc.js` (Node env, no JSX) and
+reports `Parsing error: Unexpected token <` on every `.jsx`, including files this diff never
+touched (control: `src/pages/WriteMode.jsx`, same error). `frontend/.eslintrc.cjs` is empty.
+Pre-existing, not caused by this change, and not fixed here. The gates that did run on the
+frontend are the full vitest suite and the production build.
+
+### The eight required tests
+
+| # | Where | Result |
+|---|---|---|
+| T1 authorized signing | `voiceSignedDelivery` (upload + list), `voiceStudio` (view, playable) | pass |
+| T2 unauthorized never signs | `voiceSignedDelivery`: 401 signed-out and 403 non-ADMIN, each with `signedUrl` **not called** | pass |
+| T3 missing media | `voiceSignedDelivery`: an empty list signs nothing; `null` key yields `null` | pass |
+| T4 expiry recovered, bounded | `useAudition.test.js` (7 tests), `usePreviewPlayback.test.js` (2 new) | pass |
+| **T5 constraints hold** | `voiceSignedDelivery`: the row keeps non-null `url` **and** `s3_key` | pass |
+| **T6 nothing signed persisted** | the stored `url` equals `publicUrl(key)` and contains no signature parameter | pass |
+| T7 production delivery + 10 minutes | `signedDelivery.test.js`: `readLink` → `expiresIn: 600`; Voice Studio → `900` | pass |
+| **T8 `editTimeline` still gets `s3_key`** | `voiceStudio`: `playable.takes[0].s3_key` asserted present (R-C withdrawal guarded) | pass |
+
+Plus: a signed link is never logged (asserted in `useAudition.test.js`), and the resolver is
+called at most twice however many distinct URLs fail.
+
+### Standing
+
+Implementation complete on `claude/voice-identity-phase1-release-readiness`, local tests green.
+One departure (the per-identifier cap) and one unnamed behaviour change (503 with no bucket),
+both above. Not deployed, not merged, no PR. D1 closed, D2 closed, VP9 alpha verified.
+Production untouched. Phase 1C **NO-GO**.

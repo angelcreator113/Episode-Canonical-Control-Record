@@ -76,7 +76,15 @@ export default function VoiceStudio({ episodeId: givenId = null, embedded = fals
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState(null);
   const [speaker, setSpeaker] = useState('all');
-  const audition = useAudition();
+  // A take's audio_url is a short-lived signed link. When one expires, re-read
+  // the studio through the same authorized GET and hand the player the fresh
+  // URL for that take; useAudition bounds this to one attempt per URL.
+  const refreshTakeUrl = useCallback(async (takeId) => {
+    const fresh = await voiceStudioApi.view(episodeId);
+    setView(fresh);
+    return (fresh?.takes || []).find((t) => String(t.id) === String(takeId))?.audio_url || null;
+  }, [episodeId]);
+  const audition = useAudition(refreshTakeUrl);
 
   const load = useCallback(async () => {
     setLoading(true);

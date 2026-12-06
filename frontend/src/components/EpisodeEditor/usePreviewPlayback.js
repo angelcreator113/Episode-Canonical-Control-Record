@@ -31,6 +31,10 @@ const safePause = (el) => {
  */
 export default function usePreviewPlayback({
   duration, playhead, setPlayhead, soundsAt, masterVolume = 1,
+  // Called once per (sound, URL) when a sound will not load, so the page can
+  // re-read the edit and supply a fresh signed URL. The next applySounds picks
+  // the new URL up through elementFor, so nothing here replays by hand.
+  onFailed = null,
   now = () => performance.now(),
   raf = (fn) => window.requestAnimationFrame(fn),
   cancelRaf = (id) => window.cancelAnimationFrame(id),
@@ -41,8 +45,14 @@ export default function usePreviewPlayback({
   const [failed, setFailed] = useState({});
   const clock = useRef({ startWall: 0, startT: 0, rate: 1, frame: null, playing: false });
   const audio = useRef(new Map());
-  const latest = useRef({ duration, soundsAt, masterVolume, playhead });
-  latest.current = { duration, soundsAt, masterVolume, playhead };
+  const latest = useRef({ duration, soundsAt, masterVolume, playhead, onFailed });
+  latest.current = { duration, soundsAt, masterVolume, playhead, onFailed };
+  // (sound key, URL) pairs already refreshed once: the bound on retries.
+  const tried = useRef(new Set());
+  // ...and at most two refreshes per sound however its URLs differ: every read
+  // of the edit signs a NEW URL, so the pair bound alone would never repeat for
+  // a missing or forbidden object and the re-reads would not stop.
+  const refreshes = useRef(new Map());
 
   const elementFor = useCallback((s) => {
     let el = audio.current.get(s.key);
@@ -50,6 +60,22 @@ export default function usePreviewPlayback({
       el = makeAudio();
       el.preload = 'auto';
       el.addEventListener('error', () => {
+        // Never log the URL: a signed link is a credential. dataset.src is the
+        // URL in use now, which the closed-over s.url may no longer be.
+        const url = el.dataset?.src || s.url;
+        const pair = `${s.key}\u0000${url}`;
+        const refresh = latest.current.onFailed;
+        const used = refreshes.current.get(s.key) || 0;
+        if (refresh && !tried.current.has(pair) && used < 2) {
+          tried.current.add(pair);
+          refreshes.current.set(s.key, used + 1);
+          console.error('[EpisodeEditor] a sound could not load; re-reading the edit:', s.label);
+          Promise.resolve().then(() => refresh(s.key)).catch((err) => {
+            console.error('[EpisodeEditor] re-reading the edit failed:', err?.message || err);
+            setFailed((cur) => ({ ...cur, [s.key]: true }));
+          });
+          return;
+        }
         console.error('[EpisodeEditor] a sound could not load:', s.label);
         setFailed((cur) => ({ ...cur, [s.key]: true }));
       });

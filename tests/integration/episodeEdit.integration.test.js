@@ -29,14 +29,19 @@ const uuid = () => crypto.randomUUID();
 const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
 const rows = async (sql, replacements = {}) => (await run(sql, replacements))[0];
 
-// The fake probe: a URL's measured length, or a failure.
+// The fake probe: a URL's measured length, or a failure. `url` stands in for
+// the signer: a take's audio_url is a short-lived signed GET (D5b), computed on
+// every read, and no test signs for real.
 const PROBES = new Map();
+const signedStub = async (key) => `https://s3.example/${key}?X-Amz-Signature=stub`;
 svc.setMedia({
   async probeUrl(url) {
     if (!PROBES.has(url)) throw new Error(`ffprobe could not open ${url}`);
     return PROBES.get(url);
   },
+  url: signedStub,
 });
+studio.setMedia({ url: signedStub });
 
 const EDIT_TABLES = ['edit_versions', 'timeline_audio_items', 'timeline_items', 'episode_pip_visibility', 'episode_pip_settings', 'episode_prime_segments', 'episode_scene_clips', 'episode_beat_production', 'episode_edit_state'];
 const SCRIPT = [
@@ -215,7 +220,7 @@ const SCRIPT = [
     await run(`INSERT INTO scene_angles (id, scene_set_id, angle_name, angle_label, video_clip_url, created_at, updated_at) VALUES (:angle, :setId, 'SLOW', 'Slow', :slowUrl, NOW(), NOW())`, { angle, setId, slowUrl });
     let release;
     const gate = new Promise((r) => { release = r; });
-    svc.setMedia({ probeUrl: async (url) => { if (url === slowUrl) { await gate; return { hasVideo: true, duration_ms: 4000 }; } throw new Error('no'); } });
+    svc.setMedia({ url: signedStub, probeUrl: async (url) => { if (url === slowUrl) { await gate; return { hasVideo: true, duration_ms: 4000 }; } throw new Error('no'); } });
     try {
       const r0 = await rev(w.ep);
       const placing = svc.placeSceneClip(sequelize, { episodeId: w.ep, editRevision: r0, userId: USER, body: { beat_number: 1, source_kind: 'angle_video', source_id: angle } });
@@ -225,7 +230,7 @@ const SCRIPT = [
       release();
       await expectRefusal(placing, 409, 'EDIT_CHANGED');
     } finally {
-      svc.setMedia({ async probeUrl(url) { if (!PROBES.has(url)) throw new Error(`ffprobe could not open ${url}`); return PROBES.get(url); } });
+      svc.setMedia({ url: signedStub, async probeUrl(url) { if (!PROBES.has(url)) throw new Error(`ffprobe could not open ${url}`); return PROBES.get(url); } });
     }
   });
 
