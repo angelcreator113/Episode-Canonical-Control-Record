@@ -15898,3 +15898,141 @@ Two source files and three test files changed on
 `47735576940` (`18faab386`) say nothing about this commit; a run is dispatched for the new HEAD and
 its terminal conclusions are reported separately. Nothing merged, deployed or restarted; no AWS
 change, no migration, no schema change, no fixture records. Phase 1C **NO-GO**.
+
+---
+
+## D5b CI fixture correction (Evoni, 2026-12-07)
+
+Three runs of `Validate` failed the full backend `Tests` check with the same two suites and the
+same count: `Tests: 2 failed, 49 skipped, 18289 passed, 18340 total`. The two files are
+`tests/unit/routes/scriptVoiceClipRoutes.test.js` and
+`tests/unit/routes/scriptVoiceClips-read-admin-only.test.js`. Only those two were changed; no
+application source.
+
+### Why they failed
+
+Both mocked a `script_voice_clips` row with a `url` and no `s3_key`. The table cannot hold such a
+row: `src/migrations/20261020120000-create-teleprompter-remote-and-voice-clips.js:75-76` creates
+`s3_key` and `url` both `allowNull: false`, and no later migration alters either.
+
+```
+$ grep -n "s3_key\|url:" src/migrations/20261020120000-create-teleprompter-remote-and-voice-clips.js
+75:          s3_key: { type: Sequelize.TEXT, allowNull: false },
+76:          url: { type: Sequelize.TEXT, allowNull: false },
+```
+
+Once `scriptVoiceClipsService.shape` began signing the delivery url from `s3_key` (`44d28ac6f`), a
+keyless fixture answered `url: null` and the two assertions that expected the old pass-through row
+failed. A stale fixture of an impossible shape — not a product defect, and not a change in what a
+live read returns.
+
+### What changed
+
+Each row fixture now carries **both** columns, as a live row must: `s3_key` and the unsigned `url`
+the upload stored. The delivery url comes from `rawClipMedia.signedUrl`, added to the
+`jest.mock('.../rawClipMedia', …)` seam each file already had. No new signer, helper service or
+storage abstraction; the upload fixture echoes `opts.replacements.s3Key` and `.url`, which are the
+values the route itself computed.
+
+Every original assertion is kept: the ADMIN gate on the read (401 signed out, 403 for
+`USER`/`EDITOR`/`VIEWER`/both/none, with nothing read), the listing by named columns with
+`deleted_at IS NULL` and no `SELECT *`, the 404s for an id that is not an episode's and for a clip
+that is not there, the upload's one transaction with its `UPDATE`+`INSERT`, the field checks, the
+pre-migration 409s, and the delete's ownership behaviour.
+
+### The five assertions added
+
+| # | what it holds | where |
+|---|---|---|
+| 1 | the signer is called with the row's own `s3_key` — and for the upload, with the key `uploadFile` was given | both files |
+| 2 | the url in the payload **is** the signer's result | both files |
+| 3 | the stored unsigned column is not served as the delivery url, and does not appear anywhere in the body (`JSON.stringify(res.body)`); `s3_key` is not handed out | both files |
+| 4 | a row with no key answers `url: null` rather than falling back to the stored column, and the signer is not asked at all | both files |
+| 5 | `uploadFile`, `removeFile` and `signedUrl` are all `jest.isMockFunction`, so no AWS client is constructed; the real module's `@aws-sdk/client-s3` is absent from `require.cache`; the stub host is not an AWS one | both files |
+
+Assertion 3 is made on the **whole** payload (`toEqual`), not a subset, so a column appearing or
+going missing is caught rather than ignored.
+
+Independent evidence for assertion 5 from the suite's own network guard:
+
+```
+[network guard] complete: 2/2 files instrumented; 0 external attempt(s) (report-only).
+```
+
+### Mutation checks
+
+Each mutation was applied to `src/services/scriptVoiceClipsService.js`, measured, and reverted at
+once with `git checkout --`; `git status --porcelain` then showed the two test files and nothing
+else.
+
+| mutation | result |
+|---|---|
+| `url: row.url` — the stored column served as the delivery url | 5 failed / 8 passed |
+| `url: key ? signed : (row.url \|\| null)` — a keyless row falls back to the stored column | 2 failed / 11 passed |
+| `s3_key` left in the payload | 3 failed / 10 passed |
+
+### Validation
+
+```
+$ npx jest --runTestsByPath tests/unit/routes/scriptVoiceClipRoutes.test.js \
+      tests/unit/routes/scriptVoiceClips-read-admin-only.test.js
+Test Suites: 2 passed, 2 total
+Tests:       13 passed, 13 total
+
+$ TEST_DATABASE_URL=… npx jest --runTestsByPath \
+      tests/integration/voiceStudio.integration.test.js tests/integration/episodeEdit.integration.test.js \
+      tests/integration/renderManifest.integration.test.js tests/integration/voiceSignedDelivery.integration.test.js
+Test Suites: 4 passed, 4 total
+Tests:       99 passed, 99 total
+
+node scripts/validate-routes.js        1388 files, Warnings: 14, exit 0
+bash scripts/lint-silent-catches.sh    No new silent error handlers found
+bash scripts/audit-cost-exposure.sh    No uncontrolled cost patterns found
+node scripts/check-root-junk.js        exit 0
+check-schema-agreement (step 1)        131 entries, 0 new, 5 no longer occur
+check-schema-agreement (step 2)         85 entries, 0 new, 0 no longer occur
+node --check (both files)              OK
+npx eslint (both files)                no findings
+```
+
+### CI on `26a089962`
+
+One run, `47807617999`, dispatched on the corrected HEAD. No other run exists for that SHA. All six
+required checks reached a terminal conclusion, all **success**:
+
+| check | conclusion | finished |
+|---|---|---|
+| Cost Exposure Audit | success | 11:11:59Z |
+| Route Validation | success | 11:12:17Z |
+| ESLint | success | 11:12:20Z |
+| A2 constraints (PostgreSQL 17) | success | 11:12:36Z |
+| Frontend Tests | success | 11:25:03Z |
+| Tests (PostgreSQL 15) | success | 11:56:21Z |
+
+```
+Test Suites: 1 skipped, 1311 passed, 1311 of 1312 total
+Tests:       49 skipped, 18295 passed, 18344 total
+Time:        2605.899 s
+
+PASS default tests/unit/routes/scriptVoiceClipRoutes.test.js
+PASS default tests/unit/routes/scriptVoiceClips-read-admin-only.test.js
+```
+
+Both previously failing suites pass, and no suite fails: no `FAIL <project> tests/...` line occurs
+anywhere in the 38 MB job log. The counts reconcile exactly with the three earlier runs, which all
+read `Test Suites: 2 failed, 1 skipped, 1309 passed, 1311 of 1312` and
+`Tests: 2 failed, 49 skipped, 18289 passed, 18340 total`: two suites moved from failed to passed
+(1309 + 2 = 1311) and the four tests added here raise the total by four (18340 + 4 = 18344). The
+skip count is unchanged at 49.
+
+Frontend Tests: `Test Files 1066 passed (1066)`, `Tests 8718 passed (8718)`, 775.76s — the same
+1066 files and 8718 tests as the local run on `622a20ec2`, since this commit touched no frontend
+file.
+
+### Standing
+
+`26a089962`, two test files, on `claude/voice-identity-phase1-release-readiness`. The rollback
+baseline is unchanged: `facbde012..HEAD` is seven commits, all D5b, all mine — `44d28ac6f`,
+`4a2329f86`, `665845fac`, `0b2f0ed0a`, `18faab386`, `622a20ec2`, `26a089962`. Nothing merged,
+deployed or restarted; no AWS change, no migration, no schema change, no fixture records. Phase 1C
+**NO-GO**.
