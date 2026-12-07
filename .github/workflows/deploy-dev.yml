@@ -219,6 +219,24 @@ jobs:
           DATABASE_URL: postgresql://postgres:postgres@localhost:5432/episode_metadata_test
           NODE_ENV: test
 
+      # The `migrations` Jest project (#3966) runs the suites that roll a
+      # migration back AND drop tables against a SECOND, disposable database,
+      # so a rollback that refuses halfway cannot leave the database above two
+      # tables short for every suite that follows. The project REFUSES TO
+      # START when that database is missing rather than falling back to the
+      # one created above, so this step is not optional -- and it was missing
+      # here while validate.yml (:128-133) had it. Deploy to Development run
+      # 47818912341 is what that costs: the test job failed with 59 errors,
+      # all of them `database "episode_metadata_test_migrations" does not
+      # exist`, and no deployment happened. It had never shown before because
+      # a dispatch from main skips this job when CI has already passed the
+      # commit; only a branch dispatch runs it (Evoni, 2026-12-07).
+      - name: Setup the migrations test database
+        run: npm run test:migrations:setup
+        env:
+          TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/episode_metadata_test
+          NODE_ENV: development
+
       - name: Run tests
         run: npm test -- --coverage
         env:
