@@ -128,6 +128,86 @@ describe('EpisodeEditor: reading the edit (P1) and the working preview (P2)', ()
     noWrites();
   });
 
+
+  // ── D5b: the edit-only fallback, when /playable did not land ───────────────
+  //
+  // The editor normally gets its takes from /voice-studio/:id/playable. When
+  // that read does NOT land -- Voice Studio switched off, or the read failed --
+  // the page falls back to the takes the edit itself names (GET /edit
+  // voiceTakes). Before this change that fallback dropped any take with no
+  // url, so a server with no media bucket configured lost the take ENTIRELY:
+  // no sound, no badge, nothing said. Eligibility is not decided here; mixPlan
+  // decides it, which test 8 in previewPlan.test.js holds separately.
+  const DIALOGUE_EDIT = {
+    ...EDIT,
+    items: [{
+      id: 'd1', kind: 'dialogue_placement', anchor_kind: 'beat_start', anchor_beat: 1, anchor_ref: null,
+      offset_ms: 1000, voice_association_id: 'as1', voice_approval_id: 'ap1', line_beat: 1, line_index: 0, values: {},
+    }],
+    voiceTakes: {
+      ap1: {
+        playable: true, state: 'current', association_id: 'as1', beat_number: 1, line_index: 0,
+        in_ms: 0, out_ms: 1500, source_duration_ms: 2000, gain_db: 0, fade_in_ms: 0, fade_out_ms: 0,
+        normalise: false, source_asset_id: 'src1', s3_key: 'episodes/ep-1/voice/sources/abc.webm',
+      },
+    },
+  };
+  // /playable is unavailable: Voice Studio is off, so the page has only the
+  // edit's own takes to go on.
+  const withPlayableOff = (take) => answer({
+    [`/api/v1/episodes/${EP}/edit`]: () => ok({
+      edit_revision: 7, rows: {}, edit: { ...DIALOGUE_EDIT, voiceTakes: { ap1: { ...DIALOGUE_EDIT.voiceTakes.ap1, ...take } } },
+    }),
+    [`/api/v1/voice-studio/${EP}/playable`]: () => fail(404, { success: false, code: 'VOICE_STUDIO_OFF' }),
+  });
+  const soundBadge = () => document.querySelector('.tle-monitor-sound');
+
+  test('7 an eligible edit-only take the server could not sign is still represented when /playable is unavailable', async () => {
+    withPlayableOff({ audio_url: null, audio_unavailable: 'BUCKET_NOT_CONFIGURED' });
+    renderAt();
+    await screen.findByText('Episode 3: A New Alliance');
+
+    // It reaches the monitor and says why, instead of vanishing.
+    await waitFor(() => expect(soundBadge()).toBeTruthy());
+    expect(soundBadge().textContent).toMatch(/sound.? unavailable/);
+    expect(soundBadge().getAttribute('title')).toContain("the server's media bucket is not configured");
+    expect(soundBadge().getAttribute('title')).not.toMatch(/file is missing/);
+    noWrites();
+  });
+
+  test('7b the same take with no url and no reason is still dropped, exactly as before', async () => {
+    withPlayableOff({ audio_url: null });
+    renderAt();
+    await screen.findByText('Episode 3: A New Alliance');
+
+    // The fallback keeps a take for the one recognised reason only. With none,
+    // the behaviour is the one that shipped before D5b: it is not carried.
+    await waitFor(() => expect(soundBadge()).toBeTruthy());
+    expect(soundBadge().getAttribute('title')).toContain("The approved take's file is missing");
+    noWrites();
+  });
+
+  test('7c with /playable answering, nothing about the fallback applies: the listed take plays', async () => {
+    answer({
+      [`/api/v1/episodes/${EP}/edit`]: () => ok({ edit_revision: 7, rows: {}, edit: DIALOGUE_EDIT }),
+      [`/api/v1/voice-studio/${EP}/playable`]: () => ok({
+        script_revision: 'x', held: [],
+        takes: [{ approval_id: 'ap1', audio_url: 'https://cdn/ap1.webm', beat_number: 1, line_index: 0, in_ms: 0, out_ms: 1500 }],
+      }),
+    });
+    renderAt();
+    await screen.findByText('Episode 3: A New Alliance');
+    // The dialogue take has its url, so it is not among the unavailable sounds.
+    // (A badge is still there for Prime's commentary: this fixture's raw clip
+    // carries no url_raw, which is a separate, pre-existing fact.)
+    await waitFor(() => expect(soundBadge()).toBeTruthy());
+    const title = soundBadge().getAttribute('title');
+    expect(title).not.toContain("the server's media bucket is not configured");
+    expect(title).not.toContain("The approved take's file is missing");
+    expect(title).toContain("Prime's take is missing");
+    noWrites();
+  });
+
   test('render and export are disabled and say why; with nothing selected or done, the edit buttons are off', async () => {
     answer();
     renderAt();

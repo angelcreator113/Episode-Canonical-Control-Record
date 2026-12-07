@@ -15787,3 +15787,114 @@ CI run `47734335888` establishes the full-suite result for `0b2f0ed0a`, **not** 
 HEAD; a fresh run is dispatched for it and its result is reported separately. Nothing merged,
 deployed or restarted; no AWS change, no migration, no schema change, no fixture records.
 Phase 1C **NO-GO**.
+
+---
+
+## D5b Episode Editor correction (Evoni, 2026-12-07)
+
+Approved from the read-only assessment: two source files, eight tests. Nothing else in the editor,
+`editorModel.js`, `EditorPreview.jsx` or the render-manifest service was touched.
+
+### `frontend/src/lib/previewPlan.js` — which reason the monitor gives
+
+`eventSource`'s dialogue branch now distinguishes the two facts. The reasons are named constants so
+the tests can assert them exactly:
+
+```js
+const DIALOGUE_BUCKET_NOT_CONFIGURED = "Audio playback is unavailable: the server's media bucket is not configured.";
+const DIALOGUE_MISSING = "The approved take's file is missing";
+```
+
+A take with a url returns `{ url }` and **no** `missing` key, as before. A take with no url returns
+`{ url: null, missing }`, choosing the configuration reason only for
+`audio_unavailable === 'BUCKET_NOT_CONFIGURED'` — strict equality, so an unknown value, a
+differently-cased one or a trailing space all keep the old message. The response structure is
+unchanged, which test 1 asserts by comparing key sets.
+
+Neither sentence claims the stored object was checked. Nothing in this path reads S3.
+
+### `frontend/src/pages/EpisodeEditor.jsx` — the edit-only fallback
+
+```js
+.filter(([id, k]) => !known.has(String(id)) && (k.audio_url || k.audio_unavailable === 'BUCKET_NOT_CONFIGURED'))
+.map(([id, k]) => ({ approval_id: id, audio_url: k.audio_url, audio_unavailable: k.audio_unavailable, ... }))
+```
+
+`audio_unavailable` is now carried, and the url-only condition is replaced by the narrowly scoped
+equivalent. No approval, eligibility or mix-event rule is changed: `mixPlan` emits a dialogue event
+only for `playable(d)`, so a revoked, superseded, outdated or reassigned take still becomes a
+blocking `dialogue_take_not_current` finding and no sound at all. Test 8 proves that directly
+rather than by argument.
+
+`editorModel.js` needed **no** change: `mediaIndex` (`:39`) stores each take object whole, so the
+marker already survived for takes from `/playable`. The earlier proposal said otherwise; it was
+wrong, and the change is one file smaller for it.
+
+### The eight tests
+
+| # | where | what it holds |
+|---|---|---|
+| 1 | `previewPlan.test.js` | the recognised marker gives the configuration reason; not the missing-file text; no claim the object was verified; the same key set as before |
+| 2 | `previewPlan.test.js` | no url and no marker, a null marker, and a take absent from the index all keep `"The approved take's file is missing"` |
+| 3 | `previewPlan.test.js` | a take with a url returns that url and `missing` null — the url wins even with a marker beside it |
+| 4 | `previewPlan.test.js` | six unknown marker values (`'SOMETHING_ELSE'`, lower case, a trailing space, `true`, `1`, `{}`) all keep the existing message |
+| 5 | `EditorPreview.sounds.test.jsx` (new) | the badge still reads `1 sound unavailable`, its class is still exactly `tle-monitor-sound`, and its `title` carries the configuration reason verbatim |
+| 6 | `EditorPreview.sounds.test.jsx` | a genuinely missing take: the same badge, the same count, the old words. Plus both reasons at once listed one per line, a sound with a url absent from the badge, and a failed load still reporting "could not load" |
+| 7 | `EpisodeEditor.test.jsx` | with `/playable` answering 404 (`VOICE_STUDIO_OFF`), an **eligible** flagged edit-only take reaches the monitor and says why, where before it vanished. 7b: the same take with no reason behaves exactly as before. 7c: with `/playable` answering, the listed take's url is used and neither dialogue reason appears |
+| 8 | `previewPlan.test.js` | for `revoked`, `superseded`, `outdated_take` and `invalid`, and for a take whose tie moved: `mixPlan.dialogue` is `[]`, `editFindings` reports `dialogue_take_not_current` with that state, and **no** dialogue sound exists — whether or not the take carries the marker, and whether or not it has a url |
+
+### Mutation checks
+
+| mutation | result |
+|---|---|
+| the branch always gives the configuration reason | `previewPlan` 2 failed / 18 passed |
+| the branch never gives it (the pre-change behaviour) | 2 failed / 30 passed across both suites |
+| the filter relaxation removed | `EpisodeEditor` 1 failed / 11 passed |
+| `mixPlan` stops gating on `playable(d)` — eligibility decided downstream | 1 failed / 19 passed (**test 8**) |
+
+Each reverted at once; the three suites then pass 37/37. The fourth is the one worth noting: it is
+the test that would catch a future change moving eligibility out of the mix, which is the only way
+this filter could ever admit an ineligible take.
+
+### Validation
+
+```
+$ npx vitest run src/lib/previewPlan.test.js src/pages/EpisodeEditor.test.jsx \
+      src/components/EpisodeEditor/EditorPreview.sounds.test.jsx
+      Tests  37 passed (37)
+
+$ npx vitest run                                  # the complete frontend suite
+ Test Files  1066 passed (1066)
+      Tests  8718 passed (8718)
+   Duration  511.69s
+
+$ npx vite build                                  ✓ built in 18.13s, exit 0
+
+node scripts/validate-routes.js        Warnings: 14, exit 0
+bash scripts/lint-silent-catches.sh    No new silent error handlers found
+bash scripts/audit-cost-exposure.sh    No uncontrolled cost patterns found
+node scripts/check-root-junk.js        exit 0
+check-schema-agreement (step 1)        131 entries, 0 new, 5 no longer occur
+check-schema-agreement (step 2)         85 entries, 0 new, 0 no longer occur
+```
+
+ESLint on the two changed files reports two findings, and a control run of the **same files at
+`facbde012`** reports the identical two: `'navigator' is not defined` at `previewPlan.js:28` and the
+JSX parse error at `EpisodeEditor.jsx:107`. Both are the repo-root Node config applied to browser
+code, unchanged in kind, count and line. No backend file was touched, so no backend test was
+affected.
+
+### What this does not fix
+
+The reason reaches the operator in the badge's `title` tooltip (`EditorPreview.jsx:219`), not as
+visible text. Making it visible means changing that element, which the authorization excludes. So
+the message is now **accurate** where it already appeared; it is not **prominent**. Worth a separate
+decision if the tooltip is judged insufficient.
+
+### Standing
+
+Two source files and three test files changed on
+`claude/voice-identity-phase1-release-readiness`. CI runs `47734335888` (`0b2f0ed0a`) and
+`47735576940` (`18faab386`) say nothing about this commit; a run is dispatched for the new HEAD and
+its terminal conclusions are reported separately. Nothing merged, deployed or restarted; no AWS
+change, no migration, no schema change, no fixture records. Phase 1C **NO-GO**.

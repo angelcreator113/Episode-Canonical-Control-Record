@@ -1,12 +1,12 @@
 /** The working preview's plan (Timeline Editor redesign P2): pictures and sounds at t, from the edit. */
 import { describe, test, expect } from 'vitest';
-import { mixPlan, DEFAULT_LAYOUT } from './editTimeline';
+import { mixPlan, editFindings, DEFAULT_LAYOUT } from './editTimeline';
 import { mediaIndex } from './editorModel';
 import {
   snapToFrame, dbToLinear, isSafari, primeVideo, performerVideo, framePlan, eventVolume, mixAt,
 } from './previewPlan';
 
-const media = mediaIndex({
+const FIXTURE = {
   rawClips: [
     { id: 'r1', performer: 'justawoman', label: 'Prime take', url_raw: 'https://cdn/r1.mp4', url_cutout: 'https://cdn/r1-cutout.webm', thumbnail_url: 'https://cdn/r1.jpg' },
     { id: 'r2', performer: 'lala', label: 'Lala walk', url_raw: 'https://cdn/r2.mp4', thumbnail_url: 'https://cdn/r2.jpg' },
@@ -16,7 +16,8 @@ const media = mediaIndex({
     { id: 'a2', angle_label: 'Window', still_image_url: 'https://cdn/a2.jpg', video_clip_url: 'https://cdn/a2.mp4' },
   ] }],
   takes: [{ approval_id: 'ap1', audio_url: 'https://cdn/ap1.webm' }],
-});
+};
+const media = mediaIndex(FIXTURE);
 
 const EDIT = {
   fps: 30, beatModes: {}, beatDurations: {},
@@ -141,5 +142,80 @@ describe('mixAt', () => {
     const muted = at(2500, { mutedLanes: { dialogue: true } });
     expect(muted.dialogue.muted).toBe(true);
     expect(muted.commentary.muted).toBe(false);
+  });
+});
+
+// ── D5b: why an approved take has no file (Evoni, 2026-12-07) ───────────────
+//
+// A take's audio_url is a short-lived signed GET. When the server has no media
+// bucket configured it signs nothing and says so: audio_url null plus
+// audio_unavailable 'BUCKET_NOT_CONFIGURED'. The monitor must not report that
+// as a missing recording -- the recording is there; the server cannot serve it.
+// Only that one marker is read, and the response shape never changes.
+describe('a dialogue event with no file: which reason the monitor gives', () => {
+  // The same edit throughout, so only the take's media entry differs.
+  const mix = mixPlan(EDIT);
+  const withTake = (take) => mixAt(mix, 2500, mediaIndex({ ...FIXTURE, takes: [take] }))
+    .find((s) => s.kind === 'dialogue');
+
+  test('1 the recognised marker gives the configuration reason, not a missing file', () => {
+    const s = withTake({ approval_id: 'ap1', audio_url: null, audio_unavailable: 'BUCKET_NOT_CONFIGURED' });
+    expect(s.url).toBeNull();
+    expect(s.missing).toBe("Audio playback is unavailable: the server's media bucket is not configured.");
+    expect(s.missing).not.toMatch(/file is missing/);
+    // No claim that the object itself was looked at: nothing here reads S3.
+    expect(s.missing).not.toMatch(/verified|intact|exists|confirmed|safe/i);
+    // The response structure is the one it always was.
+    expect(s).toMatchObject({ kind: 'dialogue', lane: 'dialogue', label: 'Beat 1 · line 3', active: true });
+    expect(Object.keys(s).sort()).toEqual(Object.keys(withTake({ approval_id: 'ap1', audio_url: null })).sort());
+  });
+
+  test('2 a genuinely missing recording keeps the message it always gave', () => {
+    expect(withTake({ approval_id: 'ap1', audio_url: null }).missing).toBe("The approved take's file is missing");
+    expect(withTake({ approval_id: 'ap1', audio_url: null, audio_unavailable: null }).missing).toBe("The approved take's file is missing");
+    // And a take the index does not hold at all is still missing, as before.
+    const none = mixAt(mix, 2500, mediaIndex({ ...FIXTURE, takes: [] })).find((s) => s.kind === 'dialogue');
+    expect(none.url).toBeNull();
+    expect(none.missing).toBe("The approved take's file is missing");
+  });
+
+  test('3 a take that has its url is unchanged: the url, and no missing key at all', () => {
+    const s = withTake({ approval_id: 'ap1', audio_url: 'https://cdn/ap1.webm' });
+    expect(s.url).toBe('https://cdn/ap1.webm');
+    expect(s.missing).toBeNull();
+    // The url wins even if a marker is somehow set beside it.
+    const both = withTake({ approval_id: 'ap1', audio_url: 'https://cdn/ap1.webm', audio_unavailable: 'BUCKET_NOT_CONFIGURED' });
+    expect(both.url).toBe('https://cdn/ap1.webm');
+    expect(both.missing).toBeNull();
+  });
+
+  test('4 an unknown marker gets no special handling', () => {
+    for (const marker of ['SOMETHING_ELSE', 'bucket_not_configured', 'BUCKET_NOT_CONFIGURED ', true, 1, {}]) {
+      expect(withTake({ approval_id: 'ap1', audio_url: null, audio_unavailable: marker }).missing)
+        .toBe("The approved take's file is missing");
+    }
+  });
+
+  test("8 an ineligible take never becomes a mix event, flagged or not: it is a blocking finding instead", () => {
+    // Revoked, superseded, outdated, reassigned: eligibility is settled by
+    // placedDialogue/mixPlan, never by what the media index holds. This must
+    // hold whether or not the take carries the marker, which is exactly why
+    // keeping flagged takes in the index cannot widen what plays.
+    for (const state of ['revoked', 'superseded', 'outdated_take', 'invalid']) {
+      const edit = { ...EDIT, voiceTakes: { ap1: { ...EDIT.voiceTakes.ap1, playable: false, state } } };
+      const plan = mixPlan(edit);
+      expect(plan.dialogue).toEqual([]);
+      expect(editFindings(edit).map((f) => [f.code, f.state])).toContainEqual(['dialogue_take_not_current', state]);
+      for (const take of [
+        { approval_id: 'ap1', audio_url: 'https://cdn/ap1.webm' },
+        { approval_id: 'ap1', audio_url: null, audio_unavailable: 'BUCKET_NOT_CONFIGURED' },
+      ]) {
+        const sounds = mixAt(plan, 2500, mediaIndex({ ...FIXTURE, takes: [take] }));
+        expect(sounds.find((s) => s.kind === 'dialogue')).toBeUndefined();
+      }
+    }
+    // A take whose tie moved is ineligible the same way.
+    const moved = { ...EDIT, voiceTakes: { ap1: { ...EDIT.voiceTakes.ap1, line_index: 4 } } };
+    expect(mixPlan(moved).dialogue).toEqual([]);
   });
 });
