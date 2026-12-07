@@ -144,9 +144,26 @@ function readExpected(value) {
 
 # §5. Fixture defects are not application defects (the distinction, stated)
 
-**Every one of the four stops was a defect in the test fixture.** In each case the application refused a malformed or incomplete request, with the documented status and code, at the line of installed code cited above. None of the four is an application defect, a regression, or a finding against Voice Studio.
+**Every one of the four stops was a defect in the test fixture.** None of the four is an application defect, a regression, or a finding against Voice Studio.
 
-Stated positively, and this is the part worth keeping: the four windows are **four successful live demonstrations of input validation and fail-closed behaviour** at the script-save revision contract (§4a), the script parser (§4b), the route body contract (§4c) and the approval concurrency guard (§4d). The fixture was wrong four times and the application caught it four times.
+The four are not alike, and the difference must not be blurred. **Three were application-side refusals; one was a refusal by the test harness itself.**
+
+| Window | Who refused | What was observed |
+|---|---|---|
+| 1 (v3), §4a | **the application** | `409 SCRIPT_REVISION_REQUIRED` from `scriptSave.js:185` |
+| 3 (v5), §4c | **the application** | `404 NOT_FOUND` after `voiceStudioRoutes.js:144` read an absent `source_asset_id` |
+| 4 (v8), §4d | **the application** | `400 EXPECTED_APPROVAL_REQUIRED` from `voiceStudioService.js:671` |
+| 2 (v4), §4b | **the test harness** | no HTTP refusal. `GET /:episodeId/studio` **succeeded**; the script's own assertion then stopped the run with `no spoken non-Prime line in the usable beat` |
+
+In window 2 the application returned a well-formed studio view and refused nothing. The script parser correctly declined to treat `D5BTESTER` as a speaker (§4b), which is parser behaviour working as specified, but it is **not** a refusal, a status code, or an enforced contract — the stop came from the fixture's own validation of a response it had received successfully.
+
+Stated positively, and keeping that line intact:
+
+- **All four windows demonstrated fail-closed execution and guaranteed restoration** (§7). In every one, the first unexpected result stopped the sequence, nothing was retried, and the gate was restored and verified.
+- **Three of the four — windows 1, 3 and 4 — additionally demonstrated application-side refusal and contract enforcement**, each with the documented status and code at the line of installed code cited above.
+- **Window 2 demonstrated neither application-side refusal nor contract enforcement.** It demonstrated the harness stopping itself, which is worth having, and nothing more.
+
+So: the fixture was wrong four times; the application caught it three times, and the harness caught itself once.
 
 The common cause of all four was the same working error on the author's part: asserting a contract from memory rather than reading it at the installed revision. The correction, from the v6 item-7 review onward, was to read first; that is what caught v6's three mismatches and v7's fail-closed defect before they ever ran. It was also incomplete the first time it was applied: the item-7 review enumerated **return shapes** and not **required request fields**, which is precisely how §4d's defect survived into a live window. A full required-field enumeration of every remaining call was done after window 4.
 
@@ -221,7 +238,7 @@ Created by this work on the development database, all soft-deletable and none cl
 | `line_voice_associations` | `7d6125f8-9a6d-436a-88ab-a9468ee80cb9` |
 | `line_voice_approvals` | **none** — no approval was ever created |
 
-One S3 object exists under the fixture episode's prefix, at the content-addressed key `episodes/addd05f8-0b80-43a9-a242-d6bcd9522154/voice/sources/<sha256>.wav`, whose name is the SHA-256 of the synthetic WAV (264678 bytes). **It is permanent by design**: deleting an S3 object is a gated irreversible action under F-Tools-5, and content-addressing means it is also the dedup key. It was never deleted and no deletion is proposed here.
+One S3 object exists under the fixture episode's prefix, at the content-addressed key `episodes/addd05f8-0b80-43a9-a242-d6bcd9522154/voice/sources/<sha256>.wav`, whose name is the SHA-256 of the synthetic WAV (264678 bytes). **It is retained indefinitely under the current cleanup policy**, which deletes no S3 object: the windows' cleanup phase soft-deletes database rows only (the three deletes verified soft in the last paragraph of this section), and deleting an S3 object is in any case a gated irreversible action under F-Tools-5 requiring Evoni's explicit yes for that one action. Content-addressing also makes this key the deduplication key, so removing it would undo the property verified in §4e. It was never deleted, no deletion is proposed here, and nothing in this record makes it undeletable — it persists because no policy removes it, not because it cannot be removed.
 
 One backup file remains on the development box: `~/.config/episode-dev/dev.env.pre-d5b-stageA`. It is harmless and removable on Evoni's word.
 
