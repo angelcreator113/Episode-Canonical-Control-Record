@@ -460,6 +460,31 @@ const SCRIPT = ['## BEAT: 1 · Opening', 'Lala: "Bestie, come style me."', 'Prim
   });
 
   // Last: it changes the approval for good.
+  test("M7 D5b: the manifest never signs, so a missing bucket changes neither its dialogue keys nor its hash", async () => {
+    const before = await manifest();
+    expect(before.audio.dialogue).toHaveLength(1);
+    const voice = before.assets[`voice_source:${w.source}`];
+    expect(voice).toBeDefined();
+    // The manifest's dialogue is resolved from the stored s3_key, through
+    // episodeEditService.voiceTakesFor -- not through loadEditIn, which is the
+    // only place that signs. So taking the signer away must change nothing: if
+    // it ever did, a final render could silently lose its dialogue.
+    const noBucket = () => { const e = new Error('No S3 bucket is set on the server (S3_PRIMARY_BUCKET)'); e.status = 503; throw e; };
+    svc.setMedia({
+      async probeUrl(url) { if (url !== VIDEO_URL) throw new Error(`ffprobe could not open ${url}`); return { hasVideo: true, duration_ms: 7340 }; },
+      url: async () => noBucket(),
+    });
+    try {
+      const after = await manifest();
+      expect(after.manifest_sha256).toBe(before.manifest_sha256);
+      expect(JSON.stringify(after)).toBe(JSON.stringify(before));
+      expect(after.assets[`voice_source:${w.source}`]).toEqual(voice);
+      expect(JSON.stringify(after)).not.toMatch(/X-Amz-|signed-link|audio_unavailable/);
+    } finally {
+      svc.setMedia({ async probeUrl(url) { if (url !== VIDEO_URL) throw new Error(`ffprobe could not open ${url}`); return { hasVideo: true, duration_ms: 7340 }; } });
+    }
+  });
+
   test('AC 8 an approval that stops being current plays nothing in the saved version\'s manifest, and blocks; AC 3 the hash changes', async () => {
     const before = await manifest();
     expect(before.audio.dialogue).toHaveLength(1);

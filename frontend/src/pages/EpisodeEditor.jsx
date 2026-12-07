@@ -137,8 +137,18 @@ export default function EpisodeEditor() {
     const listed = takes.data?.takes || [];
     const known = new Set(listed.map((t) => String(t.approval_id)));
     const fromEdit = Object.entries(edit.data?.edit?.voiceTakes || {})
-      .filter(([id, k]) => !known.has(String(id)) && k.audio_url)
-      .map(([id, k]) => ({ approval_id: id, audio_url: k.audio_url, beat_number: k.beat_number, line_index: k.line_index }));
+      // A take with no url is kept only for the one recognised reason: the
+      // server has no media bucket configured, so it signed nothing. Without
+      // this it is dropped outright and the monitor says nothing at all --
+      // which only happens when /playable itself did not land (Voice Studio
+      // off, or that read failed) and the bucket is unset. Eligibility is not
+      // decided here: mixPlan emits an event only for a playable take, so a
+      // revoked or outdated one still becomes a blocking finding and no sound.
+      .filter(([id, k]) => !known.has(String(id)) && (k.audio_url || k.audio_unavailable === 'BUCKET_NOT_CONFIGURED'))
+      .map(([id, k]) => ({
+        approval_id: id, audio_url: k.audio_url, audio_unavailable: k.audio_unavailable,
+        beat_number: k.beat_number, line_index: k.line_index,
+      }));
     return mediaIndex({
       rawClips: rawClips.data || [], sceneSets: sceneSets.data || [], takes: [...listed, ...fromEdit],
       // The pictures the edit already names, resolved by the manifest's own
@@ -252,6 +262,10 @@ export default function EpisodeEditor() {
   const onVideoFailed = useCallback((src) => { if (src) setFailedVideo((cur) => ({ ...cur, [src]: true })); }, []);
   const player = usePreviewPlayback({
     duration: model?.duration || 0, playhead, setPlayhead, soundsAt, masterVolume: previewMuted ? 0 : volume,
+    // A take's audio_url is a short-lived signed link. reloadAll is the read the
+    // editor already uses; re-reading the edit hands the player fresh URLs, and
+    // usePreviewPlayback bounds this to one attempt per (sound, URL).
+    onFailed: reloadAll,
   });
   const sounds = useMemo(() => soundsAt(playhead).map((s) => ({ ...s, failed: Boolean(player.failed[s.key]) })), [soundsAt, playhead, player.failed]);
 

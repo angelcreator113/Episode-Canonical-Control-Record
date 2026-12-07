@@ -49,6 +49,7 @@ const express = require('express');
 const { requireAuth, authorize } = require('../middleware/auth');
 const models = require('../models');
 const edit = require('../services/episodeEditService');
+const { NO_BUCKET_MESSAGE } = require('../services/assetBucket');
 
 const router = express.Router({ mergeParams: true });
 const admin = [requireAuth, authorize(['ADMIN'])];
@@ -65,7 +66,20 @@ function sendError(res, err, what) {
   if (err instanceof edit.EditError) {
     return res.status(err.status).json({ success: false, error: err.message, code: err.code, ...err.extra });
   }
+  // See voiceStudioRoutes.sendError: the status the service set is kept, but a
+  // 5xx message is internal unless it is the one that names a missing setting.
   console.error(`[EpisodeEdit] ${what} failed:`, err.message);
+  if (Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599) {
+    const tellable = err.status < 500 || err.message === NO_BUCKET_MESSAGE;
+    // No `code` here. The typed branches above carry codes the client is meant
+    // to read; an untyped error's `code` is whatever threw it -- a Node errno, a
+    // Postgres SQLSTATE, an SDK name -- and that is an internal detail. Nothing
+    // reachable sets one today; this keeps it that way (Evoni, 2026-12-07).
+    return res.status(err.status).json({
+      success: false,
+      error: tellable ? err.message : 'Something went wrong. Nothing was changed.',
+    });
+  }
   return res.status(500).json({ success: false, error: 'Something went wrong. Nothing was changed.' });
 }
 

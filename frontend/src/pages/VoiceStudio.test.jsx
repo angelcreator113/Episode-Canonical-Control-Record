@@ -82,6 +82,50 @@ describe('Voice Studio page', () => {
     expect(within(screen.getByTestId('vs-detail')).getByText('Love the look!')).toBeTruthy();
   });
 
+
+  // ── The two no-url warnings, on the page (Evoni, 2026-12-07) ──────────────
+  //
+  // With no media bucket the server now answers the studio read in full and
+  // marks the take: audio_url null, audio_unavailable 'BUCKET_NOT_CONFIGURED'.
+  // The page must pass that through to the one warning element it already has,
+  // and must NOT tell the operator her recording is missing.
+
+  test('a take the server marked BUCKET_NOT_CONFIGURED warns about the server, not about a missing recording', async () => {
+    view = { ...view, takes: [take('t1', 1, 0, { audio_url: null, audio_unavailable: 'BUCKET_NOT_CONFIGURED' })] };
+    renderAt('?beat=1&line=0');
+    const detail = await screen.findByTestId('vs-detail');
+    // Nothing is said until she tries to play it: the beats and lines are intact.
+    expect(detail.textContent).not.toMatch(/media bucket/);
+
+    fireEvent.click(within(screen.getByTestId('vs-take-t1')).getByRole('button', { name: /Play this take/ }));
+
+    const warn = await within(detail).findByRole('alert');
+    expect(warn.textContent).toBe(
+      "Audio playback is temporarily unavailable because the server's media bucket is not configured. Your recording information is still saved.",
+    );
+    expect(warn.textContent).not.toMatch(/can.t be found/);
+    // The existing warning element and styling, not a new one.
+    expect(warn.className).toContain('vs-warn');
+    expect(within(detail).getAllByRole('alert')).toHaveLength(1);
+  });
+
+  test('a take with no url and no reason still gets the missing-file message', async () => {
+    view = { ...view, takes: [take('t1', 1, 0, { audio_url: null })] };
+    renderAt('?beat=1&line=0');
+    const detail = await screen.findByTestId('vs-detail');
+    fireEvent.click(within(screen.getByTestId('vs-take-t1')).getByRole('button', { name: /Play this take/ }));
+    const warn = await within(detail).findByRole('alert');
+    expect(warn.textContent).toBe("This take's audio can't be found.");
+    expect(warn.textContent).not.toMatch(/media bucket/);
+  });
+
+  test('a take that has its url plays as before, and says nothing', async () => {
+    renderAt('?beat=1&line=0');
+    const detail = await screen.findByTestId('vs-detail');
+    fireEvent.click(within(screen.getByTestId('vs-take-t1')).getByRole('button', { name: /Play this take/ }));
+    expect(within(detail).queryByRole('alert')).toBeNull();
+  });
+
   test('approving sends the take\'s latest revision, the script revision and the approval seen at the line', async () => {
     renderAt('?beat=1&line=0');
     const detail = await screen.findByTestId('vs-detail');

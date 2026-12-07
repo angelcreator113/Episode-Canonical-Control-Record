@@ -18,14 +18,14 @@ function fakeAudio() {
   return el;
 }
 
-function setup({ duration = 10000, sounds = () => [] } = {}) {
+function setup({ duration = 10000, sounds = () => [], onFailed = undefined } = {}) {
   let wall = 0;
   const frames = [];
   const made = [];
   const hook = renderHook(() => {
     const [playhead, setPlayhead] = useState(0);
     const player = usePreviewPlayback({
-      duration, playhead, setPlayhead, soundsAt: sounds, masterVolume: 0.5,
+      duration, playhead, setPlayhead, soundsAt: sounds, masterVolume: 0.5, onFailed,
       now: () => wall,
       raf: (fn) => { frames.push(fn); return frames.length; },
       cancelRaf: () => { frames.length = 0; },
@@ -93,6 +93,70 @@ describe('usePreviewPlayback', () => {
     el.currentTime = 5; // the element wandered
     advance(100);
     expect(el.currentTime).toBeCloseTo(0.5, 2);
+  });
+
+  // D5b: a sound's url is a short-lived signed GET. When one will not load the
+  // editor re-reads the edit, which hands every sound a freshly signed url --
+  // so the bound cannot be on the url alone, or a sound whose object is gone
+  // would make the editor re-read for ever.
+  const errorOf = (el) => el.addEventListener.mock.calls.find(([name]) => name === 'error')[1];
+
+  // The re-read is a microtask (the handler never calls the resolver inline),
+  // so the failure has to be flushed before the call is visible.
+  const boomed = async (fire) => { await act(async () => { fire(); await Promise.resolve(); }); };
+
+  test('a sound that will not load re-reads the edit once per url, and at most twice in all', async () => {
+    let n = 0;
+    const onFailed = vi.fn(() => { n += 1; });
+    const { hook, advance, made } = setup({ sounds: voice, onFailed });
+    act(() => hook.result.current.player.play());
+    advance(1500);
+    const el = made[0];
+    const boom = errorOf(el);
+
+    await boomed(boom);
+    expect(onFailed).toHaveBeenCalledWith('dialogue:d1');
+    expect(hook.result.current.player.failed['dialogue:d1']).toBeUndefined(); // recoverable: not marked failed yet
+
+    // The re-read gives the same sound a new signature; it fails again.
+    await boomed(() => { el.dataset.src = `https://cdn/ap1.webm?sig=${n}`; boom(); });
+    expect(onFailed).toHaveBeenCalledTimes(2);
+
+    // Past the cap the sound is simply marked failed: no third read.
+    await boomed(() => { el.dataset.src = `https://cdn/ap1.webm?sig=${n}`; boom(); });
+    await boomed(() => { el.dataset.src = `https://cdn/ap1.webm?sig=${n + 1}`; boom(); });
+    expect(onFailed).toHaveBeenCalledTimes(2);
+    expect(hook.result.current.player.failed['dialogue:d1']).toBe(true);
+  });
+
+  test('a fresh Play restores the budget: a counter from an earlier run cannot silence a sound for good', async () => {
+    let n = 0;
+    const onFailed = vi.fn(() => { n += 1; });
+    const { hook, advance, made } = setup({ sounds: voice, onFailed });
+    act(() => hook.result.current.player.play());
+    advance(1500);
+    const el = made[0];
+    const boom = errorOf(el);
+
+    await boomed(boom);
+    await boomed(() => { el.dataset.src = `https://cdn/ap1.webm?sig=${n}`; boom(); });
+    await boomed(() => { el.dataset.src = `https://cdn/ap1.webm?sig=${n}`; boom(); });
+    expect(onFailed).toHaveBeenCalledTimes(2); // capped within this run
+
+    // The producer presses Play again: a deliberate retry, budget restored.
+    onFailed.mockClear();
+    act(() => hook.result.current.player.pause());
+    act(() => hook.result.current.player.play());
+    await boomed(() => { el.dataset.src = 'https://cdn/ap1.webm?sig=later'; boom(); });
+    expect(onFailed).toHaveBeenCalledTimes(1);
+  });
+
+  test('with no onFailed a sound that will not load is marked failed at once, as before D5b', () => {
+    const { hook, advance, made } = setup({ sounds: voice });
+    act(() => hook.result.current.player.play());
+    advance(1500);
+    act(() => { errorOf(made[0])(); });
+    expect(hook.result.current.player.failed['dialogue:d1']).toBe(true);
   });
 
   test('a muted lane does not play; L doubles the rate', () => {

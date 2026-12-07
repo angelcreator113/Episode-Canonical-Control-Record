@@ -94,7 +94,7 @@ function TakeRow({ take, n, line, approvable, canEdit, audition, onApprove, onRe
     <li className={`vs-take${isApprovedTake ? ' vs-take--approved' : ''}`} data-testid={`vs-take-${take.id}`}>
       <div className="vs-take-head">
         <button type="button" className="vs-icon" aria-label={playing ? 'Stop' : 'Play this take'}
-          onClick={() => (playing ? audition.stop() : audition.play(take.id, take.audio_url, take.in_ms, take.out_ms))}>
+          onClick={() => (playing ? audition.stop() : audition.play(take.id, take.audio_url, take.in_ms, take.out_ms, take.audio_unavailable))}>
           {playing ? <Pause size={16} /> : <Play size={16} />}
         </button>
         <div className="vs-take-meta">

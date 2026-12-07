@@ -755,6 +755,33 @@ export default function TeleprompterReader({ source, startBeat = null, onClose, 
     if (studio && lineVoice.failed && activeClip?.approval_id) approved.onFailed(activeClip.approval_id, activeClip.url);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [studio, lineVoice.failed, activeClip?.approval_id]);
+  // The same edge for the old clips: a clip's url is a short-lived signed link,
+  // so one that will not play may simply have expired. Re-read the episode's
+  // clips through the same authorized GET, once per (clip, url) -- a missing or
+  // forbidden object fails again and is then left alone, with lineVoice.failed
+  // showing the player's own failure.
+  const clipRetried = useRef(new Set());
+  const clipRetries = useRef(new Map());
+  useEffect(() => {
+    if (studio || !legacyVoice || !lineVoice.failed || !activeClip?.id) return;
+    const pair = `${activeClip.id}\u0000${activeClip.url || ''}`;
+    const used = clipRetries.current.get(activeClip.id) || 0;
+    // Every read signs a new url, so the pair bound alone would never repeat
+    // for a missing object: two reads per clip at most, then the note stands.
+    if (clipRetried.current.has(pair) || used >= 2) return;
+    clipRetried.current.add(pair);
+    clipRetries.current.set(activeClip.id, used + 1);
+    voiceClipsApi.list(voiceEpisode)
+      .then((rows) => setVoiceClips(rows))
+      .catch((err) => console.error('[Teleprompter] re-reading the voice clips failed:', err?.message || err));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [studio, legacyVoice, lineVoice.failed, activeClip?.id]);
+  // A clip that played to its end is demonstrably there, so its budget goes
+  // back: a counter from earlier in the read-through cannot silence it later.
+  useEffect(() => {
+    if (lineVoice.ended && !lineVoice.failed && activeClip?.id) clipRetries.current.delete(activeClip.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lineVoice.ended, lineVoice.failed, activeClip?.id]);
 
   const voice = useVoiceFollow(voiceOn && playing, { onHeard, recording });
   useEffect(() => {
@@ -1888,7 +1915,8 @@ export default function TeleprompterReader({ source, startBeat = null, onClose, 
             <VoiceRecordPanel key={voiceFor} episodeId={voiceEpisode} line={voiceLine} clip={voiceByLine.get(lineKey(voiceLine.beatNumber, voiceLine.lineIndex)) || null}
               onSaved={(clip) => setVoiceClips((cs) => withClip(cs, clip))}
               onRemoved={(id) => setVoiceClips((cs) => cs.filter((c) => c.id !== id))}
-              onNotReady={() => setVoiceReady(false)} onClose={() => setVoiceFor(null)} onBusy={setVoiceBusy} testId="stp-voice-panel" />
+              onNotReady={() => setVoiceReady(false)} onClose={() => setVoiceFor(null)} onBusy={setVoiceBusy}
+              onFailed={() => voiceClipsApi.list(voiceEpisode).then((rows) => setVoiceClips(rows))} testId="stp-voice-panel" />
           </div>
         )}
         {showTimes && rehearsalKey && !take && (

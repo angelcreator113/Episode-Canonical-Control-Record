@@ -171,7 +171,7 @@ export function UnassignedTakes({ episodeId, takes, line, beat, scriptRevision, 
         {takes.map((t) => (
           <li key={t.id} className="vs-take">
             <div className="vs-take-head">
-              <button type="button" className="vs-icon" aria-label="Play this take" onClick={() => (audition.playingId === t.id ? audition.stop() : audition.play(t.id, t.audio_url, t.in_ms, t.out_ms))}>{audition.playingId === t.id ? <Pause size={16} /> : <Play size={16} />}</button>
+              <button type="button" className="vs-icon" aria-label="Play this take" onClick={() => (audition.playingId === t.id ? audition.stop() : audition.play(t.id, t.audio_url, t.in_ms, t.out_ms, t.audio_unavailable))}>{audition.playingId === t.id ? <Pause size={16} /> : <Play size={16} />}</button>
               <div className="vs-take-meta">
                 <strong>{t.label || t.original_filename || 'Take'}</strong>
                 {drifted && <span className="vs-faint"> · tied to line {t.line_index + 1}: {said(t.speaker_written, t.words)}</span>}
