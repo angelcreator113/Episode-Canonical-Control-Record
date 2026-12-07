@@ -56,6 +56,7 @@ const path = require('path');
 const { scriptRevision, isRevision } = require('../utils/scriptRevision');
 const lc = require('../utils/voiceLineContext');
 const ident = require('../utils/speechVoiceIdentity');
+const { NO_BUCKET_MESSAGE } = require('./assetBucket');
 
 const MAX_SECONDS = Number(process.env.VOICE_SOURCE_MAX_SECONDS) || 600;
 const AUDIO_EXTS = ['.webm', '.ogg', '.oga', '.opus', '.m4a', '.mp4', '.mp3', '.wav', '.aac'];
@@ -920,13 +921,14 @@ async function playableApprovals(sequelize, { episodeId }) {
       JOIN line_voice_candidates c ON c.id = a.candidate_id
       JOIN voice_source_assets s ON s.id = c.source_asset_id
       WHERE a.id IN (:ids) ORDER BY a.beat_number, a.line_index`, { ids }, t);
+    const sign = takeSigner();
     // s3_key stays in this payload: editTimeline's cut events carry it into the
     // render manifest (frontend/src/lib/editTimeline.js:395). listTakes below
     // strips it because the Voice Studio page has no use for it.
     return {
       script_revision: sum.script_revision,
       takes: await Promise.all(takes.map(async (take) => ({
-        ...take, audio_url: take.s3_key ? await sourceUrl(take.s3_key) : null,
+        ...take, ...(take.s3_key ? await sign(take.s3_key) : { audio_url: null }),
       }))),
       held,
     };
@@ -1000,9 +1002,43 @@ async function removeCandidate(sequelize, { episodeId, candidateId }) {
   });
 }
 
-// Where a take's source is played from: a signed link, awaited by its callers.
-// The fallback signs as well, so no voice response can carry an unsigned URL.
-const sourceUrl = (key) => (media().url ? media().url(key) : require('./rawClipMedia').signedUrl(key));
+// Where a take's source is played from: a signed link. The fallback signs as
+// well, so no voice response can carry an unsigned URL.
+//
+// ONE recognised failure: the server has no asset bucket configured, which
+// assetBucket reports with this exact message and status 503. Nothing else --
+// a credentials failure, an S3 error, a TypeError in our own code -- matches,
+// so nothing else is softened: it is rethrown and still reaches the client as
+// an error. A missing setting must not cost the operator her beats, lines and
+// approvals, which are hers to read and have nothing to do with S3.
+const isNotConfigured = (err) => err?.status === 503 && err?.message === NO_BUCKET_MESSAGE;
+
+/**
+ * A signer for ONE request. Returns the audio fields to spread onto a take:
+ * `{ audio_url }` when the link was signed -- byte for byte what these payloads
+ * carried before -- and `{ audio_url: null, audio_unavailable:
+ * 'BUCKET_NOT_CONFIGURED' }` for the recognised failure only.
+ *
+ * It logs once per request, not once per take: a 40-take episode would
+ * otherwise bury the single fact worth knowing 40 times over. The line carries
+ * no key, no URL and no credential.
+ */
+function takeSigner() {
+  let told = false;
+  return async (key) => {
+    const sign = media().url || ((k) => require('./rawClipMedia').signedUrl(k));
+    try {
+      return { audio_url: await sign(key) };
+    } catch (err) {
+      if (!isNotConfigured(err)) throw err;
+      if (!told) {
+        told = true;
+        console.error('[VoiceStudio] take audio cannot be served:', NO_BUCKET_MESSAGE);
+      }
+      return { audio_url: null, audio_unavailable: 'BUCKET_NOT_CONFIGURED' };
+    }
+  };
+}
 
 /** The episode's takes: candidate, source (with the URL it plays from), latest revision and current association. */
 async function listTakes(sequelize, { episodeId }, t = null) {
@@ -1017,7 +1053,8 @@ async function listTakes(sequelize, { episodeId }, t = null) {
     LEFT JOIN line_voice_associations a ON a.candidate_id = c.id AND a.superseded_at IS NULL AND a.deleted_at IS NULL
     WHERE c.episode_id = :episodeId AND c.deleted_at IS NULL
     ORDER BY a.beat_number NULLS LAST, a.line_index NULLS LAST, c.created_at, c.id`, { episodeId }, t);
-  return Promise.all(found.map(async ({ s3_key: key, ...take }) => ({ ...take, audio_url: await sourceUrl(key) })));
+  const sign = takeSigner();
+  return Promise.all(found.map(async ({ s3_key: key, ...take }) => ({ ...take, ...(await sign(key)) })));
 }
 
 /** listTakes, each with where its current tie stands in the script now (null when untied). */

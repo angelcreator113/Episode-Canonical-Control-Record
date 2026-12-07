@@ -992,91 +992,273 @@ const SCRIPT = [
   //
   // signedUrl calls requireAssetBucket, which throws 503 when no bucket is set.
   // publicUrl never threw: it returned a dead string and the payload came
-  // through. These tests measure the blast radius of that difference rather
-  // than reasoning about it, because the answer decides whether the shape of
-  // the change is acceptable, and it is NOT the narrow answer.
-  test('D5b blast radius: with no bucket, /studio, /playable and /takes fail whole (500, not the intended 503) and the beats go with the audio', async () => {
-    const ep = await makeEpisode(beat(6, 'Lala: "Hi."', 'Guest: "Hello."'));
-    const t = await takeAt(ep, 6, 0);
-    await approveTake(ep, t);
+  // through. The first measurement of that difference (4a2329f86) found the
+  // blast radius was NOT narrow: one unsignable key rejected the promise that
+  // also carried the beats, and the 503 arrived as a 500. Both are fixed here
+  // (Evoni, 2026-12-07), and these tests are the fix's evidence. M1-M8.
+  //
+  // The rule under test: exactly ONE failure is recognised -- assetBucket's
+  // 503 by its exact message -- and only that one costs the audio instead of
+  // the page. Everything else still fails the request.
+  const NO_BUCKET = 'No S3 bucket is set on the server (S3_PRIMARY_BUCKET)';
+  // Swap the signer for the duration of fn, then put the real stub back.
+  const withSigner = async (url, fn) => {
+    studio.setMedia({ ...MEDIA, url });
+    try { return await fn(); } finally { studio.setMedia(MEDIA); }
+  };
+  const withStudioOn = async (fn) => {
     const prev = process.env.VOICE_STUDIO;
     process.env.VOICE_STUDIO = 'on';
-    try {
-      // With the bucket configured: beats, lines and approvals, as always.
-      const ok = await request(app).get(`/api/v1/voice-studio/${ep}/studio`).set('Authorization', `Bearer ${adminToken}`);
+    try { return await fn(); } finally {
+      if (prev === undefined) delete process.env.VOICE_STUDIO; else process.env.VOICE_STUDIO = prev;
+    }
+  };
+  const asAdmin = (ep, p) => request(app).get(`/api/v1/voice-studio/${ep}${p}`).set('Authorization', `Bearer ${adminToken}`);
+  // An episode with one beat of two lines and an approved take on the first.
+  const episodeWithTake = async () => {
+    const ep = await makeEpisode(beat(6, 'Lala: "Hi."', 'Guest: "Hello."'));
+    const t = await takeAt(ep, 6, 0);
+    const { approval } = await approveTake(ep, t);
+    return { ep, take: t, approval };
+  };
+
+  test('M1 no bucket: /studio still answers 200 with its beats, lines and approvals; only the audio is marked unavailable', async () => {
+    const { ep } = await episodeWithTake();
+    await withStudioOn(async () => {
+      const ok = await asAdmin(ep, '/studio');
       expect(ok.status).toBe(200);
       expect(ok.body.data.beats[0].lines).toHaveLength(2);
 
-      await withNoBucket(async () => {
-        const view = await request(app).get(`/api/v1/voice-studio/${ep}/studio`).set('Authorization', `Bearer ${adminToken}`);
-        // The whole read fails. studioView signs inside boundTakes
-        // (voiceStudioService.js:1161 -> boundTakes -> listTakes), so one
-        // unsignable key rejects the promise that also carries the beats.
-        // MEASURED, and not what the design intended: requireAssetBucket sets
-        // err.status = 503, but sendError (voiceStudioRoutes.js:78-82) honours
-        // only VoiceStudioError, so the 503 is flattened to a generic 500.
-        // Asserted as it actually behaves. If this is ever mapped properly the
-        // test fails loudly, which is the point: it is a record, not approval.
-        expect(view.status).toBe(500);
-        expect(view.body.data).toBeUndefined();
-        expect(JSON.stringify(view.body)).not.toContain('beats');
-
-        const play = await request(app).get(`/api/v1/voice-studio/${ep}/playable`).set('Authorization', `Bearer ${adminToken}`);
-        expect(play.status).toBe(500);
-
-        const takes = await request(app).get(`/api/v1/voice-studio/${ep}/takes`).set('Authorization', `Bearer ${adminToken}`);
-        expect(takes.status).toBe(500);
+      await withSigner(async () => noBucket(), async () => {
+        const view = await asAdmin(ep, '/studio');
+        // The read survives: beats, lines and approvals are the operator's and
+        // have nothing to do with S3.
+        expect(view.status).toBe(200);
+        expect(view.body.data.beats[0].lines).toHaveLength(2);
+        expect(view.body.data.beats[0].lines[0].speaker_key).toBe('lala');
+        expect(view.body.data.beats[0].lines[0].context_hash).toMatch(/^[0-9a-f]{64}$/);
+        expect(view.body.data.summary.approvals.map((a) => a.state)).toEqual(['current']);
+        expect(view.body.data.takes).toHaveLength(1);
+        // The audio alone is gone, and says so rather than looking absent.
+        expect(view.body.data.takes[0].audio_url).toBeNull();
+        expect(view.body.data.takes[0].audio_unavailable).toBe('BUCKET_NOT_CONFIGURED');
+        // Nothing in the body is a link or a key.
+        const body = JSON.stringify(view.body);
+        expect(body).not.toContain(SIG);
+        expect(body).not.toContain('s3.example');
       });
 
-      // And it is only the signer: with the bucket back, the same reads answer.
-      const back = await request(app).get(`/api/v1/voice-studio/${ep}/studio`).set('Authorization', `Bearer ${adminToken}`);
+      // /takes answers the same way, and the bucket coming back restores both.
+      await withSigner(async () => noBucket(), async () => {
+        const takes = await asAdmin(ep, '/takes');
+        expect(takes.status).toBe(200);
+        expect(takes.body.data).toHaveLength(1);
+        expect(takes.body.data[0].audio_url).toBeNull();
+        expect(takes.body.data[0].audio_unavailable).toBe('BUCKET_NOT_CONFIGURED');
+      });
+      const back = await asAdmin(ep, '/takes');
       expect(back.status).toBe(200);
-      expect(back.body.data.beats[0].lines).toHaveLength(2);
-    } finally {
-      if (prev === undefined) delete process.env.VOICE_STUDIO; else process.env.VOICE_STUDIO = prev;
-    }
+      expect(back.body.data[0].audio_url).toContain(`${SIG}=stub`);
+      expect(back.body.data[0]).not.toHaveProperty('audio_unavailable');
+    });
   });
 
-  test('D5b blast radius: reads that carry no audio are unaffected by a missing bucket', async () => {
+  test('M2 no bucket: /playable answers 200, flags the take, and STILL carries s3_key for the render timeline', async () => {
+    const { ep } = await episodeWithTake();
+    await withStudioOn(async () => {
+      const ok = await asAdmin(ep, '/playable');
+      expect(ok.status).toBe(200);
+      expect(ok.body.data.takes).toHaveLength(1);
+      const key = ok.body.data.takes[0].s3_key;
+      expect(key).toBeTruthy();
+
+      await withSigner(async () => noBucket(), async () => {
+        const play = await asAdmin(ep, '/playable');
+        expect(play.status).toBe(200);
+        expect(play.body.data.takes).toHaveLength(1);
+        expect(play.body.data.takes[0].audio_url).toBeNull();
+        expect(play.body.data.takes[0].audio_unavailable).toBe('BUCKET_NOT_CONFIGURED');
+        // The durable reference survives: editTimeline's cut events carry it
+        // into the render manifest, so losing it would silently lose dialogue.
+        expect(play.body.data.takes[0].s3_key).toBe(key);
+        expect(play.body.data.script_revision).toBe(ok.body.data.script_revision);
+        expect(play.body.data.held).toEqual(ok.body.data.held);
+      });
+    });
+  });
+
+  test('M3 with the bucket configured the payloads are unchanged: the same object, and no unavailability marker anywhere', async () => {
+    const { ep } = await episodeWithTake();
+    await withStudioOn(async () => {
+      const first = await asAdmin(ep, '/studio');
+      const second = await asAdmin(ep, '/studio');
+      expect(first.status).toBe(200);
+      // Signed afresh on each read, so the urls are equal only because the stub
+      // is deterministic -- which is what makes toEqual meaningful here.
+      expect(second.body).toEqual(first.body);
+      expect(JSON.stringify(first.body)).not.toContain('audio_unavailable');
+      expect(first.body.data.takes[0].audio_url).toContain(`${SIG}=stub`);
+
+      const play = await asAdmin(ep, '/playable');
+      expect(play.status).toBe(200);
+      expect(JSON.stringify(play.body)).not.toContain('audio_unavailable');
+      expect(play.body.data.takes[0].audio_url).toContain(`${SIG}=stub`);
+    });
+  });
+
+  test('M4 an unexpected programming error is NOT softened: the read fails 500, generically, with no marker', async () => {
+    const { ep } = await episodeWithTake();
+    await withStudioOn(async () => {
+      // A TypeError is a mistake of ours, not a configuration fact. Swallowing
+      // it would turn a bug into a page that quietly plays nothing.
+      await withSigner(async () => { throw new TypeError("Cannot read properties of undefined (reading 'bucket')"); }, async () => {
+        const view = await asAdmin(ep, '/studio');
+        expect(view.status).toBe(500);
+        expect(view.body.data).toBeUndefined();
+        expect(view.body.error).toBe('Something went wrong. Nothing was changed.');
+        expect(JSON.stringify(view.body)).not.toContain('audio_unavailable');
+        expect(JSON.stringify(view.body)).not.toContain('bucket');
+      });
+    });
+  });
+
+  test('M5 a storage or credentials failure is not the recognised one: it still fails, and its internal message is not sent on', async () => {
+    const { ep } = await episodeWithTake();
+    await withStudioOn(async () => {
+      // Same status, different message: an unresolved credential chain, not a
+      // missing setting. Only the exact recognised pair is softened.
+      await withSigner(async () => {
+        const e = new Error('Could not load credentials from any providers');
+        e.status = 503;
+        throw e;
+      }, async () => {
+        const view = await asAdmin(ep, '/studio');
+        expect(view.status).toBe(503); // the status the thrower meant is kept
+        expect(view.body.data).toBeUndefined();
+        // ... but a 5xx message is internal: the client gets the generic line.
+        expect(view.body.error).toBe('Something went wrong. Nothing was changed.');
+        expect(view.body.error).not.toContain('credentials');
+        expect(JSON.stringify(view.body)).not.toContain('audio_unavailable');
+      });
+
+      // An S3 403 has no status of its own in the SDK's shape; it is not
+      // recognised either, so the request fails rather than returning a page
+      // that claims the audio is merely unconfigured.
+      await withSigner(async () => { throw Object.assign(new Error('AccessDenied'), { name: 'AccessDenied' }); }, async () => {
+        const view = await asAdmin(ep, '/studio');
+        expect(view.status).toBe(500);
+        expect(JSON.stringify(view.body)).not.toContain('audio_unavailable');
+      });
+    });
+  });
+
+  test('M6 an unauthorized request is refused before anything is signed, and is never told the audio is unavailable', async () => {
+    const { ep } = await episodeWithTake();
+    await withStudioOn(async () => {
+      let signs = 0;
+      await withSigner(async (key) => { signs += 1; return `https://s3.example/${key}?${SIG}=stub`; }, async () => {
+        const out = await request(app).get(`/api/v1/voice-studio/${ep}/studio`);
+        expect(out.status).toBe(401);
+        const viewer = await request(app).get(`/api/v1/voice-studio/${ep}/studio`).set('Authorization', `Bearer ${userToken}`);
+        expect(viewer.status).toBe(403);
+        const play = await request(app).get(`/api/v1/voice-studio/${ep}/playable`).set('Authorization', `Bearer ${userToken}`);
+        expect(play.status).toBe(403);
+        // The group check is middleware: it is settled before a row is read.
+        expect(signs).toBe(0);
+        for (const r of [out, viewer, play]) {
+          expect(JSON.stringify(r.body)).not.toContain('audio_unavailable');
+          expect(JSON.stringify(r.body)).not.toContain(SIG);
+        }
+      });
+      // And a refusal is still a refusal with no bucket at all: the softening
+      // cannot turn an authorization failure into a success.
+      await withSigner(async () => noBucket(), async () => {
+        const viewer = await request(app).get(`/api/v1/voice-studio/${ep}/studio`).set('Authorization', `Bearer ${userToken}`);
+        expect(viewer.status).toBe(403);
+        expect(viewer.body.data).toBeUndefined();
+      });
+    });
+  });
+
+  test('M8 the route sender: a recognised 503 keeps its status AND its message; an ordinary error is still a generic 500', async () => {
+    const ep = await makeEpisode();
+    await withStudioOn(async () => {
+      // The upload is where a missing bucket still surfaces as a request-level
+      // error: rawClipMedia.uploadFile calls requireAssetBucket, and
+      // createSource does not wrap that throw (it wraps only the probe). So
+      // this is the real path, not a contrived one. A fresh file each time:
+      // the key is the content's sha256, so a repeat would dedupe and return.
+      const send = async (ms) => {
+        const f = audioFile(ms);
+        return request(app).post(`/api/v1/voice-studio/${ep}/sources`)
+          .set('Authorization', `Bearer ${adminToken}`).field('kind', 'uploaded').attach('audio', f.path, 'line.wav');
+      };
+
+      studio.setMedia({ ...MEDIA, upload: async () => noBucket() });
+      try {
+        const res = await send(1200);
+        expect(res.status).toBe(503); // not flattened to 500 any more
+        expect(res.body.error).toBe(NO_BUCKET); // the setting is named, so it can be fixed
+      } finally { studio.setMedia(MEDIA); }
+
+      // An unrecognised 5xx: the status is kept, the message is not sent on.
+      studio.setMedia({ ...MEDIA, upload: async () => { const e = new Error('the S3 put failed from /srv/app/tmp'); e.status = 502; throw e; } });
+      try {
+        const res = await send(1300);
+        expect(res.status).toBe(502);
+        expect(res.body.error).toBe('Something went wrong. Nothing was changed.');
+        expect(res.body.error).not.toContain('/srv/app');
+      } finally { studio.setMedia(MEDIA); }
+
+      // And an error with no status at all is a 500, exactly as before.
+      studio.setMedia({ ...MEDIA, upload: async () => { throw new Error('something internal'); } });
+      try {
+        const res = await send(1400);
+        expect(res.status).toBe(500);
+        expect(res.body.error).toBe('Something went wrong. Nothing was changed.');
+      } finally { studio.setMedia(MEDIA); }
+    });
+  });
+
+  test('D5b: reads that carry no audio are unaffected by a missing bucket', async () => {
     const ep = await makeEpisode(beat(6, 'Lala: "Hi."'));
-    const prev = process.env.VOICE_STUDIO;
-    process.env.VOICE_STUDIO = 'on';
-    try {
+    await withStudioOn(async () => {
       await withNoBucket(async () => {
         // /summary and the approval history never sign: they carry no key.
-        expect((await request(app).get(`/api/v1/voice-studio/${ep}/summary`).set('Authorization', `Bearer ${adminToken}`)).status).toBe(200);
-        expect((await request(app).get(`/api/v1/voice-studio/${ep}/approvals/history`).set('Authorization', `Bearer ${adminToken}`)).status).toBe(200);
+        expect((await asAdmin(ep, '/summary')).status).toBe(200);
+        expect((await asAdmin(ep, '/approvals/history')).status).toBe(200);
         // The episode itself is untouched by any of this.
         const page = await request(app).get(`/api/v1/episodes/${ep}`).set('Authorization', `Bearer ${adminToken}`);
         expect(page.status).toBe(200);
         expect(page.body.script_revision).toBeDefined();
         // An episode with no takes has nothing to sign, so /studio still answers.
-        const view = await request(app).get(`/api/v1/voice-studio/${ep}/studio`).set('Authorization', `Bearer ${adminToken}`);
+        const view = await asAdmin(ep, '/studio');
         expect(view.status).toBe(200);
         expect(view.body.data.beats[0].lines).toHaveLength(1);
+        expect(JSON.stringify(view.body)).not.toContain('audio_unavailable');
       });
-    } finally {
-      if (prev === undefined) delete process.env.VOICE_STUDIO; else process.env.VOICE_STUDIO = prev;
-    }
+    });
   });
 
-  test('D5b: a missing bucket leaks no link and no key into the error body', async () => {
-    const ep = await makeEpisode();
-    const t = await takeAt(ep, 6, 0);
-    await approveTake(ep, t);
-    const prev = process.env.VOICE_STUDIO;
-    process.env.VOICE_STUDIO = 'on';
+  test('D5b: a missing bucket leaks no link, no key and no credential into any body or log line', async () => {
+    const { ep, take } = await episodeWithTake();
+    const spyErr = jest.spyOn(console, 'error').mockImplementation(() => {});
     try {
-      await withNoBucket(async () => {
-        const res = await request(app).get(`/api/v1/voice-studio/${ep}/playable`).set('Authorization', `Bearer ${adminToken}`);
-        expect(res.status).toBe(500);
-        const body = JSON.stringify(res.body);
-        expect(body).not.toContain(SIG);
-        expect(body).not.toContain('s3.example');
+      await withStudioOn(async () => {
+        await withNoBucket(async () => {
+          const res = await asAdmin(ep, '/playable');
+          expect(res.status).toBe(200);
+          const body = JSON.stringify(res.body);
+          expect(body).not.toContain(SIG);
+          expect(body).not.toContain('s3.example');
+        });
       });
-    } finally {
-      if (prev === undefined) delete process.env.VOICE_STUDIO; else process.env.VOICE_STUDIO = prev;
-    }
+      const logged = spyErr.mock.calls.flat().map(String).join(' ');
+      // One line per request, not one per take, and it names the setting only.
+      expect(logged).toContain(NO_BUCKET);
+      expect(logged).not.toContain(SIG);
+      expect(logged).not.toContain(take.source.s3_key || 'episodes/');
+    } finally { spyErr.mockRestore(); }
   });
 });
 

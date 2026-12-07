@@ -649,6 +649,46 @@ const SCRIPT = [
   const dialogueOf = async (ep) => (await svc.mixPlanOf(sequelize, { episodeId: ep })).mix.dialogue;
   const findingsOf = async (ep, prefix = 'dialogue') => (await svc.reviewReadiness(sequelize, { episodeId: ep })).findings.filter((f) => f.code.startsWith(prefix));
 
+  test('M1b D5b: with no bucket the edit still loads -- rows, beats and dialogue intact, only the take audio marked unavailable', async () => {
+    const w = await world({ script: VOICE_SCRIPT });
+    await fillBeats(w);
+    const a = await approvedTake(w.ep, 1, 0);
+    await placeLine(w, a, { anchor_kind: 'beat_start', anchor_beat: 1, offset_ms: 1500 });
+
+    const ok = await svc.loadEdit(sequelize, { episodeId: w.ep });
+    const keyed = Object.values(ok.edit.voiceTakes);
+    expect(keyed).toHaveLength(1);
+    expect(keyed[0].audio_url).toBe(await signedStub(keyed[0].s3_key));
+    expect(keyed[0].s3_key).toBeTruthy();
+
+    // Only assetBucket's own 503 is recognised, and it costs the audio alone:
+    // the edit's rows, beats and placements are not media.
+    const noBucket = () => { const e = new Error('No S3 bucket is set on the server (S3_PRIMARY_BUCKET)'); e.status = 503; throw e; };
+    const restore = {
+      async probeUrl(url) { if (!PROBES.has(url)) throw new Error(`ffprobe could not open ${url}`); return PROBES.get(url); },
+      url: signedStub,
+    };
+    svc.setMedia({ ...restore, url: async () => noBucket() });
+    try {
+      const out = await svc.loadEdit(sequelize, { episodeId: w.ep });
+      expect(out.edit_revision).toBe(ok.edit_revision);
+      expect(out.edit.beatModes).toEqual(ok.edit.beatModes);
+      expect(out.edit.beatDurations).toEqual(ok.edit.beatDurations);
+      expect(out.rows).toEqual(ok.rows); // every live row, unchanged
+      const take = Object.values(out.edit.voiceTakes)[0];
+      expect(take.audio_url).toBeNull();
+      expect(take.audio_unavailable).toBe('BUCKET_NOT_CONFIGURED');
+      // The durable reference stays: the render manifest is built from it.
+      expect(take.s3_key).toBe(keyed[0].s3_key);
+      // The mix plan still has its dialogue: it never needed a signed link.
+      expect(await dialogueOf(w.ep)).toHaveLength(1);
+
+      // Anything else still fails the read rather than quietly playing nothing.
+      svc.setMedia({ ...restore, url: async () => { throw new TypeError('bucket of undefined'); } });
+      await expect(svc.loadEdit(sequelize, { episodeId: w.ep })).rejects.toThrow(TypeError);
+    } finally { svc.setMedia(restore); }
+  });
+
   test('dialogue: beat-relative and absolute placements play the approved trim; unplaced approved lines block; line marks are refused', async () => {
     const w = await world({ script: VOICE_SCRIPT });
     await fillBeats(w);

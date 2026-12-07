@@ -46,6 +46,7 @@
 const crypto = require('crypto');
 const tl = require('../utils/editTimeline');
 const { scriptRevision } = require('../utils/scriptRevision');
+const { NO_BUCKET_MESSAGE } = require('./assetBucket');
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_CLIP_MS = 30 * 60 * 1000;
@@ -513,6 +514,28 @@ async function loadEdit(sequelize, { episodeId }, t = null) {
   return snapshotRead(sequelize, t, (tx) => loadEditIn(sequelize, episodeId, tx));
 }
 
+const isNotConfigured = (err) => err?.status === 503 && err?.message === NO_BUCKET_MESSAGE;
+
+// A signer for ONE read: `{ audio_url }` on success, exactly as before, and the
+// null-plus-marker pair for the recognised missing-bucket case only. Logged
+// once per read, with no key, URL or credential in the line.
+function takeSigner() {
+  let told = false;
+  return async (key) => {
+    const signed = media().url || ((k) => require('./rawClipMedia').signedUrl(k));
+    try {
+      return { audio_url: await signed(key) };
+    } catch (err) {
+      if (!isNotConfigured(err)) throw err;
+      if (!told) {
+        told = true;
+        console.error('[EpisodeEdit] dialogue audio cannot be served:', NO_BUCKET_MESSAGE);
+      }
+      return { audio_url: null, audio_unavailable: 'BUCKET_NOT_CONFIGURED' };
+    }
+  };
+}
+
 async function loadEditIn(sequelize, episodeId, t) {
   await episodeRow(sequelize, episodeId, t);
   const live = await liveRows(sequelize, episodeId, t);
@@ -520,9 +543,16 @@ async function loadEditIn(sequelize, episodeId, t) {
   // Each take carries the URL it plays from (P4), so the editor needs no second
   // list. The URL is a short-lived signed GET, computed on every read and never
   // stored: k.s3_key is the only durable reference.
-  const signed = media().url || ((key) => require('./rawClipMedia').signedUrl(key));
+  //
+  // One recognised failure is softened: the server having no asset bucket
+  // configured (assetBucket's 503, by its exact message). The edit's rows,
+  // beats and dialogue are not media and must survive a missing setting, so
+  // such a take comes back with audio_url null and an additive
+  // audio_unavailable marker. Anything else -- credentials, an S3 error, a
+  // mistake of ours -- is rethrown and still fails the request.
+  const sign = takeSigner();
   const withUrls = Object.fromEntries(await Promise.all(Object.entries(takes).map(
-    async ([id, k]) => [id, { ...k, audio_url: k.s3_key ? await signed(k.s3_key) : null }],
+    async ([id, k]) => [id, { ...k, ...(k.s3_key ? await sign(k.s3_key) : { audio_url: null }) }],
   )));
   // c1b: whether this server has the Gate 2a columns, so the editor offers only what it can save.
   return { edit_revision: await currentRevision(sequelize, episodeId, t), c1b: await c1bReady(sequelize, t), rows: live, edit: editFrom(live, withUrls) };

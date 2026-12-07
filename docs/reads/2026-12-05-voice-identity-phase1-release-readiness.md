@@ -15448,3 +15448,181 @@ Read-only on the metadata issue; the proposal above awaits approval. Two budget 
 mutation-checked; `prop-types` measured with a recommendation; rollback range corrected. Nothing
 deployed, merged, restarted; no AWS change, no fixture records, no migration. D1 closed, D2 closed,
 VP9 alpha verified. Production untouched. Phase 1C **NO-GO**.
+
+---
+
+## D5b metadata fix — implemented (Evoni's authorization, 2026-12-07)
+
+Authorized: the two route senders corrected with the tighter message rule; the recognised
+`BUCKET_NOT_CONFIGURED` signing failure no longer erases authorized beats, lines, approvals and
+take metadata; tests M1–M8. No merge, no deploy, no PM2 restart, no AWS change, no migration, no
+fixture records. Phase 1C **NO-GO**.
+
+### What changed (7 files)
+
+| file | change |
+|---|---|
+| `src/routes/voiceStudioRoutes.js` | `sendError`: a recognised `err.status` (400–599) is preserved; the **message** is passed on only when `status < 500` or it is exactly `NO_BUCKET_MESSAGE`; every other 5xx gets the existing generic line. `err.code` forwarded when present. |
+| `src/routes/episodeEditRoutes.js` | the same rule, same shape. |
+| `src/services/voiceStudioService.js` | `sourceUrl` replaced by `takeSigner()`, a **per-request** signer; `isNotConfigured` recognises **only** `status === 503 && message === NO_BUCKET_MESSAGE`. Wired at `listTakes` and `playableApprovals`. |
+| `src/services/episodeEditService.js` | the same `takeSigner()` beside `loadEditIn`, wired at the one signing site. |
+| `tests/integration/voiceStudio.integration.test.js` | M1, M2, M3, M4, M5, M6, M8 replace the three blast-radius tests whose 500/"fail whole" behaviour this change deliberately ends. 47 tests. |
+| `tests/integration/episodeEdit.integration.test.js` | M1b: the edit-side equivalent. 27 tests. |
+| `tests/integration/renderManifest.integration.test.js` | M7: the manifest is unchanged by a missing bucket. |
+
+No new endpoint, no new storage service, no signing abstraction, no migration. `s3_key` is
+untouched everywhere, `script_voice_clips.url` is untouched, `scriptVoiceClipsService` is
+deliberately **not** softened — it already answers a correct 503, and every row it returns *is*
+media, so there is no metadata there to preserve.
+
+### Why only one failure is recognised
+
+```js
+const isNotConfigured = (err) => err?.status === 503 && err?.message === NO_BUCKET_MESSAGE;
+```
+
+Two conditions, both from `assetBucket.requireAssetBucket`, which is the **only** thing that can
+fail before a signature is computed — presigning is a local SigV4 calculation, so S3's own
+authorization is evaluated at *fetch* time, never at sign time. A missing setting is a fact about
+this server, not about the caller's rights; everything else — credentials, an S3 error, a
+`TypeError` of ours — is rethrown and still fails the request. This is structural, not a promise:
+M4 and M5 fail if the predicate is widened, M1 and M2 fail if it is narrowed. Measured below.
+
+### Diagnostics (requirement 8)
+
+`takeSigner()` is created per request and closes over a `told` flag, so a 40-take episode logs
+**one** line, not forty:
+
+```
+[VoiceStudio] take audio cannot be served: No S3 bucket is set on the server (S3_PRIMARY_BUCKET)
+```
+
+The line names the setting and nothing else: no key, no URL, no credential. Asserted.
+
+### M1–M8 — commands and raw results
+
+```
+$ TEST_DATABASE_URL=postgres://postgres@localhost:5433/episode_metadata_test PGHOST=/tmp \
+    npx jest --runTestsByPath tests/integration/voiceStudio.integration.test.js
+Test Suites: 1 passed, 1 total
+Tests:       47 passed, 47 total
+
+$ ... --runTestsByPath tests/integration/episodeEdit.integration.test.js
+Tests:       27 passed, 27 total
+
+$ ... --runTestsByPath tests/integration/renderManifest.integration.test.js \
+      tests/integration/voiceSignedDelivery.integration.test.js \
+      tests/integration/episodeEditP4.integration.test.js \
+      tests/integration/voiceStudioIdentity.integration.test.js \
+      tests/integration/scriptVoiceClipsOwnership.integration.test.js \
+      tests/unit/services/signedDelivery.test.js
+Test Suites: 6 passed, 6 total
+Tests:       71 passed, 71 total
+```
+
+| test | what it proves |
+|---|---|
+| **M1** | no bucket → `/studio` **200**, both lines of the beat, `speaker_key`, `context_hash`, `summary.approvals = ['current']`, the take present with `audio_url: null` and `audio_unavailable: 'BUCKET_NOT_CONFIGURED'`. `/takes` the same. Bucket back → signed again, **no** marker. |
+| **M2** | no bucket → `/playable` **200**, the take flagged, **`s3_key` identical to the configured read**, `script_revision` and `held` identical. |
+| **M3** | bucket present → two reads `toEqual` each other, no `audio_unavailable` anywhere in `/studio` or `/playable`. |
+| **M4** | a `TypeError` from the signer → **500**, generic message, body contains neither `audio_unavailable` nor the word `bucket`. |
+| **M5** | `status 503` with a *different* message (`Could not load credentials…`) → **503 kept, message withheld**, no marker; an `AccessDenied` with no status → **500**, no marker. |
+| **M6** | signed out → **401**; a USER → **403** on `/studio` and `/playable`; the signer is called **0** times; no marker and no signature in any of the three bodies. Then, with no bucket at all, a USER is **still 403** — the softening cannot turn an authorization failure into a success. |
+| **M7** | (`renderManifest`) with the edit signer throwing, `manifest_sha256` is **identical**, the whole JSON is byte-identical, `assets['voice_source:…']` unchanged, and nothing matches `/X-Amz-\|signed-link\|audio_unavailable/`. The manifest resolves dialogue from the stored `s3_key` through `voiceTakesFor`, never through `loadEditIn`, which is the only place that signs. |
+| **M8** | the real upload path (`rawClipMedia.uploadFile` → `requireAssetBucket`, which `createSource` does not wrap): a recognised 503 → **503 with the setting named**; a 502 with an internal message → **502 with the message withheld** (`/srv/app` absent); an error with no status → **500** generic, as before. |
+| **M1b** | (`episodeEdit`) no bucket → `loadEdit` still resolves: same `edit_revision`, same `beatModes`, same `beatDurations`, **every live row `toEqual`**, the take `audio_url: null` + marker + its `s3_key`, and `mixPlan.dialogue` still has its one placement. A `TypeError` from the same signer still rejects. |
+
+Plus two kept from before: reads that carry no audio are unaffected; and no link, key or credential
+reaches any body or log line (now asserting the **one** log line, by content).
+
+### Mutation checks — a test that cannot fail proves nothing
+
+| mutation | result |
+|---|---|
+| `isNotConfigured = () => false` (the pre-fix behaviour) | **M1, M2** and the log test fail; M3–M8 pass |
+| `isNotConfigured = () => true` (recognise everything) | **M4, M5** fail; M1–M3, M6, M8 pass |
+| sender: `const tellable = true` (pass every message on) | **M8** fails |
+| sender: the status branch disabled (the pre-fix behaviour) | **M8** fails |
+
+Each mutation was reverted immediately and the suite re-run clean. M7 is a negative control and
+cannot be mutation-checked by construction — it asserts that nothing changes. It is not vacuous:
+the identical throwing signer *does* reject `loadEdit` in M1b, so the stub is proven live.
+
+### `/validate`
+
+```
+node scripts/validate-routes.js            → Async route handlers checked: 1602; Warnings: 14; exit 0
+bash scripts/lint-silent-catches.sh        → No new silent error handlers found; exit 0
+bash scripts/audit-cost-exposure.sh        → No uncontrolled cost patterns found; exit 0
+node scripts/check-root-junk.js            → exit 0
+check-schema-agreement (step 1)  → baseline: 131 entries, 0 new, 5 no longer occur; exit 0
+check-schema-agreement (step 2)  → baseline:  85 entries, 0 new, 0 no longer occur; exit 0
+npx eslint <the 4 backend files changed>   → exit 0, no findings
+node -c  <each backend file changed>       → clean
+```
+
+### `react/prop-types` — recorded as an accepted deviation (Evoni, 2026-12-07)
+
+Per the authorization: **no `prop-types` dependency, no new dependency, no change to any ESLint
+configuration.** The single new finding stands, re-measured against the pre-D5b baseline for the
+same file with the same config:
+
+```
+$ ESLINT_USE_FLAT_CONFIG=false npx eslint --no-eslintrc -c .eslintrc.json <file at facbde012>
+25 react/prop-types findings
+$ ESLINT_USE_FLAT_CONFIG=false npx eslint --no-eslintrc -c .eslintrc.json <file now>
+26 react/prop-types findings
+```
+
+Exactly **one** new finding, for the `onFailed` prop in `VoiceRecord.jsx`. It is a deviation from
+the rule and *not* from the repository's practice: **0 of 681** component files declare `propTypes`,
+and no gate reads the rule (CI lints `src/ tests/` only; `frontend-tests` runs `vitest` alone).
+
+### Rollback — re-verified against the branch as it now stands
+
+```
+$ git log --oneline facbde012..HEAD
+665845fac  D5b: test the two untested budget sites; metadata assessment
+4a2329f86  D5b review: restore a take's refresh budget when it plays through
+44d28ac6f  D5b: serve voice audio by one short-lived signed link
+$ git merge-base --is-ancestor facbde012 HEAD   → yes
+$ git rev-parse origin/claude/...               → 665845fac  (local == remote)
+```
+
+Exactly the D5b commits and nothing else; no unrelated commit has entered the range. With this
+commit it becomes four, all D5b. `facbde012` remains the verified pre-D5b baseline, and the range
+still contains no migration, workflow, dependency or configuration change.
+
+```bash
+git revert --no-commit facbde012..HEAD && git checkout HEAD -- docs/reads/
+```
+
+The `git checkout` is deliberate: revert the code, **keep** the evidence register, so the record of
+why it was rolled back survives the rollback.
+
+### Deviations and unresolved risks
+
+1. **`episodeEditService` was changed too**, not only `voiceStudioService` as requirement 3 names.
+   It is the same defect at the same kind of site (one unsignable key rejecting the promise that
+   carries the whole edit), it was the shape filed in the assessment, and M1b is its evidence.
+   Flagged because it is wider than the literal wording.
+2. **The frontend does not read `audio_unavailable` yet.** With no bucket the Voice Studio page now
+   loads and shows its beats, and pressing play gives the existing generic line ("This take's audio
+   can't be found."), not "the server has no bucket configured". The indicator is additive and
+   server-side only. A UI that names the cause is a separate, small frontend change; not in this
+   authorization, and I did not make it.
+3. **`audio_unavailable` is a new response field.** It is additive — absent on every successful
+   response (M3) — but any consumer doing an exact-shape comparison on a take would see it under a
+   missing bucket. No such consumer exists in this repo.
+4. **No production verification.** Everything here is local; the production box has not been read
+   or touched. PRE-1 (`command -v ffprobe` on the host) is still unmeasured, and D5b-prod P1–P3
+   remain open. The signer's real behaviour against the live bucket is still untested.
+5. **The 503 can no longer be observed on a Voice Studio read**, by design: those reads now succeed.
+   M8 therefore exercises the sender through the upload path. If a future read needs to fail with a
+   controlled 503 again, there is no longer a read that demonstrates it.
+
+### Standing
+
+Implemented and tested on `claude/voice-identity-phase1-release-readiness` only. Nothing merged,
+deployed or restarted; no AWS change, no migration, no fixture records. D1 closed, D2 closed, VP9
+alpha verified. Production untouched. Phase 1C **NO-GO**.
