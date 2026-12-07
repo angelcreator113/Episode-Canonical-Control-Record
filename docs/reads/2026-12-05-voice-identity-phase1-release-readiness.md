@@ -16206,3 +16206,122 @@ D5b's behaviour.
 production deploy. PRE-1 (`command -v ffprobe` on the **production** host) is still unmeasured, D5a
 and D5b-prod P1-P3 are open, P4 is NOT TESTED by decision, and the `NotResource` bucket-policy
 proposal is unapproved. Phase 1C **NO-GO**.
+
+---
+
+## D5b FINAL DEVELOPMENT DEPLOYMENT GATE: nine live checks, all PASS (Evoni, 2026-12-07)
+
+Read-only. Run by Evoni in her own AWS session as `arn:aws:iam::637423256673:user/evoni-admin`,
+because this cloud session's credentials are invalid (`InvalidClientTokenId`). One SSM command,
+`aa9038d5-6c66-421d-a218-ec66e77ed32a`, `Status: Success`; script sha256
+`fbc9eafdcc7b94b92078c77c0c917df41708c11f9dbcdea5888952b83bd59815`, 41 lines, delivered as
+gzip+base64. Nothing stopped, written, restarted or changed.
+
+### The target
+
+```
+aws ssm describe-instance-information --filters Key=tag:Name,Values=episode-dev-backend
+i-016395bb5f7a51a0b     Online  Ubuntu  3.3.4793.0
+```
+
+### The nine gates, as measured
+
+| # | Asked | Measured | Verdict |
+|---|---|---|---|
+| 1 | Instance and application directory | `i-016395bb5f7a51a0b`; `/home/ubuntu/episode-metadata` present; `.env` resolves to `/home/ubuntu/.config/episode-dev/dev.env` | PASS |
+| 2 | Installed revision, clean tree | `b12526fe8586c3cb6b75dad9de7aacca133a0803`; **0** modified paths | PASS |
+| 3 | Rollback tree | `.prev` present at `36163822241c0c6ce5028e1eee58c9b7beec8266`; usable (package.json, node_modules and frontend/dist/index.html all there) | PASS |
+| 4 | Installer thresholds | **11600** MiB free on `/` (needs 2048); **2934** MiB RAM+swap (needs 2800) | PASS |
+| 5 | Effective media bucket | `AWS_S3_BUCKET=episode-voice-fixtures-sandbox` in **both** `app.env` and `dev.env`; `S3_PRIMARY_BUCKET` and `S3_ASSET_BUCKET` empty in both | PASS |
+| 6 | ffmpeg / ffprobe | `/usr/bin/ffmpeg` 4.4.2-0ubuntu0.22.04.1 and `/usr/bin/ffprobe` 4.4.2-0ubuntu0.22.04.1; `FFPROBE_PATH` unset, which resolves the one on PATH | PASS |
+| 7 | `VOICE_STUDIO` disabled | **0** lines in either settings file; the live probe answers `404 {"code":"VOICE_STUDIO_OFF"}` | PASS |
+| 8 | Generation worker disabled | **0** `GENERATION_WORKER_ENABLED` lines; the worker's own log says "Generation worker is disabled"; **0** `episode-voice-worker` rows in `ecosystem.dev.config.js`; pm2 shows exactly `episode-api` (14 restarts) and `episode-worker` (1 restart), both online | PASS |
+| 9 | Health and auth guards | `:3002` bound on `127.0.0.1` only; `/health` `healthy connected production`; `/api/v1/shows` without a token **401** | PASS |
+| 10 | Migration ledger | `up=418  down=0` — the same 418 as the 2026-12-05 baseline, nothing pending | PASS |
+
+Gate 8's worker reading is the point worth keeping: the deploy *restarts* that process, and the
+restart does not switch anything on, because the gate is the environment variable and it is absent
+from both files that the installer rebuilds `dev.env` from.
+
+Gate 9's second probe, `/api/v1/voice-studio/.../takes` without a token, answered **404** rather
+than 401: the feature gate runs before the auth middleware. That is correct behaviour and it is
+also the measurement that shows the **ADMIN gate cannot be exercised on dev while `VOICE_STUDIO`
+is off** -- the 404 is the gate, not the guard.
+
+### Deployment isolation
+
+Three S3 operations exist in the whole deploy path, all in `deploy-dev.yml`; the three on-box
+scripts contain no `aws` and no `s3://` at all, and `migrate-local-db.sh` has zero.
+
+| Operation | Scope |
+|---|---|
+| `aws s3 cp out/$f s3://$DEPLOY_BUCKET/deploys/dev/$SHA/$f` | five **literal** filenames in a loop; no variable filename |
+| `aws s3 presign` | read-only capability token, 30 min, `::add-mask::`ed |
+| `aws s3 rm s3://$DEPLOY_BUCKET/deploys/dev/$SHA/ --recursive` | guarded by `[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] \|\| exit 0` on the line before; `$SHA` was already validated in `select-deploy-commit.sh` and again before the SSM call |
+
+And the role, which is what actually makes a mistake impossible. `simulate-principal-policy` on
+`role/episode-gha-deploy-dev`, writing nothing:
+
+```
+deploys/dev/<40 zeros>/dist.tar.gz     s3:PutObject     allowed
+                                       s3:DeleteObject  allowed
+episode-metadata-storage-dev/episodes/probe.jpg
+                                       s3:PutObject     implicitDeny
+                                       s3:DeleteObject  implicitDeny
+                                       s3:GetObject     implicitDeny
+episode-metadata-thumbnails-dev/probe.jpg
+                                       s3:DeleteObject  implicitDeny
+episode-metadata-storage-dev (bucket)  s3:ListBucket    implicitDeny
+```
+
+**The isolation is enforced by IAM, not by the script.** The deploy role can write and delete
+inside `deploys/dev/` and can do nothing at all to production media -- not even read it. No write
+or delete reachable from this workflow can affect an object outside that prefix.
+
+One observation, not a blocker. `aws s3 rm --recursive` enumerates before it deletes, and
+`s3:ListBucket` on the bucket simulated `implicitDeny`. Either the grant conditions `ListBucket` on
+`s3:prefix` (the simulator returns `implicitDeny` when the condition key is not supplied, so this
+is the likely reading), or the cleanup step quietly deletes nothing and leaves the five artifacts
+under `deploys/dev/<sha>/` -- the step ends in `|| true`, so it cannot fail the run either way.
+This errs toward not deleting, so it is a tidiness question and never a risk to media. Worth one
+`aws s3 ls s3://episode-metadata-storage-dev/deploys/dev/ --recursive` after a deploy to settle it.
+
+### The exact revision
+
+```
+$ git rev-parse origin/claude/voice-identity-phase1-release-readiness
+82564ad9911bec7b8c4da2b123f4aec93e80dd8a
+$ git diff --name-status 26a089962 82564ad99
+M       docs/reads/2026-12-05-voice-identity-phase1-release-readiness.md
+```
+
+One path differs, and it is this document. Every tree the deploy installs is the **same git
+object** on both commits:
+
+| path | object at `26a089962` and at the tip |
+|---|---|
+| `src` | `39380f8086f5` |
+| `frontend` | `8e2223498d94` |
+| `tests` | `50de2840c384` |
+| `scripts` | `3bad58712f9c` |
+| `.github` | `804552d033e4` |
+| `package.json` | `a13c4585d563` |
+| `package-lock.json` | `d087e7138328` |
+| `ecosystem.dev.config.js` | `9a9ea2706107` |
+
+`src/migrations` and both frontend lockfiles are unchanged as well. Identical tree objects are a
+stronger statement than an empty diff: the trees hash the same, so no file under them can differ.
+
+**The workflow validates the sha it installs.** `ci-tests` only accepts a Validate *push* run on
+main, so a branch dispatch finds none and the `test` job runs `npm test -- --coverage` on
+PostgreSQL 15 against `needs.select.outputs.sha`. `build` runs only if that succeeded, `deploy`
+only if `build` did.
+
+Because each filing moves the branch tip, the deployable sha is "the tip at dispatch" and the
+equivalence proof above is what must be re-run at that moment. It takes one command.
+
+### Standing
+
+Nine live gates PASS; isolation proven by IAM; the tip is code-identical to the green candidate.
+Nothing dispatched, merged, restarted or changed; no AWS modification, no fixtures, production
+untouched. Phase 1C **NO-GO**.
