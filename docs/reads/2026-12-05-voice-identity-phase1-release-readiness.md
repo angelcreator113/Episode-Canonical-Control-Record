@@ -16430,3 +16430,143 @@ database's migration and the tests, against the workflow's own PostgreSQL 15 ser
 in that file or any other is changed, and no test is skipped or weakened. It is not merged, and the
 D5b branch does not carry it.
 
+
+---
+
+## D5b development deployment: succeeded, and verified on the box (Evoni, 2026-12-07)
+
+**Deployed and running revision: `5cb756789dad23383dd8001dc4ec8132340bd0b2`.** That is the SHA
+installed at `/home/ubuntu/episode-metadata` on development instance `i-016395bb5f7a51a0b`. The
+commit that adds *this* section is a later, documentation-only commit on the same branch: it moves
+the branch tip past the deployed SHA and changes no application code, test, migration, dependency or
+runtime setting. Where the two differ, the deployed revision is the one above, not the branch tip.
+
+### The run
+
+GitHub Actions `Deploy to Development` (`.github/workflows/deploy-dev.yml`) run **47845321398**,
+dispatched once on `claude/voice-identity-phase1-release-readiness` with the `commit` input empty;
+`head_sha` `5cb756789dad2338`, conclusion **`completed success`**. Production `deploy.yml` was not
+used and has not run.
+
+| job | result | window |
+|---|---|---|
+| `select` | success | 14:43:43 → 14:43:53 |
+| `ci-tests` | success | 14:43:55 → 14:43:59 |
+| `test` | success | 14:44:02 → 15:23:50 (39m 48s) |
+| `build` | success | 15:23:52 → 15:24:34 |
+| `deploy` | success | from 15:24:36 |
+
+All eleven `deploy` steps concluded `success`, including step 8 "Cleanup S3 deploy objects".
+
+Before dispatch: the remote tip matched the expected SHA; `git status --porcelain` was empty; all ten
+tree objects were byte-identical to CI-green candidate `26a089962` (`src 39380f8086f5`,
+`frontend 8e2223498d94`, `tests 50de2840c384`, `scripts 3bad58712f9c`,
+`src/migrations 8c46836bfdd4`, `package.json a13c4585d563`, `package-lock.json d087e7138328`,
+`frontend/package.json 06ca6b542866`, `frontend/package-lock.json 053f4f0aa474`,
+`ecosystem.dev.config.js 9a9ea2706107`). Identical trees cannot hold differing files, which is a
+stronger statement than an empty diff. The only non-register difference from `26a089962` was
+`.github/workflows/deploy-dev.yml`, whose blob equals main's (`3d305bbc8d41`) — the merged PR #4021
+correction and nothing else.
+
+### The correction is proven at runtime
+
+Run 47818912341 had failed with 59 errors, every one
+`database "episode_metadata_test_migrations" does not exist`, because `deploy-dev.yml` lacked the
+provisioning step `validate.yml:129` has. This run:
+
+```
+[provision] creating episode_metadata_test_migrations on localhost:5432
+[provision] running migrations into episode_metadata_test_migrations
+[provision] episode_metadata_test_migrations ready: 242 tables
+
+PASS migrations tests/integration/voiceStudio.integration.test.js (28.893 s)
+PASS migrations tests/integration/lorePulseRename.integration.test.js
+PASS migrations tests/integration/episodeWardrobeMigration.integration.test.js
+PASS migrations tests/integration/migrationProjectIsolation.integration.test.js
+
+Test Suites: 1 skipped, 1311 passed, 1311 of 1312 total
+Tests:       49 skipped, 18295 passed, 18344 total
+Time:        2321.687 s
+```
+
+No failing suite. The counts are identical to Validate run 47807617999 on `26a089962`.
+
+### Post-deployment verification on the box
+
+Read-only, through Evoni's own AWS session (`arn:aws:iam::637423256673:user/evoni-admin`; the cloud
+session's credentials return `InvalidClientTokenId`). SSM `AWS-RunShellScript` CommandId
+`28eb3ea7-3b95-44ea-9c09-eb370857dee9`, `Status Success`, `ResponseCode 0`, script sha256
+`f0519be22282ba3dbcf64a96f4a10f19719861fabfdd42171b36316662c8a675` verified by the wrapper before
+execution, closing `DONE` line present. Raw output:
+
+```
+P1  instance: i-016395bb5f7a51a0b
+P1  installed: 5cb756789dad23383dd8001dc4ec8132340bd0b2   expected 5cb756789dad23383dd8001dc4ec8132340bd0b2
+P1  modified paths: 0
+P12 previous tree: b12526fe8586c3cb6b75dad9de7aacca133a0803   expected b12526fe8586c3cb6b75dad9de7aacca133a0803
+P12 stale trees (.next/.failed/.bad): none-if-empty
+P4  health: healthy connected production uptime 1320.294073892
+P5  bound on 3002: 127.0.0.1:3002
+P6  no token /api/v1/shows: 401
+P6  no token /api/v1/episodes: 401
+P7  dev.env AWS_S3_BUCKET: episode-voice-fixtures-sandbox
+P7  dev.env S3_PRIMARY_BUCKET:
+P7  dev.env S3_ASSET_BUCKET:
+P8  VOICE_STUDIO lines app.env/dev.env: 0 0
+P8  gate probe: 404 body: {"success":false,"error":"Voice Studio is not switched on","code":"VOICE_STUDIO_OFF"}
+P9  GENERATION_WORKER_ENABLED lines: 0 0
+P9  worker log says disabled: 1
+P9  voice-worker rows in ecosystem: 0
+P9  pm2: episode-api online restarts 14
+P9  pm2: episode-worker online restarts 1
+P10 ffmpeg: /usr/bin/ffmpeg ffmpeg version 4.4.2-0ubuntu0.22.04.1 Co
+P10 ffprobe: /usr/bin/ffprobe ffprobe version 4.4.2-0ubuntu0.22.04.1 C
+P11 migrations: up=418  down=0  (down must be 0)
+DONE read-only; nothing was stopped, written or changed.
+SCRIPT-RC=0
+```
+
+Every value matched its expectation. Three readings worth stating rather than leaving implied:
+
+- The **effective media bucket is `episode-voice-fixtures-sandbox`**, the private sandbox, not
+  production media. `S3_PRIMARY_BUCKET` and `S3_ASSET_BUCKET` are empty, which is the correct shape:
+  `assetBucket.js` reads `AWS_S3_BUCKET || S3_PRIMARY_BUCKET || S3_ASSET_BUCKET` and captures it at
+  module load, so the first wins. The deploy rewrites `dev.env` from the workflow's values, so this
+  was a fact the deploy could have changed; it did not.
+- **Voice Studio is off and the generation worker is disabled** by the *absence* of their settings
+  (`0 0` lines in both `app.env` and `dev.env`), not by an explicit `false`. The 404
+  `VOICE_STUDIO_OFF` is returned by `voiceStudioRoutes.js:53` *before* auth, so the ADMIN gate on
+  those routes is still unexercised while the flag is off — that remains untested, by decision.
+- `episode-api restarts 14` is cumulative over the box's life, not this deploy's; `startOrRestart`
+  increments it once. `episode-worker restarts 1` alongside a steady `online` is not a crash loop.
+
+`up=418 down=0` matches the pre-install preflight's `418 applied; 0 of this commit's still to apply`
+and the install's `pending before: 0 / MIGRATIONS OK: nothing pending; no migration run.` No
+migration ran against the development database.
+
+Rollback target: the previous tree at `/home/ubuntu/episode-metadata.prev` is
+`b12526fe8586c3cb6b75dad9de7aacca133a0803`, the base PR #4021 merged onto. No stray `.next`,
+`.failed` or `.bad` trees.
+
+### One item not verified
+
+**Whether the five temporary deployment artifacts under `s3://episode-metadata-storage-dev/deploys/dev/5cb756789dad…/` were removed is UNVERIFIED.** The workflow's "Cleanup S3 deploy objects" step
+concluded `success`, but that step runs `aws s3 rm --recursive … || true` with `--only-show-errors`,
+so its silence and its success are both compatible with a no-op. `aws s3 rm --recursive` enumerates
+before deleting, and the deploy role carries an implicitDeny on `s3:ListBucket`, so the delete may
+have found nothing to iterate. A single `aws s3 ls s3://episode-metadata-storage-dev/deploys/dev/
+--recursive` from an authorized session settles it; it has not been run. An `AccessDenied` on that
+listing would leave cleanup unverified rather than show that objects remain. No IAM or bucket-policy
+change is proposed for this. No media is at risk either way: the deploy role is denied Get, Put and
+Delete against production media objects, which IAM policy simulation established.
+
+### Standing
+
+Main's post-merge Validate run **47844391099** on `db4c94ff2697ebc7913a1263932b6dc535912a09` is
+`completed success`, all six jobs green, which makes `db4c94ff2` selectable by
+`select-deploy-commit.sh` as a future deploy or rollback target.
+
+Nothing merged into `main` from D5b. No production deployment. No manual PM2 action outside the
+workflow. No AWS or IAM change. No Voice Studio feature-flag change. No synthetic fixture records or
+uploads. Production untouched. Phase 1C remains **NO-GO**: D5a, D5b-prod P1-P3, PRE-1 and the
+remaining production gates are open, and P4 is NOT TESTED by decision.
