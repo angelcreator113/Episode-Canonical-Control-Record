@@ -20,6 +20,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 const pairKey = (id, url) => `${id}\u0000${url}`;
+// The take has no url. Two different facts, two different sentences: the first
+// is what the server reports as audio_unavailable 'BUCKET_NOT_CONFIGURED'; the
+// second is for a file that is genuinely absent, or absent for no stated
+// reason. Neither claims the stored object was checked -- nothing here checks it.
+const BUCKET_NOT_CONFIGURED = "Audio playback is temporarily unavailable because the server's media bucket is not configured. Your recording information is still saved.";
+const MISSING = "This take's audio can't be found.";
 // Two: one expiry recovered mid-session, and a second if the page is left open
 // long enough for the fresh link to expire too. Not unbounded.
 const MAX_REFRESH = 2;
@@ -49,10 +55,15 @@ export default function useAudition(onFailed = null) {
 
   useEffect(() => () => stop(), [stop]);
 
-  const play = useCallback((id, url, fromMs = 0, toMs = null) => {
+  const play = useCallback((id, url, fromMs = 0, toMs = null, unavailable = null) => {
     stop();
     setError(null);
-    if (!url) { setError("This take's audio can't be found."); return; }
+    // No url. The server says why when it knows why: a take whose audio could
+    // not be signed because this server has no media bucket configured is NOT
+    // a missing file, and telling the operator her recording is gone would be
+    // both wrong and alarming. Any other absent url keeps the old message --
+    // including one the server gave no reason for (Evoni, 2026-12-07).
+    if (!url) { setError(unavailable === 'BUCKET_NOT_CONFIGURED' ? BUCKET_NOT_CONFIGURED : MISSING); return; }
     let a = audioRef.current;
     if (!a) { a = new window.Audio(); audioRef.current = a; }
     a.src = url;

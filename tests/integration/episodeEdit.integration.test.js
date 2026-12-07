@@ -689,6 +689,65 @@ const SCRIPT = [
     } finally { svc.setMedia(restore); }
   });
 
+  test('M9b the edit sender: a recognised status is kept, a 5xx message and every internal code are withheld, the typed code is not', async () => {
+    const w = await world({ script: VOICE_SCRIPT });
+    await fillBeats(w);
+    await approvedTake(w.ep, 1, 0);
+    const prev = process.env.EPISODE_EDIT;
+    process.env.EPISODE_EDIT = 'on';
+    const restore = {
+      async probeUrl(url) { if (!PROBES.has(url)) throw new Error(`ffprobe could not open ${url}`); return PROBES.get(url); },
+      url: signedStub,
+    };
+    const read = () => request(app).get(`/api/v1/episodes/${w.ep}/edit`).set('Authorization', `Bearer ${adminToken}`);
+    try {
+      // With the signer working the read answers, so the failures below are the
+      // signer's and nothing else's.
+      expect((await read()).status).toBe(200);
+
+      // An unrecognised 5xx: the status the thrower meant is kept, its message
+      // and its code are not sent on. `code` here is a Node errno, a Postgres
+      // SQLSTATE or an SDK name -- internal detail (Evoni, 2026-12-07).
+      for (const spec of [
+        { status: 502, message: 'the S3 put failed from /srv/app/tmp', code: 'AccessDenied' },
+        { status: 500, message: 'select from voice_source_assets failed', code: '23505' },
+      ]) {
+        svc.setMedia({ ...restore, url: async () => { throw Object.assign(new Error(spec.message), { status: spec.status, code: spec.code }); } });
+        const res = await read();
+        expect(res.status).toBe(spec.status);
+        expect(res.body.error).toBe('Something went wrong. Nothing was changed.');
+        expect(res.body).not.toHaveProperty('code');
+        expect(JSON.stringify(res.body)).not.toContain(spec.code);
+        expect(JSON.stringify(res.body)).not.toContain('/srv/app');
+      }
+
+      // A 4xx keeps its message, as it always did, and still carries no code.
+      svc.setMedia({ ...restore, url: async () => { throw Object.assign(new Error('that edit is closed'), { status: 403, code: 'EACCES' }); } });
+      const forbidden = await read();
+      expect(forbidden.status).toBe(403);
+      expect(forbidden.body.error).toBe('that edit is closed');
+      expect(forbidden.body).not.toHaveProperty('code');
+
+      // An error with no status at all is still a generic 500.
+      svc.setMedia({ ...restore, url: async () => { throw new TypeError('bucket of undefined'); } });
+      const boom = await read();
+      expect(boom.status).toBe(500);
+      expect(boom.body.error).toBe('Something went wrong. Nothing was changed.');
+
+      // And the typed branch is untouched: EditError's code is public and the
+      // page reads it. A bad anchor is the nearest typed refusal on this router.
+      svc.setMedia(restore);
+      const r = (await read()).body.data.edit_revision;
+      const typed = await request(app).post(`/api/v1/episodes/${w.ep}/edit/dialogue`).set('Authorization', `Bearer ${adminToken}`)
+        .send({ edit_revision: r, approval_id: uuid(), association_id: uuid(), anchor_kind: 'line_start', anchor_ref: uuid() });
+      expect(typed.status).toBe(400);
+      expect(typed.body.code).toBe('BAD_ANCHOR');
+    } finally {
+      svc.setMedia(restore);
+      if (prev === undefined) delete process.env.EPISODE_EDIT; else process.env.EPISODE_EDIT = prev;
+    }
+  });
+
   test('dialogue: beat-relative and absolute placements play the approved trim; unplaced approved lines block; line marks are refused', async () => {
     const w = await world({ script: VOICE_SCRIPT });
     await fillBeats(w);

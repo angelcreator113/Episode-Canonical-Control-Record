@@ -15626,3 +15626,164 @@ why it was rolled back survives the rollback.
 Implemented and tested on `claude/voice-identity-phase1-release-readiness` only. Nothing merged,
 deployed or restarted; no AWS change, no migration, no fixture records. D1 closed, D2 closed, VP9
 alpha verified. Production untouched. Phase 1C **NO-GO**.
+
+---
+
+## D5b final corrections (Evoni, 2026-12-07)
+
+Two narrowly scoped corrections, approved after the verification report on `0b2f0ed0a`.
+
+### Correction 1 — no error code from the untyped branch
+
+`err.code` is removed from the newly introduced untyped status branch in both
+`voiceStudioRoutes.sendError` and `episodeEditRoutes.sendError`. The typed branches
+(`VoiceStudioError`, `EditError`) are untouched and still carry their codes, which every page
+reads. The reasoning, recorded: a typed error's `code` is an identifier written for a client; an
+untyped error's `code` is whatever threw it — a Node errno, a Postgres SQLSTATE, an SDK name — and
+that is internal detail. The earlier audit found **no** reachable error that sets both `.status`
+and `.code`, so this closes a seam rather than a leak.
+
+**M9** (`voiceStudio.integration.test.js`) and **M9b** (`episodeEdit.integration.test.js`) prove it
+through the real routes. Each walks four internal shapes — `ENOENT` on a 503, SQLSTATE `23505` on a
+500, `AccessDenied` on a 502, `SequelizeUniqueConstraintError` on a 409 — and asserts for each that
+the status is kept, the body has no `code` property, and the code string appears nowhere in the
+body. Then: the recognised 503 still names its setting with no code beside it; a 4xx still carries
+its own message; an error with no status is still a generic 500; and the typed branch still answers
+`BAD_KIND` / `BAD_ANCHOR` as it always did.
+
+Mutation-checked. Putting `...(err.code ? { code: err.code } : {})` back:
+
+```
+voiceStudioRoutes  → M9  ✕  Expected path: not "code" / Received value: "ENOENT"
+episodeEditRoutes  → M9b ✕  Expected path: not "code" / Received value: "AccessDenied"
+```
+
+### Correction 2 — the Voice Studio playback warning
+
+Four files, UI only, using the warning element and styling already on the page
+(`<p className="vs-warn" role="alert">`, `LineDetail.jsx:250` and `DialogueLibrary.jsx:346`):
+
+| file | change |
+|---|---|
+| `useAudition.js` | `play(id, url, fromMs, toMs, unavailable = null)`; the existing `!url` branch now chooses between two named constants. |
+| `BeatReview.jsx:174` | passes `t.audio_unavailable` |
+| `LineDetail.jsx:97` | passes `take.audio_unavailable` |
+| `DialogueLibrary.jsx:317` | passes `approved.audio_unavailable` |
+
+No new element, no new CSS, no new dependency, no layout change.
+
+```js
+const BUCKET_NOT_CONFIGURED = "Audio playback is temporarily unavailable because the server's media bucket is not configured. Your recording information is still saved.";
+const MISSING = "This take's audio can't be found.";
+```
+
+The wording is Evoni's, and deliberately claims nothing about the stored object: nothing in this
+path reads S3, so nothing here may say the audio was checked or is intact. It says only what is
+true — that playback is unavailable for a configuration reason, and that the take's record is
+saved. Any other absent url keeps the missing-file message, **including one the server gave no
+reason for**: an unrecognised marker is not treated as the bucket case.
+
+Seven tests, all passing:
+
+```
+$ npx vitest run src/components/VoiceStudio/useAudition.test.js
+  Tests  15 passed (15)          (4 new: the two messages, an unrecognised reason, a url that wins)
+$ npx vitest run src/pages/VoiceStudio.test.jsx
+  Tests  25 passed (25)          (3 new: both messages and silence on the page, end to end)
+```
+
+The page tests assert the text in the **existing** `role="alert"` element, that its class is still
+`vs-warn`, and that there is exactly one alert — so a new element or a second warning would fail.
+
+Mutation-checked three ways:
+
+| mutation | result |
+|---|---|
+| the branch always chooses `MISSING` (the pre-correction behaviour) | 2 failed / 13 passed |
+| the branch always chooses `BUCKET_NOT_CONFIGURED` | 1 failed / 14 passed |
+| `LineDetail.jsx` stops passing the fifth argument | 1 failed / 24 passed (page suite) |
+
+### Local checks on the corrected HEAD
+
+```
+voiceStudio.integration.test.js   48 passed, 48 total
+episodeEdit.integration.test.js   28 passed, 28 total
+frontend (11 affected suites)    110 passed, 110 total
+cd frontend && npx vite build     ✓ built in 19.15s, exit 0
+
+node scripts/validate-routes.js        → 1388 files scanned, Warnings: 14, exit 0
+bash scripts/lint-silent-catches.sh    → No new silent error handlers found
+bash scripts/audit-cost-exposure.sh    → No uncontrolled cost patterns found
+node scripts/check-root-junk.js        → exit 0
+check-schema-agreement (step 1)        → 131 entries, 0 new, 5 no longer occur
+check-schema-agreement (step 2)        → 85 entries, 0 new, 0 no longer occur
+npx eslint <the 2 route files>         → exit 0
+```
+
+`npx eslint frontend/src/components/VoiceStudio/useAudition.js` reports the one pre-existing
+`'window' is not defined` (the line moved from 57 to 68); the frontend has no ESLint config of its
+own, so the repo-root Node config applies to browser code. Unchanged in kind and count.
+
+### Episode Editor — correcting my own report
+
+My verification report said unavailable dialogue is "silently dropped from the preview with no
+message at all". **That was wrong, and I had not read the preview path when I wrote it.** Measured:
+
+- `editorModel.js:106-113` builds the dialogue block whatever `audio_url` is (`|| null`), so the
+  block is still **drawn on the dialogue lane**, and `EditorTimeline.jsx:180` gives a block with a
+  problem the `is-problem` class.
+- `previewPlan.js:144-146` (`eventSource`) returns
+  `{ url: null, missing: "The approved take's file is missing" }` for a dialogue event whose take
+  has no url. It is **not** omitted.
+- `EditorPreview.jsx:219` renders a `tle-monitor-sound` badge whose `title` lists
+  `${s.label}: ${s.missing}` for each unavailable sound.
+
+So the editor does surface it. **Pre-existing or a D5b regression?** The mechanism is pre-existing:
+`previewPlan.js` and that badge predate D5b, and before D5b a take with no `s3_key` already took
+exactly these paths. What D5b changed is **when** they trigger — pre-D5b `loadEditIn` used
+`publicUrl(k.s3_key)`, which never returned null for a take that had a key, so with no bucket the
+editor received a *dead but present* URL and failed at playback instead. Not a regression in the
+mechanism; a new trigger condition for it. Two real defects remain, both now visible:
+
+1. **The reason is wrong for this case.** It says "The approved take's file is missing" when the
+   file is fine and the server is misconfigured — the same inaccuracy correction 2 just fixed in
+   Voice Studio, still present here.
+2. **One genuine silent omission.** `EpisodeEditor.jsx:140` filters `.filter(([id, k]) => !known.has(String(id)) && k.audio_url)`,
+   which drops an **edit-only** take (one the edit names but `/playable` does not list) outright,
+   with no block and no badge. Pre-existing for a take with no `s3_key`; newly reachable for a take
+   that has one.
+
+### Proposed follow-up (not implemented; no Episode Editor file was touched)
+
+Smallest change that makes it accurate, with no change to the rendering pipeline or page
+architecture — it reuses the badge, the tooltip and the `is-problem` class already there:
+
+1. `previewPlan.js` `eventSource`, dialogue branch: when the take carries
+   `audio_unavailable === 'BUCKET_NOT_CONFIGURED'`, return that reason instead of "the file is
+   missing". One branch, one file. The new text flows automatically to `EditorPreview.jsx:219`.
+2. Carry the flag that far: `EpisodeEditor.jsx:141` maps takes into the media index field by field
+   (`{ approval_id, audio_url, beat_number, line_index }`), so `audio_unavailable` has to be added
+   there and `mediaIndex` has to keep it. One field in one object literal.
+3. For the silent omission, change `&& k.audio_url` to `&& (k.audio_url || k.audio_unavailable)` at
+   `EpisodeEditor.jsx:140`, so a flagged edit-only take reaches the index and gets a block and a
+   badge rather than vanishing.
+
+Roughly five lines across two files, all in `frontend/src/lib/` and `frontend/src/pages/`. It needs
+its own authorization and its own tests; I am not asking for it inside these corrections.
+
+### Rollback — reverified after committing
+
+See the range check printed with this commit. `facbde012` remains the verified pre-D5b baseline and
+the rollback is unchanged:
+
+```bash
+git revert --no-commit facbde012..HEAD && git checkout HEAD -- docs/reads/
+```
+
+### Standing
+
+Corrections implemented and tested on `claude/voice-identity-phase1-release-readiness` only.
+CI run `47734335888` establishes the full-suite result for `0b2f0ed0a`, **not** for this corrected
+HEAD; a fresh run is dispatched for it and its result is reported separately. Nothing merged,
+deployed or restarted; no AWS change, no migration, no schema change, no fixture records.
+Phase 1C **NO-GO**.

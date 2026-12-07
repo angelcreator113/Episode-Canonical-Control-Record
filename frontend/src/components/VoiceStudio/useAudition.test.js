@@ -222,6 +222,72 @@ describe('useAudition over signed links', () => {
     expect(onFailed).toHaveBeenCalledTimes(1);
   });
 
+
+  // ── The two no-url messages (Evoni, 2026-12-07) ───────────────────────────
+  //
+  // A take with no url is two different facts. The server now says which one it
+  // is: audio_unavailable 'BUCKET_NOT_CONFIGURED' means this server has no media
+  // bucket, not that the recording is gone. Telling the operator her take is
+  // missing when it is not is the thing these tests exist to prevent.
+
+  test('a take flagged BUCKET_NOT_CONFIGURED says playback is unavailable, not that the audio is missing', () => {
+    const { result } = renderHook(() => useAudition(vi.fn()));
+    act(() => result.current.play('take-1', null, 0, 2000, 'BUCKET_NOT_CONFIGURED'));
+    expect(result.current.error).toBe(
+      "Audio playback is temporarily unavailable because the server's media bucket is not configured. Your recording information is still saved.",
+    );
+    // Not the missing-file line, and no claim that the object itself was checked.
+    expect(result.current.error).not.toMatch(/can.t be found/);
+    expect(result.current.error).not.toMatch(/verified|intact|exists|confirmed/i);
+    // Nothing was played: no element made, nothing playing.
+    expect(made).toHaveLength(0);
+    expect(result.current.playingId).toBeNull();
+  });
+
+  test('a genuinely absent url keeps the missing-file message, with or without an unrecognised reason', () => {
+    const { result } = renderHook(() => useAudition(vi.fn()));
+
+    act(() => result.current.play('take-1', null));
+    expect(result.current.error).toBe("This take's audio can't be found.");
+
+    // A reason the page does not recognise is not treated as the bucket case.
+    act(() => result.current.play('take-1', null, 0, null, 'SOMETHING_ELSE'));
+    expect(result.current.error).toBe("This take's audio can't be found.");
+
+    act(() => result.current.play('take-1', undefined, 0, null, null));
+    expect(result.current.error).toBe("This take's audio can't be found.");
+    expect(made).toHaveLength(0);
+  });
+
+  test('a take that HAS a url is played as before, whatever the fifth argument says', () => {
+    const onFailed = vi.fn();
+    const { result } = renderHook(() => useAudition(onFailed));
+
+    // The flag is ignored when there is something to play: the url wins.
+    act(() => result.current.play('take-1', 'https://signed/ok', 500, 2000, 'BUCKET_NOT_CONFIGURED'));
+    expect(result.current.playingId).toBe('take-1');
+    expect(result.current.error).toBeNull();
+    expect(el().src).toBe('https://signed/ok');
+    expect(el().currentTime).toBeCloseTo(0.5, 3);
+    expect(el().play).toHaveBeenCalled();
+
+    // Ending still stops, and the error state is still clear.
+    act(() => el().onended());
+    expect(result.current.playingId).toBeNull();
+    expect(result.current.error).toBeNull();
+    expect(onFailed).not.toHaveBeenCalled();
+  });
+
+  test('the unavailable message is cleared by a later successful play', () => {
+    const { result } = renderHook(() => useAudition(vi.fn()));
+    act(() => result.current.play('take-1', null, 0, null, 'BUCKET_NOT_CONFIGURED'));
+    expect(result.current.error).toMatch(/media bucket is not configured/);
+    // The bucket is put back and the page re-read: the warning must not linger.
+    act(() => result.current.play('take-1', 'https://signed/fresh', 0, 2000));
+    expect(result.current.error).toBeNull();
+    expect(result.current.playingId).toBe('take-1');
+  });
+
   test('a signed link is never logged', async () => {
     const onFailed = vi.fn(async () => null);
     const { result } = renderHook(() => useAudition(onFailed));

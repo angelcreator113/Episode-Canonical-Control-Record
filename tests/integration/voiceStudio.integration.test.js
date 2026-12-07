@@ -1220,6 +1220,70 @@ const SCRIPT = [
     });
   });
 
+  test('M9 the untyped branch exposes no error code, however the thrower labelled it; the typed branch still carries its own', async () => {
+    const ep = await makeEpisode();
+    await withStudioOn(async () => {
+      const send = async (ms) => {
+        const f = audioFile(ms);
+        return request(app).post(`/api/v1/voice-studio/${ep}/sources`)
+          .set('Authorization', `Bearer ${adminToken}`).field('kind', 'uploaded').attach('audio', f.path, 'line.wav');
+      };
+
+      // An untyped error's `code` is whatever threw it. A Node errno, a Postgres
+      // SQLSTATE and an SDK name are all internal detail: the status is the
+      // answer, the code is not the client's business (Evoni, 2026-12-07).
+      const internal = [
+        { status: 503, message: NO_BUCKET, code: 'ENOENT' },
+        { status: 500, message: 'insert into voice_source_assets failed', code: '23505' },
+        { status: 502, message: 'the S3 put failed', code: 'AccessDenied' },
+        { status: 409, message: 'that take is already there', code: 'SequelizeUniqueConstraintError' },
+      ];
+      let ms = 1500;
+      for (const spec of internal) {
+        ms += 1;
+        studio.setMedia({ ...MEDIA, upload: async () => { throw Object.assign(new Error(spec.message), { status: spec.status, code: spec.code }); } });
+        try {
+          const res = await send(ms);
+          expect(res.status).toBe(spec.status); // the status it meant is still kept
+          expect(res.body).not.toHaveProperty('code');
+          const body = JSON.stringify(res.body);
+          expect(body).not.toContain(spec.code);
+          // And a 5xx that is not the recognised one still says nothing of itself.
+          if (spec.status >= 500 && spec.message !== NO_BUCKET) {
+            expect(res.body.error).toBe('Something went wrong. Nothing was changed.');
+          }
+        } finally { studio.setMedia(MEDIA); }
+      }
+
+      // The recognised 503 still names its setting, with no code beside it.
+      studio.setMedia({ ...MEDIA, upload: async () => noBucket() });
+      try {
+        const res = await send(1600);
+        expect(res.status).toBe(503);
+        expect(res.body.error).toBe(NO_BUCKET);
+        expect(res.body).not.toHaveProperty('code');
+      } finally { studio.setMedia(MEDIA); }
+
+      // A 4xx keeps its message, as before, and still no code from this branch.
+      studio.setMedia({ ...MEDIA, upload: async () => { throw Object.assign(new Error('that episode is closed'), { status: 403, code: 'EACCES' }); } });
+      try {
+        const res = await send(1700);
+        expect(res.status).toBe(403);
+        expect(res.body.error).toBe('that episode is closed');
+        expect(res.body).not.toHaveProperty('code');
+      } finally { studio.setMedia(MEDIA); }
+
+      // The typed branch is untouched: VoiceStudioError's code is deliberately
+      // public and every page reads it. createSource throws BAD_KIND for this.
+      const f = audioFile(1800);
+      const typed = await request(app).post(`/api/v1/voice-studio/${ep}/sources`)
+        .set('Authorization', `Bearer ${adminToken}`).field('kind', 'nonsense').attach('audio', f.path, 'line.wav');
+      expect(typed.status).toBe(400);
+      expect(typed.body.code).toBe('BAD_KIND');
+      expect(typed.body.error).toContain('"uploaded"');
+    });
+  });
+
   test('D5b: reads that carry no audio are unaffected by a missing bucket', async () => {
     const ep = await makeEpisode(beat(6, 'Lala: "Hi."'));
     await withStudioOn(async () => {

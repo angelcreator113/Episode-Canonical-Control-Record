@@ -86,10 +86,13 @@ function sendError(res, err, what) {
   console.error(`[VoiceStudio] ${what} failed:`, err.message);
   if (Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599) {
     const tellable = err.status < 500 || err.message === NO_BUCKET_MESSAGE;
+    // No `code` here. The typed branches above carry codes the client is meant
+    // to read; an untyped error's `code` is whatever threw it -- a Node errno, a
+    // Postgres SQLSTATE, an SDK name -- and that is an internal detail. Nothing
+    // reachable sets one today; this keeps it that way (Evoni, 2026-12-07).
     return res.status(err.status).json({
       success: false,
       error: tellable ? err.message : 'Something went wrong. Nothing was changed.',
-      ...(err.code ? { code: err.code } : {}),
     });
   }
   return res.status(500).json({ success: false, error: 'Something went wrong. Nothing was changed.' });
