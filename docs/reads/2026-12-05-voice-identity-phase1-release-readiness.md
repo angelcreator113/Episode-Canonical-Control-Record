@@ -16570,3 +16570,46 @@ Nothing merged into `main` from D5b. No production deployment. No manual PM2 act
 workflow. No AWS or IAM change. No Voice Studio feature-flag change. No synthetic fixture records or
 uploads. Production untouched. Phase 1C remains **NO-GO**: D5a, D5b-prod P1-P3, PRE-1 and the
 remaining production gates are open, and P4 is NOT TESTED by decision.
+
+---
+
+## Amendment: the one unverified item is now resolved -- S3 cleanup VERIFIED (Evoni, 2026-12-07)
+
+This amends the section above, "D5b development deployment: succeeded, and verified on the box",
+which recorded the temporary deployment artifacts as UNVERIFIED. They are now verified removed. That
+section is left as written; this is the later reading.
+
+`aws s3 ls s3://episode-metadata-storage-dev/deploys/dev/ --recursive` first returned no output with
+`exit=1`, which is ambiguous on its own: for `aws s3 ls`, exit 1 is the CLI's "no objects matched the
+path", but it is also what an error written to stderr would leave behind. Two explicit `s3api`
+reads settled it, both from `arn:aws:iam::637423256673:user/evoni-admin`:
+
+```
+$ aws s3api list-objects-v2 --bucket episode-metadata-storage-dev --prefix deploys/dev/ --query "KeyCount" --output text
+None
+exit=0
+
+$ aws s3api list-objects-v2 --bucket episode-metadata-storage-dev --max-keys 3 --query "KeyCount" --output text
+3
+exit=0
+```
+
+The first call **succeeded** -- `exit=0`, no `AccessDenied` -- and returned no keys under the prefix.
+`None` rather than `0` is the CLI rendering a field absent from the response: S3 returned no
+`Contents` at all. The second is the positive control, and it is what makes the first meaningful
+rather than merely silent: the same credential lists this bucket, so an empty answer for the prefix
+is an empty prefix and not a suppressed failure.
+
+Conclusion: the five artifacts of run 47845321398 under `deploys/dev/5cb756789dad.../`, and anything
+left by earlier development deploys, are gone. The prefix is empty. The earlier `exit=1` from
+`aws s3 ls` was genuine emptiness, not a hidden error.
+
+This also retires, for this purpose, the `s3:ListBucket` implicitDeny question raised against the
+deploy role: whether or not `aws s3 rm --recursive` could enumerate under that role, the prefix is in
+fact empty, so no artifact remains either way. No IAM or bucket-policy change was made or is
+proposed. Only counts were read; no key name, no object and no credential was printed.
+
+All thirteen post-deployment items are now answered. Nothing else about the deployment's standing
+changes: the deployed and running revision is still
+`5cb756789dad23383dd8001dc4ec8132340bd0b2`, this commit is documentation-only, and Phase 1C remains
+**NO-GO**.
