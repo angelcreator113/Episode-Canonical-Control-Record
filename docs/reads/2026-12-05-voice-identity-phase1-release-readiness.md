@@ -16325,3 +16325,108 @@ equivalence proof above is what must be re-run at that moment. It takes one comm
 Nine live gates PASS; isolation proven by IAM; the tip is code-identical to the green candidate.
 Nothing dispatched, merged, restarted or changed; no AWS modification, no fixtures, production
 untouched. Phase 1C **NO-GO**.
+
+---
+
+## D5b DEVELOPMENT DEPLOYMENT: DISPATCHED, AND NO DEPLOYMENT HAPPENED (Evoni, 2026-12-07)
+
+Run `47818912341`, `Deploy to Development`, dispatched on
+`claude/voice-identity-phase1-release-readiness` with the `commit` input empty, head_sha
+`1e70b58f0ce3835d4e1fac9a44a703e1a834867a`. It ended **failure** at the `test` job.
+**`build` and `deploy` were skipped: nothing reached the box.** No SSM command was sent, no S3
+object was written, nothing was stopped, installed or restarted. Production untouched. Phase 1C
+**NO-GO**.
+
+### The five pre-dispatch checks, all PASS
+
+| # | Asked | Measured |
+|---|---|---|
+| 1 | tip matches the authorized sha | `1e70b58f0ce3835d4e1fac9a44a703e1a834867a`, local HEAD equal to the remote tip |
+| 2 | equivalence with `26a089962` | one path differs, this document. Same git object on both commits for `src 39380f8086f5`, `frontend 8e2223498d94`, `tests 50de2840c384`, `scripts 3bad58712f9c`, `.github 804552d033e4`, `src/migrations 8c46836bfdd4`, `package.json a13c4585d563`, `package-lock.json d087e7138328`, `frontend/package.json 06ca6b542866`, `frontend/package-lock.json 053f4f0aa474`, `ecosystem.dev.config.js 9a9ea2706107` |
+| 3 | clean tree | 0 modified paths |
+| 4 | the workflow validates the sha it installs | no Validate push run on main for the tip, so `ci-tests.passed` false and the `test` job runs `npm test -- --coverage` on a checkout of `needs.select.outputs.sha` |
+| 5 | target | the workflow resolves tag `episode-dev-backend` and requires `Online`; the gate read minutes earlier returned exactly `i-016395bb5f7a51a0b Online` |
+
+No documentation commit was made between those checks and the dispatch.
+
+### What happened
+
+| job | result | timing |
+|---|---|---|
+| `select` | success | 12:19:43 - 12:19:54 |
+| `ci-tests` | success | 12:19:57 - 12:20:01 |
+| `test` | **failure**, step 8 "Run tests" | 12:20:03 - 13:23:31 |
+| `build` | skipped | — |
+| `deploy` | skipped | — |
+
+```
+Test Suites: 4 failed, 1 skipped, 1307 passed, 1311 of 1312 total
+Tests:       59 failed, 49 skipped, 18236 passed, 18344 total
+Time:        3719.564 s
+
+FAIL migrations tests/integration/voiceStudio.integration.test.js
+FAIL migrations tests/integration/lorePulseRename.integration.test.js
+FAIL migrations tests/integration/episodeWardrobeMigration.integration.test.js
+FAIL migrations tests/integration/migrationProjectIsolation.integration.test.js
+```
+
+### The diagnosis: a missing database, not a defect in the code
+
+Every one of the 59 failures carries the same message:
+
+```
+The migrations test database is not usable (database "episode_metadata_test_migrations" does not exist).
+  expected: episode_metadata_test_migrations on localhost:5432
+  create it with: npm run test:migrations:setup
+  These suites drop and recreate tables, so they are never run against the ordinary test database.
+    at Object.<anonymous> (tests/projects/migrationsAfterEnv.js:76:11)
+```
+
+236 "not usable" lines, 256 `does not exist`, and **zero assertion failures**: `grep "Expected:"`
+over the 38 MB job log returns nothing. The four failing files are **exactly** the `migrations`
+project's membership (`jest.config.js:65-74`: three `DESTRUCTIVE_SUITES` plus
+`MIGRATION_PROJECT_SELF_TEST`) and nothing else failed anywhere. One hundred per cent of one
+project, zero per cent of everything else, is the signature of a missing database.
+
+**The cause is a gap in the workflow, not in D5b:**
+
+```
+validate.yml:129:        run: npm run test:migrations:setup
+deploy-dev.yml:   no such line anywhere
+```
+
+Both workflows create `episode_metadata_test`; only `validate.yml` also provisions the second
+database the project requires, and the project refuses to start without it rather than falling
+back.
+
+**Why it had never shown.** A dispatch from main skips the `test` job whenever CI has already
+passed that commit, and both previous successful dev deploys were dispatched from main:
+
+| run | test | deploy |
+|---|---|---|
+| 47570103606 (`b12526fe`, 2026-12-05) | **skipped** | success |
+| 47044635949 (`36163822`, 2026-12-03) | **skipped** | success |
+
+A **branch** dispatch is the first thing that has ever executed that job.
+
+**D5b touched none of it.** `git diff facbde012 HEAD -- jest.config.js tests/projects/` is empty,
+and the other three failing suites are untouched by the branch.
+`voiceStudio.integration.test.js` is D5b-modified and passed its 48 tests both locally and in
+Validate run `47807617999` on this same tree, where that database exists.
+
+### The state of the box, unchanged
+
+The failure was on the GitHub runner, before the deploy job existed, so the dev box is exactly as
+the gate measured it: `b12526fe8586c3cb6b75dad9de7aacca133a0803` installed, `.prev` at
+`36163822241c0c6ce5028e1eee58c9b7beec8266`. **No rollback was needed and none was attempted** --
+the workflow's ordering is what guarantees that, not an intervention. Nothing was retried.
+
+### The fix, as its own change
+
+`claude/deploy-dev-migrations-db` from `b12526fe` (main's tip), commit `774f597d4`, **draft PR
+#4021** against `main`. One additive step in `deploy-dev.yml`, copied from `validate.yml`: the same
+command, the same `TEST_DATABASE_URL`, the same `NODE_ENV=development`, between the ordinary
+database's migration and the tests, against the workflow's own PostgreSQL 15 service. Nothing else
+in that file or any other is changed, and no test is skipped or weakened. It is not merged, and the
+D5b branch does not carry it.
+
