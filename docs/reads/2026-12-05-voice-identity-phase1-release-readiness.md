@@ -15243,3 +15243,208 @@ change. With that, I would recommend the branch for development-only deployment 
 
 Not deployed, not merged, no PR. PM2 untouched, AWS untouched, no fixture records, no migration,
 production untouched. D1 closed, D2 closed, VP9 alpha verified. Phase 1C **NO-GO**.
+
+---
+
+## D5b failure-handling assessment (2026-12-06) — read-only; one proposal for approval
+
+Evoni approved correcting the two route error senders, and asked for a focused assessment of the
+smallest way to keep authorized episode metadata when signing fails. **No code was changed for
+the metadata issue.** Two authorized items were done: the two missing budget tests, and the
+`react/prop-types` question. One earlier statement of mine was wrong and is corrected below.
+
+### Q2. Can `studioView` return beats, lines and approvals independently of signing? — YES
+
+Voice Studio signs in **one** place: `sourceUrl` (`voiceStudioService.js:1005`), reached from
+`listTakes:1020` and `playableApprovals:929`. Four signing call sites exist in the whole app:
+
+```
+src/services/voiceStudioService.js:1005   sourceUrl  <- the one Voice Studio funnel
+src/services/episodeEditService.js:523    loadEditIn
+src/services/scriptVoiceClipsService.js:132  shape
+src/services/rawClipMultipart.js          readLink (10 min, unrelated path)
+```
+
+Nothing about beats, lines, approvals or show characters passes through any of them. The signing
+is a per-row decoration applied *after* the rows are read, and it rejects the promise that carries
+them only because it is `await`ed inside the same `Promise.all`. So metadata independence needs no
+restructuring — only that one `await` stop throwing.
+
+### Q8 first, because it decides everything else: the render manifest does NOT sign
+
+I checked this before proposing anything, because a soft-fail that reached the manifest could make
+a **final render silently lose its dialogue** — the worst outcome available here.
+
+`renderManifestService.js:58` calls **`edit.voiceTakesFor`**, the raw row loader — *not*
+`loadEditIn`, which is the function that signs. It then builds `voiceSources` from **`k.s3_key`**
+(`:86`), and the service requires only `episodeEditService`, `renderManifest`, `overlayImages`
+(`:32-34`). **The manifest never signs, never reads `audio_url`, and is structurally unaffected.**
+Requirement 8 holds under any of the options below, for a reason stronger than care: the code path
+does not exist.
+
+### Q3/Q4. Explicit "media unavailable", without disguise and without breaking contracts
+
+**`audio_url: null` is already a supported value end to end** — I did not have to invent a
+representation, and this is why the minimal change is backend-only:
+
+| Consumer | Already does |
+|---|---|
+| `lib/previewPlan.js:146` | `take?.audio_url ? {url} : { url: null, missing: "The approved take's file is missing" }` |
+| `lib/teleprompterVoiceStudio.js:52-54` | `if (!t.audio_url …) notes.set(key, { state: 'missing', text: SILENT.missing })` |
+| `lib/editorModel.js:112` | `?.audio_url \|\| null` |
+| `pages/EpisodeEditor.jsx:140` | `.filter(([id, k]) => … && k.audio_url)` |
+| `useAudition.play` | `if (!url) setError("This take's audio can't be found.")` |
+
+`playableApprovals:929` already emits `null` when a take has no key, so null is in the contract
+today. In `listTakes` it is new in practice (`voice_source_assets.s3_key` is `NOT NULL`), but the
+type is unchanged and every reader above already branches on it.
+
+**Disguise is the real risk, and null alone would be disguise** — "the file is missing" is not
+"this server has no bucket configured". So the proposal adds an **additive** field, emitted **only**
+in the failure case, so the success-path payload is byte-identical (which matters: the existing
+`/playable` route test asserts `toEqual` on the whole object).
+
+### The proposal — 3 files, ~20 lines, no new endpoint, service or abstraction
+
+**(1) The two senders** (approved). Mirror the precedent already shipping at
+`scriptVoiceClipRoutes.js:63`, in `voiceStudioRoutes.sendError` (before `:81`) and
+`episodeEditRoutes` (before `:69`):
+
+```js
+if (err.status) return res.status(err.status).json({ success: false, error: err.message, ...(err.code ? { code: err.code } : {}) });
+```
+
+One caveat I will not hide: this exposes `err.message` for any error that happens to carry a
+`.status`, including a 5xx. The precedent sender already behaves this way. If you prefer the
+tighter form, the same two lines become `err.status < 500 || err.message === NO_BUCKET_MESSAGE`
+for the message and the generic text otherwise. **Say which; I recommend the tighter form.**
+
+**(2) `voiceStudioService.js` — the one funnel.** Replace `sourceUrl` with a version that catches
+**only** the measured configuration failure and nothing else:
+
+```js
+const { NO_BUCKET_MESSAGE } = require('./assetBucket');
+// Signing is a local computation over configuration: the only failure it has
+// is "this server has no bucket". That must not take the beats with it, and it
+// must not be disguised as a missing file either -- hence the explicit flag and
+// the log. Anything else is a programming error and is rethrown untouched.
+const isNotConfigured = (err) => err?.status === 503 && err?.message === NO_BUCKET_MESSAGE;
+const sign = async (key, report) => {
+  const signer = media().url || ((k) => require('./rawClipMedia').signedUrl(k));
+  try { return { audio_url: await signer(key) }; } catch (err) {
+    if (!isNotConfigured(err)) throw err;
+    report(err);
+    return { audio_url: null, audio_unavailable: 'BUCKET_NOT_CONFIGURED' };
+  }
+};
+```
+
+`listTakes:1020` and `playableApprovals:929` then spread `...(await sign(key, report))` in place of
+`audio_url: await sourceUrl(key)`, where `report` is a per-call closure that `console.error`s **once**
+per request, not once per take.
+
+**(3) `episodeEditService.js:523`** — the same two-line treatment at its single call site.
+
+`scriptVoiceClipsService` is deliberately **not** included: that path already answers a correct
+**503** naming the setting, and every row it returns *is* media, so there is no metadata to save.
+
+**What this deliberately does NOT catch.** If AWS credentials are absent, `getSignedUrl` rejects
+with a credentials error that has no `.status`, so it is **rethrown** and that read still fails
+whole. That is requirement 6 honoured over convenience: one measured failure is handled, and a
+second, differently-shaped misconfiguration is not silently absorbed on a guess. If you want it
+covered, it is one more clause — but I would rather measure it first than widen the catch blind.
+
+**Requirement 5 is structurally satisfied, not just intended.** Authorization is middleware
+(`...admin`) and runs before the handler, so the signer is never reached by an unauthorized
+request — already asserted by two passing tests. And presigning makes **no AWS call**: S3 evaluates
+authorization when the *browser* fetches the URL, not when it is signed. So no authorization
+failure can arrive at this catch to be converted into a 200.
+
+**Tests I would add** (for approval, not written):
+
+| # | Test |
+|---|---|
+| M1 | no bucket: `/studio` is **200**, beats and lines intact, every take `audio_url: null` + `audio_unavailable` |
+| M2 | no bucket: `/playable` 200, takes flagged, **`s3_key` still emitted** (R-C/manifest guard) |
+| M3 | bucket present: payload **byte-identical** to today (`toEqual`, no extra key) |
+| M4 | a non-config error (a thrown `TypeError`) still produces 500 and is **not** flagged |
+| M5 | a credentials-shaped error (no `.status`) is rethrown, not absorbed |
+| M6 | unauthorized still 401/403 with the signer never called, no `audio_unavailable` anywhere |
+| M7 | `renderManifestService` is unchanged with no bucket: manifest built from `s3_key`, hash stable |
+| M8 | the senders: a 503 stays 503; a plain error stays 500 with the generic message |
+
+**One optional follow-up, named and excluded:** with the flag present, the pages could say "this
+server has no media bucket configured" instead of "the file is missing". That is a frontend change
+and not needed for metadata preservation, so it is not in this proposal.
+
+**Verdict: small and localized.** 3 files, one of them a single function, no migration, no new
+endpoint, no storage or signing abstraction, no frontend change, manifest untouched. **No
+architectural dependency blocks it.**
+
+### The two previously untested budget sites — now tested (authorized)
+
+```
+frontend/src/components/Teleprompter/VoiceRecord.budget.test.jsx   NEW  6 tests
+frontend/src/pages/Teleprompter.signedRefresh.test.jsx             NEW  3 tests
+```
+
+Both are **mutation-checked**, because a test that cannot fail proves nothing. With the restore
+removed from each site:
+
+```
+VoiceRecord:         → expected "spy" to be called 3 times, but got 2 times
+TeleprompterReader:  → expected 3 to be 4
+Tests  2 failed | 7 passed (9)
+```
+
+Restored: `9 passed (9)`. Each file also covers the cap, the part-way-failure case that must *not*
+refill, and that no signed url reaches the log.
+
+### `react/prop-types` — measured, and I recommend leaving it
+
+```
+files declaring propTypes:   0
+component files:           681
+prop-types in package.json: NOT a dependency
+```
+
+The repo's convention **is not to use propTypes**; the rule yields 437 findings repo-wide, 26 in
+`VoiceRecord.jsx` alone, and **no gate reads it** (CI lints `src/ tests/` only). Every mechanism
+available is disproportionate: adding `propTypes` needs a **new dependency** and would make this
+the only such file of 681; an inline disable would sit on the destructure line and suppress **20**
+pre-existing findings, not my one. The smallest change consistent with the convention is therefore
+**none**, and I did not alter any ESLint configuration. Say the word and I will add the dependency
+and a `propTypes` block for this one file; I do not recommend it.
+
+### Rollback — my earlier range was WRONG
+
+I filed `git revert --no-commit 44d28ac6f..HEAD`. **That range excludes its left endpoint**, so it
+reverts only `4a2329f86` and leaves the entire signed-delivery change in place. A rollback run from
+my own instruction would have looked like it worked and done roughly half of nothing.
+
+Correct, and verified:
+
+```bash
+git revert --no-commit facbde012..HEAD   # == 44d28ac6f^..HEAD
+```
+
+Why that range is safe, and that it covers **only** D5b:
+
+- `git log --oneline facbde012..HEAD` → exactly **two** commits, `44d28ac6f` and `4a2329f86`, both D5b.
+- `git diff --name-only origin/main...facbde012` → **no code**, docs only. So the branch's entire
+  code delta *is* those two commits; nothing else rides along.
+- `git diff --name-only facbde012..HEAD | grep -E "migrations/|\.github/|package.json|ecosystem|\.env"`
+  → **NONE**. No migration, no workflow, no dependency, no configuration. Nothing to undo outside git.
+- Not deployed and not merged, so there is no `.prev` swap and no running tree to restore.
+- The D1 dev sandbox bucket is the only state outside git, and this change neither reads nor writes it.
+
+One caveat on that command: it also reverts this register file. **Revert the code and keep the
+register** — `git revert --no-commit facbde012..HEAD && git checkout HEAD -- docs/reads/` — so the
+record of why it was rolled back survives the rollback.
+
+### Standing
+
+Read-only on the metadata issue; the proposal above awaits approval. Two budget tests added and
+mutation-checked; `prop-types` measured with a recommendation; rollback range corrected. Nothing
+deployed, merged, restarted; no AWS change, no fixture records, no migration. D1 closed, D2 closed,
+VP9 alpha verified. Production untouched. Phase 1C **NO-GO**.
