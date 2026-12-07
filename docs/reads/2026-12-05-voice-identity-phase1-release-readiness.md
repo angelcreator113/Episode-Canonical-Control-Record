@@ -16036,3 +16036,173 @@ baseline is unchanged: `facbde012..HEAD` is seven commits, all D5b, all mine —
 `4a2329f86`, `665845fac`, `0b2f0ed0a`, `18faab386`, `622a20ec2`, `26a089962`. Nothing merged,
 deployed or restarted; no AWS change, no migration, no schema change, no fixture records. Phase 1C
 **NO-GO**.
+
+---
+
+## D5b DEVELOPMENT DEPLOYMENT PREFLIGHT (read-only; Evoni, 2026-12-07)
+
+Nothing was deployed, dispatched, restarted or changed. One limit up front: **this cloud session's
+AWS credentials are invalid** (`aws sts get-caller-identity` → `InvalidClientTokenId`, with the
+region given explicitly), so no live AWS or on-box reading was possible. Every environment and
+rollback fact below is either read out of the repository at `26a089962` or carried from a filed
+measurement, with its date. Nothing is re-measured against the box today, and that is itself a
+finding.
+
+### 1. The deployment target
+
+Two deploy workflows exist. **A workflow named "Deploy" is not development-only, and this one is
+production.**
+
+| | `.github/workflows/deploy.yml` — "Deploy" | `.github/workflows/deploy-dev.yml` — "Deploy to Development" |
+|---|---|---|
+| Environment | **production** (protected) | `development` |
+| Gate | `vars.DEPLOY_ENABLED == 'true'` **and** `github.ref == 'refs/heads/main'` | none in the file |
+| Commit | `inputs.expected_sha` must equal `github.sha`, i.e. the head of main at dispatch (D-21 pin) | the dispatched commit, or an `inputs.commit` that is on main and CI-verified |
+| Database | **RDS snapshot**, then `db:migrate` against production | the box's **local** Postgres only |
+| Could it deploy `26a089962`? | **No** — not on main | **only as the dispatched branch tip** (below) |
+
+Both are `active` in the Actions API; the "disabled_manually" note in the dev workflow's header is
+historic.
+
+**The dev target.** Instance by tag `Name=episode-dev-backend`, resolved through
+`aws ssm describe-instance-information` and required `PingStatus==Online`; the filed instance id is
+`i-016395bb5f7a51a0b`. Transport is SSM `AWS-RunShellScript` — zero inbound, no SSH, no security-group
+change. Runner auth is GitHub OIDC to `arn:aws:iam::637423256673:role/episode-gha-deploy-dev`; the
+workflow carries **no application secret**. Application directory `/home/ubuntu/episode-metadata`,
+rollback tree `/home/ubuntu/episode-metadata.prev`, settings
+`/home/ubuntu/.config/episode-dev/dev.env` (mode 600, symlinked as the app's `.env`).
+
+**Services stopped and restarted** (`scripts/dev-db/deploy-dev-box.sh`):
+`pm2 stop episode-api episode-worker` → install → `pm2 startOrRestart ecosystem.dev.config.js --only
+episode-api,episode-worker --update-env` → `pm2 save`. **nginx is never touched.** Both processes
+restart; see §2 on why that does not switch the generation worker on.
+
+**What it changes beyond code.**
+
+- *Environment variables:* `install-dev-app.sh` **rewrites** `dev.env` on every install, from
+  `app.env` plus `local-db.env`, filtering `^(#|$|DB_|DATABASE_URL|HOST=|NODE_ENV=)` and appending
+  `DB_SSL=false`, `HOST=127.0.0.1`, `NODE_ENV=production`. `AWS_S3_BUCKET` is **not** in that
+  filter and D1 step 3 appended it to `app.env` as well as `dev.env`, so the regenerated file keeps
+  the sandbox bucket. D1 survives the deploy.
+- *AWS permissions:* none. No IAM call anywhere in the path.
+- *Storage:* five objects written to `s3://episode-metadata-storage-dev/deploys/dev/<sha>/` and
+  removed at the end of the run (`aws s3 rm --recursive`, behind a 40-hex sha guard). Note that this
+  is the **same bucket that holds production media** (Finding 3, 2026-12-06) — a different prefix,
+  but the same bucket.
+- *Databases:* `db:migrate` against the box's local Postgres, before the tree swap. For this commit
+  it applies nothing: `git diff --diff-filter=A 26a089962 origin/main -- src/migrations` and its
+  reverse are both **empty**, and dev's ledger was measured complete against main's tip. No RDS
+  snapshot, no production database, no down-migration.
+
+**Can it deploy exactly `26a089962`?** Measured:
+
+```
+$ git rev-parse --short=12 origin/main            b12526fe8586
+$ git rev-list --count 26a089962..origin/main     0
+$ git rev-list --count origin/main..26a089962     106
+```
+
+Main's tip is the commit dev is running, and the branch is strictly ahead of it. So:
+
+- Via `inputs.commit`: **refused.** `select-deploy-commit.sh` requires the run be dispatched on
+  main *and* the commit be an ancestor of main with a green Validate **push** run. `26a089962` is on
+  neither.
+- Via a dispatch on the branch with `commit` empty: it deploys `github.sha`, the **branch tip at
+  dispatch**. That is now `34e0cd5e3` (the register commit), not `26a089962`. The two differ by one
+  file, `docs/reads/2026-12-05-…md`, and by nothing else — but the installed sha would not be the
+  tested one, and that must be said rather than smoothed over.
+- The `development` environment does **not** restrict to main: run on 2026-11-16 deployed
+  `claude/dev-integration` successfully. (The environment's protection rules themselves are not
+  readable through this session's proxy — this is inferred from run history, not from settings.)
+- The `ci-tests` lookup also wants a Validate **push** run on main for the sha, so on a branch
+  dispatch it finds none and the workflow **runs the full suite itself** on the sha it is about to
+  install. That is a feature here, not a cost: it is CI on the deployed commit.
+
+### 2. The environment
+
+All from filed measurements; **none re-measured today.**
+
+| Asked | Finding | Source |
+|---|---|---|
+| The effective dev media bucket | `AWS_S3_BUCKET=episode-voice-fixtures-sandbox`, appended to `app.env` **and** `dev.env`; `episode-api` restarted and healthy afterwards. Before D1 all three bucket variables were unset and `requireAssetBucket()` threw the 503 | D1 steps 3-4, 2026-12-06 |
+| Will signed Voice Studio GETs target the private sandbox? | **Yes, once the Voice Studio gate is on** — `assetBucket.js:14` resolves `AWS_S3_BUCKET` first, so every sign and every upload goes to `episode-voice-fixtures-sandbox`. That bucket was created with **all four Block Public Access settings ON** and default encryption. **But the gate is off:** `voiceStudioRoutes.js:53` requires `VOICE_STUDIO=on`, and dev answers `404 VOICE_STUDIO_OFF`. With the gate off, no Voice Studio request reaches the signer at all | D1 step 1, post-deploy baseline §F |
+| Does the dev role still have the intended restricted permissions? | `iam simulate-principal-policy`, writing nothing: `PutObject` **allowed** on the sandbox; `PutObject` and `DeleteObject` **implicitDeny** on `episode-metadata-storage-dev`; `DeleteObject` **implicitDeny** on the sandbox too; `GetObject` **allowed** on production media (so existing absolute preview URLs still render). The role can delete nothing anywhere | D1 acceptance A6-A8, 2026-12-06 |
+| ffmpeg / ffprobe | `ffmpeg version 4.4.2-0ubuntu0.22.04.1` and `ffprobe version 4.4.2-0ubuntu0.22.04.1`, installed and verified; D2 **CLOSED**. System binaries, outside both application trees, so a deploy cannot remove them. `FFPROBE_PATH` is unset, which resolves `ffprobe` on PATH — present now | D2 closure |
+| Is the generation worker still disabled? | **Yes, and the deploy does not change that.** The deploy restarts the `episode-worker` *process*, but the generation loop is gated by `GENERATION_WORKER_ENABLED === 'true'`, which is unset on dev; the process prints "Generation worker is disabled" and idles. `ecosystem.dev.config.js` defines no `episode-voice-worker` at all, so none can start | runbook line 65; baseline §B (two pm2 rows, no voice process) |
+
+Two caveats on that table. One: the A6 verdict is **PARTIAL** by its own author — the simulator
+proves the grant, not that the running process holds the value; only an object landing in the
+sandbox proves that, and that is the separately-authorized fixture test. Two: every line is at least
+a day old and this session cannot refresh any of it.
+
+### 3. Rollback readiness
+
+- **Pre-deployment revision:** last confirmed `b12526fe8586c3cb6b75dad9de7aacca133a0803`, clean
+  tree, with `episode-metadata.prev` holding `36163822241c0c6ce5028e1eee58c9b7beec8266`
+  (post-deploy baseline, 2026-12-05, measured by Evoni on the box). **Not re-measured today** — one
+  on-box read should confirm it before any dispatch, because the automatic rollback depends on
+  `.prev` existing.
+- **What is snapshotted, and where:** nothing in the database sense. The dev path takes **no RDS
+  snapshot**. The "snapshot" is the previous application tree, moved aside on the box's own disk as
+  `/home/ubuntu/episode-metadata.prev` and overwritten by each install. The S3 artifacts are
+  deleted at the end of the run.
+- **Does rollback restore code and runtime configuration?** Code, yes — a tree swap. Configuration,
+  **not by restoring it**: `dev.env` lives *outside* both trees and is regenerated from `app.env`
+  and `local-db.env`, which the deploy preserves. So the configuration comes back identical as long
+  as those two files are untouched, but it is reconstructed, not rolled back. Worth knowing because
+  a rollback would not undo a configuration change made between the two deploys.
+- **Automatic rollback inside the run:** if verification fails (`:3002` not loopback-only, `/health`
+  not healthy + connected + `environment: production`, or `GET /api/v1/shows` answering without a
+  token), `deploy-dev-box.sh` stops both processes, moves the new tree to `…​.failed`, puts `.prev`
+  back, restarts and re-verifies. A refused **preflight** is better still: it runs before anything
+  is stopped, so nothing changes at all.
+- **Does rollback need a database or storage operation?** **No.** This commit adds no migration, so
+  there is nothing to reverse and the preflight's "database ahead of the code" refusal cannot
+  trigger. This is materially better than the D1 situation, where two applied migrations left no
+  workflow path back.
+- **A later, deliberate rollback** is available through the workflow: dispatch on main with
+  `commit=b12526fe8586c3cb6b75dad9de7aacca133a0803`. Verified acceptable — Validate push run
+  `47546287791` on main has `Tests`, `Route Validation` and `Cost Exposure Audit` all **success**,
+  which is exactly what `select-deploy-commit.sh` requires.
+- **Voice Studio response contract during rollback:** nothing on dev consumes it, because the gate
+  is off. If it were on: rolling back from D5b returns `url` / `audio_url` to the stored unsigned
+  values and drops `audio_unavailable`, so a browser still holding a D5b page would receive unsigned
+  links. Stored rows are unaffected either way — D5b changed no write path, and
+  `script_voice_clips` rows carry both `s3_key` and `url` under old and new code alike.
+
+### 4. The proposed sequence
+
+Steps marked **W** write data or restart a service. Nothing below is authorized.
+
+| # | Step | W? |
+|---|---|---|
+| 0 | **Pre-dispatch read, on the box** (SSM, read-only): instance id; `.env` → `dev.env`; `git -C ~/episode-metadata rev-parse HEAD` and `status --porcelain`; that `episode-metadata.prev` exists; free disk ≥ 2048 MiB; RAM+swap ≥ 2800 MiB; `AWS_S3_BUCKET` present in `app.env`; the four flag lines absent; `/health`; the two gate probes | — |
+| 1 | **Predeployment snapshot** — there is none to take by hand. `.prev` *is* the snapshot and the installer creates it at the swap. The only preparatory act is confirming step 0's `.prev` and disk | — |
+| 2 | **Dispatch "Deploy to Development"** on `claude/voice-identity-phase1-release-readiness`, `commit` empty. It selects the branch tip, runs the full backend suite on that sha, builds the frontend on the runner, uploads five objects to `deploys/dev/<sha>/`, then by SSM: read-only preflight → `pm2 stop` → clone + `npm ci` + unpack dist + rewrite `dev.env` + `db:migrate` (nothing pending) → tree swap → `pm2 startOrRestart` → verify → `pm2 save` → delete the S3 objects | **W** |
+| 3 | **Health checks** — the workflow's own, which are the gate: loopback-only `:3002`, `/health` healthy + connected + `environment: production`, and an authenticated route refusing without a token. Then independently: the installed sha, `status --porcelain`, two pm2 rows, no voice process, `0` pending migrations | — |
+| 4 | **ADMIN-only Voice Studio route checks** — on dev today these can only confirm the **gate**: every `/api/v1/voice-studio/*` path answers `404 VOICE_STUDIO_OFF` whoever asks. The ADMIN gate itself (`authorize(['ADMIN'])` on studio, summary, playable, takes and every write) cannot be exercised until `VOICE_STUDIO=on` is set and `episode-api` restarted — a configuration change that needs its own authorization | — (**W** only if the flag is set) |
+| 5 | **Signed-delivery verification** — same dependency. With the gate off there is no signing path to exercise. With it on, the authorized mechanism is the D5b-dev fixture test against `episode-voice-fixtures-sandbox`, which is **separately authorized and not approved** (procedure F1-F6). The negative control needs nothing: with the gate on and the bucket *unset*, the metadata-preservation path returns `audio_url: null` with `audio_unavailable: 'BUCKET_NOT_CONFIGURED'` — and that is exactly what the integration tests already prove on a runner | **W** if a fixture object is written |
+| 6 | **Rollback if checks fail** — inside the run it is automatic (above). Afterwards: dispatch on main with `commit=b12526fe…`, or, if a dispatch is not possible, the manual tree swap on the box (`pm2 stop`, `mv episode-metadata episode-metadata.bad`, `mv episode-metadata.prev episode-metadata`, `pm2 start`). No database or storage step either way | **W** |
+
+### 5. Recommendation
+
+**GO for the dev deployment itself, with one correction and two limits** — Evoni's call either way.
+
+The correction: the workflow installs the **branch tip**, so dispatching now would install
+`34e0cd5e3`, not the tested `26a089962`. Cleanest options, in order: (a) accept `34e0cd5e3` on the
+measured ground that it differs from the tested commit by one documentation file and no application
+or test code; (b) dispatch after merging to main, then select `26a089962` explicitly — but the
+merge is its own authorization and this branch is 106 commits of register ahead of main; (c) hold
+and re-dispatch when the branch tip *is* the commit to deploy.
+
+The limits: items 4 and 5 of the sequence **cannot be completed on dev as it stands**, because
+`VOICE_STUDIO` is off. The deployment would install the signed-delivery code and prove it starts
+healthy; it would not demonstrate a signed GET, an ADMIN refusal, or the metadata-preservation
+behaviour against a real bucket. Those need the gate flipped and the fixture test, both separately
+authorized. A deployment report should say that plainly rather than call the deploy a validation of
+D5b's behaviour.
+
+**NO-GO for anything beyond the deploy**: no gate flag, no fixture object, no merge to main, no
+production deploy. PRE-1 (`command -v ffprobe` on the **production** host) is still unmeasured, D5a
+and D5b-prod P1-P3 are open, P4 is NOT TESTED by decision, and the `NotResource` bucket-policy
+proposal is unapproved. Phase 1C **NO-GO**.
