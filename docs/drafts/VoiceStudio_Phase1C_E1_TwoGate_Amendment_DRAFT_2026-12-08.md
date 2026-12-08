@@ -355,3 +355,395 @@ dialogue placed, no E2 performed, nothing deployed. This document stays in
 `docs/drafts/`: it is not filed, not merged, and mints no audit record.
 
 Phase 1C remains **NO-GO**.
+
+# §8. The attended two-gate window: what happened (MEASURED, 2026-12-08)
+
+Authorized by Evoni in session (*"Prime Studios — Authorize the attended two-gate
+E1 test"*). Executed from the Windows laptop at
+`C:\Users\12483\Projects\Episode-Canonical-Control-Record-1`, revision
+`9475b30c1`, `scripts/d5b/E1-window-v10.ps1` with `$AUTHORIZED_TO_RUN = $true`
+(`Get-FileHash` → `811375AEBCB9ACC334B7EB3CAD9EA10668EFE618CF394B901621812C3C9429A46`
+as reported, CRLF on disk), after `ps-parse-check.ps1` → `PARSE: OK` and both
+offline suites green (`test-twogate-decisions.ps1` 71/71,
+`test-twogate-payloads.ps1` 70/70).
+
+## §8.1 The window
+
+| | |
+| --- | --- |
+| failsafe armed | **2026-12-08 14:51:50 UTC** (09:51:50 local) |
+| failsafe expiry | **2026-12-08 15:51:50 UTC** (10:51:50 local) |
+| window closed by hand | **2026-12-08 15:08:47 UTC** (box clock, §9) |
+| instance | `i-016395bb5f7a51a0b`, SSM `Online 3.3.4793.0`, `us-east-1` |
+| caller | `arn:aws:iam::637423256673:user/evoni-admin` |
+| installed revision | `5cb756789dad23383dd8001dc4ec8132340bd0b2`, unchanged throughout |
+| last step reached | `token in memory`; the window stopped in PHASE 7 |
+
+## §8.2 The SSM calls — **ten**, not five
+
+Evoni's recovery instruction asked for five command IDs. The window issued
+**ten**. They are all recorded here rather than fitted to the number in the
+instruction.
+
+| # | role | CommandId | status |
+| --- | --- | --- | --- |
+| 1 | P1–P4, F1–F3, systemd, installed revision (read only) | `021151c6-501d-43d0-b592-7716465baa3e` | Success, rc 0 |
+| 2 | S1–S5 fixture state (read only) | `cd086336-99d8-45bb-a5fa-030fee7dc8a4` | Success, rc 0 |
+| 3 | write `/root/d5b-e1-twogate-failsafe.sh`, verify permissions and parse | `97191aa5-3adc-45e1-975f-f67b77901080` | Success, rc 0 |
+| 4 | arm two transient probe units at +90s | `b35c681b-9c66-47e9-b3dc-71dcdb7af3c2` | Success, rc 0 |
+| 5 | read the probe journal on a fresh connection | `caae21b4-9642-409f-a0b1-1b761c66cf9a` | Success, rc 0 |
+| 6 | arm `d5b-e1-twogate-failsafe` at +60 min | `7c006cf6-cf68-4ba7-b895-de7b510f3617` | Success, rc 0 |
+| 7 | **enable** `VOICE_STUDIO` and `EPISODE_EDIT` (one write, one restart) | `1586af8f-3805-4bd6-a8b7-46e6c8bccc8c` | **Failed, rc 11** |
+| 8 | `restore2.sh` (fail-closed, pre-state asserted) | `0dfd086c-69aa-43fd-862f-974d0cc42bfa` | **Failed, rc 10 (ABORTED)** |
+| 9 | `stageA-restore.sh` (unconditional fallback) | `0ecd515f-1e9c-4986-a60c-4cefd9535f49` | Success, rc 0 |
+| 10 | verify: both gates disabled, inventory, flags, health | `3d155cf9-c22a-4300-bf98-a219b2aea617` | Success, rc 0 |
+
+Three further IDs belong to the closure of §9.
+
+## §8.3 **The gates opened.** Both of them, for the first time in the programme
+
+This is the one genuinely new measurement of the window. From the enable
+payload's own output (call 7), raw:
+
+```
+== A1 pre-state (read only)
+   voice-studio gate before: 404 VOICE_STUDIO_OFF
+   episode-edit gate before: 404 EPISODE_EDIT_OFF
+   episode-api pid before: 368662
+== A3 append BOTH flags in ONE write (mode and owner untouched)
+   dev.env VOICE_STUDIO: 1 line(s), value 'on'
+   dev.env EPISODE_EDIT: 1 line(s), value 'on'
+   dev.env lines: 21 now, 19 in the backup (expect +2)
+== A4 restart episode-api ONLY
+   pm2: episode-api online restarts 29
+   episode-api pid after: 370601 (was 368662)
+== A6 BOTH gates after, with no token, and the RUNNING process environment
+   /voice-studio/:ep/studio no token: 401 AUTH_REQUIRED
+   /episodes/:ep/edit no token:       401 AUTH_REQUIRED
+   running process VOICE_STUDIO='' EPISODE_EDIT=''
+```
+
+Both gates sit **before** `requireAuth` (`voiceStudioRoutes.js:53-57`,
+`episodeEditRoutes.js:57`). While a gate is shut, an unauthenticated probe is
+answered **by the gate**: `404` plus that gate's own code. The same probe
+answering **`401 AUTH_REQUIRED`** means it passed the gate and reached
+`requireAuth`. `404 VOICE_STUDIO_OFF → 401 AUTH_REQUIRED` and
+`404 EPISODE_EDIT_OFF → 401 AUTH_REQUIRED`, on one restart, is the transition —
+and `/episodes/:ep/edit` had never been through it before. §3's reading of the
+second gate is now measured, not inferred.
+
+## §8.4 Enablement **validation** failed — the `/proc` regression
+
+The enable payload applied cleanly and then failed its own acceptance block,
+on exactly two assertions:
+
+```
+test "$PVS" = on || OK=0
+test "$PEE" = on || OK=0
+```
+
+`src/app.js:9` is `require('dotenv').config()`. dev.env is read at **runtime**
+into `process.env` in memory, so a flag set that way can **never** appear in
+`/proc/<pid>/environ`, which records only the exec-time environment. The
+payload's own output shows it: `running process VOICE_STUDIO='' EPISODE_EDIT=''`,
+`PROC-VS|`, `PROC-EE|` — empty while both routes answered `401`.
+
+Those two tests were **unsatisfiable**. The window was guaranteed to fail its
+own enablement check however well the gates opened, and it did. Nothing about
+the box, the gates, the write, the restart or the restoration misbehaved; the
+defect was in the acceptance condition, authored for this revision. The three
+`orig-1gate-*.sh` bodies contain **no** `/proc` assertion, so it was introduced
+in the two-gate revision, not inherited.
+
+The same defect had a quieter mirror: `test -z "$PVS"` in the restore body is
+**unfalsifiable**, so the assertion "restoration reached the running process"
+had been passing **vacuously** in every run of the programme so far. Evoni's
+correction — that the per-gate HTTP checks are the authoritative restoration
+evidence — is what kept the restoration verdict meaningful.
+
+## §8.5 **Both gates were restored.** The recovery chain, in order
+
+1. **The enable payload restored itself** (A8), from `dev.env.pre-d5b-twogate`:
+   `VOICE_STUDIO lines: 0  EPISODE_EDIT lines: 0`, `diff` against the backup
+   empty, `voice-studio gate restored: 404 VOICE_STUDIO_OFF`,
+   `episode-edit gate restored: 404 EPISODE_EDIT_OFF`, `/health: 200`,
+   `TWOGATE-RESULT=FAILED-RESTORED`, `SCRIPT-RC=11`.
+2. **`restore2.sh` aborted, fail-closed and correctly** (call 8): by then the
+   flags were already gone, so its pre-state assertion did not hold —
+   `ABORT: expected exactly 1 VOICE_STUDIO line in dev.env, found 0 -- not a clean two-gate state; use the unconditional rollback`,
+   `RESTORE2-RESULT=ABORTED-NO-CHANGE`, `SCRIPT-RC=10`. It changed nothing.
+   This is the designed behaviour, not a failure of the step.
+3. **The unconditional fallback ran** (call 9) and confirmed:
+   `RESTORE2-RESULT=DISABLED-CONFIRMED`, `SCRIPT-RC=0`,
+   `retained Stage A backup still present and never written: yes`.
+4. **Independent verification** (call 10): `AFTER-DEV-VS|0`, `AFTER-DEV-EE|0`,
+   `AFTER-APP-VS|0`, `AFTER-APP-EE|0`, `DEVENV-STAT|ubuntu:ubuntu|600`,
+   `DEVENV-LINES|19`,
+   `DEVENV-FP|f4840e3b60bb419d8c1420c5ab010d0a11818138f4ab1e022e7cfd6e9db58612`,
+   `AFTER-VS|404|VOICE_STUDIO_OFF`, `AFTER-EE|404|EPISODE_EDIT_OFF`,
+   `VERIFY-GATE=DISABLED-CONFIRMED`, `VERIFY-GATE-EE=DISABLED-CONFIRMED`,
+   `/health: 200 healthy connected`, `VOICEWORKER-ONLINE|0`,
+   `WORKER-SAYS-DISABLED|1`, `AFTER-BACKUP-RETAINED|yes`,
+   `AFTER-FAILSAFE-RETAINED|yes`. The restoration verdict read
+   `confirmed -- both gates closed and dev.env byte-identical to the baseline`,
+   and both routes were also 404 with their own codes **as ADMIN**.
+
+dev.env is byte-identical to the pre-window baseline: 19 lines,
+`ubuntu:ubuntu|600`, fingerprint `f4840e3b…`. `app.env` was never touched
+(`8083256607b482b0f2b59eaf0c2c64a906cf81efa03ea9913f4b24494ae2dd33` before and
+after).
+
+## §8.6 The one failed restoration assertion: restart count
+
+```
+   process inventory preserved                           : False
+     episode-api restarts moved by 3 (expected 0..2)
+```
+
+`episode-api` went 28 → 31. The three are accounted for exactly:
+
+| restart | cause |
+| --- | --- |
+| 29 | the enable payload's A4, the one restart it is allowed |
+| 30 | the enable payload's **A8 self-restore** after its own check failed |
+| 31 | the **unconditional rollback** (call 9) |
+
+`restore2.sh` aborted before writing anything, so it restarted nothing. No
+unexplained restart occurred; the window's tolerance of `0..2` simply did not
+model its own recovery chain. `episode-worker` stayed `online` with restarts 1
+throughout, and `episode-voice-worker` was absent the whole time. Because this
+assertion did not pass, the window took its designed conservative branch — it
+left the failsafe armed and declared the state an unresolved incident — which
+is what §9 closes.
+
+## §8.7 What the window did **not** do
+
+- **No dialogue was placed.** `initial edit_revision` and
+  `final edit_revision` are both empty; `placement item_id` is empty. The
+  window stopped at `token in memory`, before any placement step.
+- **No Save Draft.** `POST /versions : NOT PERFORMED (unauthorized)`.
+- **No E2.** `E2 : NOT PERFORMED (unauthorized)`.
+- **Playback remains NOT TESTED.** The Editor was never opened in a browser;
+  no audio was played; §6 stands.
+- Nothing was deployed, no migration ran, no database write was made.
+
+## §8.8 A measurement worth keeping: the failsafe mechanism works
+
+PHASE 5 armed two transient probe units at +90s, the laptop detached, and the
+journal was read back on a fresh connection (calls 4 and 5): the timer fired
+**with no client attached**, ran **as root**, and the unit itself confirmed the
+wrapper's own sha256 `8ff73bda534a97345e1b0cb44c1c9639c450f1983b702516f9450a5cff640823`.
+The unattended restoration path is therefore proven on the box, independently
+of whether it was ever needed.
+
+## §8.9 Residue left on the box, deliberately
+
+| path | state |
+| --- | --- |
+| `/root/d5b-e1-twogate-failsafe.sh` | present, `root:root 700`, 3448 bytes — **not** deleted |
+| `dev.env.pre-d5b-twogate` | present, this window's backup |
+| `/root/d5b-e1-failsafe.sh` | retained one-gate failsafe, untouched |
+| `dev.env.pre-d5b-stageA` | retained Stage A backup, untouched and never written |
+| fixture rows | unchanged; no cleanup performed |
+
+## §8.10 Status of each thing Evoni asked to be distinguished
+
+| | |
+| --- | --- |
+| gates opened successfully | **YES** — both, `404` + own code → `401 AUTH_REQUIRED`, §8.3 |
+| enablement validation failed | **YES** — two unsatisfiable `/proc` assertions, §8.4 |
+| both gates restored | **YES** — confirmed independently, unauth and as ADMIN, §8.5 |
+| timer status | armed at verification (`VERIFY-TIMER-TWOGATE-ACTIVE|active`); **closed in §9** |
+| dialogue placement | **NONE** |
+| Save Draft / E2 | **NEITHER PERFORMED** |
+| playback | **NOT TESTED** |
+
+The execution authorization is spent. `$AUTHORIZED_TO_RUN` is `$false` again.
+
+# §9. Closure of the window: the timer (MEASURED, 2026-12-08)
+
+Authorized by Evoni as Priority 1 of the recovery decision: a narrowly scoped
+check of that exact timer and the established restoration baseline, then the
+existing reviewed timer-clear procedure against **only**
+`d5b-e1-twogate-failsafe`, with the result inspected rather than assumed, and
+**without** restarting the API to obtain another confirmation.
+
+## §9.1 What ran
+
+`scripts/d5b/CLOSE-twogate-timer-v1.ps1` at revision `591b4566d`
+(LF `eb62a1bb85a4338a383aa3e98b0c4f014ab4410fc705c47d1488b7b4247ec017`,
+CRLF `9f88fbabf21dbf8a7a624c5f6e4935500e059a7e365de8148992d0ed6b8aab2f`),
+`PARSE: OK`. It does not carry its own clear procedure: it extracts the
+`$CLEAR` here-string **verbatim at runtime** from `E1-window-v10.ps1`
+(`extracted 4097 chars`), checks its nine markers, substitutes the unit name,
+and dies if the retained unit name appears anywhere in the result —
+`substituted: it names d5b-e1-twogate-failsafe only; the retained unit
+d5b-e1-failsafe does not appear`. Note that `d5b-e1-twogate-failsafe` does
+**not** contain `d5b-e1-failsafe` as a substring, so the protection is
+word-boundary anchored.
+
+Three SSM calls: `56ee72a0-00e3-4b6c-b7df-b6210f89f3fb` (read only),
+`847a763f-eadd-48c8-a532-f83fdf9c45ca` (the clear),
+`c977a146-2298-4551-aaa5-89370d3c3e59` (independent confirmation, read only).
+
+## §9.2 The baseline still held, before anything was changed
+
+```
+HEALTH|200
+GATE-VS|404|VOICE_STUDIO_OFF
+GATE-EE|404|EPISODE_EDIT_OFF
+AUTH-GUARD|401
+DEVENV-FP|f4840e3b60bb419d8c1420c5ab010d0a11818138f4ab1e022e7cfd6e9db58612
+DEVENV-LINES|19
+DEVENV-STAT|ubuntu:ubuntu|600
+FLAG-VS|0   FLAG-EE|0   FLAG-VS-APP|0   FLAG-EE-APP|0
+BACKUP-RETAINED|yes   FAILSAFE-RETAINED|yes
+NOW|2026-12-08 15:08:47 UTC
+```
+
+## §9.3 **The timer never fired**
+
+```
+T-LOADSTATE|loaded
+T-ACTIVE|active
+S-ACTIVE|inactive
+T-NEXT-MONO|1month 2d 11h 2min 37.542026s
+T-LAST-TRIGGER|
+S-RESULT|success
+S-NEXECS|0
+JRNL|-- No entries --
+```
+
+It was caught **15:08:47 UTC against a 15:51:50 UTC expiry**, with about 43
+minutes to spare. The evidence that it had not run is the **conjunction** of an
+empty `LastTriggerUSec`, `NExecs 0` and an empty journal. `S-RESULT|success` is
+**not** evidence of anything: `success` is the default a systemd unit carries
+before it has ever run, and reading it as "it ran and succeeded" would have been
+a wrong conclusion in the one direction that matters here.
+
+`RETAINED-T-ACTIVE|inactive` confirms the retained one-gate timer was not armed,
+as §7 required.
+
+## §9.4 The clear, and its independent confirmation
+
+```
+CLEAR-STOP-RC|0
+CLEAR-LOADSTATE|not-found|rc=0
+CLEAR-TIMER-ACTIVE|inactive|rc=3
+CLEAR-SERVICE-ACTIVE|inactive|rc=3
+CLEAR-NEXT-MONO|infinity|rc=0
+CLEAR-ARMED-COUNT|0|rc=0
+retained file: -rwx------ 1 root root 3448 Dec  8 14:48 /root/d5b-e1-twogate-failsafe.sh
+CLEAR-DONE
+```
+
+and, on a separate read-only call afterwards:
+
+```
+AFTER-T-LOADSTATE|not-found    AFTER-T-ACTIVE|inactive    AFTER-S-ACTIVE|inactive
+AFTER-T-NEXT-MONO|infinity     AFTER-T-NEXT-REAL|         AFTER-T-LISTED|0|rc=0
+AFTER-RETAINED-LISTED|0        AFTER-RETAINED-ACTIVE|inactive
+AFTER-RETAINED-FILE|yes        AFTER-TWOGATE-FILE|yes
+AFTER-GATE-VS|404|VOICE_STUDIO_OFF
+AFTER-GATE-EE|404|EPISODE_EDIT_OFF
+AFTER-HEALTH|200
+```
+
+`not-found` is the strong answer: the transient unit is gone from systemd
+altogether, not merely idle. `is-active` alone could not have settled this,
+because it returns `inactive` for a unit that has never existed. `infinity` for
+the next monotonic activation and 0 timers listed mean **nothing is pending**.
+
+`episode-api` was **not** restarted by this script, as instructed — the gate
+confirmations are fresh HTTP reads of the already-running process.
+
+**WINDOW CLOSED.** Timer inactive, nothing pending, both gates disabled, both
+failsafe files retained on purpose.
+
+# §10. The corrected procedure, prepared offline and NOT executed
+
+Prepared under Priority 2 of the recovery decision at `9a21e0511`. Nothing in
+this section has been run against the box.
+
+1. **`/proc`-derived flag values are gone from the enablement acceptance
+   conditions.** The two unsatisfiable tests of §8.4 are deleted.
+2. **Enablement evidence is the confirmed HTTP transition through the
+   feature-gate middleware**, asserted per gate as the **pair** `404` + that
+   gate's own code while shut and `401 AUTH_REQUIRED` once open. Neither half
+   alone proves anything. What was *written* is asserted separately against
+   dev.env at the file level (`grep -c '^VOICE_STUDIO=on$' -eq 1`).
+3. **`/proc` is informational in every recovery path**, in the payload bodies
+   and in `E1-window-v10.ps1`, where `$procCorroborates` is now labelled as
+   structurally unable to fail and carries no weight in any verdict.
+4. **Both independent post-restoration HTTP checks are preserved**; the restore
+   body dropped only its two vacuous `test -z` lines, and the rollback dropped
+   `-a -z "$PVS" -a -z "$PEE"` from its compound test.
+5. **Restart accounting now counts what the window actually did.** `Max` rises
+   for every call that *could* have restarted `episode-api` (a lost response is
+   not proof of no effect) and `Min` only for a call whose own output proves it
+   got past the restart; a delta outside `[Min..Max]` is reported as
+   **UNEXPLAINED**. Simulated against §8.6, the window as it ran accounts for
+   `3..3` against an observed delta of 3; the old fixed `0..2` flagged it. A
+   clean window accounts for `2..2`; a lost enable response for `1..3`; an
+   enable that aborts on a precondition for `0..0`, so any restart at all is
+   then flagged.
+6. **Payload hashes recomputed**, and verified end to end out of the committed
+   file — each wrapper decompresses to its body byte for byte and its embedded
+   `EXP` matches:
+
+   | body | sha256 |
+   | --- | --- |
+   | `twogate-enable.sh` | `093bbd27e431c62bace77b6a680b38b83c7dc999a68393a3e34b342fc94e5054` |
+   | `twogate-restore.sh` | `53e8760c9e402ecaf4af12011ae01a84ee90eeb25a66a69f770a69d433726ac4` |
+   | `twogate-rollback.sh` | `7b0f5742888f1d1b22b691d6ff523a57892551a9de6d8658a801a7189bbc0e17` |
+
+7. **Every backup, failsafe, worker and single-write restriction is
+   preserved**, unchanged, and still asserted by the R- and W-cases of
+   `test-twogate-payloads.ps1`.
+
+## §10.1 Three further defects, found by matching rather than reading
+
+Checking the window's assertions **against** the payload bodies — instead of
+reading either — found three stale one-gate marker names left behind when the
+two-gate bodies were written:
+
+| `E1-window-v10.ps1` asserted | the body prints | what it would have done |
+| --- | --- | --- |
+| `STAGEA-RESULT=OPEN-AWAITING-TOKEN-TESTS` | `TWOGATE-RESULT=BOTH-OPEN-AWAITING-TOKEN-TESTS` | declared a **successful** enable a failure and rolled it back |
+| `RESTORE-RESULT=DISABLED-CONFIRMED` (restore2) | `RESTORE2-RESULT=DISABLED-CONFIRMED` | never recognised a successful fail-closed restore; always fell through to the unconditional rollback |
+| `RESTORE-RESULT=DISABLED-CONFIRMED` (rollback) | `RESTORE2-RESULT=DISABLED-CONFIRMED` | never set `$disabled` from the payload's own report |
+
+All three were masked in §8 because the enable payload exited non-zero earlier
+and the restoration verdict is computed from the independent HTTP checks rather
+than from `$disabled`. The first would have cost the **next** window.
+
+## §10.2 Controls
+
+`scripts/d5b/test-twogate-payloads.ps1`: **P5 inverted** — no `/proc` value may
+be an acceptance condition in any body — with **P5n**, a positive control that
+replays both real defects (`test "$PVS" = on || OK=0` and
+`if test -z "$PVS" -a -z "$PEE"; then`) and requires P5 to reject them. **P6**
+asserts all four halves of the per-gate transition; **P7** the file-level write;
+**P8** is the negative control proving the transition evidence **cannot** pass
+with both gates shut while remaining satisfiable with both open; **P9** both
+independent restoration checks. **M1–M5** assert marker-name agreement between
+the window and the bodies, the new restart accounting, and the `/proc`
+demotion. Every new assertion was mutation-tested offline: each key literal was
+deleted in turn and the corresponding predicate was required to fail (15 of 15
+caught, 0 missed).
+
+## §10.3 The standing pattern, again
+
+Every defect in this programme was found by **running, hashing, matching or
+counting** — never by reading. The `/proc` regression was invisible in review
+and cost an attended window. Its mirror in the restore bodies was worse: it
+**passed vacuously**, which is a wrong PASS rather than a visible failure, and
+it had been doing so since the one-gate revision. The three marker mismatches
+were in plain text in both files and were found only by comparing them
+mechanically.
+
+`$AUTHORIZED_TO_RUN` is `$false`. No gate is enabled, no timer is armed, no
+SSM call was made for §10, nothing is deployed, and this document stays in
+`docs/drafts/`: it is not filed, not merged, and mints no audit record.
+
+Phase 1C remains **NO-GO**.
