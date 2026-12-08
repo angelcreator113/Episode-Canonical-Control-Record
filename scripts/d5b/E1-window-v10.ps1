@@ -5,14 +5,21 @@
 # 2026-12-08).  PREPARATION AND OFFLINE VERIFICATION ONLY.
 #
 # *** THIS SCRIPT CANNOT RUN AND IS NOT MEANT TO YET. ***
-# The two revised Stage B payloads do not exist. $HASH_ENABLE2 and
-# $HASH_RESTORE2 are the literal string PENDING, and the script refuses at
-# startup while either is PENDING. The payloads cannot be written here:
-# StageB-v10.ps1 lives on the laptop, its text has never been read in this
-# session, and reconstructing it from memory is forbidden and would be
-# unreviewable. scripts/d5b/StageB-extract-v1.ps1 is the authorized
-# extraction procedure; once its output is reviewed, the revised payloads are
-# authored from the real text, hashed, and those hashes replace PENDING here.
+# $AUTHORIZED_TO_RUN is $false, and the script refuses at startup with exit 2
+# -- before the token prompt, before any SSM call, before anything is read or
+# written. Execution of a two-gate window is NOT authorized: the Two-Gate
+# Payload Preparation Approval (Evoni, 2026-12-08) covers preparation and
+# offline verification only and says "Do not perform any SSM call, box write,
+# feature enablement, timer arming". Flipping that constant is a separate,
+# deliberate, reviewable act and requires Evoni's execution authorization.
+#
+# THE PAYLOADS ARE NOW REAL, AND WERE NOT INVENTED.
+# The three revised bodies were authored on 2026-12-08 from the verified
+# historical StageB-v10.ps1 -- blob c9d22529d882c0d0fdb2233055a4bb85c122ade1
+# at cb0c49cb0, whose LF hash 51a5673a... and CRLF hash f622d71f... match the
+# fifth-window amendment exactly. Each original payload was decompressed, its
+# filed sha256 confirmed, and the revision made against that text. The
+# original hashes are retained below as an immutable comparison baseline.
 #
 # WHY TWO GATES
 #   GET /episodes/:ep/edit is behind EPISODE_EDIT (episodeEditRoutes.js:57),
@@ -74,7 +81,7 @@
 # ============================================================================
 [CmdletBinding()] param(
   # Path to the reviewed StageB-v10.ps1 (the payload source). Required.
-  [Parameter(Mandatory = $true)][string]$StageBScript,
+  [string]$StageBScript = '',
   [string]$ApiBase    = "https://dev.primepisodes.com/api/v1",
   [string]$SiteBase   = "https://dev.primepisodes.com",
   [string]$InstanceId = "i-016395bb5f7a51a0b",
@@ -95,20 +102,29 @@ $BEAT           = 1
 $LINE_INDEX     = 0
 $EXPECT_WORDS   = 'Testing media delivery.'
 
-# --- the REVISED two-gate payloads: not yet authored -----------------------
-# These are the hashes of the stageA-style scripts the revised payloads write
-# on the box. They are PENDING because the payloads do not exist: see the
-# header. The script refuses to run while either is PENDING, so there is no
-# path by which an unreviewed or invented payload can execute.
-$HASH_ENABLE2  = 'PENDING'
-$HASH_RESTORE2 = 'PENDING'
+# --- the REVISED two-gate payloads ----------------------------------------
+# The sha256 of each two-gate body the revised payloads decompress and run on
+# the box. Authored 2026-12-08 from the verified historical StageB-v10.ps1
+# (blob c9d22529d882c0d0fdb2233055a4bb85c122ade1 at cb0c49cb0), whose own LF
+# and CRLF hashes match the fifth-window amendment exactly. Not reconstructed
+# from memory: each original body was decompressed, its known hash confirmed,
+# and the revision made against that text.
+$HASH_ENABLE2  = 'd3039bd3302f32b84dd1203f7fe4dc8fd96dc84002313e60ef32e652c74e2642'
+$HASH_RESTORE2 = '5576211b94918be8a2aa09bd709f01f8784e5d9b58ad0ad81d76219c8fdffa4f'
 # The E1 window's unconditional rollback (144407e5...) clears VOICE_STUDIO
-# ONLY. It is therefore NOT used here at all: a fallback that leaves
-# EPISODE_EDIT set would report DISABLED-CONFIRMED while a gate stayed open.
-# The two-gate window needs its own unconditional rollback, and the failsafe
-# wrapper is built from it, so it is PENDING for the same reason as the
-# other two.
-$HASH_UNCOND2 = 'PENDING'
+# ONLY, so it is NOT used here at all: a fallback that leaves EPISODE_EDIT set
+# would report DISABLED-CONFIRMED while a gate stayed open. This window has
+# its own unconditional rollback, which clears BOTH and asserts nothing about
+# the pre-state, so it also covers a PARTIAL enablement.
+$HASH_UNCOND2  = '5f818c70933b1a1ede3b97a452d7567a06a1b00e7cb225eceb503ce7cff8d37e'
+
+# The ORIGINAL one-gate payload hashes, from that same reviewed source. An
+# IMMUTABLE COMPARISON BASELINE: this window does not run them, does not edit
+# them, and PHASE 1 asserts that all three revised hashes differ from all
+# three of these -- so a revised payload can never silently be an original.
+$ORIG_HASH_ENABLE  = '612bfbd40f0a57619ed5ba7f78c3030d61e036f6d3f4a484770e6201ae60c50f'
+$ORIG_HASH_RESTORE = '27be405bb2958ef49ea8347f00fdc9e7039565b666a35d39111f628d5d726ce4'
+$ORIG_HASH_UNCOND  = '144407e5b0710282aae72d2f2a698a96fc75f47375abc33c577c234ba3a7b365'
 
 # --- retained from the E1 window: PRESERVED, NEVER WRITTEN -----------------
 # Requirements 2 and 3. The E1 window left both of these on the box and they
@@ -128,22 +144,39 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 
 # ---------------------------------------------------------------------------
 # The refusal that makes "prepared, not runnable" a property of the code.
-# While any revised payload hash is PENDING there is no reviewed two-gate
-# payload to run, so the script stops here -- before the token prompt, before
-# SSM, before anything is read or written. Replacing these with real hashes is
-# a deliberate, reviewable act performed after StageB-extract-v1.ps1's output
-# has been reviewed and the payloads authored from the real text.
-if (($HASH_ENABLE2 -eq 'PENDING') -or ($HASH_RESTORE2 -eq 'PENDING') -or ($HASH_UNCOND2 -eq 'PENDING')) {
+# Execution is a SEPARATE authorization from preparation. Until Evoni gives it
+# in a session, this constant stays $false and the script stops here: before
+# the token prompt, before any SSM call, before anything is read or written.
+# Flipping it is one deliberate edit, visible in a diff, and nothing else in
+# this file depends on its value.
+$AUTHORIZED_TO_RUN = $false
+
+# Belt and braces: a leftover PENDING hash is also a hard stop, so a partially
+# updated copy of this file cannot run either.
+$script:PendingHashes = @(@('HASH_ENABLE2', $HASH_ENABLE2), @('HASH_RESTORE2', $HASH_RESTORE2), @('HASH_UNCOND2', $HASH_UNCOND2)) |
+  Where-Object { [string]$_[1] -eq 'PENDING' }
+
+if ((-not $AUTHORIZED_TO_RUN) -or (@($script:PendingHashes).Count -gt 0)) {
   Write-Host ''
   Write-Host 'E1-window-v10.ps1 is PREPARED BUT NOT RUNNABLE.' -ForegroundColor Yellow
-  Write-Host 'The revised two-gate Stage B payloads have not been authored yet, so' -ForegroundColor Yellow
-  Write-Host 'these hashes are still the literal string PENDING:' -ForegroundColor Yellow
-  Write-Host "   HASH_ENABLE2  = $HASH_ENABLE2"
-  Write-Host "   HASH_RESTORE2 = $HASH_RESTORE2"
-  Write-Host "   HASH_UNCOND2  = $HASH_UNCOND2"
+  if (@($script:PendingHashes).Count -gt 0) {
+    Write-Host 'A revised payload hash is still the literal string PENDING:' -ForegroundColor Red
+    foreach ($h in @($script:PendingHashes)) { Write-Host "   $($h[0])" -ForegroundColor Red }
+  } else {
+    Write-Host 'The three revised two-gate payloads are authored and their hashes are' -ForegroundColor Yellow
+    Write-Host 'in place, verified against the reviewed StageB-v10.ps1:' -ForegroundColor Yellow
+    Write-Host "   HASH_ENABLE2  = $HASH_ENABLE2"
+    Write-Host "   HASH_RESTORE2 = $HASH_RESTORE2"
+    Write-Host "   HASH_UNCOND2  = $HASH_UNCOND2"
+    Write-Host ''
+    Write-Host 'What is missing is AUTHORIZATION TO EXECUTE, which is separate from the' -ForegroundColor Yellow
+    Write-Host 'preparation approval this file was written under. $AUTHORIZED_TO_RUN is' -ForegroundColor Yellow
+    Write-Host '$false. No SSM call, box write, gate change or timer arming is permitted.' -ForegroundColor Yellow
+  }
   Write-Host ''
-  Write-Host 'Next step (no gate, no timer, no box):' -ForegroundColor Yellow
-  Write-Host '   powershell -ExecutionPolicy Bypass -File scripts\d5b\StageB-extract-v1.ps1 -StageBScript <path to StageB-v10.ps1>'
+  Write-Host 'Offline verification, which needs no box and changes nothing:' -ForegroundColor Yellow
+  Write-Host '   powershell -ExecutionPolicy Bypass -File scripts\d5b\test-twogate-decisions.ps1'
+  Write-Host '   powershell -ExecutionPolicy Bypass -File scripts\d5b\test-twogate-payloads.ps1'
   Write-Host ''
   Write-Host 'Nothing was read, written, enabled or armed. Phase 1C remains NO-GO.' -ForegroundColor Yellow
   exit 2
@@ -513,6 +546,164 @@ function SingleWriteVerdict($placements, $revBefore, $revAfter) {
 }
 # endregion GATE-DECISIONS
 
+# region PAYLOAD-INSPECTION
+# --------------------------------------------------------------------------
+# The payloads are NOT plain text. Each one is
+#     set -u; EXP=<sha256>; printf %s <gzip-base64> | base64 -d | gunzip > /tmp/x.sh;
+#     sha256sum; test "$GOT" = "$EXP" || exit 91; bash /tmp/x.sh
+# so every flag name, backup path and pm2 command lives inside the COMPRESSED
+# blob and appears nowhere in the wrapper text.
+#
+# v10's first draft asserted on the wrapper text and would therefore have
+# refused a perfectly good payload at startup -- found 2026-12-08 by reading
+# the reviewed StageB-v10.ps1 instead of trusting a remembered payload shape.
+# These functions decompress the blob HERE, on the laptop, before any SSM call,
+# hash it, and let the assertions run against the body that will actually run.
+# That is strictly stronger than the box's own EXP check, which happens after
+# the payload has already been sent.
+#
+# Pure: no I/O, no network, no box. Offline-testable, and tested.
+# --------------------------------------------------------------------------
+
+# The gzip blob is the one long base64 run that is NOT the 64-hex EXP value.
+# Hex is a subset of the base64 alphabet, so the EXP value itself matches a
+# base64 pattern -- excluding it by value is what keeps this unambiguous.
+function PayloadBlob($wrapper) {
+  if ($null -eq $wrapper) { return $null }
+  $m = [regex]::Match([string]$wrapper, 'EXP=([0-9a-f]{64})')
+  if (-not $m.Success) { return $null }
+  $exp = $m.Groups[1].Value
+  $runs = New-Object System.Collections.ArrayList
+  foreach ($r in [regex]::Matches([string]$wrapper, '[A-Za-z0-9+/]{48,}={0,2}')) {
+    if ($r.Value -ne $exp) { [void]$runs.Add($r.Value) }
+  }
+  if ($runs.Count -ne 1) { return $null }
+  return [string]$runs[0]
+}
+
+function PayloadExp($wrapper) {
+  if ($null -eq $wrapper) { return $null }
+  $m = [regex]::Match([string]$wrapper, 'EXP=([0-9a-f]{64})')
+  if (-not $m.Success) { return $null }
+  return $m.Groups[1].Value
+}
+
+# base64 -> gunzip, in Windows PowerShell 5.1 with no external tool.
+function Gunzip64($b64) {
+  if ([string]::IsNullOrEmpty([string]$b64)) { return $null }
+  $bytes = [Convert]::FromBase64String([string]$b64)
+  $inMs  = New-Object System.IO.MemoryStream
+  $inMs.Write($bytes, 0, $bytes.Length)
+  [void]$inMs.Seek(0, 'Begin')
+  $gz    = New-Object System.IO.Compression.GZipStream($inMs, [System.IO.Compression.CompressionMode]::Decompress)
+  $outMs = New-Object System.IO.MemoryStream
+  $buf   = New-Object byte[] 8192
+  while (($n = $gz.Read($buf, 0, $buf.Length)) -gt 0) { $outMs.Write($buf, 0, $n) }
+  $gz.Dispose(); $inMs.Dispose()
+  $text = [Text.Encoding]::ASCII.GetString($outMs.ToArray())
+  $outMs.Dispose()
+  return $text
+}
+
+function Sha256Text($text) {
+  if ($null -eq $text) { return $null }
+  $h = [Security.Cryptography.SHA256]::Create()
+  $b = $h.ComputeHash([Text.Encoding]::ASCII.GetBytes([string]$text))
+  $h.Dispose()
+  return ([BitConverter]::ToString($b).Replace('-','').ToLower())
+}
+
+# Decompress, then verify the body against BOTH the wrapper's own EXP= and the
+# hash this script was reviewed with. Either mismatch is a refusal.
+function PayloadBody($wrapper, $reviewedSha, $name) {
+  $exp = PayloadExp $wrapper
+  if ($null -eq $exp) { return Verdict $false 'refused' "${name}: the wrapper carries no EXP=<sha256>" }
+  if ([string]$exp -ne [string]$reviewedSha) { return Verdict $false 'refused' "${name}: the wrapper's EXP= is $exp, the reviewed hash is $reviewedSha" }
+  $blob = PayloadBlob $wrapper
+  if ($null -eq $blob) { return Verdict $false 'refused' "${name}: the wrapper does not carry exactly one gzip blob" }
+  $body = $null
+  try { $body = Gunzip64 $blob } catch { return Verdict $false 'refused' "${name}: the blob did not decompress ($($_.Exception.Message))" }
+  if ([string]::IsNullOrEmpty([string]$body)) { return Verdict $false 'refused' "${name}: the blob decompressed to nothing" }
+  $got = Sha256Text $body
+  if ([string]$got -ne [string]$exp) { return Verdict $false 'refused' "${name}: the body hashes to $got, the wrapper expects $exp" }
+  return Verdict $true 'confirmed' $body
+}
+
+# The flag TRANSFORMATION, not the presence of a name. A body that merely
+# mentions VOICE_STUDIO in a comment is not a body that sets it.
+function BodySetsFlag($body, $flag) {
+  if ($null -eq $body) { return $false }
+  return [bool]([string]$body -cmatch ("printf\s+'[^']*" + [regex]::Escape($flag) + "=on"))
+}
+function BodyClearsFlag($body, $flag) {
+  if ($null -eq $body) { return $false }
+  return [bool]([string]$body -cmatch ("grep\s+-v\s+'\^" + [regex]::Escape($flag) + "="))
+}
+
+# Requirement: both gates restored in EVERY recovery path. The enable body has
+# its own self-restore path (A8) and must clear both there too.
+function BodyRestoresBoth($body) {
+  return ((BodyClearsFlag $body 'VOICE_STUDIO') -and (BodyClearsFlag $body 'EPISODE_EDIT'))
+}
+# Requirement: restoration must reach the RUNNING process, not just the file.
+function BodyRestartsApi($body) {
+  if ($null -eq $body) { return $false }
+  return [bool]([string]$body -cmatch 'pm2 restart episode-api --update-env')
+}
+# Requirement: the running process environment is read back, so "the API
+# picked it up" is measured rather than assumed.
+function BodyReadsProcEnv($body) {
+  if ($null -eq $body) { return $false }
+  return [bool]([string]$body -cmatch '/proc/\$P/environ')
+}
+# Requirement: the retained Stage A backup is never written by this window.
+# Two write forms are possible in these bodies: a `cp -p` of dev.env onto the
+# path, or a redirection into it. Both are matched; a mere mention (a presence
+# check, or a line that reports it is still there) is not a write.
+function BodyWritesPath($body, $path) {
+  if ($null -eq $body) { return $false }
+  $esc = [regex]::Escape([string]$path)
+  foreach ($line in ([string]$body -split "`n")) {
+    if ($line -cnotmatch $esc) { continue }
+    if ($line -cmatch 'cp\s+-p')      { return $true }
+    if ($line -cmatch '>\s*.{0,3}' + $esc) { return $true }
+  }
+  return $false
+}
+
+# The rollback the timer runs must enforce no precondition on the flag count:
+# a partial enablement leaves one flag, and a body that demands exactly one of
+# each would abort instead of rolling back.
+function UncondIsUnconditional($body) {
+  if ($null -eq $body) { return $false }
+  if ([string]$body -cmatch 'test\s+"\$N"\s+-eq\s+1') { return $false }
+  if ([string]$body -cmatch 'stop\s+"expected exactly 1') { return $false }
+  return ((BodyClearsFlag $body 'VOICE_STUDIO') -and (BodyClearsFlag $body 'EPISODE_EDIT'))
+}
+
+# One verdict over one payload, so the window's refusal reason is the
+# function's reason and the offline tests judge the same text.
+function PayloadVerdict($name, $body, $kind, $retainedBackup, $newBackup) {
+  if ($null -eq $body) { return Verdict $false 'refused' "${name}: no body" }
+  if (-not (BodyRestartsApi $body))  { return Verdict $false 'refused' "${name}: does not restart episode-api, so the running process would keep the old flags" }
+  if (-not (BodyReadsProcEnv $body)) { return Verdict $false 'refused' "${name}: does not read the running process environment back" }
+  if ($kind -eq 'enable') {
+    foreach ($f in @('VOICE_STUDIO','EPISODE_EDIT')) {
+      if (-not (BodySetsFlag $body $f)) { return Verdict $false 'refused' "${name}: does not set $f=on" }
+    }
+    if (-not (BodyRestoresBoth $body)) { return Verdict $false 'refused' "${name}: its own failure path does not clear BOTH flags" }
+    if (BodyWritesPath $body $retainedBackup) { return Verdict $false 'refused' "${name}: writes $retainedBackup, the retained E1 backup" }
+    if ($body -cnotmatch [regex]::Escape([string]$newBackup)) { return Verdict $false 'refused' "${name}: never names $newBackup" }
+    return Verdict $true 'confirmed' 'sets both flags, clears both on failure, writes only this window backup'
+  }
+  foreach ($f in @('VOICE_STUDIO','EPISODE_EDIT')) {
+    if (-not (BodyClearsFlag $body $f)) { return Verdict $false 'refused' "${name}: does not clear $f" }
+  }
+  if (BodyWritesPath $body $retainedBackup) { return Verdict $false 'refused' "${name}: writes $retainedBackup, the retained E1 backup" }
+  return Verdict $true 'confirmed' 'clears both flags and restarts the API'
+}
+# endregion PAYLOAD-INSPECTION
+
 # This window is authorized for exactly ONE write, and that write is the
 # operator's click in the Editor -- never this script's. Both HTTP helpers
 # therefore refuse any method but GET. The interlock is what makes "no
@@ -665,11 +856,28 @@ Step 'identity, region and SSM confirmed'
 # PHASE 1 -- extract and verify the reviewed payloads  (preflight 5)
 # ============================================================================
 Head 'PHASE 1  payloads extracted from the reviewed StageB-v10.ps1'
-if (-not (Test-Path -LiteralPath $StageBScript)) { Die "StageB script not found: $StageBScript" }
-$sb = Get-Content -LiteralPath $StageBScript -Raw
+# The three REVISED payloads live in THIS file, as the constants below. They
+# are not in StageB-v10.ps1 and must never be: that file is the reviewed
+# one-gate artifact of the fifth window and this window does not edit it.
+# GrabCmd still reads them through the same regex, with the same refusal on an
+# inner quote, so the safety property of the v9 extraction is preserved -- the
+# source is simply this file instead of another one.
+if ([string]::IsNullOrEmpty($PSCommandPath)) { Die 'this script must be run with -File so that $PSCommandPath is set' }
+$sb = Get-Content -LiteralPath $PSCommandPath -Raw
+$SB_SOURCE = $PSCommandPath
+
+# --- the three revised two-gate payloads ----------------------------------
+# Each is: set -u; EXP=<sha256>; printf <gzip-base64> | base64 -d | gunzip
+# into a temp file; verify sha256 == EXP; bash it. The wrapper shape is copied
+# unchanged from the reviewed one-gate payloads. The BODIES are revised; PHASE
+# 1 decompresses each one here and judges what it actually does.
+$ENABLE2_CMD = 'set -u; EXP=d3039bd3302f32b84dd1203f7fe4dc8fd96dc84002313e60ef32e652c74e2642; rm -f /tmp/twogate-enable.sh /tmp/d5b.body /tmp/d5b.env; printf %s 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 | base64 -d | gunzip > /tmp/twogate-enable.sh; DEC=$?; if test $DEC -ne 0; then echo DECODE-FAILED rc=$DEC; rm -f /tmp/twogate-enable.sh; exit 90; fi; set -- $(sha256sum /tmp/twogate-enable.sh); GOT=$1; echo expected: $EXP; echo actual: $GOT; if test x$GOT != x$EXP; then echo VERIFY-FAILED -- script NOT executed; rm -f /tmp/twogate-enable.sh; exit 91; fi; echo VERIFY-OK -- executing; bash /tmp/twogate-enable.sh; RC=$?; rm -f /tmp/twogate-enable.sh /tmp/d5b.body /tmp/d5b.env; echo SCRIPT-RC=$RC; if test $RC -ne 0; then echo INCOMPLETE-OR-ABORTED -- read TWOGATE-RESULT or RESTORE2-RESULT above; fi; exit $RC'
+$RESTORE2_CMD = 'set -u; EXP=5576211b94918be8a2aa09bd709f01f8784e5d9b58ad0ad81d76219c8fdffa4f; rm -f /tmp/twogate-restore.sh /tmp/d5b.body /tmp/d5b.env; printf %s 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 | base64 -d | gunzip > /tmp/twogate-restore.sh; DEC=$?; if test $DEC -ne 0; then echo DECODE-FAILED rc=$DEC; rm -f /tmp/twogate-restore.sh; exit 90; fi; set -- $(sha256sum /tmp/twogate-restore.sh); GOT=$1; echo expected: $EXP; echo actual: $GOT; if test x$GOT != x$EXP; then echo VERIFY-FAILED -- script NOT executed; rm -f /tmp/twogate-restore.sh; exit 91; fi; echo VERIFY-OK -- executing; bash /tmp/twogate-restore.sh; RC=$?; rm -f /tmp/twogate-restore.sh /tmp/d5b.body /tmp/d5b.env; echo SCRIPT-RC=$RC; if test $RC -ne 0; then echo INCOMPLETE-OR-ABORTED -- read TWOGATE-RESULT or RESTORE2-RESULT above; fi; exit $RC'
+$UNCOND2_CMD = 'set -u; EXP=5f818c70933b1a1ede3b97a452d7567a06a1b00e7cb225eceb503ce7cff8d37e; rm -f /tmp/twogate-rollback.sh /tmp/d5b.body /tmp/d5b.env; printf %s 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 | base64 -d | gunzip > /tmp/twogate-rollback.sh; DEC=$?; if test $DEC -ne 0; then echo DECODE-FAILED rc=$DEC; rm -f /tmp/twogate-rollback.sh; exit 90; fi; set -- $(sha256sum /tmp/twogate-rollback.sh); GOT=$1; echo expected: $EXP; echo actual: $GOT; if test x$GOT != x$EXP; then echo VERIFY-FAILED -- script NOT executed; rm -f /tmp/twogate-rollback.sh; exit 91; fi; echo VERIFY-OK -- executing; bash /tmp/twogate-rollback.sh; RC=$?; rm -f /tmp/twogate-rollback.sh /tmp/d5b.body /tmp/d5b.env; echo SCRIPT-RC=$RC; if test $RC -ne 0; then echo INCOMPLETE-OR-ABORTED -- read TWOGATE-RESULT or RESTORE2-RESULT above; fi; exit $RC'
+# --- end of the revised payloads ------------------------------------------
 function GrabCmd($name, $text) {
   $m = [regex]::Match($text, "(?m)^\`$$name\s*=\s*'(?<v>.*)'\s*$")
-  if (-not $m.Success) { Die "could not extract `$$name from $StageBScript" }
+  if (-not $m.Success) { Die "could not extract `$$name from $SB_SOURCE" }
   $v = $m.Groups['v'].Value
   # A PowerShell single-quoted literal escapes an inner quote by doubling it.
   # None of the three reviewed payloads contains one, and if that ever changes
@@ -685,26 +893,73 @@ function GrabCmd($name, $text) {
 $ENABLE_CMD  = GrabCmd 'ENABLE2_CMD'  $sb
 $RESTORE_CMD = GrabCmd 'RESTORE2_CMD' $sb
 $UNCOND_CMD  = GrabCmd 'UNCOND2_CMD'  $sb
-if ($ENABLE_CMD  -notmatch [regex]::Escape("EXP=$HASH_ENABLE2"))  { Die 'ENABLE2_CMD does not carry the reviewed sha256' }
-if ($RESTORE_CMD -notmatch [regex]::Escape("EXP=$HASH_RESTORE2")) { Die 'RESTORE2_CMD does not carry the reviewed sha256' }
-if ($UNCOND_CMD  -notmatch [regex]::Escape("EXP=$HASH_UNCOND2"))  { Die 'UNCOND2_CMD does not carry the reviewed sha256' }
-# A two-gate payload that does not name both flags is the wrong payload,
-# whatever its hash says. Checked before anything is sent.
-foreach ($pair in @(@('ENABLE2_CMD', $ENABLE_CMD), @('RESTORE2_CMD', $RESTORE_CMD), @('UNCOND2_CMD', $UNCOND_CMD))) {
-  if ($pair[1] -notmatch 'VOICE_STUDIO') { Die "$($pair[0]) does not mention VOICE_STUDIO" }
-  if ($pair[1] -notmatch 'EPISODE_EDIT') { Die "$($pair[0]) does not mention EPISODE_EDIT: it cannot be a two-gate payload" }
+# A revised payload that hashes to an ORIGINAL one-gate hash IS a one-gate
+# payload, whatever it is called.
+foreach ($h in @(@('HASH_ENABLE2', $HASH_ENABLE2), @('HASH_RESTORE2', $HASH_RESTORE2), @('HASH_UNCOND2', $HASH_UNCOND2))) {
+  foreach ($o in @(@('ENABLE', $ORIG_HASH_ENABLE), @('RESTORE', $ORIG_HASH_RESTORE), @('UNCOND', $ORIG_HASH_UNCOND))) {
+    if ([string]$h[1] -eq [string]$o[1]) { Die "$($h[0]) equals the ORIGINAL one-gate $($o[0]) hash: that is a one-gate payload" }
+  }
 }
-# The retained E1 backup name must not appear in the enable payload: this
-# window writes its own backup and must not overwrite the retained one
-# (requirement 2).
-if ($ENABLE_CMD -match [regex]::Escape($RETAINED_BACKUP)) { Die "ENABLE2_CMD names ${RETAINED_BACKUP}: it would overwrite the retained E1 backup" }
-if ($ENABLE_CMD -notmatch [regex]::Escape($BACKUP2_NAME)) { Die "ENABLE2_CMD does not name $BACKUP2_NAME" }
-Note "   enable2  payload sha256 $HASH_ENABLE2  OK"
-Note "   restore2 payload sha256 $HASH_RESTORE2  OK"
-Note "   uncond2  payload sha256 $HASH_UNCOND2  OK"
-Note "   each names both flags; the enable writes $BACKUP2_NAME, not $RETAINED_BACKUP"
-Rec  'revised two-gate payload hashes verified; both flags named in all three'
-Step 'revised payloads verified'
+# CORRECTED 2026-12-08. The first draft asserted on the WRAPPER text. Every
+# flag name, backup path and pm2 command lives inside the gzip blob, so those
+# assertions would have refused a correct payload at startup. Each body is now
+# DECOMPRESSED HERE, hashed against both the wrapper's EXP= and the reviewed
+# constant, and judged on what it actually does -- before any SSM call, and
+# independently of the box's own EXP check, which runs only after the payload
+# has already been sent.
+$script:Bodies = @{}
+foreach ($t in @(@('ENABLE2_CMD', $ENABLE_CMD, $HASH_ENABLE2, 'enable'),
+                 @('RESTORE2_CMD', $RESTORE_CMD, $HASH_RESTORE2, 'restore'),
+                 @('UNCOND2_CMD', $UNCOND_CMD, $HASH_UNCOND2, 'restore'))) {
+  $pb = PayloadBody $t[1] $t[2] $t[0]
+  if (-not $pb.Ok) { Die $pb.Why }
+  $body = [string]$pb.Why
+  $script:Bodies[[string]$t[0]] = $body
+  $pv = PayloadVerdict $t[0] $body $t[3] $RETAINED_BACKUP $BACKUP2_NAME
+  if (-not $pv.Ok) { Die $pv.Why }
+  $nl = @($body -split "`n").Count
+  Note "   $($t[0]) : $($body.Length) chars, $nl lines, sha256 $($t[2]) VERIFIED"
+  Note "       $($pv.Why)"
+}
+# The retained one-gate failsafe is never written by any body (requirement 4).
+foreach ($k in @('ENABLE2_CMD','RESTORE2_CMD','UNCOND2_CMD')) {
+  if (BodyWritesPath $script:Bodies[$k] $RETAINED_FAILSAFE) { Die "$k writes ${RETAINED_FAILSAFE}: it would overwrite the retained one-gate failsafe" }
+}
+# The unconditional rollback must assert NOTHING about the pre-state: it is the
+# body the timer runs unattended, and it must work after a PARTIAL enablement
+# where only one flag landed.
+if (-not (UncondIsUnconditional $script:Bodies['UNCOND2_CMD'])) { Die 'UNCOND2_CMD enforces a flag-count precondition; it would refuse to roll back a partial enablement' }
+Note "   original one-gate hashes (baseline, never run): $ORIG_HASH_ENABLE"
+Note "                                                   $ORIG_HASH_RESTORE"
+Note "                                                   $ORIG_HASH_UNCOND"
+Note "   all three revised hashes differ from all three originals"
+Note "   none writes $RETAINED_BACKUP or $RETAINED_FAILSAFE; the enable writes $BACKUP2_NAME"
+Rec  "revised payloads decompressed and verified: enable=$HASH_ENABLE2 restore=$HASH_RESTORE2 uncond=$HASH_UNCOND2"
+Rec  "originals preserved as an immutable baseline: $ORIG_HASH_ENABLE / $ORIG_HASH_RESTORE / $ORIG_HASH_UNCOND"
+Step 'revised payloads decompressed, hashed and behaviourally verified'
+
+# --- optional: verify the ORIGINAL one-gate payloads are still intact ------
+# -StageBScript is no longer needed to RUN this window. If it is supplied, the
+# reviewed one-gate artifact is read READ-ONLY and its three payloads are
+# decompressed and hashed against the recorded originals. That turns the
+# immutable comparison baseline from a comment into a check. A mismatch means
+# the reviewed artifact changed, and is a hard stop.
+if ([string]$StageBScript -ne '') {
+  Head 'PHASE 1b  verify the ORIGINAL one-gate payloads against the baseline (read only)'
+  if (-not (Test-Path -LiteralPath $StageBScript)) { Die "StageB script not found: $StageBScript" }
+  $sbOrig = Get-Content -LiteralPath $StageBScript -Raw
+  foreach ($o in @(@('ENABLE_CMD', $ORIG_HASH_ENABLE), @('RESTORE_CMD', $ORIG_HASH_RESTORE), @('UNCOND_CMD', $ORIG_HASH_UNCOND))) {
+    $w = GrabCmd $o[0] $sbOrig
+    $pbo = PayloadBody $w $o[1] "original $($o[0])"
+    if (-not $pbo.Ok) { Die "the ORIGINAL $($o[0]) no longer matches the baseline: $($pbo.Why)" }
+    Note "   original $($o[0]) : sha256 $($o[1]) UNCHANGED"
+  }
+  Rec 'the three ORIGINAL one-gate payloads in the reviewed StageB artifact are unchanged'
+  Step 'original payload baseline verified'
+} else {
+  Note '   -StageBScript was not supplied: the original one-gate payloads are not re-verified'
+  Note '   (their recorded hashes are still asserted different from the revised ones above)'
+}
 
 # ============================================================================
 # PHASE 2 -- read-only box state  (P1-P4, P10 baseline, F1-F3, systemd)

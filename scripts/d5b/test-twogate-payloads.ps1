@@ -1,0 +1,421 @@
+# ============================================================================
+# test-twogate-payloads.ps1  --  offline tests for the revised two-gate
+#                                payloads and their local inspection
+#                                (Two-Gate Payload Preparation Approval, 2026-12-08)
+# Windows PowerShell 5.1.  Touches no network, no AWS, no database, no box.
+#
+# WHAT IT TESTS
+#   The PAYLOAD-INSPECTION region is EXTRACTED VERBATIM from E1-window-v10.ps1
+#   and executed against the REAL payloads extracted from that same file, so
+#   these cases exercise the shipped text and the shipped payloads, not copies.
+#
+#   It decompresses each revised payload here, on the laptop, and asserts the
+#   ACTUAL FLAG TRANSFORMATIONS -- the append that sets each flag, the grep -v
+#   that clears it, the pm2 restart, the /proc read-back -- not merely that a
+#   flag NAME appears somewhere in the text. A body that mentions VOICE_STUDIO
+#   in a comment and never sets it must fail here.
+#
+#   The ORIGINAL one-gate hashes are an immutable comparison baseline: the
+#   suite asserts the revised hashes differ from all three, and that each
+#   original would be REFUSED as a two-gate payload for the right reason.
+#
+# WHY THIS SUITE EXISTS
+#   v10's first draft asserted on the payload WRAPPER. Every flag name lives
+#   inside the gzip blob, so those assertions would have refused a correct
+#   payload at startup. That was found by reading the real StageB-v10.ps1
+#   rather than a remembered payload shape. These cases pin the corrected
+#   behaviour so the mistake cannot come back.
+#
+# USAGE
+#   powershell -ExecutionPolicy Bypass -File scripts\d5b\test-twogate-payloads.ps1
+# ============================================================================
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Off
+
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$V10  = Join-Path $here 'E1-window-v10.ps1'
+if (-not (Test-Path $V10)) { throw "not found: $V10" }
+$TXT = [IO.File]::ReadAllText($V10)
+
+function RegionOf($name) {
+  $m = [regex]::Match($TXT, "(?s)# region $name.*?# endregion $name")
+  if (-not $m.Success) { throw "the $name region was not found in $V10" }
+  return ($m.Value -replace "`r`n", "`n")
+}
+function ConstOf($name) {
+  $m = [regex]::Match($TXT, "(?m)^\`$$name\s*=\s*'(?<v>[^']*)'\s*$")
+  if (-not $m.Success) { throw "the constant `$$name was not found in $V10" }
+  return $m.Groups['v'].Value
+}
+
+Write-Host '== extraction' -ForegroundColor Cyan
+# GATE-DECISIONS first: PayloadBody returns a Verdict, so Verdict/Measured
+# must be defined for PAYLOAD-INSPECTION to work at all.
+$rg = RegionOf 'GATE-DECISIONS'
+$rp = RegionOf 'PAYLOAD-INSPECTION'
+Write-Host "   GATE-DECISIONS     : $($rg.Length) chars"
+Write-Host "   PAYLOAD-INSPECTION : $($rp.Length) chars"
+$NEEDED = @('function PayloadBlob','function PayloadExp','function Gunzip64','function Sha256Text',
+            'function PayloadBody','function BodySetsFlag','function BodyClearsFlag',
+            'function BodyRestoresBoth','function BodyRestartsApi','function BodyReadsProcEnv',
+            'function BodyWritesPath','function UncondIsUnconditional','function PayloadVerdict')
+foreach ($n in $NEEDED) {
+  if ($rp -notmatch [regex]::Escape($n)) { throw "extraction canary: '$n' is not in the PAYLOAD-INSPECTION region" }
+}
+Write-Host "   all $($NEEDED.Count) functions present : True"
+foreach ($bad in @('Invoke-WebRequest','Invoke-RestMethod','aws ','Read-Host','Ssm ','SsmSafe ','Out-File','Set-Content','Remove-Item')) {
+  if ($rp -cmatch [regex]::Escape($bad)) { throw "purity canary: PAYLOAD-INSPECTION contains '$bad'" }
+}
+Write-Host '   region is pure (no I/O)            : True'
+
+function Die($m) { throw "DIE: $m" }
+Invoke-Expression $rg
+Invoke-Expression $rp
+if (-not (Get-Command PayloadBody -ErrorAction SilentlyContinue)) { throw 'extraction canary: PayloadBody is not defined' }
+
+# --- the real payloads and hashes, read out of the shipped file -------------
+Write-Host '== the shipped payloads and constants' -ForegroundColor Cyan
+$ENABLE2  = ConstOf 'ENABLE2_CMD'
+$RESTORE2 = ConstOf 'RESTORE2_CMD'
+$UNCOND2  = ConstOf 'UNCOND2_CMD'
+$H_EN = ConstOf 'HASH_ENABLE2'
+$H_RS = ConstOf 'HASH_RESTORE2'
+$H_UN = ConstOf 'HASH_UNCOND2'
+$O_EN = ConstOf 'ORIG_HASH_ENABLE'
+$O_RS = ConstOf 'ORIG_HASH_RESTORE'
+$O_UN = ConstOf 'ORIG_HASH_UNCOND'
+$RB = ConstOf 'RETAINED_BACKUP'
+$NB = ConstOf 'BACKUP2_NAME'
+$RF = ConstOf 'RETAINED_FAILSAFE'
+$NF = ConstOf 'FAILSAFE_PATH'
+Write-Host "   ENABLE2_CMD  : $($ENABLE2.Length) chars   hash $H_EN"
+Write-Host "   RESTORE2_CMD : $($RESTORE2.Length) chars   hash $H_RS"
+Write-Host "   UNCOND2_CMD  : $($UNCOND2.Length) chars   hash $H_UN"
+Write-Host "   originals (baseline, never run): $O_EN / $O_RS / $O_UN"
+Write-Host "   backups : retained '$RB'  this window '$NB'"
+Write-Host "   failsafe: retained '$RF'  this window '$NF'"
+
+# ---------------------------------------------------------------------------
+$script:pass = 0
+$script:fail = 0
+function Case($name, $body) {
+  $err = $null; $res = $null
+  try { $res = & $body } catch { $err = [string]$_.Exception.Message }
+  if ($null -ne $err) { Write-Host "  FAIL $name -- threw: $err" -ForegroundColor Red; $script:fail++; return }
+  if ($res -ne $true) { Write-Host "  FAIL $name -- the case body did not return `$true (got '$res'); a case that asserts nothing is a failure" -ForegroundColor Red; $script:fail++; return }
+  Write-Host "  pass $name"; $script:pass++
+}
+function Want($v, $ok, $state) {
+  if ($null -eq $v) { throw 'the function returned nothing' }
+  if ([bool]$v.Ok -ne [bool]$ok) { throw "Ok=$($v.Ok), expected $ok (state=$($v.State), why=$($v.Why))" }
+  if ([string]$v.State -ne [string]$state) { throw "State='$($v.State)', expected '$state'" }
+  return $true
+}
+function Says($v, $t) { if ([string]$v.Why -notlike "*$t*") { throw "the reason does not name '$t': $($v.Why)" }; return $true }
+
+# === the hashes =============================================================
+Write-Host '== hashes: revised vs the immutable original baseline' -ForegroundColor Cyan
+Case 'H1 all three revised hashes are 64 hex, not PENDING' {
+  foreach ($h in @($H_EN, $H_RS, $H_UN)) {
+    if ($h -eq 'PENDING') { throw 'a hash is still PENDING' }
+    if ($h -notmatch '^[0-9a-f]{64}$') { throw "not a sha256: $h" }
+  }
+  return $true }
+Case 'H2 the three original hashes are exactly the filed values' {
+  if ($O_EN -ne '612bfbd40f0a57619ed5ba7f78c3030d61e036f6d3f4a484770e6201ae60c50f') { throw "ORIG_HASH_ENABLE changed: $O_EN" }
+  if ($O_RS -ne '27be405bb2958ef49ea8347f00fdc9e7039565b666a35d39111f628d5d726ce4') { throw "ORIG_HASH_RESTORE changed: $O_RS" }
+  if ($O_UN -ne '144407e5b0710282aae72d2f2a698a96fc75f47375abc33c577c234ba3a7b365') { throw "ORIG_HASH_UNCOND changed: $O_UN" }
+  return $true }
+Case 'H3 no revised hash equals any original hash' {
+  foreach ($r in @($H_EN, $H_RS, $H_UN)) {
+    foreach ($o in @($O_EN, $O_RS, $O_UN)) {
+      if ($r -eq $o) { throw "revised hash $r equals an original" }
+    }
+  }
+  return $true }
+Case 'H4 the three revised hashes differ from each other' {
+  if (@($H_EN, $H_RS, $H_UN | Select-Object -Unique).Count -ne 3) { throw 'two revised payloads share a hash' }
+  return $true }
+
+# === decompression and verification ========================================
+Write-Host '== local decompression and hash verification' -ForegroundColor Cyan
+$B_EN = $null; $B_RS = $null; $B_UN = $null
+Case 'D1 ENABLE2_CMD decompresses and its body hashes to the reviewed value' {
+  $v = PayloadBody $ENABLE2 $H_EN 'ENABLE2_CMD'; [void](Want $v $true 'confirmed')
+  $script:B_EN = [string]$v.Why
+  if ((Sha256Text $script:B_EN) -ne $H_EN) { throw 'hash mismatch after decompression' }
+  return $true }
+Case 'D2 RESTORE2_CMD decompresses and its body hashes to the reviewed value' {
+  $v = PayloadBody $RESTORE2 $H_RS 'RESTORE2_CMD'; [void](Want $v $true 'confirmed')
+  $script:B_RS = [string]$v.Why
+  if ((Sha256Text $script:B_RS) -ne $H_RS) { throw 'hash mismatch after decompression' }
+  return $true }
+Case 'D3 UNCOND2_CMD decompresses and its body hashes to the reviewed value' {
+  $v = PayloadBody $UNCOND2 $H_UN 'UNCOND2_CMD'; [void](Want $v $true 'confirmed')
+  $script:B_UN = [string]$v.Why
+  if ((Sha256Text $script:B_UN) -ne $H_UN) { throw 'hash mismatch after decompression' }
+  return $true }
+Case 'D4 the wrapper EXP= equals the reviewed constant in all three' {
+  foreach ($p in @(@($ENABLE2, $H_EN), @($RESTORE2, $H_RS), @($UNCOND2, $H_UN))) {
+    if ((PayloadExp $p[0]) -ne $p[1]) { throw "EXP= is $(PayloadExp $p[0]), constant is $($p[1])" }
+  }
+  return $true }
+Case 'D5 a wrapper checked against the WRONG reviewed hash is refused' {
+  $v = PayloadBody $ENABLE2 $H_RS 'ENABLE2_CMD'; [void](Want $v $false 'refused'); Says $v 'reviewed hash' }
+Case 'D6 a wrapper with no EXP= is refused' {
+  $v = PayloadBody 'set -u; echo hello' $H_EN 'X'; [void](Want $v $false 'refused'); Says $v 'no EXP=' }
+Case 'D7 a wrapper with no gzip blob is refused' {
+  $v = PayloadBody "set -u; EXP=$H_EN; echo nothing-to-decode" $H_EN 'X'
+  [void](Want $v $false 'refused'); Says $v 'exactly one gzip blob' }
+Case 'D8 a corrupted blob is refused, not silently treated as empty' {
+  # Flip one character inside the blob. Either the gunzip throws or the hash
+  # no longer matches; both must be a refusal, never a pass.
+  $blob = PayloadBlob $ENABLE2
+  $flip = 'A'
+  if ($blob[40] -eq 'A') { $flip = 'B' }
+  $bad  = $ENABLE2.Replace($blob, $blob.Substring(0, 40) + $flip + $blob.Substring(41))
+  $v = PayloadBody $bad $H_EN 'ENABLE2_CMD'
+  if ([bool]$v.Ok) { throw 'a corrupted blob was accepted' }
+  return $true }
+Case 'D9 PayloadBlob picks the gzip blob, not the 64-hex EXP value' {
+  # Hex is a subset of the base64 alphabet, so the EXP value itself matches a
+  # base64 pattern. Picking the wrong run would make every payload unreadable.
+  $blob = PayloadBlob $ENABLE2
+  if ($blob -eq $H_EN) { throw 'PayloadBlob returned the EXP value' }
+  if ($blob.Length -lt 500) { throw "the blob is only $($blob.Length) chars; that is not the body" }
+  return $true }
+Case 'D10 the decompressed bodies are ASCII and multi-line' {
+  foreach ($p in @(@('enable', $script:B_EN), @('restore', $script:B_RS), @('uncond', $script:B_UN))) {
+    $b = [string]$p[1]
+    if ($b.Length -lt 1000) { throw "$($p[0]) body is only $($b.Length) chars" }
+    if (@($b -split "`n").Count -lt 40) { throw "$($p[0]) body has too few lines" }
+    foreach ($ch in $b.ToCharArray()) { if ([int]$ch -gt 126 -and [int]$ch -ne 10 -and [int]$ch -ne 9) { throw "$($p[0]) body is not ASCII" } }
+  }
+  return $true }
+
+# === the ACTUAL flag transformations =======================================
+Write-Host '== the actual flag transformations, not the presence of a name' -ForegroundColor Cyan
+Case 'T1 the enable body SETS both flags to on' {
+  if (-not (BodySetsFlag $script:B_EN 'VOICE_STUDIO')) { throw 'the enable body does not set VOICE_STUDIO=on' }
+  if (-not (BodySetsFlag $script:B_EN 'EPISODE_EDIT')) { throw 'the enable body does not set EPISODE_EDIT=on' }
+  return $true }
+Case 'T2 the enable body sets both in ONE printf, so one dev.env change' {
+  $one = [bool]($script:B_EN -cmatch "printf 'VOICE_STUDIO=on\\\\nEPISODE_EDIT=on\\\\n'")
+  if (-not $one) { throw 'the two flags are not appended by a single printf' }
+  return $true }
+Case 'T3 the enable body restarts episode-api exactly once in its success path' {
+  $n = @([regex]::Matches($script:B_EN, 'pm2 restart episode-api --update-env')).Count
+  # Two occurrences: the one restart of the window, and the one in its own
+  # self-restore path (A8), which only runs when a check failed.
+  if ($n -ne 2) { throw "expected 2 restart sites (A4 and the A8 self-restore), found $n" }
+  return $true }
+Case 'T4 the enable body CLEARS both flags in its own failure path' {
+  if (-not (BodyRestoresBoth $script:B_EN)) { throw 'the enable body does not clear both flags on failure' }
+  return $true }
+Case 'T5 both restore bodies CLEAR both flags' {
+  foreach ($p in @(@('restore', $script:B_RS), @('uncond', $script:B_UN))) {
+    foreach ($f in @('VOICE_STUDIO','EPISODE_EDIT')) {
+      if (-not (BodyClearsFlag $p[1] $f)) { throw "the $($p[0]) body does not clear $f" }
+    }
+  }
+  return $true }
+Case 'T6 neither restore body SETS either flag' {
+  foreach ($p in @(@('restore', $script:B_RS), @('uncond', $script:B_UN))) {
+    foreach ($f in @('VOICE_STUDIO','EPISODE_EDIT')) {
+      if (BodySetsFlag $p[1] $f) { throw "the $($p[0]) body sets $f" }
+    }
+  }
+  return $true }
+Case 'T7 a body that only MENTIONS a flag does not count as setting it' {
+  $fake = "#!/usr/bin/env bash`n# this script talks about VOICE_STUDIO=on and EPISODE_EDIT=on`necho hello`n"
+  if (BodySetsFlag $fake 'VOICE_STUDIO')   { throw 'a comment counted as setting the flag' }
+  if (BodyClearsFlag $fake 'VOICE_STUDIO') { throw 'a comment counted as clearing the flag' }
+  return $true }
+Case 'T8 a one-gate body is REFUSED for not naming the second flag' {
+  $one = "#!/usr/bin/env bash`nprintf 'VOICE_STUDIO=on\n' >> `$E`nas `"pm2 restart episode-api --update-env`"`ntr '\0' '\n' < /proc/`$P/environ`n"
+  $v = PayloadVerdict 'ONEGATE' $one 'enable' $RB $NB
+  [void](Want $v $false 'refused'); Says $v 'EPISODE_EDIT' }
+
+# === restoration must reach the RUNNING process ============================
+Write-Host '== restoration reaches the running process, not only the file' -ForegroundColor Cyan
+Case 'P1 all three bodies restart episode-api' {
+  foreach ($p in @(@('enable', $script:B_EN), @('restore', $script:B_RS), @('uncond', $script:B_UN))) {
+    if (-not (BodyRestartsApi $p[1])) { throw "the $($p[0]) body does not restart episode-api" }
+  }
+  return $true }
+Case 'P2 all three bodies read the flags back out of the running process' {
+  foreach ($p in @(@('enable', $script:B_EN), @('restore', $script:B_RS), @('uncond', $script:B_UN))) {
+    if (-not (BodyReadsProcEnv $p[1])) { throw "the $($p[0]) body does not read /proc/<pid>/environ" }
+  }
+  return $true }
+Case 'P3 a body that edits the file but never restarts is refused' {
+  $noRestart = "#!/usr/bin/env bash`ngrep -v '^VOICE_STUDIO=' `$E`ngrep -v '^EPISODE_EDIT=' `$E`n"
+  $v = PayloadVerdict 'NORESTART' $noRestart 'restore' $RB $NB
+  [void](Want $v $false 'refused'); Says $v 'running process' }
+Case 'P4 a body that restarts but never reads the process back is refused' {
+  $noProc = "#!/usr/bin/env bash`ngrep -v '^VOICE_STUDIO=' `$E`ngrep -v '^EPISODE_EDIT=' `$E`nas `"pm2 restart episode-api --update-env`"`n"
+  $v = PayloadVerdict 'NOPROC' $noProc 'restore' $RB $NB
+  [void](Want $v $false 'refused'); Says $v 'process environment' }
+Case 'P5 both restore bodies assert the process value is EMPTY, not just absent from the file' {
+  foreach ($p in @(@('restore', $script:B_RS), @('uncond', $script:B_UN))) {
+    if ($p[1] -cnotmatch 'test -z "\$PVS"') { throw "the $($p[0]) body does not require the process VOICE_STUDIO to be empty" }
+    if ($p[1] -cnotmatch 'test -z "\$PEE"') { throw "the $($p[0]) body does not require the process EPISODE_EDIT to be empty" }
+  }
+  return $true }
+
+# === retained artefacts ====================================================
+Write-Host '== the retained Stage A backup and one-gate failsafe' -ForegroundColor Cyan
+Case 'R1 no body WRITES the retained Stage A backup' {
+  foreach ($p in @(@('enable', $script:B_EN), @('restore', $script:B_RS), @('uncond', $script:B_UN))) {
+    if (BodyWritesPath $p[1] $RB) { throw "the $($p[0]) body writes $RB" }
+  }
+  return $true }
+Case 'R2 no body writes or removes the retained one-gate failsafe' {
+  foreach ($p in @(@('enable', $script:B_EN), @('restore', $script:B_RS), @('uncond', $script:B_UN))) {
+    if (BodyWritesPath $p[1] $RF) { throw "the $($p[0]) body writes $RF" }
+    if ($p[1] -cmatch ('rm\s+-f[^\n]*' + [regex]::Escape($RF))) { throw "the $($p[0]) body removes $RF" }
+  }
+  return $true }
+Case 'R3 the enable body DOES write this window own backup name' {
+  if (-not (BodyWritesPath $script:B_EN $NB)) { throw "the enable body does not write $NB" }
+  return $true }
+Case 'R4 the enable body refuses a pre-existing two-gate backup' {
+  if ($script:B_EN -cnotmatch 'test ! -e "\$B"') { throw 'the enable body does not refuse a pre-existing backup' }
+  return $true }
+Case 'R5 the enable body requires the retained Stage A backup to be PRESENT' {
+  if ($script:B_EN -cnotmatch 'test -f "\$RB"') { throw 'the enable body does not require the retained backup to exist' }
+  return $true }
+Case 'R6 a body that cp -p onto the retained backup is refused' {
+  $bad = "#!/usr/bin/env bash`nprintf 'VOICE_STUDIO=on\nEPISODE_EDIT=on\n' >> `$E`ncp -p `"`$E`" `"/x/$RB`"`nas `"pm2 restart episode-api --update-env`"`ntr '\0' '\n' < /proc/`$P/environ`n"
+  $v = PayloadVerdict 'BADBACKUP' $bad 'enable' $RB $NB
+  [void](Want $v $false 'refused'); Says $v $RB }
+Case 'R7 BodyWritesPath does not fire on a mere presence check' {
+  $mention = "#!/usr/bin/env bash`necho `"retained present: `$(test -f `"/x/$RB`" && echo yes)`"`n"
+  if (BodyWritesPath $mention $RB) { throw 'a presence check counted as a write' }
+  return $true }
+
+# === partial enablement and the unattended rollback ========================
+Write-Host '== partial enablement and the unattended rollback' -ForegroundColor Cyan
+Case 'U1 the unconditional rollback enforces no flag-count precondition' {
+  if (-not (UncondIsUnconditional $script:B_UN)) { throw 'the rollback would refuse a partial enablement' }
+  return $true }
+Case 'U2 the NORMAL restore DOES enforce one, so a partial state falls through to the rollback' {
+  if ($script:B_RS -cnotmatch 'expected exactly 1') { throw 'the normal restore does not check the flag count' }
+  if (UncondIsUnconditional $script:B_RS) { throw 'the normal restore reads as unconditional; it is not the fallback' }
+  return $true }
+Case 'U3 a rollback body carrying a count precondition is refused as unconditional' {
+  $bad = $script:B_UN + "`ntest `"`$N`" -eq 1 || stop `"expected exactly 1 line`"`n"
+  if (UncondIsUnconditional $bad) { throw 'a precondition-bearing body read as unconditional' }
+  return $true }
+Case 'U4 the rollback clears EVERY matching line, not just the first' {
+  # grep -v removes all matches; a sed -i on line 1 would not. Pin the form.
+  foreach ($f in @('VOICE_STUDIO','EPISODE_EDIT')) {
+    if ($script:B_UN -cnotmatch ("grep -v '\^" + $f + "='")) { throw "the rollback does not grep -v $f" }
+  }
+  return $true }
+Case 'U5 the rollback verifies BOTH gate codes before reporting DISABLED-CONFIRMED' {
+  if ($script:B_UN -cnotmatch 'VOICE_STUDIO_OFF') { throw 'the rollback does not check VOICE_STUDIO_OFF' }
+  if ($script:B_UN -cnotmatch 'EPISODE_EDIT_OFF') { throw 'the rollback does not check EPISODE_EDIT_OFF' }
+  return $true }
+Case 'U6 every body reports a RESULT line a caller can parse' {
+  if ($script:B_EN -cnotmatch 'TWOGATE-RESULT=')   { throw 'the enable body reports no TWOGATE-RESULT' }
+  if ($script:B_RS -cnotmatch 'RESTORE2-RESULT=')  { throw 'the normal restore reports no RESTORE2-RESULT' }
+  if ($script:B_UN -cnotmatch 'RESTORE2-RESULT=')  { throw 'the rollback reports no RESTORE2-RESULT' }
+  return $true }
+
+# === worker and voice generation ===========================================
+Write-Host '== episode-worker preserved, voice generation disabled' -ForegroundColor Cyan
+Case 'W1 no body touches episode-worker or episode-voice-worker' {
+  foreach ($p in @(@('enable', $script:B_EN), @('restore', $script:B_RS), @('uncond', $script:B_UN))) {
+    foreach ($verb in @('pm2 restart episode-worker','pm2 stop','pm2 delete','pm2 start')) {
+      if ($p[1] -cmatch [regex]::Escape($verb)) { throw "the $($p[0]) body runs '$verb'" }
+    }
+  }
+  return $true }
+Case 'W2 every body reports whether episode-worker and episode-voice-worker are present' {
+  foreach ($p in @(@('enable', $script:B_EN), @('restore', $script:B_RS), @('uncond', $script:B_UN))) {
+    if ($p[1] -cnotmatch 'episode-worker') { throw "the $($p[0]) body does not report episode-worker" }
+    if ($p[1] -cnotmatch 'episode-voice-worker') { throw "the $($p[0]) body does not report episode-voice-worker" }
+  }
+  return $true }
+Case 'W3 no body sets GENERATION_WORKER_ENABLED or VOICE_FROM_FOOTAGE' {
+  foreach ($p in @(@('enable', $script:B_EN), @('restore', $script:B_RS), @('uncond', $script:B_UN))) {
+    foreach ($f in @('GENERATION_WORKER_ENABLED','VOICE_FROM_FOOTAGE')) {
+      if (BodySetsFlag $p[1] $f) { throw "the $($p[0]) body sets $f" }
+    }
+  }
+  return $true }
+Case 'W4 the enable body FAILS CLOSED if either is present in dev.env' {
+  if ($script:B_EN -cnotmatch "grep -c '\^GENERATION_WORKER_ENABLED='") { throw 'the enable body does not count GENERATION_WORKER_ENABLED' }
+  if ($script:B_EN -cnotmatch "grep -c '\^VOICE_FROM_FOOTAGE='") { throw 'the enable body does not count VOICE_FROM_FOOTAGE' }
+  return $true }
+
+# === secrets ================================================================
+Write-Host '== no credential, signed URL or whole environment file in any output' -ForegroundColor Cyan
+Case 'S1 no body prints a whole environment file' {
+  foreach ($p in @(@('enable', $script:B_EN), @('restore', $script:B_RS), @('uncond', $script:B_UN))) {
+    foreach ($bad in @('cat "$E"','cat $E','cat "$AE"','cat $AE')) {
+      # `cat /tmp/d5b.env > "$E"` is a write, not a print; only a bare cat of
+      # the env file to stdout would leak it.
+      foreach ($line in ($p[1] -split "`n")) {
+        if ($line -cmatch [regex]::Escape($bad) -and $line -cnotmatch '>') { throw "the $($p[0]) body prints an environment file: $line" }
+      }
+    }
+  }
+  return $true }
+Case 'S2 no body contains a secret-shaped token' {
+  foreach ($p in @(@('enable', $script:B_EN), @('restore', $script:B_RS), @('uncond', $script:B_UN))) {
+    $probe = [string]$p[1] -replace '\b[0-9a-f]{64}\b', '<sha256>'
+    foreach ($pat in @('A[KS]IA[0-9A-Z]{12,}', '(?i)secret[_-]?access[_-]?key', 'sk-[A-Za-z0-9_-]{16,}',
+                       '(?i)(postgres|mysql|mongodb)://[^\s]*:[^\s]*@', '-----BEGIN [A-Z ]*PRIVATE KEY-----',
+                       '(?i)\b[A-Z0-9_]*(PASSWORD|SECRET|TOKEN|APIKEY|API_KEY)[A-Z0-9_]*\s*=\s*\S')) {
+      if ($probe -match $pat) { throw "the $($p[0]) body matches a secret pattern: $pat" }
+    }
+  }
+  return $true }
+Case 'S3 no body prints a presigned URL' {
+  foreach ($p in @(@('enable', $script:B_EN), @('restore', $script:B_RS), @('uncond', $script:B_UN))) {
+    if ($p[1] -cmatch 'X-Amz-Signature') { throw "the $($p[0]) body handles a signed URL" }
+  }
+  return $true }
+Case 'S4 the enable body reports the bucket NAME only if at all, never credentials' {
+  # The original Stage A enable echoed AWS_S3_BUCKET. The revised body drops
+  # that line: a bucket name is not a secret, but it is also not needed here.
+  if ($script:B_EN -cmatch 'AWS_S3_BUCKET') { throw 'the enable body still reads AWS_S3_BUCKET' }
+  return $true }
+
+# === the originals, as a comparison baseline ===============================
+Write-Host '== the ORIGINAL one-gate bodies, as an immutable baseline' -ForegroundColor Cyan
+Case 'O1 the shipped file does not carry the original payloads at all' {
+  foreach ($n in @('ENABLE_CMD','RESTORE_CMD','UNCOND_CMD')) {
+    if ($TXT -cmatch ("(?m)^\`$" + $n + "\s*=\s*'")) { throw "E1-window-v10.ps1 defines `$$n; the originals must not be redefined here" }
+  }
+  return $true }
+Case 'O2 the file extracts the revised names, never the original ones' {
+  if ($TXT -cnotmatch "GrabCmd 'ENABLE2_CMD'")  { throw 'the file does not extract ENABLE2_CMD' }
+  if ($TXT -cnotmatch "GrabCmd 'RESTORE2_CMD'") { throw 'the file does not extract RESTORE2_CMD' }
+  if ($TXT -cnotmatch "GrabCmd 'UNCOND2_CMD'")  { throw 'the file does not extract UNCOND2_CMD' }
+  if ($TXT -cmatch "GrabCmd 'ENABLE_CMD'")      { throw 'the file extracts the ORIGINAL ENABLE_CMD' }
+  if ($TXT -cmatch "GrabCmd 'RESTORE_CMD'")     { throw 'the file extracts the ORIGINAL RESTORE_CMD' }
+  if ($TXT -cmatch "GrabCmd 'UNCOND_CMD'")      { throw 'the file extracts the ORIGINAL UNCOND_CMD' }
+  return $true }
+
+# === the arming gate =======================================================
+Write-Host '== execution is still not authorized' -ForegroundColor Cyan
+Case 'A1 $AUTHORIZED_TO_RUN is $false in the shipped file' {
+  if ($TXT -cnotmatch '(?m)^\$AUTHORIZED_TO_RUN\s*=\s*\$false\s*$') { throw 'AUTHORIZED_TO_RUN is not $false' }
+  return $true }
+Case 'A2 the refusal exits before any SSM call, token prompt or box read' {
+  $i = $TXT.IndexOf('$AUTHORIZED_TO_RUN = $false')
+  if ($i -lt 0) { throw 'the arming constant was not found' }
+  $head = $TXT.Substring(0, $i)
+  foreach ($bad in @('Invoke-WebRequest','Invoke-RestMethod','Read-Host','aws ssm','SsmSafe ')) {
+    if ($head -cmatch [regex]::Escape($bad)) { throw "'$bad' appears before the arming gate" }
+  }
+  return $true }
+
+# ---------------------------------------------------------------------------
+Write-Host ''
+Write-Host "passed $($script:pass), failed $($script:fail)" -ForegroundColor $(if ($script:fail -eq 0) { 'Green' } else { 'Red' })
+if ($script:fail -ne 0) { exit 1 }
