@@ -1163,6 +1163,47 @@ function SsmSafe($label, $cmdText) {
 }
 
 # ============================================================================
+# BROWSER PREREQUISITES -- printed before anything is measured
+# ============================================================================
+# Added under Evoni, "Browser Authentication Audit Decision", 2026-12-08,
+# after the fourth window stopped with "sign-in page, redirected away from
+# /editor". Instructions only: nothing here prompts, gates, writes or
+# measures, and no safety control or recovery path changes with it.
+#
+# WHY IT IS SAID HERE, FIRST. The ADMIN token this script asks for later is
+# NOT the browser's session. The token lives in this PowerShell process and is
+# sent by this script's own calls; the browser has its own session in
+# localStorage (authToken / refreshToken / user), written by POST
+# /api/v1/auth/login in that browser. The precheck can confirm the token and
+# ADMIN and still leave the browser signed out -- draft section 20.1. A
+# signed-out browser bounces away from /editor whether the gates are open or
+# shut, because /episodes/:id/editor is not a route for a signed-out visitor
+# (App.jsx signed-out tree; preAuthPaths.js), and nothing in the app records
+# where the visitor was going, so a sign-in does NOT return you to the Editor
+# (section 20.3). Sign in BEFORE the window, and the problem does not arise.
+Write-Host ''
+Write-Host '============== BROWSER PREREQUISITES ==============' -ForegroundColor Cyan
+Write-Host '  Do these BEFORE this window goes any further. A valid token in' -ForegroundColor Cyan
+Write-Host '  this console is NOT proof that the browser is signed in.' -ForegroundColor Cyan
+Write-Host ''
+Write-Host '  1. Use ONE normal browser profile. NOT incognito, NOT a private' -ForegroundColor Cyan
+Write-Host '     window, NOT a second browser: each has its own empty session' -ForegroundColor Cyan
+Write-Host '     storage, and a tab opened there is signed out.' -ForegroundColor Cyan
+Write-Host "  2. Sign in now at  $SiteBase/login  as the ADMIN account." -ForegroundColor Cyan
+Write-Host '  3. Confirm the authenticated STUDIO HOME loads -- the signed-in' -ForegroundColor Cyan
+Write-Host '     app with its sidebar, not the public landing page.' -ForegroundColor Cyan
+Write-Host '  4. Leave that session open and available for the whole window.' -ForegroundColor Cyan
+Write-Host '  5. Later, AFTER both gates open, this script will tell you to open' -ForegroundColor Cyan
+Write-Host '     a NEW tab in that SAME profile and go straight to the Editor' -ForegroundColor Cyan
+Write-Host '     URL. The new tab is for the gate cache, not for the session:' -ForegroundColor Cyan
+Write-Host '     it inherits the sign-in from the profile.' -ForegroundColor Cyan
+Write-Host '  6. If you are redirected at any point, record WHERE it sent you' -ForegroundColor Cyan
+Write-Host '     (the URL in the address bar) and what the page said, BEFORE' -ForegroundColor Cyan
+Write-Host '     going on. That destination is the evidence.' -ForegroundColor Cyan
+Write-Host '===================================================' -ForegroundColor Cyan
+Write-Host ''
+
+# ============================================================================
 # PHASE 0 -- identity, region, SSM reachability  (preflight 1, 3, 4)
 # ============================================================================
 Head 'PHASE 0  identity, region, SSM reachability'
@@ -1901,15 +1942,20 @@ Step 'failsafe armed'
   Write-Host '================= OPERATOR STEP ==================' -ForegroundColor Green
   Write-Host '  Both gates are verified enabled. Work in a NEW browser tab.' -ForegroundColor Green
   Write-Host ''
-  Write-Host '  1. Open a NEW browser tab -- do NOT reuse a tab that had this' -ForegroundColor Green
-  Write-Host '     app open before the gates were enabled a moment ago. That' -ForegroundColor Green
-  Write-Host '     tab has the old "off" answer cached and will keep using it.' -ForegroundColor Green
-  Write-Host "     In the new tab open:  $SiteBase/episodes/$EPISODE_ID/editor" -ForegroundColor Green
-  Write-Host '     (sign in as ADMIN there if prompted)'
+  Write-Host '  1. Open a NEW browser tab in the SAME normal profile you signed' -ForegroundColor Green
+  Write-Host '     in to at the start (see BROWSER PREREQUISITES above) -- do' -ForegroundColor Green
+  Write-Host '     NOT reuse a tab that had this app open before the gates were' -ForegroundColor Green
+  Write-Host '     enabled a moment ago: that tab has the old "off" answer' -ForegroundColor Green
+  Write-Host '     cached. NOT incognito, NOT another browser: those are signed' -ForegroundColor Green
+  Write-Host '     out, and a sign-in there will NOT return you to the Editor.' -ForegroundColor Green
+  Write-Host "     Go straight to:  $SiteBase/episodes/$EPISODE_ID/editor" -ForegroundColor Green
   Write-Host '  2. Confirm the EDITOR ITSELF loads: the timeline and the left'
   Write-Host '     media panel are on screen. If instead you see "The episode'
   Write-Host '     edit is switched off", or "Episode not found", or an error'
-  Write-Host '     card, STOP -- that is the symptom, and nothing is placed.'
+  Write-Host '     card, or you land on a SIGN-IN PAGE or the public landing'
+  Write-Host '     page, STOP -- that is the symptom, and nothing is placed.'
+  Write-Host '     Note the URL in the address bar before answering: where it'
+  Write-Host '     sent you is the evidence, not just that it moved.'
   Write-Host '  3. In the left media panel select the ASSETS tab, then the ALL'
   Write-Host '     chip. (Both are the defaults; select them anyway.)'
   Write-Host '  4. Find the tile named:'
@@ -1945,7 +1991,7 @@ Step 'failsafe armed'
   # Every answer but 'y' still hard-stops, exactly as before.
   $loaded = Read-Host 'Did the Editor itself load, with the timeline and the media panel? (y/n)'
   if ($loaded -ne 'y') {
-    $sym = Read-Host 'What did the page show instead? (one line, for the record)'
+    $sym = Read-Host 'Where did it send you (the address bar) and what did the page show? (one line)'
     Rec "operator: the Editor did not load. Symptom: $(Scrub $sym)"
     Die "the Editor did not load for the operator; symptom recorded: $(Scrub $sym)"
   }

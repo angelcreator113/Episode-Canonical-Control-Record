@@ -548,6 +548,41 @@ Case 'OP4 the placement report lines are gated on measured placement evidence' {
   if ($nots -lt 4) { throw "only $nots NOT PERFORMED lines on the unproven branch; all four must print it" }
   return $true }
 
+Case 'OP5 the browser prerequisites are stated before anything is measured, and the redirect destination is captured' {
+  $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
+  $pre = $txt.IndexOf('============== BROWSER PREREQUISITES ==============')
+  if ($pre -lt 0) { throw 'the BROWSER PREREQUISITES block is gone' }
+  # it must come before PHASE 0, i.e. before any SSM call or measurement
+  $p0 = $txt.IndexOf("Head 'PHASE 0  identity, region, SSM reachability'")
+  if ($p0 -lt 0)     { throw 'PHASE 0 header not found' }
+  if ($pre -gt $p0)  { throw 'the prerequisites are printed AFTER PHASE 0 begins' }
+  # Bounded by its OWN closing banner, not a character count: a fixed window
+  # overran into ordinary code and made the purity assertions below fire on
+  # that code instead of the block (caught offline, 2026-12-08).
+  $end = $txt.IndexOf('===================================================', $pre)
+  if ($end -lt 0) { throw 'the prerequisites block has no closing banner' }
+  $blk = $txt.Substring($pre, $end - $pre)
+  foreach ($m in @('ONE normal browser profile', 'NOT incognito', '/login', 'ADMIN account',
+                   'STUDIO HOME', 'Leave that session open', 'SAME profile', 'record WHERE it sent you')) {
+    if ($blk -cnotmatch [regex]::Escape($m)) { throw "the prerequisites no longer say: $m" }
+  }
+  # it must NOT add a prompt, a gate or an outward call of its own
+  foreach ($bad in @('Read-Host', 'TryApi', 'Ssm ', 'Die ', 'Step ')) {
+    if ($blk -cmatch [regex]::Escape($bad)) { throw "the prerequisites block does more than print: $bad" }
+  }
+  # the operator step repeats the profile rule, and the first gate asks for the destination
+  $op = $txt.IndexOf('================= OPERATOR STEP ==================')
+  $olen = 4200
+  if (($op + $olen) -gt $txt.Length) { $olen = $txt.Length - $op }
+  $oblk = $txt.Substring($op, $olen)
+  foreach ($m in @('SAME normal profile', 'NOT incognito', 'SIGN-IN PAGE', 'address bar')) {
+    if ($oblk -cnotmatch [regex]::Escape($m)) { throw "the operator step no longer says: $m" }
+  }
+  if ($txt -cnotmatch "Read-Host 'Where did it send you \(the address bar\) and what did the page show") {
+    throw 'the first symptom gate no longer asks where the redirect went'
+  }
+  return $true }
+
 # ---------------------------------------------------------------------------
 Write-Host ''
 Write-Host "passed $($script:pass), failed $($script:fail)" -ForegroundColor $(if ($script:fail -eq 0) { 'Green' } else { 'Red' })
