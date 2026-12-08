@@ -2092,3 +2092,175 @@ carried, and nothing more:
 
 Phase 1C remains NO-GO. No deployment, E2, voice generation, Save Draft, fixture change or
 application-code change is authorized by anything in §18.
+
+---
+
+## §19 The fourth attended window: stopped at the browser, nothing placed
+
+Authorized by Evoni, "Fourth Attended E1 Window Authorization", 2026-12-08. Armed at `211a35e99`,
+run from the laptop at CRLF `9C839316C377A9C396D780F3AD5158EC392F5D064D40EAC61DDFFFA4AF607B03`
+with `PARSE: OK`, decisions **93/0** and payloads **80/0** (`AUTHORIZED_TO_RUN : $true`, A5
+passing). Disarmed immediately after closure at `d8108f85f`.
+
+**Result: NO placement, NO playback test. E1 is still unproven.** The window stopped at the FIRST
+of the three symptom gates added under §16.2: the Editor did not load, and the recorded symptom is
+**"sign-in page, redirected away from /editor"**.
+
+Everything before the operator step passed, and this is the first window in which all of it did:
+
+| Phase | Measurement |
+|---|---|
+| 0 | caller `arn:aws:iam::637423256673:user/evoni-admin`, `us-east-1`, SSM `Online 3.3.4793.0`; CRLF normalised to LF for every payload |
+| 1 | all three payload hashes VERIFIED: `093bbd27…`, `53e8760c…`, `7b0f5742…`; all differ from the three originals |
+| 2-3 | `/health` 200, both gates 404 with their own codes, both flags absent from dev.env and app.env, Stage A backup present and the two-gate name free, dev.env `ubuntu:ubuntu|600` 19 lines fp `f4840e3b…`, HEAD `5cb75678…`; `episode-api` online restarts **35**, `episode-worker` online 1, voice worker absent |
+| fixture | one approval IN FORCE (`cee9ba74…`), candidate live, revision latest, association current, source `2f7450bb…` sha `72ec9529…`, zero existing placements, script_seq 2 vs 2, 0 reconfirmations |
+| **precheck** | `GET /shows` **200**; `GET /admin/rate-limit-refusals` **200** → `confirmed`, before any write, timer or restart. Token held in memory only, length reported, never printed |
+| 4 | wrapper written `root:root 700`, own sha `05d4dc1d…2561c`, carries payload hash `7b0f5742…`, parses |
+| 5 | both probe units fired at 19:32:31 UTC **with no client attached**, ran as root, and the timer itself re-hashed the wrapper to `05d4dc1d…` |
+| 6 | failsafe armed 19:33:38 UTC, expiry 20:33:38 UTC; probe units remaining 0, failsafe units listed 1 |
+| enable | one dev.env change (19 → 21 lines, both flags `on`, owner/mode untouched), ONE `episode-api` restart (**35 → 36**, pid 374547 → 376083), app.env sha unchanged, `TWOGATE-RESULT=BOTH-OPEN-AWAITING-TOKEN-TESTS`, `SCRIPT-RC=0`; both routes then 200 as ADMIN |
+| A1 | `script_revision sr1-2c235705…`, **1 playable take**, 0 held; `approval_id cee9ba74…`, source and sha256 match, `audio_url` signed `X-Amz-Expires=900`, not printed |
+| A2 | `edit_revision 0`, 0 timeline items, **0 dialogue placements**, 1 voiceTake `playable=True state=current` |
+| A3 | `ready=False`, blocking 15, including `dialogue_unplaced` beat 1 line 0; no `dialogue_take_not_current` |
+
+SSM command ids, in order, as the window printed them: `fd16de33-9f0f-49ae-bea2-2281cd25630b`
+(reads), `1b8b61e8-5182-4a4e-a09b-6e5d22c7d0d0` (fixture), `e1f716ec-969c-42b0-8e75-15507a51f47b`
+(wrapper), `ad90bfc9-c9ea-4ca4-8231-5adee4b2b69c` (probe arm),
+`9666e6b3-4100-469b-9d4d-a2e2ee1df111` (probe read), `e917a788-2da0-4a06-81a8-bf1cdea646d8`
+(failsafe arm), `8412c721-4525-4fc9-b8a5-40bfe5b2dac1` (enable).
+
+**Restoration: reported by Evoni as complete — both gates disabled and the failsafe cleared — and
+its raw block is NOT yet in this session's hands.** The window's own output is authoritative and
+the ids of the restore, verification and timer-clear calls are in it. Until that tail is pasted,
+this section records the restoration as *her report*, not as verified evidence, and the
+`§7`-style checklist (both gates 404 with their own codes unauthenticated and as ADMIN, dev.env
+fingerprint and line count, unchanged app.env, workers preserved, restart accounting within
+2..2, `ARMED-COUNT|0`) stands **owed**. That distinction is the whole point of this register: a
+restoration is confirmed by its measurements, not by a summary of them.
+
+What this window bought, for all that it placed nothing: the §16.2 symptom gates worked exactly as
+intended. The third window ended with a bare `n` and no located cause; this one ended with a
+one-line symptom precise enough to audit, and nothing was placed on the way out.
+
+---
+
+## §20 Read-only audit: the browser's own sign-in, and why `/editor` bounced
+
+Evoni, "Fourth E1 Window Browser Authentication Audit", 2026-12-08, Priority 2. Read-only: no
+application code changed, nothing deployed, no gate enabled, no window run. Measured against
+`d8108f85f`; the deployed revision is `5cb756789dad…`, and nothing in §17.1 or later is on it.
+
+### §20.1 The two credentials are unrelated, and only one of them was ever proven
+
+| | The window's ADMIN token | The browser's session |
+|---|---|---|
+| Where it came from | pasted into PowerShell, `-AsSecureString` | `POST /api/v1/auth/login` in that browser (`services/authService.js:15-28`) |
+| Where it lives | PowerShell memory for the length of the run | `localStorage`: `authToken`, `refreshToken`, `user` (`authService.js:26-28`) |
+| Who sends it | the window's own `TryApi` calls | `apiClient`'s request interceptor (`services/api.js:19-21`) |
+| What the precheck proved | that THIS token is accepted and carries ADMIN | **nothing** |
+
+The precheck's two 200s (§19) prove the verifier accepted the pasted token and that
+`authorize(['ADMIN'])` passed for it. They say nothing whatever about whether the browser holds a
+valid `authToken`, and the two never touch. The gates, too, are server-side: both routes answered
+200 to the window. **A browser that is not signed in sees exactly the same bounce whether the gates
+are open or shut.** That is the first thing this symptom establishes, and it means the symptom is
+not evidence of anything wrong with the gates, the take, the fixture or the Editor's own code.
+
+### §20.2 What the app does with `/episodes/:id/editor` when the browser is signed out
+
+1. `AuthContext` seeds `isAuthenticated` from `!!localStorage.getItem('authToken')`
+   (`contexts/AuthContext.jsx:21-25`) and re-checks once on mount (`:29-47`) via
+   `authService.isAuthenticated()`, which is **`!!getToken()`** and nothing more
+   (`authService.js:82-84`) — no expiry is decoded, so a long-dead token still reads as
+   "authenticated".
+2. With no token, `AppContent` renders a **separate signed-out route tree** holding only `/`,
+   `/pulse-recap`, `/shop-the-look`, `/login` and the teleprompter remote (`App.jsx:301-310`).
+   `/episodes/:episodeId/editor` exists only in the authenticated tree (`App.jsx:436`), so it
+   simply is not a route for a signed-out visitor.
+3. An effect then replaces the URL: `isPreAuthPath('/episodes/…/editor')` is false
+   (`lib/preAuthPaths.js:14`, `EXACT = ['/', '/login', REMOTE_PATH]`), so
+   `navigate('/', { replace: true })` runs (`App.jsx:267-273`) — deliberate, per Evoni's
+   2026-11-15 ruling that the studio's pages are not for signed-out visitors.
+4. `ProtectedRoute` has the same effect where it is used: `<Navigate to="/login" replace />`
+   (`App.jsx:200-207`).
+5. And if the browser DOES hold a stale token, the Editor mounts, its reads 401, the single-flight
+   refresh runs, and a refusal of the refresh token (401/400) ends the session:
+   `wipeSessionAndRedirect()` clears the three keys and does
+   `window.location.href = '/login'` (`utils/authSession.js:84-91`; reached from
+   `services/api.js:141-142` and `:114`/`:120`/`:130`, and from `utils/authedFetch.js:72`).
+
+**Not one of those five paths records where the visitor was going.** `navigate('/')` passes no
+state, `<Navigate to="/login">` passes no state, and a `window.location.href` assignment discards
+router state by construction.
+
+### §20.3 The verdict: expected behaviour AND a verified defect, in that order
+
+**Expected:** being sent away from `/editor` while signed out is the designed behaviour, ruled on
+2026-11-15 and implemented in `preAuthPaths.js`. Nothing is broken about the redirect itself.
+
+**Verified defect, separate and real:** after signing in, the app sends the user to `/` and not to
+the page they asked for. `App.jsx:255-261` navigates to `/` whenever an authenticated user is on
+`/login`, unconditionally — there is no `from`, no `next`, no stored path, and `pages/Login.jsx:43-47`
+deliberately leaves navigation to that effect ("Navigation will happen automatically via
+AppContent"). So the Editor URL cannot survive a sign-in: the operator must paste it again by hand.
+That is what made this window unrunnable even though every server-side precondition was right, and
+it is untested — no test in `frontend/src` asserts a return-to-URL, because there is no such
+behaviour to assert.
+
+**Which of the two paths Evoni hit is not yet determined, and I will not guess.** The discriminators
+are read-only and cheap: path (3) leaves the browser on `/` (the public landing, with its own sign-in
+link) and logs `[AppContent] User not authenticated, redirecting to landing...`; path (5) leaves the
+browser on `/login` and logs `authSession: refresh …` or an `apiClient` warning first. Her symptom
+says "sign-in page", which fits (5) exactly and fits (3) only if she then clicked through to sign in.
+
+### §20.4 A new tab is NOT different from a refresh, for authentication
+
+`localStorage` is per-origin and shared by every tab of the same browser profile, and both a new
+tab and a refresh re-read the same three keys on mount (`AuthContext.jsx:21-25`). So the §16.1
+instruction to use a NEW tab neither creates nor loses a session — its reason was the Voice Studio
+gate cache (§15.4), a module-level promise that lives per page load, and that reason stands. What
+*does* produce a signed-out tab is a **different browser, a different profile, or a private /
+incognito window**, each of which has its own `localStorage`. If the "new tab" was a private
+window, the bounce is fully explained by §20.2 path (3) with nothing else wrong.
+
+### §20.5 ADMIN in the browser is a third thing again, and it is checked client-side
+
+`isAdmin(user)` reads `user.groups` from the stored `user` object (`utils/authGroups.js:19-25`,
+`pages/EpisodeEditor.jsx:216-219`), which the login response wrote from the server's own
+`req.user` (`src/routes/auth.js:353-358`) — server-derived claims, not anything the client chose,
+so the `groups: ['USER','EDITOR']` in the login request body (`authService.js:18-19`) cannot grant
+anything. Consequence for the next window: if the browser signs in as an account whose verified
+groups lack ADMIN, the Editor loads **read-only** — `canEdit` false, the `+` placement control
+absent, and a `Read only: editing needs an admin account.` notice at `EpisodeEditor.jsx:732-733`.
+The server would refuse the write anyway (`AUTH_GROUP_REQUIRED`, which the client passes through
+without a redirect, `api.js:103`). So step 6 of the operator instructions — "with no + and no drag
+you are not being treated as ADMIN in that browser" — is exactly the right check, and it is the
+next thing that can stop a window after sign-in is sorted.
+
+### §20.6 Priority 3: the smallest correction
+
+**Now, with no code change — operator instructions for the next window.** In ONE ordinary
+(non-private) browser profile:
+
+1. Before the window begins, open `https://dev.primepisodes.com/login` and sign in with the
+   **ADMIN** account.
+2. Confirm you land on the studio home — not the public landing — and that the account is the
+   admin one.
+3. Leave that tab open and the window running. When the script reaches the operator step, open a
+   NEW tab **in that same profile** (for the gate cache, §15.4) and paste the Editor URL there.
+4. If you are ever bounced to `/login` mid-window, the browser session expired: sign in again in
+   that tab, then paste the Editor URL again. Nothing about the gates changed.
+5. Never use a private/incognito window for this: it has its own empty `localStorage`.
+
+**Proposed fix, NOT implemented, for separate approval.** Remember the requested path and honour it
+after sign-in. Smallest version, one file, about six lines, no new auth system and no route change:
+in the signed-out redirect (`App.jsx:267-273`) write `location.pathname + location.search` to a
+single `sessionStorage` key before `navigate('/')`; in the post-login effect (`App.jsx:255-261`)
+read that key, clear it, and navigate there instead of `/` when it holds a non-pre-auth path.
+`sessionStorage` rather than router state because `wipeSessionAndRedirect` leaves by
+`window.location.href`, which no router state survives. It would need tests for: a signed-out visit
+to `/editor` storing the path; sign-in landing on it; a stored `/login` or `/` never overriding the
+normal home landing; a stale key not hijacking a later ordinary sign-in; and the wipe path storing
+nothing it should not. Mutation checks would remove the store and the read in turn.
+
+Phase 1C remains NO-GO. Nothing here is implemented, deployed or merged.
