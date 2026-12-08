@@ -455,6 +455,95 @@ Case 'O2 the file extracts the revised names, never the original ones' {
   if ($TXT -cmatch "GrabCmd 'UNCOND_CMD'")      { throw 'the file extracts the ORIGINAL UNCOND_CMD' }
   return $true }
 
+# === the timer inventory and the authority of the HTTP gate checks =========
+# Added 2026-12-08 after independent review found the restoration diagnostic
+# grepping the ONE-GATE unit name. These are textual checks on the shipped
+# file, in the style of A1/A2/O1/O2 above -- the payload is a here-string, so
+# its text is what there is to check offline.
+Write-Host '== the restoration timer inventory names the exact two-gate unit' -ForegroundColor Cyan
+Case 'V1 no grep anywhere targets the retained one-gate failsafe unit' {
+  # 'd5b-e1-twogate-failsafe' does NOT contain 'd5b-e1-failsafe', so a grep
+  # for the one-gate name counts 0 for this window's timer -- and would match
+  # the RETAINED timer instead. This is the defect under review.
+  foreach ($line in ($TXT -split "`n")) {
+    $tl = $line.Trim()
+    # Comment lines cannot execute, in PowerShell or in a bash here-string,
+    # and the explanation of this very defect names the one-gate unit.
+    if ($tl.StartsWith('#')) { continue }
+    if ($tl -cnotmatch 'grep') { continue }
+    if ($tl -cmatch 'd5b-e1-failsafe') { throw "a grep targets the one-gate unit: $tl" }
+  }
+  return $true }
+Case 'V2 the verification payload greps the two-gate unit through a placeholder' {
+  if ($TXT -cnotmatch "grep -c '__FAILSAFE_UNIT__\\.timer'") { throw 'the two-gate timer is not counted by its exact unit name' }
+  if ($TXT -cnotmatch "grep -c '__RETAINED_UNIT__\\.timer'") { throw 'the retained timer is not counted separately' }
+  return $true }
+Case 'V3 both unit placeholders are substituted before the payload is sent' {
+  if ($TXT -cnotmatch "Replace\('__FAILSAFE_UNIT__', \`$UNIT_FAILSAFE\)") { throw '__FAILSAFE_UNIT__ is never substituted' }
+  if ($TXT -cnotmatch "Replace\('__RETAINED_UNIT__', \`$RETAINED_UNIT\)") { throw '__RETAINED_UNIT__ is never substituted' }
+  return $true }
+Case 'V4 an unexpanded placeholder is a hard stop, not a warning' {
+  # A surviving placeholder would make the grep match a literal
+  # '__FAILSAFE_UNIT__.timer' and count 0 -- the same class of defect.
+  $i = $TXT.IndexOf("__RETAINED_BACKUP__|__RETAINED_FAILSAFE__|__FAILSAFE_UNIT__|__RETAINED_UNIT__")
+  if ($i -lt 0) { throw 'the placeholder guard does not cover all four names' }
+  $tail = $TXT.Substring($i, 300)
+  if ($tail -cnotmatch 'Die ') { throw 'the placeholder guard does not Die' }
+  return $true }
+Case 'V5 the two-gate timer count, its is-active and the retained count are all emitted' {
+  foreach ($k in @('VERIFY-TIMER-TWOGATE\|', 'VERIFY-TIMER-TWOGATE-ACTIVE\|', 'VERIFY-TIMER-RETAINED\|', 'VERIFY-TIMER-PROBE\|')) {
+    if ($TXT -cnotmatch $k) { throw "the payload does not emit $k" }
+  }
+  return $true }
+Case 'V6 the final report prints the two-gate count, its is-active and the retained count' {
+  $i = $TXT.IndexOf('E1 FINAL REPORT')
+  if ($i -lt 0) { throw 'the final report block was not found' }
+  $rep = $TXT.Substring($i)
+  if ($rep -cnotmatch 'two-gate timer \$UNIT_FAILSAFE\.timer at verification') { throw 'the report does not print the two-gate timer count' }
+  if ($rep -cnotmatch 'is-active: \$fsActive') { throw 'the report does not print the two-gate timer is-active' }
+  if ($rep -cnotmatch 'retained one-gate timer \$RETAINED_UNIT\.timer listed') { throw 'the report does not print the retained timer count' }
+  if ($rep -cnotmatch 'probe units listed at verification') { throw 'the report does not print the probe count' }
+  return $true }
+Case 'V7 the caller reads the counts from the keyed lines, not a prose label' {
+  if ($TXT -cnotmatch "Grab1 \`$v\.Out 'VERIFY-TIMER-TWOGATE\\\|") { throw 'the two-gate count is not grabbed from its keyed line' }
+  if ($TXT -cnotmatch "Grab1 \`$v\.Out 'VERIFY-TIMER-PROBE\\\|") { throw 'the probe count is not grabbed from its keyed line' }
+  if ($TXT -cmatch "Grab1 \`$v\.Out 'failsafe timer still armed") { throw 'the old prose-label grab is still present' }
+  return $true }
+Case 'V8 the CLEAR procedure keeps its own separate verification' {
+  if ($TXT -cnotmatch 'CLEAR-TIMER-ACTIVE\|') { throw 'CLEAR no longer reports its own timer state' }
+  if ($TXT -cnotmatch 'CLEAR-DONE') { throw 'CLEAR no longer emits its completion marker' }
+  if ($TXT -cnotmatch "Replace\('__UNIT__', \`$UNIT_FAILSAFE\)") { throw 'CLEAR does not substitute this window unit' }
+  return $true }
+
+Write-Host '== the HTTP gate checks are the authoritative post-restoration evidence' -ForegroundColor Cyan
+Case 'V9 both route confirmations are required for the restored verdict' {
+  if ($TXT -cnotmatch '\$disabled = \(\$httpVsRestored -and \$httpEeRestored -and \$gateAdminOk\)') { throw 'the restored verdict does not require both routes and the ADMIN read' }
+  return $true }
+Case 'V10 the /proc read is corroborating and is NOT part of the restored verdict' {
+  # The running API is judged by what it serves. A /proc read shows the
+  # environment a process was STARTED with, which is a different claim.
+  $i = $TXT.IndexOf('$disabled = ($httpVsRestored -and $httpEeRestored -and $gateAdminOk)')
+  if ($i -lt 0) { throw 'the restored verdict was not found' }
+  $line = $TXT.Substring($i, 80)
+  foreach ($bad in @('procCorroborates', 'procVs', 'procEe')) {
+    if ($line -cmatch $bad) { throw "the restored verdict depends on $bad" }
+  }
+  if ($TXT -cnotmatch '\$procCorroborates =') { throw 'the corroborating /proc read is missing entirely' }
+  return $true }
+Case 'V11 a clean /proc with an unconfirmed route is reported as NOT restored' {
+  if ($TXT -cnotmatch 'The routes govern: NOT restored') { throw 'the precedence is not stated where it matters' }
+  return $true }
+Case 'V12 RestoreVerdict judges the routes BEFORE anything else' {
+  # Pin the ordering: a route failure must short-circuit, so no later check
+  # can turn an unconfirmed route into a pass.
+  $i = $TXT.IndexOf('function RestoreVerdict')
+  $body = $TXT.Substring($i, 1400)
+  $iRoutes = $body.IndexOf("RouteVerdict 'after-restore'")
+  $iFlags  = $body.IndexOf('dev.env VOICE_STUDIO')
+  if ($iRoutes -lt 0 -or $iFlags -lt 0) { throw 'RestoreVerdict no longer checks both routes and flags' }
+  if ($iRoutes -gt $iFlags) { throw 'the flag check precedes the route check' }
+  return $true }
+
 # === the arming gate =======================================================
 Write-Host '== execution is still not authorized' -ForegroundColor Cyan
 Case 'A1 $AUTHORIZED_TO_RUN is $false in the shipped file' {

@@ -1696,13 +1696,30 @@ echo "   /edit no token:   $ES $EC"
 echo "AFTER-EE|$ES|$EC"
 if test "$GS" = 404 -a "$GC" = VOICE_STUDIO_OFF; then echo VERIFY-GATE=DISABLED-CONFIRMED; else echo VERIFY-GATE=NOT-CONFIRMED-INVESTIGATE; fi
 if test "$ES" = 404 -a "$EC" = EPISODE_EDIT_OFF; then echo VERIFY-GATE-EE=DISABLED-CONFIRMED; else echo VERIFY-GATE-EE=NOT-CONFIRMED-INVESTIGATE; fi
-echo "   failsafe timer still armed: $(systemctl list-timers --no-pager | grep -c d5b-e1-failsafe)"
-echo "   probe units still armed:    $(systemctl list-timers --no-pager | grep -c d5b-e1-probe)"
+# Exact unit names, one count each. 'd5b-e1-twogate-failsafe' does not
+# contain 'd5b-e1-failsafe', so a grep for the one-gate name counts 0 for this
+# window's timer. Corrected 2026-12-08 on independent review.
+TWO=$(systemctl list-timers --all --no-pager 2>/dev/null | grep -c '__FAILSAFE_UNIT__\.timer')
+RET=$(systemctl list-timers --all --no-pager 2>/dev/null | grep -c '__RETAINED_UNIT__\.timer')
+PRB=$(systemctl list-timers --all --no-pager 2>/dev/null | grep -c 'd5b-e1-probe')
+TWOA=$(systemctl is-active '__FAILSAFE_UNIT__.timer' 2>/dev/null || true)
+echo "   two-gate failsafe timer (__FAILSAFE_UNIT__.timer) still listed: $TWO   is-active: $TWOA"
+echo "   retained one-gate timer (__RETAINED_UNIT__.timer) listed:       $RET"
+echo "   probe units still armed:                                        $PRB"
+echo "VERIFY-TIMER-TWOGATE|$TWO"
+echo "VERIFY-TIMER-TWOGATE-ACTIVE|$TWOA"
+echo "VERIFY-TIMER-RETAINED|$RET"
+echo "VERIFY-TIMER-PROBE|$PRB"
 rm -f /tmp/e1v.body
 echo VERIFY-DONE
 '@
-  $VERIFY = $VERIFY.Replace('__RETAINED_BACKUP__', $RETAINED_BACKUP).Replace('__RETAINED_FAILSAFE__', $RETAINED_FAILSAFE)
-  if ($VERIFY -match '__RETAINED_BACKUP__|__RETAINED_FAILSAFE__') { Write-Host '   the verification payload did not expand its artefact names' -ForegroundColor Red }
+  $VERIFY = $VERIFY.Replace('__RETAINED_BACKUP__', $RETAINED_BACKUP).Replace('__RETAINED_FAILSAFE__', $RETAINED_FAILSAFE).Replace('__FAILSAFE_UNIT__', $UNIT_FAILSAFE).Replace('__RETAINED_UNIT__', $RETAINED_UNIT)
+  # A placeholder that survives substitution would make the timer grep match a
+  # literal '__FAILSAFE_UNIT__.timer' and silently count 0 -- the same class of
+  # defect as the hardcoded one-gate name. This is a hard stop, not a warning.
+  if ($VERIFY -match '__RETAINED_BACKUP__|__RETAINED_FAILSAFE__|__FAILSAFE_UNIT__|__RETAINED_UNIT__') {
+    Die 'the verification payload did not expand its artefact or unit names; its timer and backup checks would be meaningless'
+  }
   $v = SsmSafe 'verify: BOTH gates disabled, inventory preserved, flags off, API healthy' $VERIFY
 
   # The verification script's own completion marker. v6 emitted it and never
@@ -1737,6 +1754,23 @@ echo VERIFY-DONE
     $gateAdminOk  = [bool]$av.Ok
   }
   elseif ($script:FlagAttempted) { $gateAdminTxt = 'NOT CHECKED but the enable command WAS sent -- treat as unverified'; $gateAdminOk = $false }
+
+  # --- A2b the AUTHORITATIVE evidence: both routes, as served -------------
+  # The running API is judged by what it SERVES, not by what its environment
+  # block contains. The unauthenticated 404 + gate code on each route is the
+  # authoritative evidence that the restored setting is in force; the ADMIN
+  # read of each route is the second, independent confirmation; the
+  # /proc/<pid>/environ read inside the payload CORROBORATES and never
+  # substitutes. A /proc read showing the flag gone while a route still
+  # answered 200 would mean the process had not reloaded -- so the routes are
+  # what the verdict turns on.
+  # One source per fact: $gateUnauth above already measures the Voice Studio
+  # route. Matching the same marker twice is how two variables drift apart.
+  $httpVsRestored = $gateUnauth
+  $httpEeRestored = ($verifyRan -and ($v.Out -match 'VERIFY-GATE-EE=DISABLED-CONFIRMED'))
+  $procVs = Grab1 $v.Out 'PROC-VS\|([^|\r\n]*)'
+  $procEe = Grab1 $v.Out 'PROC-EE\|([^|\r\n]*)'
+  $procCorroborates = ([string]::IsNullOrEmpty([string]$procVs) -and [string]::IsNullOrEmpty([string]$procEe))
 
   # --- A3 the two flags are off, and dev.env is otherwise byte-identical ----
   $flagsOff = (($v.Out -match 'dev\.env VOICE_STUDIO lines: 0') -and
@@ -1794,9 +1828,10 @@ echo VERIFY-DONE
   $wdAfter = Grab1 $v.Out 'WORKER-SAYS-DISABLED\|(\d+)'
   $genDisabled = ($null -ne $wdAfter -and [int]$wdAfter -ge 1)
 
-  # Both unauthenticated routes must confirm, not just Voice Studio's.
-  $gateUnauthEe = ($verifyRan -and ($v.Out -match 'VERIFY-GATE-EE=DISABLED-CONFIRMED'))
-  $disabled = ($gateUnauth -and $gateUnauthEe -and $gateAdminOk)
+  # Both unauthenticated routes must confirm, not just Voice Studio's, and
+  # both are REQUIRED -- a /proc read cannot stand in for either.
+  $gateUnauthEe = $httpEeRestored
+  $disabled = ($httpVsRestored -and $httpEeRestored -and $gateAdminOk)
 
   Write-Host ''
   Write-Host '   --- restoration assertions ---'
@@ -1804,6 +1839,14 @@ echo VERIFY-DONE
   Write-Host "   retained E1 backup and failsafe still present          : $retainedKept"
   Write-Host "   gate disabled, unauth /studio = 404 + VOICE_STUDIO_OFF : $gateUnauth"
   Write-Host "   Episode Editor gate disabled, unauth /edit             : $gateUnauthEe"
+  Write-Host "   AUTHORITATIVE: both routes as served (unauth + ADMIN)  : $($gateUnauth -and $gateUnauthEe -and $gateAdminOk)"
+  Write-Host "   corroborating only: /proc env empty for both flags     : $procCorroborates  (VS='$procVs' EE='$procEe')"
+  if (($gateUnauth -and $gateUnauthEe) -and -not $procCorroborates) {
+    Write-Host '   NOTE: the routes refuse but a /proc value is non-empty -- investigate, the routes govern' -ForegroundColor Yellow
+  }
+  if ($procCorroborates -and -not ($gateUnauth -and $gateUnauthEe)) {
+    Write-Host '   *** /proc looks clean but a ROUTE did not confirm. The routes govern: NOT restored.' -ForegroundColor Red
+  }
   Write-Host "   both gates disabled as ADMIN                           : $gateAdminTxt  -> $gateAdminOk"
   Write-Host "   VOICE_STUDIO / VOICE_FROM_FOOTAGE / GENERATION_WORKER off: $flagsOff"
   Write-Host "   dev.env unchanged apart from the flag line             : $devEnvIntact"
@@ -1819,7 +1862,7 @@ echo VERIFY-DONE
   # Same shape as CLEAR-DONE on a smaller scale: v6 printed this line only
   # when the measurement said 0 and printed NOTHING otherwise, so a probe
   # left armed showed up as silence. Report the measured value either way.
-  $probeLeft = Grab1 $v.Out 'probe units still armed:\s*(\d+)'
+  $probeLeft = Grab1 $v.Out 'VERIFY-TIMER-PROBE\|(\d+)'
   if ($null -eq $probeLeft) { Write-Host '   probe units collected, failsafe unaffected             : NOT MEASURED' -ForegroundColor Yellow }
   elseif ([int]$probeLeft -eq 0) { Write-Host '   probe units collected, failsafe unaffected             : True' }
   else { Write-Host "   probe units collected, failsafe unaffected             : False -- $probeLeft still armed" -ForegroundColor Red }
@@ -1839,8 +1882,11 @@ echo VERIFY-DONE
       # as proof the failsafe was cleared. It proved only that the script
       # reached its last line. The stop is now run unpiped so $? is its own,
       # and CLEAR-DONE is emitted only after the exact unit is measured to be
-      # inactive, unlisted and holding no future activation. Only
-      # d5b-e1-failsafe.timer and .service are named; nothing else is touched.
+      # inactive, unlisted and holding no future activation. Only THIS
+      # window's unit is named -- __UNIT__ is substituted with $UNIT_FAILSAFE
+      # below, so the retained one-gate unit is never referenced here. The
+      # comment used to name d5b-e1-failsafe, which was wrong for a two-gate
+      # window; corrected 2026-12-08 on independent review.
       $CLEAR = @'
 set -u
 U=__UNIT__
@@ -1967,15 +2013,22 @@ fi
   Write-Host ''
   Write-Host '################ E1 FINAL REPORT ################' -ForegroundColor Magenta
   Write-Host "   last step reached      : $($script:LastOk)"
-  $fsLeft = Grab1 $v.Out 'failsafe timer still armed: (\d+)'
-  if ($null -eq $fsLeft) { $fsLeft = '(not measured)' }
+  # Measured against the exact two-gate unit, not a substring of it.
+  $fsLeft   = Grab1 $v.Out 'VERIFY-TIMER-TWOGATE\|(\d+)'
+  $fsActive = Grab1 $v.Out 'VERIFY-TIMER-TWOGATE-ACTIVE\|([^|\r\n]*)'
+  $fsRet    = Grab1 $v.Out 'VERIFY-TIMER-RETAINED\|(\d+)'
+  if ($null -eq $fsLeft)   { $fsLeft   = '(not measured)' }
+  if ($null -eq $fsRet)    { $fsRet    = '(not measured)' }
+  if ([string]::IsNullOrEmpty([string]$fsActive)) { $fsActive = '(not measured)' }
   Write-Host "   enable command sent    : $($script:FlagAttempted)"
   Write-Host "   BOTH gates CONFIRMED   : $($script:FlagOn)"
   Write-Host "   VOICE_STUDIO CONFIRMED : $($script:FlagVsOn)"
   Write-Host "   EPISODE_EDIT CONFIRMED : $($script:FlagEeOn)"
   Write-Host "   arm command sent       : $($script:TimerAttempted)"
   Write-Host "   timer arm CONFIRMED    : $($script:TimerArmed)"
-  Write-Host "   failsafe timers seen at verification: $fsLeft"
+  Write-Host "   two-gate timer $UNIT_FAILSAFE.timer at verification : $fsLeft (is-active: $fsActive)"
+  Write-Host "   retained one-gate timer $RETAINED_UNIT.timer listed      : $fsRet"
+  Write-Host "   probe units listed at verification                       : $(if ($null -eq $probeLeft) { '(not measured)' } else { $probeLeft })"
   Write-Host "   initial edit_revision  : $($script:RevBefore)"
   Write-Host "   final edit_revision    : $($script:RevAfter)"
   Write-Host "   placement item_id      : $($script:ItemId)"
