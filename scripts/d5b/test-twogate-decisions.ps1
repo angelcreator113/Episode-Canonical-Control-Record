@@ -500,9 +500,15 @@ Case 'OP1 the operator step names the new tab and both real take locations' {
 
 Case 'OP2 the three symptom gates come BEFORE the placement question' {
   $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
-  $placed = $txt.IndexOf("$" + "placed = Read-Host 'Was the line placed in the Dialogue lane?")
+  # Single-quoted throughout: a PowerShell array literal binds + across the
+  # commas, so @("$" + "a", "$" + "b") adds "$" to an ARRAY and stringifies it
+  # into one element. Caught on the laptop, 2026-12-08.
+  $placed = $txt.IndexOf('$placed = Read-Host')
   if ($placed -lt 0) { throw 'the placement question is gone' }
-  foreach ($g in @("$" + "loaded = Read-Host", "$" + "seen = Read-Host", "$" + "ctrl = Read-Host")) {
+  if ($txt -cnotmatch "placed = Read-Host 'Was the line placed in the Dialogue lane") {
+    throw 'the placement question no longer asks about the Dialogue lane'
+  }
+  foreach ($g in @('$loaded = Read-Host', '$seen = Read-Host', '$ctrl = Read-Host')) {
     $at = $txt.IndexOf($g)
     if ($at -lt 0)       { throw "operator gate missing: $g" }
     if ($at -gt $placed) { throw "operator gate '$g' is asked AFTER the placement question" }
@@ -511,12 +517,13 @@ Case 'OP2 the three symptom gates come BEFORE the placement question' {
 
 Case 'OP3 each symptom gate records the symptom, scrubs it, and stops' {
   $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
-  foreach ($g in @("$" + "loaded", "$" + "seen", "$" + "ctrl")) {
+  foreach ($g in @('$loaded', '$seen', '$ctrl')) {
     $at = $txt.IndexOf($g + ' = Read-Host')
+    if ($at -lt 0) { throw "operator gate missing: $g" }
     $len = 700
     if (($at + $len) -gt $txt.Length) { $len = $txt.Length - $at }
     $blk = $txt.Substring($at, $len)
-    if ($blk -cnotmatch ([regex]::Escape($g) + ' -ne ' + [regex]::Escape("'y'"))) { throw "$g is not compared against 'y'" }
+    if ($blk -cnotmatch ([regex]::Escape($g) + " -ne 'y'")) { throw "$g is not compared against 'y'" }
     if ($blk -cnotmatch 'Rec "operator:')       { throw "$g does not record the symptom" }
     if ($blk -cnotmatch 'Symptom: \$\(Scrub ')  { throw "$g records a symptom that is not scrubbed" }
     if ($blk -cnotmatch 'Die ')                 { throw "$g does not stop the window" }
@@ -528,7 +535,8 @@ Case 'OP4 the placement report lines are gated on measured placement evidence' {
   if ($txt -cnotmatch '\$placementProven = \(\(Measured \$script:ItemId\) -and \(Measured \$script:RevAfter\)\)') {
     throw 'the report no longer derives placementProven from the two measured values'
   }
-  $at = $txt.IndexOf("$" + "placementProven = ")
+  $at = $txt.IndexOf('$placementProven = ')
+  if ($at -lt 0) { throw 'placementProven is not assigned at all' }
   $len = 1400
   if (($at + $len) -gt $txt.Length) { $len = $txt.Length - $at }
   $blk = $txt.Substring($at, $len)
