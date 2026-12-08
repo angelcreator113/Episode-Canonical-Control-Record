@@ -1,0 +1,128 @@
+| **PRIME STUDIOS** **VOICE STUDIO — PHASE 1C, E1 EPISODE EDITOR WINDOW AND THE TWO-GATE FINDING (DRAFT AMENDMENT — NOT FILED)** *The first E1 window armed its failsafe, enabled `VOICE_STUDIO`, and stopped at its first API read because the script misread the response envelope. Restoration completed and was confirmed disabled, for the sixth time. The envelope defect is diagnosed, corrected and verified offline. A second, independent feature gate — `EPISODE_EDIT` — was then discovered in the Episode Editor's own router and verified absent from the development configuration by a read-only probe: the Editor cannot be reached with `VOICE_STUDIO` alone, so E1 as authorized could never have completed. A two-gate procedure is prepared and verified offline; it is **NOT EXECUTED**. Editor timeline playback remains **NOT TESTED**. Phase 1C remains NO-GO.* |
+| --- |
+
+> **THIS IS A DRAFT.** It is **not filed**, **not merged**, and **not part of the register**. It lives at `docs/drafts/`, outside `docs/audit/`, deliberately: nothing under `docs/audit/` is edited, bannered or superseded by this file, and no identifier is minted. It is prepared for Evoni's review under the Two-Gate E1 Preparation Authorization of 2026-12-08, which states: *"Prepare the amendment for review only. Do not file, merge or alter the existing immutable audit records."*
+
+**Document version**
+
+v0.1 DRAFT. If accepted it would be filed as an **additive amendment** under a new name, amending nothing in place. The consolidated record `docs/audit/VoiceStudio_Phase1C_ReadinessVerification_Record_2026-12-07.md` and the fifth-window amendment `docs/audit/VoiceStudio_Phase1C_StageB_Window5_Amendment_2026-12-07.md` would **not** be edited and would carry **no banner**. **Mints nothing.** The FD, XK and PE tails are untouched and are deliberately not re-derived here, because a draft must not reserve an identifier.
+
+**Basis:** `origin/main` at `9277efcac167214309a1be05b3486272a8781ecc`. Working branch `claude/exciting-sagan-r17gjr` at `ffcf89d79d39d80766e0530fc26acfffcabb2282`.
+
+**Installed development application revision:** `5cb756789dad23383dd8001dc4ec8132340bd0b2` — unchanged from the fifth-window amendment, and confirmed unchanged by the E1 window's preflight and by the read-only `EPISODE_EDIT` probe of 2026-12-08. Every `file:line` below is read at that revision.
+
+**Author:** Claude, with Evoni (JustAWomanInHerPrime), Prime Studios.
+
+**Status:** draft, documentation-only. It records what was observed. It is **not** an authorization to enable a gate, arm a timer, retry E1, run E2, deploy, or run cleanup, and it does not lift Phase 1C's NO-GO.
+
+**Standings used:** MEASURED (a pasted console observation from Evoni's session); SOURCE (read from the installed revision, not exercised); **NOT TESTED** (not exercised at all); **NOT EXECUTED** (prepared and withheld by authorization).
+
+**Production:** untouched throughout. Every action recorded here was against the development instance `i-016395bb5f7a51a0b`.
+
+---
+
+# §1. The E1 window: what ran, and where it stopped (MEASURED)
+
+| Step | Outcome |
+| --- | --- |
+| Preflight, installed revision, inventory | **PASS** |
+| Failsafe written, `bash -n` parsed, timer armed | **PASS** |
+| `VOICE_STUDIO=on`, one `dev.env` change, one `episode-api` restart | **PASS**, gate confirmed open |
+| **A1** `GET /voice-studio/:ep/playable` | **FAIL** — `expected exactly 1 playable take, got 0` |
+| Restoration, both normal path and verification | **PASS**, gate confirmed disabled |
+| `dev.env` content, owner, mode, line count after restoration | **PASS**, byte-identical to the recorded baseline |
+
+The window stopped at A1 and placed no dialogue. **No write of any kind reached the database.** The approval, candidate, association and source created in the fifth window were untouched, and were re-verified in force afterwards.
+
+# §2. The A1 defect: the response envelope (MEASURED, then SOURCE)
+
+A1's failure was **not** a fixture defect. Two independent checks established that before any correction was attempted:
+
+- **Tier 1, SQL against the development database:** exactly one approval in force for beat 1 line 0, its candidate live, its revision the latest, its association current, its source SHA-256 matching the fixture.
+- **Tier 2B, the service's own selection logic run offline** against that measured row set: the approval evaluates as playable.
+
+The fixture was sound. The defect was in the test script's reading of the response.
+
+Both routers wrap every successful payload:
+
+- `src/routes/voiceStudioRoutes.js:101-107` — `res.json({ success: true, data: await fn(req) })`
+- `src/routes/episodeEditRoutes.js:86` — the same wrapper
+
+`E1-window-v8.ps1` read `$response.takes`. The takes are at `$response.data.takes`. In PowerShell `$null` coerced through the script's array helper becomes an empty array, so a correct, populated response was reported as **"got 0"** — a false negative that reads exactly like a missing approval.
+
+Correcting that exposed three further divergences that an assumption of uniformity would have hidden. They are recorded because each one would have produced its own false result:
+
+| Endpoint | Where the data is | Field names that differ |
+| --- | --- | --- |
+| `GET /voice-studio/:ep/playable` | `data = { script_revision, takes[], held[] }` | take carries **`source_id`**; a held entry carries **`reason_text`** |
+| `GET /episodes/:ep/edit` | `data = { edit_revision, c1b, rows, edit }` | **`edit_revision` is a sibling of `edit`, not inside it**; `edit.voiceTakes` is an **object keyed by approval id**, each entry carrying **`source_asset_id`** and **`reason`** |
+| `GET /episodes/:ep/edit/findings` | `data = { ready, edit_revision, script_revision, script_seq, counts{}, findings[] }` | — |
+
+The error envelope carries **no `data`** at all (`voiceStudioRoutes.js` `sendError`, `episodeEditRoutes.js:65`): `{ success: false, error, code? }`.
+
+**Correction and its standing.** `scripts/d5b/E1-window-v9.ps1` and `scripts/d5b/A1-envelope-v1.ps1` share a single byte-identical response-shape region, exercised by `scripts/d5b/test-envelope-shapes.ps1`: **41 cases passed, 0 failed**, on Evoni's Windows PowerShell 5.1, over fixtures built by `ConvertFrom-Json` on literal JSON. That is **offline verification of response handling**. It is **not** live verification: `GET /episodes/:ep/edit` and `GET /episodes/:ep/edit/findings` have **never been read successfully by any version of this script**, for the reason §3 gives.
+
+# §3. The second gate: `EPISODE_EDIT` (SOURCE, then MEASURED)
+
+The single authorized confirmation GET of 2026-12-08 returned, measured:
+
+```
+STOP after 'token held in memory': GET /episodes/addd05f8-0b80-43a9-a242-d6bcd9522154/edit -> HTTP 404 code=EPISODE_EDIT_OFF
+server said: The episode edit is not switched on
+```
+
+Every item that GET was authorized to confirm is therefore **FAIL or NOT TESTED**. One request was issued and not retried. Nothing was modified. Token validity is **NOT CONFIRMED**, because the gate is registered *before* authentication and a 404 says nothing about the token.
+
+Read at the installed revision:
+
+- `src/routes/episodeEditRoutes.js:57` — `const enabled = () => String(process.env.EPISODE_EDIT || '').toLowerCase() === 'on';`, then a `router.use` that answers `404 { code: 'EPISODE_EDIT_OFF' }` when it is not `on`.
+- `src/app.js:1113` — the router is mounted **unconditionally**; the gate is inside it.
+- All **28** routes on that router are ADMIN-only. The flag appears in **no other backend file**, and in neither `.env.example` nor `.env.production.template`.
+- Enabling it **starts no work**: no worker, no migration, no scheduler, no startup side effect. It exposes the existing ADMIN-only routes and nothing else.
+- `frontend/src/pages/EpisodeEditor.jsx:4` — the Editor "reads only `/api/v1/episodes/:id/edit`". The one POST in range (`beatDurationPlan`) short-circuits to a read-only load on `dry_run` before any write, and fires from a beat-duration action, not on mount.
+- Exactly **three** route gates exist in the application: `VOICE_STUDIO`, `EPISODE_EDIT`, `VOICE_FROM_FOOTAGE`.
+
+**The read-only probe (MEASURED, 2026-12-08).** `scripts/d5b/EPISODE-EDIT-probe-v1.ps1`, run from the laptop under its own GET/read-only interlock, SSM command `ffcc8463-13f1-466d-bf0e-24a1c60454e5`, status Success:
+
+| Observation | Measured |
+| --- | --- |
+| `EPISODE_EDIT` in `dev.env` | **absent** (count 0) |
+| `EPISODE_EDIT` in `app.env` | **absent** (count 0) |
+| `EPISODE_EDIT` in the running `episode-api` environment (pid 368662, 18 vars) | **absent** (count 0) |
+| `VOICE_STUDIO`, `VOICE_FROM_FOOTAGE`, `GENERATION_WORKER_ENABLED` | **absent** in all three places |
+| `dev.env` | 19 lines, `ubuntu:ubuntu`, mode `600` |
+| `dev.env` fingerprint, excluding gate lines | `f4840e3b60bb419d8c1420c5ab010d0a11818138f4ab1e022e7cfd6e9db58612` — identical whether `VOICE_STUDIO` alone or both gate lines are excluded |
+| `dev.env.pre-d5b-stageA` (the retained E1 backup) | **present** |
+| `episode-api` / `episode-worker` | online, 28 / 1 restarts; `episode-voice-worker` absent from pm2 |
+
+**Classification: CONSISTENT** with `404 EPISODE_EDIT_OFF`. The box is byte-for-byte at its E1 post-restoration state.
+
+# §4. Why a two-gate procedure is necessary
+
+E1 as authorized cannot complete. `VOICE_STUDIO` opens Voice Studio's routes only; A2, A3, A5, A6 and the Editor UI itself are all behind `EPISODE_EDIT`. Had v9 run as written against the measured configuration, it would have armed the failsafe, opened Voice Studio, **passed A1**, and then failed at A2 with a feature gate open on the box — the worst of the available outcomes, and one the authorization never accounted for because the second gate was not known.
+
+A two-gate window is therefore not an extension of scope but the minimum correction that makes the authorized observation reachable. Three properties follow from the measurements above and are built into the prepared procedure:
+
+1. **One change, one restart.** Both flags are set by a single `dev.env` write and a single `episode-api` restart (authorization requirement 4), because the measured fingerprint is identical whether one or both gate lines are excluded — so no new baseline value is needed.
+2. **Both gates confirmed independently, at three phases.** A single payload can still half-apply, and a restart can still pick up one line. Before enablement, after enablement and after restoration, each route is judged on its own status **and** its own code (requirement 7).
+3. **The retained artefacts are protected, not reused.** `dev.env.pre-d5b-stageA` is measured present, so overwriting it is a real risk and not a hypothetical one: the prepared window writes `dev.env.pre-d5b-twogate` and refuses to start if that name already exists. The retained `/root/d5b-e1-failsafe.sh` closes **only** `VOICE_STUDIO`; a two-gate window therefore requires its own failsafe file, its own systemd unit, and its own unconditional-rollback payload (requirements 2, 3 and 5).
+
+# §5. What is prepared, and what is withheld (NOT EXECUTED)
+
+| Artifact | State |
+| --- | --- |
+| `scripts/d5b/E1-window-v10.ps1` | prepared; **refuses to run** with `exit 2` while any payload hash reads `PENDING`, before the token prompt and before any SSM call |
+| `scripts/d5b/test-twogate-decisions.ps1` | prepared; extracts the decision region verbatim from v10 and exercises it offline |
+| `scripts/d5b/StageB-extract-v1.ps1` | prepared; read-only, laptop-only, so the three payloads are authored from the reviewed `StageB-v10.ps1` and not from memory |
+| The three two-gate payloads | **PENDING** — not yet authored, because `StageB-v10.ps1` is not readable from a cloud session |
+
+**Nothing was enabled. No timer was armed. No fixture was created or modified. No dialogue was placed. No deployment, migration or cleanup ran. No application code, database row or production configuration was changed.**
+
+# §6. What remains NOT TESTED
+
+- **Editor timeline playback of an approved voice take.** Never exercised, in any window. The fifth window declined Phase 4; the E1 window stopped at A1; the Editor itself has never been reachable, because `EPISODE_EDIT` has never been enabled.
+- `GET /episodes/:ep/edit` and `GET /episodes/:ep/edit/findings` — **NOT TESTED live**. Their response handling is verified offline only.
+- The successful `/resolve` path, the render manifest, and `POST /versions` (E2) — unchanged from the fifth-window amendment.
+- Whether the ADMIN token used on 2026-12-08 is valid — **NOT CONFIRMED**, for the reason in §3.
+
+Phase 1C remains **NO-GO**.
