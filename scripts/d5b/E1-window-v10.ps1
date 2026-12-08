@@ -209,9 +209,8 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # The authorization below is the SAME one, resumed, not a new one. It returns
 # to $false in a separate tracked commit after closure.
 #
-# The authorization this file is armed under:
-#
-# AUTHORIZED. Evoni, "Prime Studios -- SECOND ATTENDED E1 WINDOW AUTHORIZATION"
+# AUTHORIZED (SPENT -- the resumed window ran and closed; see section 12).
+# Evoni, "Prime Studios -- SECOND ATTENDED E1 WINDOW AUTHORIZATION"
 # (2026-12-08), against the reviewed revision 96ed98954. ONE additional
 # attended development-only window, limited to testing the existing Episode
 # Editor's ability to place and play the previously approved synthetic voice
@@ -241,7 +240,44 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # restore both gates. It does NOT cover POST /versions, a second placement, E2,
 # voice generation, a deploy, or any second run. Re-authorization is required
 # for another window: set this back to $false once the window has closed.
-$AUTHORIZED_TO_RUN = $false
+#
+# ===========================================================================
+# The authorization this file is armed under RIGHT NOW:
+#
+# AUTHORIZED. Evoni, "Prime Studios -- E1 Attended Test Authorization"
+# (2026-12-08), against the reviewed revision 0bb01986e, which she accepts:
+# the measured .w2 relocation (draft amendment section 13.8, SSM
+# 61566495-9c0d-4183-a9aa-4c6f9879d0f5 / e2e88237-36b5-40e2-bb96-5e29821d6147
+# / 9d7e728f-96b4-4717-b34e-781f113823e6) and the corrected early ADMIN
+# credential precheck (section 13.1 to 13.5).
+#
+# ONE further attended development-only E1 attempt, to test PLACEMENT and
+# AUDIBLE PLAYBACK of the existing approved synthetic take. Scope:
+#   * one attended development window; VOICE_STUDIO and EPISODE_EDIT enabled
+#     temporarily; the existing 60-minute failsafe and 10-minute margin;
+#   * the MANDATORY early precheck first -- before any timer arming, gate
+#     enablement, environment write or restart -- requiring that the token is
+#     accepted by the existing verifier AND that the existing ADMIN-protected
+#     GET confirms ADMIN. Any refused, unavailable, contradictory or
+#     unconfirmed result stops the attempt WITHOUT side effects;
+#   * approved take cee9ba74-e998-4df9-b3d8-7a017f469660 only, episode
+#     addd05f8-0b80-43a9-a242-d6bcd9522154, beat 1, line index 0;
+#   * exactly ONE manual POST /dialogue, DIALOGUE lane only;
+#   * audible playback of "Testing media delivery." confirmed by the operator;
+#   * then both gates restored, with independent HTTP confirmation, dev.env
+#     integrity, unchanged app.env, workers preserved, explained API restart
+#     accounting and failsafe timer clearance.
+# EXPLICITLY PROHIBITED: Save Draft / POST /versions, a second placement,
+# fixture replacement, E2, voice generation, application-code changes,
+# deployment, and any further E1 attempt -- "No further E1 attempt is
+# authorized by this instruction."
+# Report ACTUAL Editor behaviour and playback outcome; success is NOT to be
+# inferred from gate opening or authentication alone.
+# Return this constant to $false in a separate tracked commit immediately
+# after closure. Phase 1C remains NO-GO.
+# ===========================================================================
+# AUTHORIZED, armed: Evoni, "E1 Attended Test Authorization", 2026-12-08.
+$AUTHORIZED_TO_RUN = $true
 
 # Belt and braces: a leftover PENDING hash is also a hard stop, so a partially
 # updated copy of this file cannot run either.
