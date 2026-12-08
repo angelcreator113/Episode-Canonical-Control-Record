@@ -2727,3 +2727,28 @@ test-twogate-decisions.ps1  0895F323C8A1CDA73A4ACB26E9E7CE80BBBAA4F822B41F03D6B0
 Expect `PARSE: OK` and **96/0**; the payload suite is untouched at 80/0. A **`.w5` relocation is
 owed** before any sixth window: both names are occupied again by this window's backup and its
 3984-byte wrapper. **Phase 1C remains NO-GO.**
+
+### §23.7 The fix, verified on the laptop
+
+Evoni, 2026-12-08, after pulling `c8fbdf425`. Both hashes exact —
+`E1-window-v10.ps1` `8C561DFB…84A6`, `test-twogate-decisions.ps1` `0895F323…9A68` — `PARSE: OK`,
+and **`passed 96, failed 0`**, with both new cases present:
+
+```
+  pass OP6 every y/n gate is read through AskYN, and no gate reads one raw
+  pass OP7 AskYN behaviour: only yes is yes, only no is no, anything else re-asks
+```
+
+**OP7 is the one that counts.** It ran the real `AskYN`, extracted from the shipped file with
+`Read-Host` and `Die` shadowed, against `yy`, `''`, `' '`, `nn`, `yep`, `ok`, `Y!`, `1`, all eight
+yes-forms and all five no-forms. §23.4 said the mirror proved only that the decision table was
+*written* as intended and that PowerShell executing it that way needed the laptop. It does.
+
+The typo that spent the fifth window cannot spend a sixth: `yy` now re-asks, and three unreadable
+answers stop the window with a message that cannot be mistaken for a browser symptom.
+
+**Still owed, and still the gap:** the fifth window's own closure block. The `Die` at the first
+gate runs the restoring `try{}`, so both gates were closed, verified and the failsafe cleared — but
+that output has not reached this session, so window five's restoration is **inference, not
+evidence**, which is precisely what §19.1 exists to prevent. Either the console text from
+`== SSM: restore` onward, or the three SSM command ids, closes it.
