@@ -2809,3 +2809,77 @@ LF and CRLF both exercised; `pslint` clean.
 on the laptop is the only thing that proves PowerShell 5.1 parses it.
 
 `AUTHORIZED_TO_RUN = $false`, untouched. Phase 1C remains NO-GO.
+
+## §25 The `.w5` relocation, run and confirmed — and the fifth window's restoration with it
+
+Laptop, 2026-12-08. Hash `98C5881C…6212` confirmed, `PARSE: OK`, then three SSM calls:
+**`496232d3-835b-4e2b-8b22-8626797908e4`**, **`5f5fd116-a8c5-450c-9d8c-ac79c686533b`**,
+**`e1af0aad-a9f8-4427-afe2-22242f1d20fe`**, 22:06:56 → 22:07:18 UTC. Verified below from the raw
+output of each.
+
+### §25.1 The relocation
+
+**Eighteen of eighteen conditions `PASS`.** Sources present, both `.w5` destinations absent, all
+four retained `.wN` pairs and both Stage A artefacts present and readable, fourteen distinct paths,
+the wrapper pin matched at `05d4dc1d…2561c` / 3984.
+
+STEP 3: `MOVE-RC|0|0`, both old names free, both new names present, hash, owner, mode and size
+identical across each rename, mtime preserved to the nanosecond
+(`19:37:02.814138707`, `20:44:56.536768510`), `MOVE-RESULT=RELOCATED-CONFIRMED`.
+
+STEP 4, independently: old names `absent`, new names present, `dev.env` and `app.env` unchanged,
+both gates still 404 with their own codes, both timers still `not-found`, and all four retained
+pairs identical to this run's own pre-move measurements — `.w1` through `.w4` each
+`preserved unchanged : True`.
+
+### §25.2 The fifth window's restoration is now EVIDENCE, not inference
+
+This is what §24.1 said the run would settle, and it did. Measured on the box at 22:06:56, well
+after the window:
+
+- `GATE-VS|404|VOICE_STUDIO_OFF` and `GATE-EE|404|EPISODE_EDIT_OFF` — both gates shut, each with
+  its own code, so this is the gate and not a coincidental 404.
+- `FLAG-VS|0 FLAG-EE|0 FLAG-VS-APP|0 FLAG-EE-APP|0` — both flag lines gone from both files.
+- `DEVENV-FP|f4840e3b…8612`, `DEVENV-LINES|19`, `DEVENV-STAT|ubuntu:ubuntu|600`, and the plain
+  whole-file `DEVENV-SHA` equal to it: `dev.env` is byte-for-byte the filed baseline.
+- `SRC-B-SHA` equal to the same value — the window's own backup was byte-identical to what it
+  restored, which is the condition that would have failed had the restore been partial.
+- `APPENV-SHA|8083256607…2dd33` — unchanged.
+- `PM2INV|episode-worker|online|1`, `VOICEWORKER-ONLINE|0`, `WORKER-SAYS-DISABLED|1` — the worker
+  preserved, no voice worker, generation still off. `REVISION|5cb75678…` unchanged.
+- Both failsafe units `LoadState|not-found`, `inactive`, next-elapse `infinity`, `listed|0`.
+
+### §25.3 The restart accounting closes, and proves the failsafe never fired
+
+§24.1 left this open and named the number to expect. The box reports **`PM2INV|episode-api|online|39`**.
+
+```
+37  preflight, before anything            (window five, PHASE 0)
+38  the enable: one dev.env change, one restart
+39  the restore, run by the Die at the first symptom gate
+```
+
+Exactly the predicted 39, and it carries a second conclusion that no file state could give: **the
+failsafe never fired.** Had it expired at 21:48:09 UTC its wrapper would have run the unconditional
+rollback, which restarts `episode-api` itself — the count would read **40**. It reads 39, measured
+at 22:06, eighteen minutes past that expiry. So the timer was *cleared*, not *spent*. The empty
+`T-LAST-TWOGATE` agrees, and `--collect` removes a transient unit either way, so the restart count
+is the assertion that actually distinguishes the two cases.
+
+An incidental consistency worth recording, because it looked wrong at first glance: the relocated
+backup's mtime is **19:37:02**, nearly an hour before the fifth window ran. That is correct. The
+enable payload copies with `cp -p`, which preserves the source's mtime, so the backup carries
+`dev.env`'s own modification time — set by the *fourth* window's restore. The wrapper's
+**20:44:56** is PHASE 4 writing it, minutes before the probe at 20:46:56 and the arming at
+20:48:09. Both timestamps corroborate the window's timeline rather than contradicting it.
+
+### §25.4 State
+
+Both artefact names are free. Five `.wN` pairs and the Stage A pair are retained, nothing deleted:
+six copies of the same 643-byte `dev.env` (`f4840e3b…`) and six failsafe wrappers, of which `.w1`
+is the older 3448-byte payload and the rest the current 3984. Automatic archival stays **deferred
+until after E1** by Evoni's ruling.
+
+Nothing is now owed from the fifth window. `AUTHORIZED_TO_RUN = $false`. **Phase 1C remains
+NO-GO:** steps 5, 6 and 7 — the placement control, the single placement, and
+`"Testing media delivery."` audible — have still never been reached.
