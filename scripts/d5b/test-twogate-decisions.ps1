@@ -174,8 +174,17 @@ Case 'RT8 after-restore: both 404 with their own codes' {
   Expect (RouteVerdict 'after-restore' 404 'VOICE_STUDIO_OFF' 404 'EPISODE_EDIT_OFF') $true 'confirmed' }
 Case 'RT9 after-restore: either route still 200 is refused' {
   $v = RouteVerdict 'after-restore' 404 'VOICE_STUDIO_OFF' 200 $null; Expect $v $false 'refused' }
-Case 'RT10 a 500 is neither open nor closed: unconfirmed' {
-  Expect (RouteVerdict 'after-restore' 500 $null 404 'EPISODE_EDIT_OFF') $false 'unconfirmed' }
+Case 'RT10 a 500 is a MEASURED disagreement, so refused -- and never read as closed' {
+  # Corrected 2026-12-08 after the suite's first real run. I had expected
+  # 'unconfirmed'. A 500 means the route ANSWERED, with something inconsistent
+  # with a closed gate; 'unconfirmed' is for a measurement that was never
+  # taken. UC3 below asserts that same property, so the original expectation
+  # contradicted the suite's own principle. Both verdicts block the window;
+  # the classification is what the window reports. The code was right.
+  $v = RouteVerdict 'after-restore' 500 $null 404 'EPISODE_EDIT_OFF'
+  [void](Expect $v $false 'refused')
+  if ([bool]$v.Ok) { throw 'a 500 read as a closed gate' }
+  Says $v '500' }
 Case 'RT11 an unmeasured status is unconfirmed at every phase' {
   [void](Expect (RouteVerdict 'before'        $null $null 404 'EPISODE_EDIT_OFF') $false 'unconfirmed')
   [void](Expect (RouteVerdict 'after-enable'  200   $null $null $null)            $false 'unconfirmed')
