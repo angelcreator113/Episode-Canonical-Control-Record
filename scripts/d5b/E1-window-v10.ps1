@@ -384,8 +384,15 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # All historical artefacts preserved; the measured result goes in the draft.
 # No additional attempt is authorized. Phase 1C remains NO-GO pending
 # successful placement, audible playback and restoration.
-# AUTHORIZED, armed: Evoni, "Sixth Attended E1 Window Authorization", 2026-12-08.
-$AUTHORIZED_TO_RUN = $true
+# SPENT: the sixth window ran 2026-12-08, reached A3, and stopped at the
+# placement-control gate. Nothing was placed; both gates were restored and
+# verified. The gate asked the operator to confirm a + button that the
+# deployed CSS draws at opacity 0 until hover, and a Dialogue lane that is
+# fifth of eleven below the fold, so it could not distinguish a working
+# editor from a broken one. See the draft amendment, section 26. Disarmed;
+# a further window needs a new authorization from Evoni and a gate that
+# asks for the control's accessible name, not its appearance.
+$AUTHORIZED_TO_RUN = $false
 
 # Belt and braces: a leftover PENDING hash is also a hard stop, so a partially
 # updated copy of this file cannot run either.
