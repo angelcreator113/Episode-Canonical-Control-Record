@@ -159,13 +159,29 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # file depends on this constant's value; flipping it is one deliberate edit,
 # visible in a diff.
 #
-# DISARMED again 2026-12-08 after the attended window ran and rolled itself
-# back. The window's authorization is spent; a second window needs a new one.
-# Do NOT re-arm before the enable body's unsatisfiable /proc assertion is
-# fixed: as it stands the window CANNOT confirm enablement and will always
-# roll back, costing two more episode-api restarts for nothing.
+# ARMED 2026-12-08 for the SECOND attended E1 window.
 #
-# The authorization this file ran under, for the record:
+# AUTHORIZED. Evoni, "Prime Studios -- SECOND ATTENDED E1 WINDOW AUTHORIZATION"
+# (2026-12-08), against the reviewed revision 96ed98954. ONE additional
+# attended development-only window, limited to testing the existing Episode
+# Editor's ability to place and play the previously approved synthetic voice
+# take: enable VOICE_STUDIO and EPISODE_EDIT together, 60-minute failsafe and
+# 10-minute early-stop margin preserved, voice generation disabled,
+# episode-worker untouched, approved take cee9ba74-e998-4df9-b3d8-7a017f469660
+# only, episode addd05f8-0b80-43a9-a242-d6bcd9522154 beat 1 line index 0,
+# exactly ONE manual POST /dialogue on the DIALOGUE lane, audible playback of
+# "Testing media delivery." confirmed by the operator independently, then both
+# gates restored and verified. EXPLICITLY PROHIBITED: Save Draft / POST
+# /versions, a second placement, soft-delete or fixture replacement, E2, voice
+# generation, application-code changes, deployment, and any further window
+# without separate authorization. Return this constant to $false in a separate
+# tracked commit after closure.
+#
+# The /proc regression that cost the first window is fixed at 9a21e0511:
+# enablement evidence is the HTTP transition through the feature-gate
+# middleware, and no /proc value is an acceptance condition anywhere.
+#
+# The authorization the FIRST window ran under, for the record:
 # AUTHORIZED (SPENT). Evoni, "Authorize the attended two-gate E1 test" (2026-12-08),
 # following her GO-CONDITIONAL assessment of the same date and the
 # pre-execution baseline probe recorded in the draft amendment section 7
@@ -175,7 +191,7 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # restore both gates. It does NOT cover POST /versions, a second placement, E2,
 # voice generation, a deploy, or any second run. Re-authorization is required
 # for another window: set this back to $false once the window has closed.
-$AUTHORIZED_TO_RUN = $false
+$AUTHORIZED_TO_RUN = $true
 
 # Belt and braces: a leftover PENDING hash is also a hard stop, so a partially
 # updated copy of this file cannot run either.
