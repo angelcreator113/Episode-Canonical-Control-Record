@@ -113,7 +113,7 @@ A two-gate window is therefore not an extension of scope but the minimum correct
 | --- | --- | --- |
 | `scripts/d5b/E1-window-v10.ps1` | prepared; **refuses to run** with `exit 2` because `$AUTHORIZED_TO_RUN` is `$false`, before the token prompt and before any SSM call | `PARSE: OK` |
 | `scripts/d5b/test-twogate-decisions.ps1` | 71 cases over the decision region, extracted verbatim from v10 | **71 passed, 0 failed** |
-| `scripts/d5b/test-twogate-payloads.ps1` | 55 cases over the payload-inspection region and the real shipped payloads | **55 passed, 0 failed** |
+| `scripts/d5b/test-twogate-payloads.ps1` | 67 cases over the payload-inspection region, the real shipped payloads, and the timer and route-authority regressions | 55/55 at `438defffb`; the 12 added cases are **NOT YET RUN** |
 | `scripts/d5b/payloads/` | all six bodies in plain text, so the revision is reviewable rather than base64 | — |
 | The three two-gate payloads | **AUTHORED** from the verified source, not from memory | hashes verified by local decompression |
 
@@ -149,6 +149,27 @@ because each would have produced a wrong result:
    through a variable would also have passed. Shell assignments are now
    resolved first, a positive control asserts the one write that *should*
    exist, and case R8 is the negative control that the first version failed.
+3. **The restoration timer inventory grepped the ONE-GATE unit name**, found by
+   Evoni's independent review of `5ee25b57a`. The verification payload ran
+   `grep -c d5b-e1-failsafe`, hardcoded inside the here-string so no
+   substitution reached it. `d5b-e1-twogate-failsafe` does **not** contain
+   `d5b-e1-failsafe`, so the count read **0 while this window's timer was
+   still armed**, and the same grep would have matched the retained one-gate
+   timer instead. The final report printed that 0 as "failsafe timers seen at
+   verification". Corrected to three counts against their exact units — this
+   window's timer with its `is-active` state, the retained one-gate timer
+   counted separately, and the probe units — all emitted on keyed lines and
+   all printed in the final report. An unexpanded placeholder is now a hard
+   stop, because `__FAILSAFE_UNIT__.timer` would silently count 0 in the same
+   way. The `CLEAR` procedure's own separate verification is unchanged.
+
+**The authoritative post-restoration evidence is the two HTTP gate checks**,
+made explicit on the same review. The restored verdict requires both
+unauthenticated route confirmations *and* the ADMIN read of both routes; the
+`/proc/<pid>/environ` read corroborates and can never substitute, since it
+shows the environment a process was *started* with rather than what the API
+now serves. A clean `/proc` with an unconfirmed route reports **NOT
+restored**. `RestoreVerdict` judges the routes first and short-circuits.
 
 **Nothing was enabled. No timer was armed. No fixture was created or modified. No dialogue was placed. No deployment, migration or cleanup ran. No application code, database row or production configuration was changed.**
 
