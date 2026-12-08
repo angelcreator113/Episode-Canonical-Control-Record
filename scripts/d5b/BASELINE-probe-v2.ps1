@@ -103,7 +103,14 @@ for f in "$E" "$AE"; do
   n=$(basename "$f")
   if ! test -r "$f"; then echo "GATE|$n|UNREADABLE|-"; continue; fi
   for k in $FLAGS; do
-    echo "GATE|$n|$k|count=$(grep -c "^$k=" "$f")|line=$(grep "^$k=" "$f" | head -1)"
+    CNT=$(grep -c "^$k=" "$f")
+    # V is read to be CLASSIFIED and is never printed.
+    V=$(grep "^$k=" "$f" | head -1 | cut -d= -f2- | tr -d ' ')
+    if test "$CNT" = 0; then CL=absent
+    elif test "x$V" = xon; then CL=on
+    elif test "x$V" = xoff; then CL=off
+    else CL=unexpected; fi
+    echo "GATE|$n|$k|count=$CNT|class=$CL"
   done
 done
 
@@ -150,7 +157,14 @@ except Exception: pass' | head -1)
 echo "API-PID|${PID:-none}"
 if test -n "${PID:-}" && test "${PID:-0}" != "0" && test -r "/proc/${PID:-0}/environ"; then
   for k in $FLAGS; do
-    echo "PROC|$k|count=$(tr '\0' '\n' < /proc/$PID/environ | grep -c "^$k=")"
+    CNT=$(tr '\0' '\n' < /proc/$PID/environ | grep -c "^$k=")
+    # classified, never printed
+    V=$(tr '\0' '\n' < /proc/$PID/environ | grep "^$k=" | head -1 | cut -d= -f2- | tr -d ' ')
+    if test "$CNT" = 0; then CL=absent
+    elif test "x$V" = xon; then CL=on
+    elif test "x$V" = xoff; then CL=off
+    else CL=unexpected; fi
+    echo "PROC|$k|count=$CNT|class=$CL"
   done
   echo "PROC|TOTALVARS|count=$(tr '\0' '\n' < /proc/$PID/environ | grep -c '=')"
 else
@@ -165,12 +179,14 @@ echo "FAILSAFE-RETAINED|$(test -e __RETAINED_FAILSAFE__ && echo yes || echo no)"
 echo "TIMER-RETAINED-ACTIVE|$(systemctl is-active '__RETAINED_UNIT__.timer' 2>/dev/null || true)"
 echo "TIMER-RETAINED-LISTED|$(systemctl list-timers --all --no-pager 2>/dev/null | grep -c '__RETAINED_UNIT__\.timer')"
 echo "SERVICE-RETAINED-ACTIVE|$(systemctl is-active '__RETAINED_UNIT__.service' 2>/dev/null || true)"
+echo "UNITFILE-RETAINED|$(test -e /etc/systemd/system/__RETAINED_UNIT__.timer -o -e /run/systemd/transient/__RETAINED_UNIT__.timer && echo yes || echo no)"
 
 echo "== item 10  the two-gate artefacts must NOT already exist"
 echo "BACKUP-NEW|$(test -e "$C/__BACKUP2__" && echo yes || echo no)"
 echo "FAILSAFE-NEW|$(test -e __FAILSAFE2__ && echo yes || echo no)"
 echo "TIMER-NEW-ACTIVE|$(systemctl is-active '__FAILSAFE_UNIT__.timer' 2>/dev/null || true)"
 echo "TIMER-NEW-LISTED|$(systemctl list-timers --all --no-pager 2>/dev/null | grep -c '__FAILSAFE_UNIT__\.timer')"
+echo "UNITFILE-NEW|$(test -e /etc/systemd/system/__FAILSAFE_UNIT__.timer -o -e /run/systemd/transient/__FAILSAFE_UNIT__.timer && echo yes || echo no)"
 echo "TIMER-PROBE-LISTED|$(systemctl list-timers --all --no-pager 2>/dev/null | grep -c 'd5b-e1-probe')"
 
 rm -f /tmp/d5bprobe.body
@@ -210,7 +226,7 @@ $forbidden = @('sed -i', 'pm2 restart', 'pm2 stop', 'pm2 start', 'pm2 delete', '
                'systemctl restart', 'systemctl enable', 'systemctl disable',
                'systemctl daemon-reload', 'systemctl reset-failed', 'systemctl kill',
                'systemctl set-', 'systemctl mask', 'systemctl unmask',
-               '-X POST', '-X PUT', '-X DELETE', '-X PATCH', '--data', '-d ',
+               '-X POST', '-X PUT', '-X DELETE', '-X PATCH', '--data',
                '--upload-file', 'git checkout', 'git pull', 'git reset', 'git fetch',
                'git commit', 'git clean', 'aws ')
 foreach ($f in $forbidden) {
@@ -221,7 +237,7 @@ foreach ($f in $forbidden) {
 # payload, so a write verb cannot pass by being spelled differently. Python
 # bodies are collapsed first so their keywords are not read as commands.
 $CMD_OK = @('-', 'NOT-INSPECTABLE', 'PID', 'TOTALVARS', 'UNREADABLE', 'as', 'basename',
-            'code', 'continue', 'curl', 'cut', 'do', 'done', 'echo', 'else', 'errcode',
+            'code', 'continue', 'curl', 'cut', 'do', 'done', 'echo', 'elif', 'else', 'errcode',
             'fi', 'for', 'grep', 'head', 'if', 'python3', 'readlink', 'rm', 'set',
             'sha256sum', 'stat', 'sudo', 'systemctl', 'test', 'then', 'tr', 'true', 'wc')
 $sqz = [regex]::Replace($scan, "(?s)python3 -c '.*?'", 'python3 -c PYBODY')
@@ -276,16 +292,37 @@ foreach ($line in ($scan -split "`n")) {
     }
   }
 }
-# Every curl use must be the GET-only helper shape.
+# No flag line may be printed. The payload reports counts and a classification
+# only; an echo that interpolates a grep of a flag line, or the old `line=`
+# key, is refused. Correction 1, Evoni 2026-12-08.
 foreach ($line in ($scan -split "`n")) {
-  if ($line.Contains('curl')) {
-    if ($line -cnotmatch 'curl\s+-s\s+-m\s+15\s+-o\s+\S+\s+-w') { Die "BLOCKED: unexpected curl shape: $($line.Trim())" }
+  if ($line -cmatch '^\s*echo\s' -or $line -cmatch 'echo\s+"') {
+    if ($line -cmatch 'line=') { Die "BLOCKED: an echo carries a 'line=' key: $($line.Trim())" }
+    foreach ($sub in [regex]::Matches($line, '\$\(([^()]*)\)')) {
+      $body = $sub.Groups[1].Value
+      if ($body -cmatch 'grep\s' -and $body -cnotmatch 'sha256sum|wc\s+-|grep\s+-c') {
+        Die "BLOCKED: an echo interpolates a grep whose output is not reduced to a hash or a count: $($line.Trim())"
+      }
+    }
+    if ($line -cmatch 'echo[^\r\n]*\$V\b') { Die "BLOCKED: an echo carries a raw flag value: $($line.Trim())" }
   }
 }
+
+# The one curl invocation must be exactly the GET-only helper, character for
+# character. A prefix match would have let an appended -d or -T through.
+$CURL_OK = 'code() { curl -s -m 15 -o ' + $TMPBODY + ' -w ''%{http_code}'' "$1"; }'
+$curlSeen = 0
+foreach ($line in ($scan -split "`n")) {
+  if ($line.Contains('curl')) {
+    $curlSeen = $curlSeen + 1
+    if ($line.Trim() -cne $CURL_OK) { Die "BLOCKED: unexpected curl invocation: $($line.Trim())" }
+  }
+}
+if ($curlSeen -ne 1) { Die "BLOCKED: expected exactly one curl invocation, found $curlSeen" }
 Note "   payload is $($PAYLOAD.Length) bytes"
 Note '   commands are allowlisted by position; the only write is curl''s response buffer'
 Note '   systemctl limited to is-active / is-enabled / list-timers; curl limited to GET'
-Note '   no file and no process environment is ever printed: only flag counts'
+Note '   no flag value is ever printed: counts and an on/off/unexpected class only'
 Step 'payload scanned and accepted as read only'
 
 # --- SSM -------------------------------------------------------------------
@@ -330,6 +367,24 @@ try {
   function Row($n, $what, $verdict, $measured) {
     $script:Rows += [pscustomobject]@{ N = $n; What = $what; Verdict = $verdict; Measured = $measured }
   }
+  # Correction 2, Evoni 2026-12-08. A timer counts as not armed only on a
+  # measurement that says so: 'inactive', or an ambiguous state together with
+  # positive evidence that no unit file exists. 'active', 'activating',
+  # 'reloading' and 'deactivating' are all armed or changing state and FAIL.
+  # 'failed', 'unknown' and an empty answer are ambiguous: they read
+  # NOT CONFIRMED unless the unit is positively absent. Inactivity is never
+  # inferred from an ambiguous result.
+  function TimerVerdict($act, $unitfile) {
+    if ($null -eq $act) { return 'NOT CONFIRMED' }
+    $a = ([string]$act).Trim().ToLower()
+    if (@('active','activating','reloading','deactivating') -ccontains $a) { return 'FAIL' }
+    if ($a -ceq 'inactive') { return 'PASS' }
+    if (@('failed','unknown','') -ccontains $a) {
+      if ($unitfile -ceq 'no') { return 'PASS' }
+      return 'NOT CONFIRMED'
+    }
+    return 'NOT CONFIRMED'
+  }
   function Judge($measured, $expected) {
     if ($null -eq $measured) { return 'NOT CONFIRMED' }
     if ([string]$measured -ceq [string]$expected) { return 'PASS' }
@@ -343,11 +398,20 @@ try {
       $g["$f/$k"] = Grab1 $text ("GATE\|" + [regex]::Escape($f) + "\|" + $k + "\|count=(\d+)")
     }
   }
+  $cls = @{}
+  foreach ($f in @('dev.env','app.env')) {
+    foreach ($k in @('EPISODE_EDIT','VOICE_STUDIO','VOICE_FROM_FOOTAGE','GENERATION_WORKER_ENABLED')) {
+      $cls["$f/$k"] = Grab1 $text ("GATE\|" + [regex]::Escape($f) + "\|" + $k + "\|count=\d+\|class=(\w+)")
+    }
+  }
   $gateKeys = @('dev.env/EPISODE_EDIT','dev.env/VOICE_STUDIO','app.env/EPISODE_EDIT','app.env/VOICE_STUDIO')
-  $gateUnmeasured = @($gateKeys | Where-Object { $null -eq $g[$_] }).Count
+  $gateUnmeasured = @($gateKeys | Where-Object { $null -eq $g[$_] -or $null -eq $cls[$_] }).Count
   $gateNonZero    = @($gateKeys | Where-Object { $null -ne $g[$_] -and [int]$g[$_] -ne 0 }).Count
-  if ($gateUnmeasured -gt 0)  { $v1 = 'NOT CONFIRMED' } elseif ($gateNonZero -gt 0) { $v1 = 'FAIL' } else { $v1 = 'PASS' }
-  Row 1 'both gates absent from dev.env and app.env' $v1 (($gateKeys | ForEach-Object { "$_=$($g[$_])" }) -join ' ')
+  $gateNotAbsent  = @($gateKeys | Where-Object { $null -ne $cls[$_] -and $cls[$_] -cne 'absent' }).Count
+  if ($gateUnmeasured -gt 0) { $v1 = 'NOT CONFIRMED' }
+  elseif ($gateNonZero -gt 0 -or $gateNotAbsent -gt 0) { $v1 = 'FAIL' }
+  else { $v1 = 'PASS' }
+  Row 1 'both gates absent from dev.env and app.env' $v1 (($gateKeys | ForEach-Object { "$_=$($g[$_])/$($cls[$_])" }) -join ' ')
 
   # item 2 -- running API consistent with both gates disabled
   $vsOk = ($text -cmatch 'GATE-VS=DISABLED-CONFIRMED')
@@ -401,7 +465,10 @@ try {
   $wsd  = Grab1 $text 'WORKER-SAYS-DISABLED\|(\d+)'
   if ($null -eq $pGen -or $null -eq $dGen -or $null -eq $aGen) { $v7 = 'NOT CONFIRMED' }
   elseif ([int]$pGen -eq 0 -and [int]$dGen -eq 0 -and [int]$aGen -eq 0) { $v7 = 'PASS' } else { $v7 = 'FAIL' }
-  Row 7 'voice generation disabled' $v7 "dev=$dGen app=$aGen proc=$pGen worker-log-says-disabled=$wsd"
+  $pGenCls = Grab1 $text 'PROC\|GENERATION_WORKER_ENABLED\|count=\d+\|class=(\w+)'
+  if ($v7 -eq 'PASS' -and $pGenCls -cne 'absent') { $v7 = 'FAIL' }
+  if ($v7 -eq 'PASS' -and $null -eq $pGenCls) { $v7 = 'NOT CONFIRMED' }
+  Row 7 'voice generation disabled' $v7 "dev=$dGen app=$aGen proc=$pGen/$pGenCls worker-log-says-disabled=$wsd"
 
   # item 8 -- Stage A backup and one-gate failsafe file retained
   $bkRet = Grab1 $text 'BACKUP-RETAINED\|(\w+)'
@@ -414,25 +481,33 @@ try {
   # Evoni's correction, 2026-12-08: the first E1 window reported its timer
   # cleared, so "armed" is the wrong expectation. list-timers --all lists dead
   # units too, so the count is a diagnostic; is-active is the measurement.
-  $tRetAct = Grab1 $text 'TIMER-RETAINED-ACTIVE\|(\S*)'
-  $tRetLst = Grab1 $text 'TIMER-RETAINED-LISTED\|(\d+)'
-  if ($null -eq $tRetAct) { $v9 = 'NOT CONFIRMED' }
-  elseif ($tRetAct -ceq 'active') { $v9 = 'FAIL' } else { $v9 = 'PASS' }
+  $tRetAct  = Grab1 $text 'TIMER-RETAINED-ACTIVE\|(\S*)'
+  $tRetLst  = Grab1 $text 'TIMER-RETAINED-LISTED\|(\d+)'
+  $tRetFile = Grab1 $text 'UNITFILE-RETAINED\|(\w+)'
+  $v9 = TimerVerdict $tRetAct $tRetFile
   $tRetShow = $tRetAct
-  if ([string]::IsNullOrEmpty($tRetShow)) { $tRetShow = '(no unit / inactive)' }
-  Row 9 'original one-gate timer not armed' $v9 "is-active=$tRetShow listed=$tRetLst"
+  if ([string]::IsNullOrEmpty($tRetShow)) { $tRetShow = '(empty answer)' }
+  Row 9 'original one-gate timer inactive or absent' $v9 "is-active=$tRetShow unit-file=$tRetFile listed=$tRetLst"
 
   # item 10 -- none of the two-gate artefacts may already exist
-  $bkNew = Grab1 $text 'BACKUP-NEW\|(\w+)'
-  $fsNew = Grab1 $text 'FAILSAFE-NEW\|(\w+)'
-  $tNewA = Grab1 $text 'TIMER-NEW-ACTIVE\|(\S*)'
-  $tNewL = Grab1 $text 'TIMER-NEW-LISTED\|(\d+)'
-  if ($null -eq $bkNew -or $null -eq $fsNew -or $null -eq $tNewL) { $v10 = 'NOT CONFIRMED' }
-  elseif ($bkNew -ceq 'no' -and $fsNew -ceq 'no' -and [int]$tNewL -eq 0 -and $tNewA -cne 'active') { $v10 = 'PASS' }
-  else { $v10 = 'FAIL' }
+  $bkNew    = Grab1 $text 'BACKUP-NEW\|(\w+)'
+  $fsNew    = Grab1 $text 'FAILSAFE-NEW\|(\w+)'
+  $tNewA    = Grab1 $text 'TIMER-NEW-ACTIVE\|(\S*)'
+  $tNewL    = Grab1 $text 'TIMER-NEW-LISTED\|(\d+)'
+  $tNewFile = Grab1 $text 'UNITFILE-NEW\|(\w+)'
+  # The artefact check is kept separate from the timer-state check: a
+  # pre-existing backup or failsafe file is a refusal on its own terms,
+  # whatever the timer is doing.
+  if ($null -eq $bkNew -or $null -eq $fsNew -or $null -eq $tNewL -or $null -eq $tNewFile) { $artNew = 'NOT CONFIRMED' }
+  elseif ($bkNew -ceq 'no' -and $fsNew -ceq 'no' -and [int]$tNewL -eq 0 -and $tNewFile -ceq 'no') { $artNew = 'PASS' }
+  else { $artNew = 'FAIL' }
+  $tNewVerdict = TimerVerdict $tNewA $tNewFile
+  if ($artNew -eq 'FAIL' -or $tNewVerdict -eq 'FAIL') { $v10 = 'FAIL' }
+  elseif ($artNew -eq 'NOT CONFIRMED' -or $tNewVerdict -eq 'NOT CONFIRMED') { $v10 = 'NOT CONFIRMED' }
+  else { $v10 = 'PASS' }
   $tNewShow = $tNewA
-  if ([string]::IsNullOrEmpty($tNewShow)) { $tNewShow = '(no unit)' }
-  Row 10 'two-gate backup, failsafe and timer not already present' $v10 "$BACKUP2_NAME=$bkNew $FAILSAFE_PATH=$fsNew timer is-active=$tNewShow listed=$tNewL"
+  if ([string]::IsNullOrEmpty($tNewShow)) { $tNewShow = '(empty answer)' }
+  Row 10 'two-gate backup, failsafe and timer not already present' $v10 "$BACKUP2_NAME=$bkNew $FAILSAFE_PATH=$fsNew unit-file=$tNewFile listed=$tNewL is-active=$tNewShow (artefacts: $artNew; timer: $tNewVerdict)"
 
   Head 'CONFIRMATIONS'
   foreach ($r in $script:Rows) {
