@@ -2883,3 +2883,142 @@ until after E1** by Evoni's ruling.
 Nothing is now owed from the fifth window. `AUTHORIZED_TO_RUN = $false`. **Phase 1C remains
 NO-GO:** steps 5, 6 and 7 — the placement control, the single placement, and
 `"Testing media delivery."` audible — have still never been reached.
+
+## §26 The sixth window: the gate asked for something invisible by design
+
+Authorized by Evoni, "Sixth Attended E1 Window Authorization", 2026-12-08. Armed in
+`d62845ae3`; the preceding commit `53f0a4a6b` added the screenshot requirement and the
+absent-control checklist to the operator step, and `OP1b` to the decision suite, taking it
+from 96 to 97. The deviation from the authorized count was declared before the run.
+
+Laptop verification before the run: `E1-window-v10.ps1` =
+`4AE4B3D46D2A424C3EEA6AE373356AC5F7BE8767F1AE1124F29E2CC47A702CC9`,
+`test-twogate-decisions.ps1` =
+`26933C21AC6D06D0E0C647811580CF01AEE13DF390112724A978897436B5A2DE`, `PARSE: OK`,
+**97 passed 0 failed** (including `OP1b`, `OP6`, `OP7`), **80 passed 0 failed**,
+`AUTHORIZED_TO_RUN : $true`.
+
+### §26.1 What the window measured
+
+Everything up to and including A3 passed, as in the fifth window: ADMIN confirmed by the
+precheck before any write; the probe timer fired with no client attached and logged the
+wrapper's own sha256; the failsafe armed 22:41:53 UTC for 23:41:53 UTC; both gates opened on
+one `dev.env` change and one restart (39 → 40); A1 returned the approved take signed, `held=0`;
+A2 `edit_revision=0`, 0 placements, 1 voiceTake `playable=True state=current`; A3
+`blocking=15 warning=0` with `dialogue_unplaced` present for beat 1 line 0.
+
+The operator then answered **n** at the placement-control gate. Nothing was placed. The
+symptom recorded verbatim:
+
+> control missing: Audio tab lists the take under DIALOGUE: APPROVED TAKES as a plain row
+> with no + and no drag, the timeline has Scene / Lala & guest / Prime PIP and no DIALOGUE
+> lane, the strip reads View only - not saved, and the header now reads Edit revision 1 with
+> 15 blocking and 1 warning where it read revision 0 and 0 warnings before
+
+Two screenshots were taken, one per media tab.
+
+### §26.2 Three of those four observations are explained by the deployed source
+
+The deployed pin is `5cb756789dad23383dd8001dc4ec8132340bd0b2`. Against that commit,
+`frontend/src/pages/EpisodeEditor.jsx`, `frontend/src/lib/editorModel.js` and
+`frontend/src/components/EpisodeEditor/EditorTimeline.jsx` are byte-identical to this branch;
+`AssetBrowser.jsx` differs, but its `Placeable` component and its Audio-tab take row are
+identical in both. So the following reads describe what was actually running.
+
+**"No + and no drag" is the normal appearance of a working control.** In
+`frontend/src/pages/EpisodeEditor.css`, `.tle-tile-place` is declared `opacity: 0`, and
+reaches `opacity: 1` only through `.tle-tile.is-placeable:hover`,
+`.tle-list-row.is-placeable:hover`, `.tle-tile-place:focus-visible`, or
+`@media (hover: none)`. The `+` is **invisible at rest by design**. A screenshot taken
+without the pointer over the tile shows no `+` whether the editor is working or not.
+Drag is likewise invisible: `draggable` is an attribute, not a glyph.
+
+**The Dialogue lane was below the fold.** `LANES` in `editorModel.js` holds eleven lanes in
+a fixed order, `dialogue` fifth, and `EditorTimeline.jsx` renders `{LANES.map(...)}`
+unconditionally — no lane is hidden for being empty. The operator saw `scene`, `performer`,
+`prime`: the first three, in order, with the panel cut off below. Prime VO is fourth and
+Dialogue fifth.
+
+**"View only · not saved" is not a permission warning.** It is the corner caption of the lane
+header column in `EditorTimeline.jsx:118`, whose own `title` reads "Eye, speaker and lock are
+view settings in this browser: not saved to the episode, never in the export". It describes
+the three view toggles beside each lane name. It says nothing about write access. *This
+reading was suggested to the operator mid-window by the cloud session and was wrong; it is
+corrected here.*
+
+### §26.3 The browser was ADMIN, and that is measurable from the screenshots
+
+`EpisodeEditor.jsx:732` renders `Read only: editing needs an admin account.`
+(`data-testid="editor-read-only"`) whenever `edit.data && !admin`. The edit data was plainly
+present — the header printed the revision and the finding counts, and the panel listed the
+take. **That banner is absent from both screenshots.** Therefore `admin` was true.
+
+With `admin` true, `canEdit = Boolean(edit.data) && admin` is true, and
+`editable = canEdit && !editor.busy`. `Placeable` withdraws the control on
+`if (!asset || !editable)`; `assetOfTake` is an object literal and is never null. So the only
+state in which the control is genuinely absent is `editor.busy` — a write in flight.
+
+By the second screenshot `editable` was demonstrably true: Undo is enabled there, and Undo is
+`disabled={!editable || !editor.canUndo}`.
+
+### §26.4 What is still unexplained
+
+Between the two screenshots the header moved from `Draft` / `Edit revision 0` /
+`15 blocking · 0 warnings` to `Saved · 06:06 PM` / `Edit revision 1` /
+`15 blocking · 1 warning`, and Undo became enabled. **The window performed no write.** Its
+final report records `final edit_revision: NOT PERFORMED (nothing was placed)`.
+
+It was not the authorized placement: a dialogue placement clears `dialogue_unplaced` and
+would have taken blocking from 15 to 14. Blocking held at 15 and a warning appeared that was
+not there at A3. Something in the Editor wrote to the edit on its own. What it wrote is not
+measured and is **not** inferred here. Settling it needs one read-only SQL pass against the
+edit rows for episode `addd05f8-0b80-43a9-a242-d6bcd9522154` — the gate being shut does not
+hide the rows from SQL — and that is Evoni's to authorize.
+
+### §26.5 Restoration, verified from the raw output
+
+| check | measured |
+|---|---|
+| both gates closed, own codes, unauthenticated | `404 VOICE_STUDIO_OFF`, `404 EPISODE_EDIT_OFF` |
+| both gates closed, as ADMIN | `VS 404 VOICE_STUDIO_OFF; EE 404 EPISODE_EDIT_OFF` |
+| `dev.env` baseline | fp `f4840e3b…8612`, 19 lines, `ubuntu:ubuntu|600` — unchanged |
+| diff against the window's backup | empty |
+| `app.env` | `8083256607…2dd33` before and after, UNCHANGED |
+| workers | `episode-worker online/1`; `episode-voice-worker` absent; worker log says disabled |
+| API restarts | 39 → 41, `+2`, accounted: enable 1, restore 1 |
+| retained Stage A backup and one-gate failsafe | present, never written |
+| failsafe | `loadstate not-found`, timer and service `inactive`, armed count 0 |
+
+The restart count again carries the proof that the failsafe never fired: a fired rollback
+would have restarted `episode-api` a third time, reading 42. It read 41, and the clear
+confirmed `CLEAR-ARMED-COUNT|0`.
+
+### §26.6 The finding of this window
+
+The sixth window did not measure a product defect. It measured **two more defects in the
+instrumentation**, of the same family as the `yy` gate that spent the fifth:
+
+1. The operator step asks the operator to confirm "a + button on it". That button is
+   `opacity: 0` until hover. The gate therefore **cannot distinguish a working editor from a
+   broken one**, and a conscientious operator reading it literally must answer `n` on a
+   healthy system.
+2. The gate asks the operator to confirm a lane that is fifth of eleven in a column that does
+   not fit the viewport, without telling them to scroll.
+
+`OP1b`, added for this very window, made both worse: it put six precise absent-control
+questions on screen and no instruction to hover or scroll first.
+
+The pattern holds. Every defect in this programme has been found by running, hashing,
+matching or counting. Three windows have now been spent on gates that were written by reading
+the intent of a check rather than measuring what the check could actually observe.
+
+A seventh window is not the next step. The next step is a gate that cannot be satisfied by
+appearance: the operator hovers the tile, or focuses it with Tab, and the window asks for the
+control's own accessible name — `Place Beat 1 · line 1 at the playhead`, which
+`Placeable` sets from `aria-label` and which no amount of CSS can hide from the operator who
+is looking at the right thing. That, with an instruction to scroll the lane column to
+Dialogue, is a preparation task, not a window.
+
+`AUTHORIZED_TO_RUN = $false`. **Phase 1C remains NO-GO:** steps 5, 6 and 7 — the placement
+control exercised, the single placement, and `"Testing media delivery."` audible — have still
+never been reached.
