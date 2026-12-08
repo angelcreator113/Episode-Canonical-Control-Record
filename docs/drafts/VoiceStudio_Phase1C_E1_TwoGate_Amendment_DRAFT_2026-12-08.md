@@ -2129,8 +2129,10 @@ SSM command ids, in order, as the window printed them: `fd16de33-9f0f-49ae-bea2-
 `9666e6b3-4100-469b-9d4d-a2e2ee1df111` (probe read), `e917a788-2da0-4a06-81a8-bf1cdea646d8`
 (failsafe arm), `8412c721-4525-4fc9-b8a5-40bfe5b2dac1` (enable).
 
-**Restoration: reported by Evoni as complete — both gates disabled and the failsafe cleared — and
-its raw block is NOT yet in this session's hands.** The window's own output is authoritative and
+**Restoration: VERIFIED from raw output — see §19.1.** (This paragraph was written before that
+output was available and is kept as written, because what it refused to do is the point.)
+*Then:* reported by Evoni as complete — both gates disabled and the failsafe cleared — and
+its raw block is NOT yet in this session's hands. The window's own output is authoritative and
 the ids of the restore, verification and timer-clear calls are in it. Until that tail is pasted,
 this section records the restoration as *her report*, not as verified evidence, and the
 `§7`-style checklist (both gates 404 with their own codes unauthenticated and as ADMIN, dev.env
@@ -2264,3 +2266,66 @@ normal home landing; a stale key not hijacking a later ordinary sign-in; and the
 nothing it should not. Mutation checks would remove the store and the read in turn.
 
 Phase 1C remains NO-GO. Nothing here is implemented, deployed or merged.
+
+### §19.1 The restoration, verified from the raw SSM output
+
+Evoni supplied the three command ids and read them back with
+`aws ssm get-command-invocation`. The assertions below are taken from that raw output, not from a
+summary of it, as she directed.
+
+**Restore — `3103ee37-65ae-413e-9643-206c8b708a42`.** Payload wrapper verified against its reviewed
+hash (`expected`/`actual` both `53e8760c…26ac4`), then `VERIFY-OK -- executing`.
+
+- R1 pre-state, clean two-gate-open: installed `5cb75678…`; two-gate backup present
+  `ubuntu:ubuntu 600`; **retained Stage A backup present and `ubuntu:ubuntu 600`**; `dev.env`
+  VOICE_STUDIO 1 line `on` / app.env 0, EPISODE_EDIT 1 line `on` / app.env 0; app.env sha
+  `8083256607…2dd33`; `episode-api` pid 376083; both gates `401 AUTH_REQUIRED` (open, so auth now
+  decides).
+- R2, one edit: both flag lines gone (`0` and `0`), owner/mode still `ubuntu:ubuntu 600`,
+  **19 lines now against 19 in the backup**, and the diff against that backup printed
+  **nothing** — `(end of diff)`. dev.env is byte-identical to what the window backed up.
+- R3, one restart of `episode-api` only: restarts **37**, pid 376320 (was 376083);
+  `episode-worker` online restarts 1, process count 2, `episode-voice-worker` **absent**.
+- R4: `/health` 200 healthy connected production, bound `127.0.0.1:3002`;
+  `/voice-studio/:ep/studio` **404 VOICE_STUDIO_OFF**, `/episodes/:ep/edit` **404
+  EPISODE_EDIT_OFF**, `/voice-studio/status` 404 VOICE_STUDIO_OFF, the 401 guard on
+  `/api/v1/shows` 401; `GENERATION_WORKER_ENABLED` and `VOICE_FROM_FOOTAGE` 0 in both files;
+  worker log says disabled; app.env sha unchanged, printed as `app.env UNCHANGED`.
+  **`RESTORE2-RESULT=DISABLED-CONFIRMED`, `SCRIPT-RC=0`.**
+
+**Verify, independently — `891dc76a-0fd9-4528-8243-2bbb07615b22`.** `AFTER-DEV-VS|0`,
+`AFTER-DEV-EE|0`, `AFTER-APP-VS|0`, `AFTER-APP-EE|0`; `DEVENV-STAT|ubuntu:ubuntu|600`;
+`DEVENV-LINES|19`; `DEVENV-FP|f4840e3b60bb419d8c1420c5ab010d0a11818138f4ab1e022e7cfd6e9db58612` —
+the established baseline, unchanged; `AFTER-BACKUP-RETAINED|yes`, `AFTER-FAILSAFE-RETAINED|yes`;
+`/health` 200; `PM2INV|episode-api|online|37`, `PM2INV|episode-worker|online|1`,
+`VOICEWORKER-ONLINE|0`, `WORKER-SAYS-DISABLED|1`; both gates 404 with their own codes, and
+`VERIFY-GATE=DISABLED-CONFIRMED` / `VERIFY-GATE-EE=DISABLED-CONFIRMED`. The two-gate failsafe timer
+was still listed and `active` at this point (`VERIFY-TIMER-TWOGATE|1`, `…-ACTIVE|active`), which is
+the expected order: the timer is cleared in the next call, not this one. Retained one-gate timer 0,
+probe units 0.
+
+**Clear — `9d1dd0b0-f22b-4b1f-9d8f-be426af97408`.** `CLEAR-STOP-RC|0`,
+`CLEAR-LOADSTATE|not-found`, `CLEAR-TIMER-ACTIVE|inactive`, `CLEAR-SERVICE-ACTIVE|inactive`,
+`CLEAR-NEXT-MONO|infinity`, `CLEAR-NEXT-REAL|` (empty), **`CLEAR-ARMED-COUNT|0`**. The wrapper file
+is retained, not deleted: `-rwx------ 1 root root 3984 Dec  8 19:30
+/root/d5b-e1-twogate-failsafe.sh`.
+
+**Restart accounting, closed:** 35 at preflight → 36 at enable → **37** at restore. +2 in all,
+inside the window's accounted 2..2. No other process restarted; `episode-voice-worker` never
+appeared.
+
+**The failsafe never fired.** It was armed 19:33:38 UTC for 20:33:38 UTC and was stopped by the
+clear call while still `active`, with its unit then `not-found` and nothing pending.
+
+**Still not in this session's hands, and no longer load-bearing:** the window's own closing report,
+which is printed locally rather than by SSM. It would show the `NOT PERFORMED` placement lines
+(§16.3) and the gate checks repeated as ADMIN. Every gate, file, worker, timer and restart
+assertion is independently confirmed above without it, so §19's restoration record is now
+**evidence, not report**. The `NOT PERFORMED` lines are proven by OP4 and by the fact that
+`$script:ItemId` is only ever set after a measured single placement, which did not happen.
+
+**Consequence, as predicted (§18.4):** both artefact names are occupied again — the 3984-byte
+wrapper at `/root/d5b-e1-twogate-failsafe.sh` and the two-gate backup the restore output records as
+"still present". A **`.w4` relocation is owed before any further window**, prepared the way `.w3`
+was, with the `.w3` pair joining the retained set and the wrapper pin re-derived from
+`$UNCOND2_CMD`.
