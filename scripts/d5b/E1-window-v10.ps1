@@ -276,16 +276,42 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # Return this constant to $false in a separate tracked commit immediately
 # after closure. Phase 1C remains NO-GO.
 # ===========================================================================
-# AUTHORIZED (SPENT). Evoni, "E1 Attended Test Authorization", 2026-12-08.
-# The window ran and closed on 2026-12-08: the early precheck CONFIRMED the
-# credential before anything was written, both gates opened, A1-A3 passed, and
-# the operator answered 'n' at the placement step, so no dialogue was placed
-# and playback was NOT tested. Restoration ran in full with every assertion
-# passing (restarts +2 against an accounted 2..2) and the failsafe cleared
-# itself. Draft amendment section 14 holds the measurements and the ten SSM
-# command ids. This authorization is spent; "No further E1 attempt is
-# authorized by this instruction."
-$AUTHORIZED_TO_RUN = $false
+# SPENT, the third window: Evoni, "E1 Attended Test Authorization",
+# 2026-12-08. It ran and closed the same day -- the early precheck confirmed
+# the credential before anything was written, both gates opened, A1-A3 passed,
+# the operator answered 'n' at the placement step, so nothing was placed and
+# playback was NOT tested, and restoration ran in full (restarts +2 against an
+# accounted 2..2, failsafe cleared itself). Draft section 14 holds its
+# measurements and its ten SSM command ids. That authorization is spent.
+# ---------------------------------------------------------------------------
+# ARMED for the FOURTH window. AUTHORIZED: Evoni, "Fourth Attended E1 Window
+# Authorization", 2026-12-08. ONE additional attended, development-only window
+# using this corrected script, to validate the existing Episode Editor's
+# dialogue placement and audible playback. Before execution: this guard change
+# and its note committed alone; the Windows SHA-256 verified on the laptop;
+# PARSE: OK, 93/93 decision tests, 80/80 payload tests; a fresh ADMIN token;
+# and the existing early ADMIN precheck completed BEFORE any environment
+# change -- stop if any prerequisite fails. During: every existing safety
+# control preserved (60-minute failsafe, 10-minute margin, worker
+# restrictions, independent restoration checks); after both gates are
+# confirmed enabled, the Editor in a NEW browser tab, Assets > All, the tile
+# "Beat 1 . line 1" / "Approved take", or else Audio > "Dialogue: approved
+# takes"; the DIALOGUE lane and the placement control confirmed visible; the
+# take placed EXACTLY ONCE; "Testing media delivery." confirmed audible. The
+# three symptom gates stand: if anything is missing, record the specific
+# observation and stop without placing anything. No Save Draft. Then both
+# gates restored with independent HTTP confirmation, dev.env integrity,
+# unchanged app.env, workers preserved, explained API restart accounting and
+# failsafe timer clearance. PROHIBITED: a second placement, fixture changes,
+# E2, voice generation, Save Draft / POST /versions, application-code changes,
+# deployment, merge, and any additional window. All historical artefacts
+# preserved. Return this constant to $false in a separate tracked commit
+# immediately after closure. Phase 1C remains NO-GO until successful
+# placement, audible playback and restoration are independently verified.
+# AUTHORIZED, armed: Evoni, "Fourth Attended E1 Window Authorization",
+# 2026-12-08. (This one-line stamp sits inside A5's 1600-character inspected
+# range; the fuller note above it does not fit there.)
+$AUTHORIZED_TO_RUN = $true
 
 # Belt and braces: a leftover PENDING hash is also a hard stop, so a partially
 # updated copy of this file cannot run either.
