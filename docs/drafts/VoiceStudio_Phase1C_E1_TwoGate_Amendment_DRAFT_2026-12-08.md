@@ -1858,3 +1858,23 @@ Revision `458d67fc4`, Windows SHA-256 (CRLF): `test-twogate-decisions.ps1` =
 `067E533325B67A2EA15BB6455C1AD2E22B1D5B79E50EBDDCFB745BA240CE48A2`; `E1-window-v10.ps1` unchanged
 at `2252F5F89E9F89E3C6C7E65955477193A01DB3E58E6835E4AC9100AE398AB54B`. The `93/0` claim stands
 only once the laptop prints it.
+
+### §16.8 Measured: the evidence §16.4 claimed, now produced on the laptop
+
+At `b73a25c67`, 2026-12-08, Windows PowerShell 5.1:
+
+- `Get-FileHash` — `test-twogate-decisions.ps1` =
+  `067E533325B67A2EA15BB6455C1AD2E22B1D5B79E50EBDDCFB745BA240CE48A2`, and
+  `E1-window-v10.ps1` = `2252F5F89E9F89E3C6C7E65955477193A01DB3E58E6835E4AC9100AE398AB54B`, the
+  same value as before the test fix: the window script was not touched by it.
+- `test-twogate-decisions.ps1` → **`passed 93, failed 0`**. Extraction unchanged: GATE-DECISIONS
+  17054 chars, all 11 functions present, region pure. OP1-OP4 all pass.
+- `test-twogate-payloads.ps1` → `passed 80, failed 0` at `50c48369f`, with
+  `AUTHORIZED_TO_RUN : $false` and the three payload hashes still
+  `093bbd27…` / `53e8760c…` / `7b0f5742…`; the fix touched no payload, so it was not re-run.
+- `PARSE: OK` on `E1-window-v10.ps1` at the same hash.
+
+The operator-instruction correction and the conditional report lines are therefore verified to the
+same standard as the rest of the window: hashed, parsed, run, and mutation-checked. What is **not**
+verified, and cannot be without another attended window, is that the corrected instructions lead an
+operator to a visible tile, a placement and audible playback. That remains unproven and unauthorized.
