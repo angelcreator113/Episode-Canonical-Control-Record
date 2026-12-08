@@ -2,16 +2,25 @@
 # E1-window-v10.ps1  --  TWO-GATE Episode Editor dialogue placement
 # Windows PowerShell 5.1.  Authorized by Evoni, E1 Final Decision 2026-12-08.
 # v10 prepared under "Two-Gate E1 Preparation Authorization" (Evoni,
-# 2026-12-08).  PREPARATION AND OFFLINE VERIFICATION ONLY.
+# 2026-12-08) and reviewed under her v10 Review Decision of the same date.
 #
-# *** THIS SCRIPT CANNOT RUN AND IS NOT MEANT TO YET. ***
-# $AUTHORIZED_TO_RUN is $false, and the script refuses at startup with exit 2
-# -- before the token prompt, before any SSM call, before anything is read or
-# written. Execution of a two-gate window is NOT authorized: the Two-Gate
-# Payload Preparation Approval (Evoni, 2026-12-08) covers preparation and
-# offline verification only and says "Do not perform any SSM call, box write,
-# feature enablement, timer arming". Flipping that constant is a separate,
-# deliberate, reviewable act and requires Evoni's execution authorization.
+# *** EXECUTION IS AUTHORIZED FOR ONE ATTENDED WINDOW. ***
+# Evoni, "Authorize the attended two-gate E1 test" (2026-12-08), following her
+# GO-CONDITIONAL assessment and the pre-execution baseline probe recorded in
+# the draft amendment section 7: 10 PASS, 0 FAIL, 0 NOT CONFIRMED, measured
+# baseline identical to the 2026-12-08 record.
+#
+# What this one window covers: enable VOICE_STUDIO and EPISODE_EDIT together
+# with ONE dev.env write and ONE episode-api restart; ONE manual dialogue
+# placement in the Editor; then restore BOTH gates and confirm by HTTP.
+# What it does NOT cover: POST /versions ("Save Draft"), a second placement,
+# E2, voice generation, any deploy, and any second run. Set
+# $AUTHORIZED_TO_RUN back to $false when the window has closed; another window
+# needs another authorization.
+#
+# ATTENDED means attended: stay with it, and stop on the first result that is
+# not explained. Three recovery paths exist (normal restore, unconditional
+# fallback, the unattended failsafe timer) -- use one rather than improvise.
 #
 # THE PAYLOADS ARE NOW REAL, AND WERE NOT INVENTED.
 # The three revised bodies were authored on 2026-12-08 from the verified
@@ -80,7 +89,9 @@
 #   and are never transmitted or printed. No AWS secret is read or shown.
 # ============================================================================
 [CmdletBinding()] param(
-  # Path to the reviewed StageB-v10.ps1 (the payload source). Required.
+  # Path to the reviewed StageB-v10.ps1. OPTIONAL: when given, PHASE 1b
+  # re-verifies the three ORIGINAL one-gate payloads against the baseline
+  # hashes. The three revised payloads live in this file and need no source.
   [string]$StageBScript = '',
   [string]$ApiBase    = "https://dev.primepisodes.com/api/v1",
   [string]$SiteBase   = "https://dev.primepisodes.com",
@@ -144,12 +155,20 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 
 # ---------------------------------------------------------------------------
 # The refusal that makes "prepared, not runnable" a property of the code.
-# Execution is a SEPARATE authorization from preparation. Until Evoni gives it
-# in a session, this constant stays $false and the script stops here: before
-# the token prompt, before any SSM call, before anything is read or written.
-# Flipping it is one deliberate edit, visible in a diff, and nothing else in
-# this file depends on its value.
-$AUTHORIZED_TO_RUN = $false
+# Execution is a SEPARATE authorization from preparation. Nothing else in this
+# file depends on this constant's value; flipping it is one deliberate edit,
+# visible in a diff.
+#
+# AUTHORIZED. Evoni, "Authorize the attended two-gate E1 test" (2026-12-08),
+# following her GO-CONDITIONAL assessment of the same date and the
+# pre-execution baseline probe recorded in the draft amendment section 7
+# (10 PASS, 0 FAIL, 0 NOT CONFIRMED; SSM 764b294d-4001-4b94-bfab-7f759962e06e).
+# This authorization covers ONE attended window: enable both gates, one
+# dev.env write, one episode-api restart, ONE manual dialogue placement, then
+# restore both gates. It does NOT cover POST /versions, a second placement, E2,
+# voice generation, a deploy, or any second run. Re-authorization is required
+# for another window: set this back to $false once the window has closed.
+$AUTHORIZED_TO_RUN = $true
 
 # Belt and braces: a leftover PENDING hash is also a hard stop, so a partially
 # updated copy of this file cannot run either.
