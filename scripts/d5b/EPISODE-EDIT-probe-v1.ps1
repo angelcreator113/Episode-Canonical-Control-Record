@@ -55,9 +55,15 @@ function Die($m) { throw "STOP after '$($script:LastOk)': $(Scrub $m)" }
 # python3 (parsing pm2's json on stdout). No redirection but 2>/dev/null.
 $PAYLOAD = @'
 set -u
-C=/home/ubuntu/.config/episode-dev
+U=ubuntu
+C=/home/$U/.config/episode-dev
 E=$C/dev.env; AE=$C/app.env
 FLAGS="EPISODE_EDIT VOICE_STUDIO VOICE_FROM_FOOTAGE GENERATION_WORKER_ENABLED"
+# pm2 belongs to ubuntu. SSM runs this as root, and root's pm2 daemon knows
+# nothing of these processes: run as root it reports an empty list, the pid
+# comes back "none" and the running-process question cannot be answered. Same
+# idiom E1 uses (E1-window-v9.ps1:474). Reading only; starts nothing.
+as() { sudo -u "$U" -H bash -lc "$1"; }
 
 for f in "$E" "$AE"; do
   n=$(basename "$f")
@@ -71,7 +77,7 @@ echo "FP|dev.env excl VOICE_STUDIO|$(grep -v '^VOICE_STUDIO=' "$E" | sha256sum |
 echo "FP|dev.env excl BOTH gates|$(grep -v '^VOICE_STUDIO=' "$E" | grep -v '^EPISODE_EDIT=' | sha256sum | cut -d' ' -f1)"
 echo "BACKUP|dev.env.pre-d5b-stageA present|$(test -e "$C/dev.env.pre-d5b-stageA" && echo yes || echo no)"
 
-PID=$(pm2 jlist 2>/dev/null | python3 -c 'import json,sys
+PID=$(as 'pm2 jlist' 2>/dev/null | python3 -c 'import json,sys
 try:
   for a in json.load(sys.stdin):
     if a.get("name")=="episode-api": print(a.get("pid") or 0)
@@ -85,7 +91,7 @@ if test -n "${PID:-}" && test "${PID:-0}" != "0" && test -r "/proc/${PID:-0}/env
 else
   echo "PROC|NOT INSPECTABLE|the pid was not reported or /proc is unreadable"
 fi
-pm2 jlist 2>/dev/null | python3 -c 'import json,sys
+as 'pm2 jlist' 2>/dev/null | python3 -c 'import json,sys
 try:
   for a in json.load(sys.stdin): print("PM2INV|%s|%s|%s" % (a["name"], a["pm2_env"]["status"], a["pm2_env"]["restart_time"]))
 except Exception: pass'
