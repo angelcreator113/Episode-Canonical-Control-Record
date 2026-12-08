@@ -486,9 +486,16 @@ Case 'OP1 the operator step names the new tab and both real take locations' {
   $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
   $at = $txt.IndexOf('================= OPERATOR STEP ==================')
   if ($at -lt 0) { throw 'the OPERATOR STEP banner is gone' }
-  $len = 4000
-  if (($at + $len) -gt $txt.Length) { $len = $txt.Length - $at }
-  $blk = $txt.Substring($at, $len)
+  # Bounded by the block's OWN closing banner, never a fixed character count.
+  # This case used to read a fixed 4000 characters; Priority 2 lengthened the
+  # block to 8258 and pushed 'DIALOGUE lane' (offset 4221) and 'placement
+  # control' (5588) outside that window, so the case would have failed on a
+  # file that is correct. Same defect as the one that cost OP5 a run (draft
+  # section 16.8) and the one that spent the sixth window: a check that cannot
+  # see its own subject.
+  $stop = $txt.IndexOf('==================================================', $at + 60)
+  if ($stop -lt 0) { throw 'the operator step has no closing banner' }
+  $blk = $txt.Substring($at, $stop - $at)
   foreach ($m in @('NEW browser tab', 'ASSETS tab', 'ALL', 'Approved take',
                    'AUDIO tab', 'Dialogue: approved takes', 'DIALOGUE lane',
                    'placement control')) {
@@ -498,7 +505,7 @@ Case 'OP1 the operator step names the new tab and both real take locations' {
   if ($blk -cmatch 'Voice tab') { throw 'the operator step points at a Voice tab, which the Editor does not have' }
   return $true }
 
-Case 'OP2 the three symptom gates come BEFORE the placement question' {
+Case 'OP2 the five symptom gates come BEFORE the placement question' {
   $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
   # Single-quoted throughout: a PowerShell array literal binds + across the
   # commas, so @("$" + "a", "$" + "b") adds "$" to an ARRAY and stringifies it
@@ -508,7 +515,7 @@ Case 'OP2 the three symptom gates come BEFORE the placement question' {
   if ($txt -cnotmatch "placed = AskYN 'Was the line placed in the Dialogue lane") {
     throw 'the placement question no longer asks about the Dialogue lane'
   }
-  foreach ($g in @('$loaded = AskYN', '$seen = AskYN', '$ctrl = AskYN')) {
+  foreach ($g in @('$loaded = AskYN', '$seen = AskYN', '$dlane = AskYN', '$ctrl = AskYN', '$cname = AskYN')) {
     $at = $txt.IndexOf($g)
     if ($at -lt 0)       { throw "operator gate missing: $g" }
     if ($at -gt $placed) { throw "operator gate '$g' is asked AFTER the placement question" }
@@ -517,7 +524,7 @@ Case 'OP2 the three symptom gates come BEFORE the placement question' {
 
 Case 'OP3 each symptom gate records the symptom, scrubs it, and stops' {
   $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
-  foreach ($g in @('$loaded', '$seen', '$ctrl')) {
+  foreach ($g in @('$loaded', '$seen', '$dlane', '$ctrl', '$cname')) {
     $at = $txt.IndexOf($g + ' = AskYN')
     if ($at -lt 0) { throw "operator gate missing: $g" }
     $len = 700
@@ -548,30 +555,115 @@ Case 'OP4 the placement report lines are gated on measured placement evidence' {
   if ($nots -lt 4) { throw "only $nots NOT PERFORMED lines on the unproven branch; all four must print it" }
   return $true }
 
-Case 'OP1b the operator step carries the screenshot and the absent-control checklist' {
+Case 'OP1b the operator step reflects the real interface: hover, focus, scroll, and the control''s own name' {
   $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
   $op = $txt.IndexOf('================= OPERATOR STEP ==================')
   if ($op -lt 0) { throw 'the operator banner is gone' }
   $end = $txt.IndexOf('==================================================', $op + 60)
   if ($end -lt 0) { throw 'the operator step has no closing banner' }
   $blk = $txt.Substring($op, $end - $op)
-  # Evoni, sixth-window authorization, operator verification step 6 and the
-  # absent-control protocol. Bounded by the block's own banner, never a fixed
-  # character count: that defect cost OP5 a run (draft section 16.8).
-  foreach ($m in @('SCREENSHOT', 'DIALOGUE lane', 'NO token, password, signed URL',
-                   'IF THE PLACEMENT CONTROL IS ABSENT', 'place nothing',
-                   'ABSENT, or present but DISABLED', 'can the tile be dragged',
-                   'read-only or permission warning', 'is it ADMIN',
-                   'let the restoration run')) {
+  # Evoni, 2026-12-08, Priority 2. The sixth window asked the operator to
+  # confirm a + that the deployed CSS draws at opacity 0 until hover, and a
+  # lane that is fifth of eleven below the fold, so a healthy editor had to
+  # be reported as broken. These are the instructions that replace them.
+  foreach ($m in @(
+      'SCROLL THE LANE COLUMN',          # the lane is reachable, not missing
+      'DIALOGUE is the FIFTH',
+      'does NOT mean the lane is missing',
+      'HOVER THE TILE',                  # the control is reachable, not absent
+      'opacity 0',
+      'ABSENT + AT REST IS THE NORMAL APPEARANCE OF A',
+      'keyboard focus',
+      'CONFIRM THE CONTROL, by its name and not by its look',
+      'Place at the playhead',           # the tooltip, which is the short form
+      'at the playhead',                 # the accessible name
+      'aria-label',
+      'IS NOT A PERMISSION WARNING',     # the caption the sixth window misread
+      'Read only: editing needs an admin account',
+      'WHILE IT IS HOVERED OR FOCUSED',  # the screenshot that proves something
+      'at rest proves nothing',
+      'NO token, password, signed URL',
+      'IF THE CONTROL CANNOT BE REACHED by hover OR by keyboard',
+      'work around nothing',
+      'did you HOVER the tile',
+      'did you TAB to it',
+      'present but DISABLED',
+      'is it ADMIN',
+      'restoration run',
+      'Do NOT change any application code now')) {
     if ($blk -cnotmatch [regex]::Escape($m)) { throw "the operator step no longer says: $m" }
   }
-  # the screenshot is asked for BEFORE the placement instruction is acted on,
-  # and the whole addition is print-only: no prompt, no gate, no outward call
-  if ($blk.IndexOf('SCREENSHOT') -gt $blk.IndexOf('If the tile, the placement control')) {
-    throw 'the screenshot is asked for after the stop-and-report paragraph'
+  # the lane order is stated as the Editor actually draws it (editorModel.js
+  # LANES, rendered unconditionally by EditorTimeline.jsx)
+  foreach ($m in @('Scene', 'Lala & guests', 'Prime PIP', 'Prime VO', 'Dialogue')) {
+    if ($blk -cnotmatch [regex]::Escape($m)) { throw "the lane order no longer names: $m" }
   }
+  # the hover and scroll instructions come BEFORE the placement instruction,
+  # and before the stop-and-report paragraph, or they are read too late
+  $hover = $blk.IndexOf('HOVER THE TILE')
+  $scroll = $blk.IndexOf('SCROLL THE LANE COLUMN')
+  $place = $blk.IndexOf('Place it ONCE on the DIALOGUE lane')
+  $stop  = $blk.IndexOf('IF THE CONTROL CANNOT BE REACHED')
+  if ($place -lt 0) { throw 'the placement instruction is gone' }
+  if ($scroll -gt $hover) { throw 'the operator is told to hover before being told to scroll to the lane' }
+  if ($hover -gt $place)  { throw 'the operator is told to hover AFTER being told to place' }
+  if ($stop -lt $place)   { throw 'the stop-and-report paragraph comes before the placement instruction' }
+  # and the whole block is still print-only: no prompt, no gate, no outward call
   foreach ($bad in @('Read-Host', 'AskYN', 'TryApi', 'Ssm ', 'Api ')) {
     if ($blk -cmatch [regex]::Escape($bad)) { throw "the operator step does more than print: $bad" }
+  }
+  return $true }
+
+Case 'OP1c NEGATIVE CONTROLS: OP1b must FAIL on an operator step that loses hover, focus, the lane or the correction' {
+  # The defect this whole case exists to prevent is a check that cannot fail.
+  # OP1b is re-run here against mutated copies of the real block; each mutation
+  # removes exactly one of the instructions Evoni required on 2026-12-08, and
+  # each must be caught. A mutation that does not apply is itself a failure,
+  # so a renamed instruction cannot silently empty this case.
+  $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
+  $op = $txt.IndexOf('================= OPERATOR STEP ==================')
+  $end = $txt.IndexOf('==================================================', $op + 60)
+  if ($op -lt 0 -or $end -lt 0) { throw 'the operator step could not be bounded' }
+  $blk = $txt.Substring($op, $end - $op)
+
+  # the same predicate OP1b applies, as a function of a block
+  $required = @('SCROLL THE LANE COLUMN', 'DIALOGUE is the FIFTH', 'HOVER THE TILE', 'opacity 0',
+                'keyboard focus', 'at the playhead', 'aria-label', 'IS NOT A PERMISSION WARNING',
+                'Read only: editing needs an admin account', 'WHILE IT IS HOVERED OR FOCUSED',
+                'IF THE CONTROL CANNOT BE REACHED by hover OR by keyboard', 'did you TAB to it')
+  $judge = {
+    param($b)
+    foreach ($m in $required) { if ($b -cnotmatch [regex]::Escape($m)) { return "missing: $m" } }
+    if ($b.IndexOf('SCROLL THE LANE COLUMN') -gt $b.IndexOf('HOVER THE TILE')) { return 'scroll after hover' }
+    if ($b.IndexOf('HOVER THE TILE') -gt $b.IndexOf('Place it ONCE on the DIALOGUE lane')) { return 'hover after place' }
+    return $null
+  }
+  # positive control first: the real block must PASS the predicate, or every
+  # mutation below would be caught by something unrelated
+  $ok = & $judge $blk
+  if ($null -ne $ok) { throw "the predicate rejects the REAL operator step: $ok" }
+
+  $muts = @(
+    @('the hover instruction removed',            'HOVER THE TILE',                    'LOOK AT THE TILE'),
+    @('the keyboard route removed',               'keyboard focus',                    'nothing in particular'),
+    @('the did-you-Tab question removed',         'did you TAB to it',                 'did you look again'),
+    @('the lane scroll instruction removed',      'SCROLL THE LANE COLUMN',            'FIND THE LANE'),
+    @('the lane position removed',                'DIALOGUE is the FIFTH',             'DIALOGUE is somewhere'),
+    @('the opacity fact removed',                 'opacity 0',                         'some styling'),
+    @('the accessible name removed',              'aria-label',                        'some attribute'),
+    @('the control name removed',                 'at the playhead',                   'somewhere'),
+    @('the View only correction removed',         'IS NOT A PERMISSION WARNING',       'IS A PERMISSION WARNING'),
+    @('the real read-only notice removed',        'Read only: editing needs an admin account', 'some other notice'),
+    @('the hovered-screenshot requirement removed','WHILE IT IS HOVERED OR FOCUSED',   'AT ANY TIME'),
+    @('the cannot-be-reached protocol removed',   'IF THE CONTROL CANNOT BE REACHED by hover OR by keyboard', 'IF SOMETHING IS WRONG')
+  )
+  foreach ($m in $muts) {
+    $name = $m[0]; $from = $m[1]; $to = $m[2]
+    if ($blk -cnotmatch [regex]::Escape($from)) { throw "mutation '$name' does not apply: '$from' is not in the block" }
+    $bad = $blk.Replace($from, $to)
+    if ($bad -ceq $blk) { throw "mutation '$name' changed nothing" }
+    $why = & $judge $bad
+    if ($null -eq $why) { throw "mutation '$name' was NOT caught: the check cannot see its own subject" }
   }
   return $true }
 
@@ -613,12 +705,14 @@ Case 'OP5 the browser prerequisites are stated before anything is measured, and 
 Case 'OP6 every y/n gate is read through AskYN, and no gate reads one raw' {
   $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
   if ($txt -cnotmatch '(?m)^function AskYN\(\$prompt, \$MaxTries\) \{') { throw 'AskYN is gone' }
-  # all six gates go through it
-  foreach ($g in @('$loaded', '$seen', '$ctrl', '$placed', '$lane', '$heard')) {
+  # all eight gates go through it (five symptom gates since Priority 2 split
+  # the lane from the control and added the control's own name, plus the three
+  # after the placement)
+  foreach ($g in @('$loaded', '$seen', '$dlane', '$ctrl', '$cname', '$placed', '$lane', '$heard')) {
     if ($txt -cnotmatch ([regex]::Escape($g) + ' = AskYN ')) { throw "$g is not read through AskYN" }
     if ($txt -cmatch ([regex]::Escape($g) + ' = Read-Host')) { throw "$g still reads a raw Read-Host" }
   }
-  # NO y/n question anywhere is asked with a bare Read-Host. The three symptom
+  # NO y/n question anywhere is asked with a bare Read-Host. The five symptom
   # prompts and the token prompt are free text, not y/n, and stay Read-Host.
   foreach ($line in ($txt -split "`n")) {
     if ($line -cnotmatch 'Read-Host') { continue }

@@ -2065,36 +2065,73 @@ Step 'failsafe armed'
   Write-Host '     The chip row should read Audio (1) or more.'
   Write-Host '  5. If it is not there, check the AUDIO tab instead: it lists the'
   Write-Host '     same take under the heading "Dialogue: approved takes".'
-  Write-Host '  6. Confirm BOTH of these before placing anything:'
-  Write-Host '        - the timeline has a DIALOGUE lane, and'
-  Write-Host '        - the tile carries a placement control: a + button on it,'
-  Write-Host '          or it can be dragged. With no + and no drag you are not'
-  Write-Host '          being treated as ADMIN in that browser -- STOP.'
-  Write-Host '  7. Place it ONCE on the DIALOGUE lane: drag it there, or use the'
-  Write-Host '     + button on the tile. This is the single authorized'
-  Write-Host '     POST /dialogue. Confirm it appears in the DIALOGUE lane (not'
-  Write-Host '     Scene, not PIP), then play the timeline across it and LISTEN.'
+  Write-Host '  6. SCROLL THE LANE COLUMN. The timeline draws ELEVEN lanes in a'
+  Write-Host '     fixed order and hides none of them, but only the first three'
+  Write-Host '     fit the window. DIALOGUE is the FIFTH:'
+  Write-Host '        1 Scene            2 Lala & guests     3 Prime PIP'
+  Write-Host '        4 Prime VO         5 Dialogue          ... and six more'
+  Write-Host '     Scroll the lane column down until you can read the lane'
+  Write-Host '     labelled "Dialogue" with the sub-label "Lala . guests".'
+  Write-Host '     Seeing only Scene / Lala & guests / Prime PIP means you have'
+  Write-Host '     not scrolled yet. It does NOT mean the lane is missing.'
+  Write-Host '  7. HOVER THE TILE, or Tab to it. The + button is drawn at'
+  Write-Host '     opacity 0 and is raised to opacity 1 ONLY while the pointer'
+  Write-Host '     is over the tile, or while the button holds keyboard focus.'
+  Write-Host '     AN ABSENT + AT REST IS THE NORMAL APPEARANCE OF A'
+  Write-Host '     WORKING CONTROL. Do not judge it from a resting screenshot.'
+  Write-Host '        - on an Assets tile: the + is a round button, top right'
+  Write-Host '        - on an Audio list row: right-hand edge, vertically centred'
+  Write-Host '        - by keyboard: Tab until it takes focus and is drawn'
+  Write-Host '  8. CONFIRM THE CONTROL, by its name and not by its look. With'
+  Write-Host '     the pointer resting ON the + itself, the browser tooltip'
+  Write-Host '     reads:'
+  Write-Host '        "Place at the playhead"'
+  Write-Host '     The control''s full accessible name, which the authorization'
+  Write-Host '     asks you to confirm, is:'
+  Write-Host "        `"Place Beat $BEAT . line $($LINE_INDEX + 1) at the playhead`""
+  Write-Host '     (the separator is a middle dot on screen). The tooltip is the'
+  Write-Host '     SHORT form; the full name is the button''s aria-label. To read'
+  Write-Host '     it exactly: focus the + with Tab, press F12, and read the'
+  Write-Host '     accessible name in the Accessibility pane. If you cannot get'
+  Write-Host '     to it, the tooltip plus the tile''s own name is enough -- say'
+  Write-Host '     which of the two you confirmed when you answer.'
+  Write-Host '  9. Place it ONCE on the DIALOGUE lane: drag it there, or press'
+  Write-Host '     the + (which places at the playhead). This is the single'
+  Write-Host '     authorized POST /dialogue. Confirm it appears in the DIALOGUE'
+  Write-Host '     lane (not Scene, not PIP), then play across it and LISTEN.'
   Write-Host "        expected speech: `"$EXPECT_WORDS`""
   Write-Host ''
-  Write-Host '  BEFORE you place anything: take a SCREENSHOT showing all three' -ForegroundColor Cyan
-  Write-Host '  together -- the "Approved take" tile, its placement control,' -ForegroundColor Cyan
-  Write-Host '  and the DIALOGUE lane. (Evoni, sixth-window authorization,' -ForegroundColor Cyan
-  Write-Host '  2026-12-08, operator verification step 6.) The fifth window''s' -ForegroundColor Cyan
-  Write-Host '  screenshot corroborated edit_revision and the blocking count' -ForegroundColor Cyan
-  Write-Host '  from the browser side, which no y/n answer can do.' -ForegroundColor Cyan
+  Write-Host '  "View only . not saved" IS NOT A PERMISSION WARNING.' -ForegroundColor Cyan
+  Write-Host '  It is the caption of the lane-header column, and it describes' -ForegroundColor Cyan
+  Write-Host '  the eye, speaker and lock toggles beside each lane name: those' -ForegroundColor Cyan
+  Write-Host '  three are view settings in your browser and are not saved to' -ForegroundColor Cyan
+  Write-Host '  the episode. It says NOTHING about whether you may write.' -ForegroundColor Cyan
+  Write-Host '  The real read-only warning, if you are not ADMIN, is a separate' -ForegroundColor Cyan
+  Write-Host '  notice reading "Read only: editing needs an admin account".' -ForegroundColor Cyan
+  Write-Host '  (Evoni, 2026-12-08, Priority 2; the sixth window recorded the' -ForegroundColor Cyan
+  Write-Host '  caption as a permission symptom and it was not one.)' -ForegroundColor Cyan
+  Write-Host ''
+  Write-Host '  BEFORE you place anything: take a SCREENSHOT showing the' -ForegroundColor Cyan
+  Write-Host '  placement control WHILE IT IS HOVERED OR FOCUSED -- that is,' -ForegroundColor Cyan
+  Write-Host '  with the + actually drawn -- together with the DIALOGUE lane.' -ForegroundColor Cyan
+  Write-Host '  A screenshot of the tile at rest proves nothing either way.' -ForegroundColor Cyan
+  Write-Host '  If the + and the lane will not fit one frame, take two.' -ForegroundColor Cyan
   Write-Host '  It must show NO token, password, signed URL or unrelated' -ForegroundColor Cyan
   Write-Host '  private data. Close other tabs and panels first if need be.' -ForegroundColor Cyan
   Write-Host ''
-  Write-Host '  IF THE PLACEMENT CONTROL IS ABSENT: place nothing, and do not' -ForegroundColor Yellow
-  Write-Host '  try to work around it. Answer n at the gate below and record,' -ForegroundColor Yellow
-  Write-Host '  one line each:' -ForegroundColor Yellow
-  Write-Host '     - is the approved take visible?' -ForegroundColor Yellow
-  Write-Host '     - is the DIALOGUE lane visible?' -ForegroundColor Yellow
-  Write-Host '     - is the + button ABSENT, or present but DISABLED?' -ForegroundColor Yellow
-  Write-Host '     - can the tile be dragged?' -ForegroundColor Yellow
-  Write-Host '     - does the Editor show a read-only or permission warning?' -ForegroundColor Yellow
+  Write-Host '  IF THE CONTROL CANNOT BE REACHED by hover OR by keyboard, place' -ForegroundColor Yellow
+  Write-Host '  nothing and work around nothing. Answer n at its gate and' -ForegroundColor Yellow
+  Write-Host '  record, one line each:' -ForegroundColor Yellow
+  Write-Host '     - did you HOVER the tile, and did a + appear?' -ForegroundColor Yellow
+  Write-Host '     - did you TAB to it, and did a + take focus?' -ForegroundColor Yellow
+  Write-Host '     - did a tooltip appear, and what did it say?' -ForegroundColor Yellow
+  Write-Host '     - is the + absent, or present but DISABLED (greyed, no click)?' -ForegroundColor Yellow
+  Write-Host '     - does dragging the tile do anything?' -ForegroundColor Yellow
+  Write-Host '     - is the notice "Read only: editing needs an admin account"' -ForegroundColor Yellow
+  Write-Host '       on screen? (NOT "View only . not saved", which is not it)' -ForegroundColor Yellow
   Write-Host '     - which account is signed in, and is it ADMIN?' -ForegroundColor Yellow
-  Write-Host '  Screenshot that too if you can. Then let the restoration run.' -ForegroundColor Yellow
+  Write-Host '  Screenshot the hovered or focused attempt. Then let the' -ForegroundColor Yellow
+  Write-Host '  restoration run. Do NOT change any application code now.' -ForegroundColor Yellow
   Write-Host ''
   Write-Host '  If the tile, the placement control or the Dialogue lane is' -ForegroundColor Yellow
   Write-Host '  MISSING: answer n below and describe exactly what you saw. Do' -ForegroundColor Yellow
@@ -2125,14 +2162,31 @@ Step 'failsafe armed'
     Rec "operator: the approved-take tile was NOT visible. Symptom: $(Scrub $sym)"
     Die "the approved-take tile was not visible to the operator; symptom recorded: $(Scrub $sym)"
   }
-  $ctrl = AskYN 'Are BOTH the DIALOGUE lane and a placement control (+ or drag) present? (y/n)' 3
-  if ($ctrl -cne 'y') {
-    $sym = Read-Host 'Which was missing, the lane or the control, and what did you see? (one line)'
-    Rec "operator: the lane or the placement control was missing. Symptom: $(Scrub $sym)"
-    Die "the Dialogue lane or the placement control was missing; symptom recorded: $(Scrub $sym)"
+  # The sixth window asked for the lane and the control in ONE question, so a
+  # single 'n' could not say which had failed -- and both of its causes turned
+  # out to be the question's own fault: the lane was below the fold and the +
+  # is invisible until hover. They are separate gates now, each naming the
+  # action that makes its subject observable (Evoni, 2026-12-08, Priority 2).
+  $dlane = AskYN 'After SCROLLING the lane column, is the lane labelled Dialogue visible? (y/n)' 3
+  if ($dlane -cne 'y') {
+    $sym = Read-Host 'How far did the lane column scroll, and which lanes could you read? (one line)'
+    Rec "operator: the DIALOGUE lane was not visible after scrolling. Symptom: $(Scrub $sym)"
+    Die "the Dialogue lane was not visible to the operator after scrolling; symptom recorded: $(Scrub $sym)"
   }
-  Rec 'operator: Editor loaded in a new tab; the approved-take tile, the Dialogue lane and a placement control were all visible'
-  Step 'operator confirmed the Editor, the tile, the lane and the control'
+  $ctrl = AskYN 'HOVERING the tile or TABBING to it, does the + placement control appear? (y/n)' 3
+  if ($ctrl -cne 'y') {
+    $sym = Read-Host 'Hover and keyboard both tried -- what happened to each? (one line)'
+    Rec "operator: the placement control could not be reached by hover or keyboard. Symptom: $(Scrub $sym)"
+    Die "the placement control could not be reached by hover or keyboard; symptom recorded: $(Scrub $sym)"
+  }
+  $cname = AskYN 'Does the control name itself Place ... at the playhead, in its tooltip or its accessible name? (y/n)' 3
+  if ($cname -cne 'y') {
+    $sym = Read-Host 'What did the tooltip or the accessible name actually say? (one line)'
+    Rec "operator: the control did not name itself as the placement control. Symptom: $(Scrub $sym)"
+    Die "the control did not name itself as the placement control; symptom recorded: $(Scrub $sym)"
+  }
+  Rec 'operator: Editor loaded in a new tab; the approved-take tile is visible; the DIALOGUE lane is visible after scrolling; the placement control appears on hover or keyboard focus and names itself'
+  Step 'operator confirmed the Editor, the tile, the lane, the control and its name'
   $placed = AskYN 'Was the line placed in the Dialogue lane? (y/n)' 3
   if ($placed -cne 'y') { Die "operator answered '$placed' to the placement step; nothing further is attempted" }
   $lane = AskYN 'Did it land in the DIALOGUE lane specifically? (y/n)' 3

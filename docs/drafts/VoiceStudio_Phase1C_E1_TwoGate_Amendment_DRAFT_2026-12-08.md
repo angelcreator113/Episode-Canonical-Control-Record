@@ -3022,3 +3022,116 @@ Dialogue, is a preparation task, not a window.
 `AUTHORIZED_TO_RUN = $false`. **Phase 1C remains NO-GO:** steps 5, 6 and 7 — the placement
 control exercised, the single placement, and `"Testing media delivery."` audible — have still
 never been reached.
+
+## §27 The read-only investigation, the corrected operator step, and `.w6`
+
+Authorized by Evoni, "Sixth E1 Window Findings and Next Authorization", 2026-12-08.
+Three priorities, all prepared offline. No window, no gate, no deployment; `AUTHORIZED_TO_RUN`
+stays `$false`.
+
+### §27.1 Priority 1 — `scripts/d5b/INVESTIGATE-rev1-v1.ps1`
+
+One SSM payload, SELECT-only, answering the five questions the authorization names. It uses
+the window's own `psql -X -Atq` idiom and its own SSM sender; no new diagnostic system.
+
+**The interlock.** The payload is two languages in one file — SQL inside `q "..."` and shell
+around it — and a single regex over the whole text can judge neither: `created_at >= '...'`
+is not a shell redirection and `deleted_at` is not a `DELETE`. So the SQL is lifted out first
+and the two halves are judged separately. Every extracted statement must begin with `SELECT`
+or `WITH` and carry none of 24 write verbs; the shell remainder is checked against 20
+forbidden patterns; `psql` must be in the reviewed `-X -Atq` form and never `-f`.
+
+**A hole found and closed while testing it.** The first version counted `q "` call sites. A
+statement passed as `q 'UPDATE ...'` is a perfectly good call to the same function and a
+`q "` counter never sees it — the mutation `a statement hidden by single quotes` was NOT
+refused. The interlock now counts **every** invocation, `(?<![\w-])q\s+(\S)`, requires the
+count to equal the number of double-quoted statements, and refuses any invocation whose first
+character is not `"`. This is the same defect as the gate that spent the fifth window and the
+gates that spent the sixth: a check that cannot see its own subject.
+
+Offline verification, `check_inv.py`: **67 checks, 0 failed** — the shipped payload is
+accepted, all nine edit tables are covered, each of the twelve keyed answers is emitted, and
+**23 mutations are refused** (UPDATE, DELETE, INSERT, TRUNCATE, DROP, ALTER, `FOR UPDATE`,
+VACUUM, a redirection, an append, `rm`, `mv`, `cp`, `chmod`, `systemctl`, `pm2`,
+`systemd-run`, `curl`, `sed -i`, `psql -f`, psql without the reviewed flags, the
+single-quote smuggle, a carriage return) with three positive controls still accepted.
+
+**What it cannot answer, stated in the script itself.** The box runs `NODE_ENV=production`
+(A5 measured it), and `src/app.js` mounts its per-request logger only when `NODE_ENV` is not
+production — so no request line, no IP, no user agent exists for the write.
+`src/routes/episodeEditRoutes.js` calls no audit logger, so `activity_logs` holds no entry
+for an edit write on any deployment. Both are queried anyway, because their emptiness is
+evidence that must be measured rather than assumed. What the schema *does* carry is the actor
+and the time, written by the bump itself: `withWrite()` runs
+`UPDATE episode_edit_state SET edit_revision = edit_revision + 1, updated_by = :userId,
+updated_at = NOW()`. Every answer has an `UNKNOWN` branch, and the script never attributes
+the write to the Editor, to Undo/Redo or to anything else on the strength of plausibility.
+
+### §27.2 Priority 2 — the operator step now matches the interface
+
+The sixth window asked the operator to confirm a `+` the deployed CSS draws at `opacity: 0`
+until hover, and a lane fifth of eleven below the fold. Both are replaced:
+
+- **Scroll.** The eleven lanes are named in order, `Dialogue` fifth, with "Seeing only
+  Scene / Lala & guests / Prime PIP means you have not scrolled yet. It does NOT mean the
+  lane is missing."
+- **Hover or Tab.** "AN ABSENT + AT REST IS THE NORMAL APPEARANCE OF A WORKING CONTROL",
+  with where the `+` sits on a tile, on a list row, and under keyboard focus.
+- **Name, not look.** The hovered tooltip reads `Place at the playhead`; the full accessible
+  name is `Place Beat 1 · line 1 at the playhead`, the button's `aria-label`. **The two
+  differ, and the step says so** — the tooltip is the short form. The exact name needs the
+  Accessibility pane; the operator is told to say which of the two they confirmed.
+- **The caption correction.** `View only · not saved` is the lane-header column caption for
+  the eye/speaker/lock toggles and says nothing about write access; the real notice is
+  `Read only: editing needs an admin account`.
+- **The screenshot** must show the control **while hovered or focused**: "A screenshot of the
+  tile at rest proves nothing either way."
+
+The single lane-and-control gate is split into three — `$dlane` (after scrolling), `$ctrl`
+(hover or keyboard) and `$cname` (the control names itself) — so a failure says which.
+Five symptom gates now precede the placement question, all through `AskYN`.
+
+**Decision suite: 97 → 98.** `OP1b` rewritten against the new instructions (24 phrases, the
+lane order, four orderings, still print-only); new **`OP1c`**, twelve negative controls that
+mutate the real block and require each to be caught, with a positive control first so the
+predicate cannot certify itself. `OP2`, `OP3` and `OP6` re-anchored on the five gates.
+
+**A latent defect found in `OP1`.** It read a fixed 4000 characters from the banner. The new
+block is 8258 long and pushed `DIALOGUE lane` (offset 4221) and `placement control` (5588)
+outside that window — `OP1` would have failed on a correct file. It is now bounded by the
+block's own closing banner, as `OP1b` already was. That is the third fixed-window defect in
+this programme.
+
+Offline: `check_op1b.py` **137 checks, 0 failed**; `check_askyn.py` 43; `check_a1a5.py`,
+`check_op.py`, `check_op5.py`, `check_rev2.py`, `check_verdicts.py`, `check_precheck.py` all
+clean; pslint clean on both files.
+
+### §27.3 Priority 3 — `scripts/d5b/RELOCATE-w6-v1.ps1`
+
+`RELOCATE-w5-v1.ps1` with the destinations moved to `.w6` and the `.w5` pair added to the
+retained set: **five retained `.wN` pairs plus Stage A, sixteen paths**, distinctness counted
+rather than compared by hand (pairwise would now need 120 clauses). The `.w5` pair is read
+before the rename, asserted present and readable as its own condition, and asserted unchanged
+afterwards — sha, owner, mode, size and mtime — against what this script measured beforehand,
+never a remembered constant. Unlike the `.w5` run this one closes no open gap: §26.5 already
+records the sixth window's restoration, and STEP 2 re-measures the same conditions
+independently a day later, refusing without touching anything if any now disagrees.
+
+Offline: `check_relocate_w6.py` **171 checks, 0 failed**; `mut_w6.py` **26 mutations, 26
+caught**.
+
+**The mutation harness was certifying itself, and that was caught.** Adapted from `.w5`, it
+still pointed at the `.w5` mirror, so every `.w6` mutation came back "caught" by the same
+irrelevant rule. It now (a) runs a **positive control** first and refuses to report anything
+if the mirror rejects the unmutated script, and (b) takes a **second baseline at the temp
+path** the mutations use, because some of the mirror's checks are about the repository around
+the file and read differently from a temp directory. A mutation counts as caught only if it
+*adds* a failure that baseline does not already have. Before this, three mutations were
+passing on an unrelated failure.
+
+### §27.4 What is owed
+
+The three scripts are offline work. Nothing has been run against the server: the
+investigation, like every other measurement in this programme, runs from the Windows laptop.
+
+`AUTHORIZED_TO_RUN = $false`. **Phase 1C remains NO-GO.**
