@@ -109,12 +109,46 @@ A two-gate window is therefore not an extension of scope but the minimum correct
 
 # §5. What is prepared, and what is withheld (NOT EXECUTED)
 
-| Artifact | State |
-| --- | --- |
-| `scripts/d5b/E1-window-v10.ps1` | prepared; **refuses to run** with `exit 2` while any payload hash reads `PENDING`, before the token prompt and before any SSM call |
-| `scripts/d5b/test-twogate-decisions.ps1` | prepared; extracts the decision region verbatim from v10 and exercises it offline |
-| `scripts/d5b/StageB-extract-v1.ps1` | prepared; read-only, laptop-only, so the three payloads are authored from the reviewed `StageB-v10.ps1` and not from memory |
-| The three two-gate payloads | **PENDING** — not yet authored, because `StageB-v10.ps1` is not readable from a cloud session |
+| Artifact | State | Offline result (MEASURED on Evoni's PowerShell 5.1) |
+| --- | --- | --- |
+| `scripts/d5b/E1-window-v10.ps1` | prepared; **refuses to run** with `exit 2` because `$AUTHORIZED_TO_RUN` is `$false`, before the token prompt and before any SSM call | `PARSE: OK` |
+| `scripts/d5b/test-twogate-decisions.ps1` | 71 cases over the decision region, extracted verbatim from v10 | **71 passed, 0 failed** |
+| `scripts/d5b/test-twogate-payloads.ps1` | 55 cases over the payload-inspection region and the real shipped payloads | **55 passed, 0 failed** |
+| `scripts/d5b/payloads/` | all six bodies in plain text, so the revision is reviewable rather than base64 | — |
+| The three two-gate payloads | **AUTHORED** from the verified source, not from memory | hashes verified by local decompression |
+
+**The payloads were authored from the real source.** `StageB-v10.ps1` is in
+this repository's history — blob `c9d22529d882c0d0fdb2233055a4bb85c122ade1` at
+`cb0c49cb0` — and its LF hash `51a5673a…` and CRLF hash `f622d71f…` match the
+fifth-window amendment exactly. Each original payload was decompressed and its
+filed sha256 confirmed before anything was revised. The earlier statement in
+this programme that the file was unreadable from a cloud session was wrong.
+
+| Payload | original (immutable baseline, never run) | revised |
+| --- | --- | --- |
+| enable | `612bfbd40f0a57619ed5ba7f78c3030d61e036f6d3f4a484770e6201ae60c50f` | `d3039bd3302f32b84dd1203f7fe4dc8fd96dc84002313e60ef32e652c74e2642` |
+| normal restore | `27be405bb2958ef49ea8347f00fdc9e7039565b666a35d39111f628d5d726ce4` | `5576211b94918be8a2aa09bd709f01f8784e5d9b58ad0ad81d76219c8fdffa4f` |
+| unconditional rollback | `144407e5b0710282aae72d2f2a698a96fc75f47375abc33c577c234ba3a7b365` | `5f818c70933b1a1ede3b97a452d7567a06a1b00e7cb225eceb503ce7cff8d37e` |
+
+Exact behavioural differences: `docs/drafts/D5b_TwoGate_Payload_Differences_DRAFT_2026-12-08.md`.
+
+**Two defects were found by running, not by reading**, and both are recorded
+because each would have produced a wrong result:
+
+1. **The payloads are `gzip | base64`, not plain text.** No flag name, backup
+   path or pm2 command appears in the payload wrapper. v10's first PHASE 1
+   asserted on the wrapper, so it would have refused a correct payload at
+   startup. PHASE 1 now decompresses each body on the laptop, hashes it
+   against both the wrapper's `EXP=` and the reviewed constant, and judges
+   what the body does — before any SSM call, and independently of the box's
+   own `EXP` check, which runs only after the payload has been sent.
+2. **`BodyWritesPath` was blind to variables.** It matched literal paths, but
+   the bodies write through variables (`cp -p '$E' '$B'`), so the two
+   assertions protecting the retained Stage A backup and the retained
+   one-gate failsafe were passing **vacuously**: a body that did write them
+   through a variable would also have passed. Shell assignments are now
+   resolved first, a positive control asserts the one write that *should*
+   exist, and case R8 is the negative control that the first version failed.
 
 **Nothing was enabled. No timer was armed. No fixture was created or modified. No dialogue was placed. No deployment, migration or cleanup ran. No application code, database row or production configuration was changed.**
 
@@ -124,5 +158,6 @@ A two-gate window is therefore not an extension of scope but the minimum correct
 - `GET /episodes/:ep/edit` and `GET /episodes/:ep/edit/findings` — **NOT TESTED live**. Their response handling is verified offline only.
 - The successful `/resolve` path, the render manifest, and `POST /versions` (E2) — unchanged from the fifth-window amendment.
 - Whether the ADMIN token used on 2026-12-08 is valid — **NOT CONFIRMED**, for the reason in §3.
+- Every two-gate result above is **OFFLINE**. No part of the two-gate procedure has touched the box: no SSM call, no `dev.env` write, no gate change, no timer. `$AUTHORIZED_TO_RUN` is `$false` and execution requires a separate authorization from Evoni.
 
 Phase 1C remains **NO-GO**.
