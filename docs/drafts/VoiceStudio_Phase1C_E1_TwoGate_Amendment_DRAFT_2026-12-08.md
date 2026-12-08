@@ -2528,3 +2528,87 @@ spells out the write path that makes it true.
 
 **Phase 1C remains NO-GO.** The objective is unchanged: one approved synthetic dialogue take placed
 in the existing Episode Editor, with audible playback and verified restoration.
+
+## §22 The `.w4` relocation, run and confirmed
+
+Evoni, "Run the .w4 relocation against the server now" (2026-12-08). This session has no valid AWS
+credentials — `aws sts get-caller-identity` returns `InvalidClientTokenId`, measured again before
+answering — and no PowerShell, so she ran it on the laptop. Three SSM calls,
+**`75d9d6af-c11e-47bb-8c24-f2ba58ca5818`**, **`e6af20ca-6ddf-4533-914a-82acc12e2858`**,
+**`335afa2a-8433-4747-b2fa-728cc5dfe102`**, 20:35:21 → 20:35:43 UTC. Verified below from the raw
+output of each, not from the script's own closing report.
+
+### §22.1 STEP 2, the read-only inspection: sixteen of sixteen
+
+Every condition `PASS`. The measurements behind them:
+
+- Gates shut, each with its own code: `GATE-VS|404|VOICE_STUDIO_OFF`, `GATE-EE|404|EPISODE_EDIT_OFF`,
+  `/health 200`, auth guard 401. All four flag counts `0`, in `dev.env` and `app.env` both.
+- `dev.env` at the baseline: `DEVENV-FP|f4840e3b…8612`, 19 lines, `ubuntu:ubuntu|600`, and its
+  plain whole-file `DEVENV-SHA` the **same** `f4840e3b…` — the equality §21.2 predicted holds only
+  while the flag lines are absent, now observed.
+- **The new condition fired on real values and passed:** `SRC-B-SHA|f4840e3b…` equals `$REC_FP`
+  with `VS=0 EE=0`. The live backup is not merely identical to `dev.env`; it is the file §19.1
+  verified from the restore's empty diff.
+- **The wrapper pin, corroborated from a third route:** `SRC-F2-SHA|05d4dc1d…2561c`,
+  `root:root|700|3984`, mtime `2026-12-08 19:30:45`. That is the hash derived offline from
+  `$UNCOND2_CMD`, the 3984 the payload suite counted in the constant, and the `3984 Dec  8 19:30`
+  the fourth window's clear call listed — three independent routes, now a fourth: the file itself.
+- Both destinations absent: `DST-BW-EXISTS|no`, `DST-F2W-EXISTS|no`. §21.4's "expected, not
+  measured" is now measured.
+- All six retained `.wN` artefacts present and readable, with `.w1`'s failsafe at
+  `8ff73bda…0823` / **3448** bytes and `.w2`/`.w3`'s at `05d4dc1d…` / 3984 — the first window ran
+  an earlier payload, which is why its wrapper differs, and the difference being visible is the
+  point. Stage A: backup 643 bytes, failsafe 2428.
+- Both failsafe units `LoadState|not-found`, `inactive`, next-elapse `infinity`, `listed|0`, and
+  no probe unit. Nothing live, nothing pending, no unit even loaded.
+- `episode-api` restarts **37**, `episode-worker` 1, voice worker 0, worker log says disabled,
+  revision `5cb75678…`.
+
+### §22.2 STEP 3, the two renames, and nothing else
+
+```
+PRE-B|f4840e3b…8612|ubuntu:ubuntu|600|643      POST-B|f4840e3b…8612|ubuntu:ubuntu|600|643
+PRE-F|05d4dc1d…2561c|root:root|700|3984        POST-F|05d4dc1d…2561c|root:root|700|3984
+MOVE-RC|0|0   POST-B-EXISTS|yes  POST-F-EXISTS|yes  OLD-B-FREE|yes  OLD-F-FREE|yes
+MTIME-B|2026-12-08 17:42:28.407217879 +0000    MTIME-F|2026-12-08 19:30:45.590028193 +0000
+MOVE-RESULT=RELOCATED-CONFIRMED
+```
+
+Hash, owner, mode and size identical across both renames, and **mtime preserved to the
+nanosecond** — the same `.407217879` and `.590028193` the pre-move read recorded. The backup's
+17:42:28 is when the fourth window's enable payload created it; that provenance survives the move.
+
+### §22.3 STEP 4, the independent confirmation
+
+Old names free (`SRC-B-EXISTS|no`, `SRC-F2-EXISTS|no`, both hashes `absent`), new names present
+(`DST-BW-EXISTS|yes`, `DST-F2W-EXISTS|yes`). `dev.env` fingerprint, whole-file sha, line count and
+owner/mode unchanged; `app.env` `8083256607…2dd33` unchanged; both gates still 404 with their own
+codes; both timers still `not-found` / `inactive` / `infinity` / `listed 0`; `episode-api` restarts
+still **37** and `episode-worker` 1, so **nothing restarted**; revision unchanged.
+
+All three retained pairs identical before and after, compared against this run's own pre-move
+measurements rather than any remembered value: `.w1 pair preserved unchanged : True`,
+`.w2 … : True`, `.w3 … : True`. Stage A unchanged at 643 and 2428 bytes.
+
+### §22.4 One limit, stated rather than glossed
+
+The independent call confirms the destinations **exist** and the old names are free; it does not
+re-hash the destinations. The hash, mode, size and mtime preservation is proven by the move call
+itself, which measured each file before and after within the one payload and would have `stop`ped
+on any difference. That is measured evidence, not an inference — a rename within a directory cannot
+alter bytes — but it rests on one call rather than two, and the `.w3` run had the same shape. If a
+future relocation wants the stronger form, the confirmation payload should hash the `.wN`
+destinations too.
+
+### §22.5 Consequence
+
+Both artefact names are free: a further attended window's preflight will no longer refuse. Five
+identical copies of the same 19-line `dev.env` now exist (`.w1`–`.w4` and Stage A, each
+`f4840e3b…` / 643 bytes) alongside four failsafe wrappers. That accumulation is the archival
+improvement Evoni ruled **deferred until after E1** ("do not delete historical artifacts; do not
+implement automatic artifact archival"), and it stays deferred.
+
+`AUTHORIZED_TO_RUN = $false`, untouched by this script, which arms nothing.
+**Phase 1C remains NO-GO:** the objective is still one approved synthetic dialogue take placed in
+the existing Episode Editor, with audible playback and verified restoration.
