@@ -66,11 +66,21 @@ echo "   /episodes/:ep/edit no token:       $GE $GEC"
 echo "AFTER-EE|$GE|$GEC"
 echo "   401 guard: $(code http://127.0.0.1:3002/api/v1/shows)"
 PVS=$(procflag "$PID1" VOICE_STUDIO); PEE=$(procflag "$PID1" EPISODE_EDIT)
-echo "   running process VOICE_STUDIO='$PVS' EPISODE_EDIT='$PEE' (both must be empty)"
+echo "   running process VOICE_STUDIO='$PVS' EPISODE_EDIT='$PEE' (INFORMATIONAL ONLY:"
+echo "   always empty here, whether the gates are open or shut -- the routes decide)"
 echo "PROC-VS|$PVS"
 echo "PROC-EE|$PEE"
 echo "   retained Stage A backup still present and never written: $(test -f "$RB" && echo yes || echo no)"
-if test "$GS" = 404 -a "$GC" = VOICE_STUDIO_OFF -a "$GE" = 404 -a "$GEC" = EPISODE_EDIT_OFF -a -z "$PVS" -a -z "$PEE"; then
+# /proc is NOT consulted as evidence anywhere below. src/app.js:9 calls
+# require('dotenv').config(), so dev.env is read at RUNTIME into process.env in
+# memory; a flag set that way can never appear in /proc/<pid>/environ, which
+# records only the exec-time environment. The PROC- lines above are therefore
+# INFORMATIONAL ONLY. Corrected 2026-12-08 on Evoni's instruction after the
+# attended window rolled itself back while BOTH gates were in fact open.
+# The two -z "$PVS" / -z "$PEE" terms that used to close this test could not
+# fail and are removed. Both per-gate HTTP checks are kept and both are
+# required: this unconditional path must still prove each gate separately.
+if test "$GS" = 404 -a "$GC" = VOICE_STUDIO_OFF -a "$GE" = 404 -a "$GEC" = EPISODE_EDIT_OFF; then
   echo RESTORE2-RESULT=DISABLED-CONFIRMED
 else
   echo RESTORE2-RESULT=NOT-CONFIRMED-INVESTIGATE

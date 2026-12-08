@@ -89,7 +89,8 @@ echo "AFTER-EE|$RE|$REC"
 echo "   /voice-studio/status no token:     $(code http://127.0.0.1:3002/api/v1/voice-studio/status) $(errcode)"
 echo "   401 guard /api/v1/shows: $(code http://127.0.0.1:3002/api/v1/shows)"
 PVS=$(procflag "$PID1" VOICE_STUDIO); PEE=$(procflag "$PID1" EPISODE_EDIT)
-echo "   running process VOICE_STUDIO='$PVS' EPISODE_EDIT='$PEE' (both must be empty)"
+echo "   running process VOICE_STUDIO='$PVS' EPISODE_EDIT='$PEE' (INFORMATIONAL ONLY:"
+echo "   always empty here, whether the gates are open or shut -- the routes decide)"
 echo "PROC-VS|$PVS"
 echo "PROC-EE|$PEE"
 echo "   GENERATION_WORKER_ENABLED lines app.env/dev.env: $(grep -c '^GENERATION_WORKER_ENABLED=' "$AE") $(grep -c '^GENERATION_WORKER_ENABLED=' "$E")"
@@ -102,10 +103,20 @@ test "$AH1" = "$AH2" && echo "   app.env UNCHANGED" || echo "   app.env CHANGED 
 OK=1
 test "$HS" = 200 || OK=0
 test "$HB" = "healthy connected production" || OK=0
+# The independent post-restoration HTTP check for EACH gate is preserved and
+# remains the only evidence that the RUNNING process applied the restored
+# settings. Both are required; neither stands in for the other.
 test "$RS" = 404 -a "$RC" = VOICE_STUDIO_OFF || OK=0
 test "$RE" = 404 -a "$REC" = EPISODE_EDIT_OFF || OK=0
-test -z "$PVS" || OK=0
-test -z "$PEE" || OK=0
+# /proc is NOT consulted as evidence anywhere below. src/app.js:9 calls
+# require('dotenv').config(), so dev.env is read at RUNTIME into process.env in
+# memory; a flag set that way can never appear in /proc/<pid>/environ, which
+# records only the exec-time environment. The PROC- lines above are therefore
+# INFORMATIONAL ONLY. Corrected 2026-12-08 on Evoni's instruction after the
+# attended window rolled itself back while BOTH gates were in fact open.
+# The two emptiness tests that used to stand here could not fail: /proc is
+# empty whether the gates are open or shut, so they passed vacuously and the
+# claim that restoration reached the running process rested on them.
 test "$AH1" = "$AH2" || OK=0
 test "$(grep -c '^VOICE_STUDIO=' "$E")" -eq 0 || OK=0
 test "$(grep -c '^EPISODE_EDIT=' "$E")" -eq 0 || OK=0

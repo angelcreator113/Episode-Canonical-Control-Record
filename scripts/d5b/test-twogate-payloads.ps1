@@ -258,11 +258,153 @@ Case 'P4 a body that restarts but never reads the process back is refused' {
   $noProc = "#!/usr/bin/env bash`ngrep -v '^VOICE_STUDIO=' `$E`ngrep -v '^EPISODE_EDIT=' `$E`nas `"pm2 restart episode-api --update-env`"`n"
   $v = PayloadVerdict 'NOPROC' $noProc 'restore' $RB $NB
   [void](Want $v $false 'refused'); Says $v 'process environment' }
-Case 'P5 both restore bodies assert the process value is EMPTY, not just absent from the file' {
-  foreach ($p in @(@('restore', $script:B_RS), @('uncond', $script:B_UN))) {
-    if ($p[1] -cnotmatch '-z "\$PVS"') { throw "the $($p[0]) body does not require the process VOICE_STUDIO to be empty" }
-    if ($p[1] -cnotmatch '-z "\$PEE"') { throw "the $($p[0]) body does not require the process EPISODE_EDIT to be empty" }
+# P5 REPLACED at revision 2. It used to require both restore bodies to assert
+# that the process value is EMPTY (-z "$PVS"). src/app.js:9 calls
+# require('dotenv').config(), so dev.env is loaded at RUNTIME into process.env
+# and a flag set that way NEVER appears in /proc/<pid>/environ. That assertion
+# was therefore unfalsifiable: it passed vacuously in every run, and its mirror
+# in the enable body (test "$PVS" = on) was unsatisfiable and cost a window.
+# The rule is now the opposite one: no /proc value may be an acceptance
+# condition anywhere.
+Case 'P5 NO body makes a /proc-derived flag value an acceptance condition' {
+  foreach ($p in @(@('enable', $script:B_EN), @('restore', $script:B_RS), @('uncond', $script:B_UN))) {
+    foreach ($ln in ($p[1] -split "`n")) {
+      $l = $ln.Trim()
+      if ($l.StartsWith('#')) { continue }
+      if ($l -cnotmatch '\$P(VS|EE)\b') { continue }
+      # A /proc value may only be PRINTED. Any line that both mentions it and
+      # can decide something -- OK=0, a fail/stop call, an if/test guard -- is
+      # the regression coming back.
+      if ($l -cmatch 'OK=0|fail |stop |\bexit\b') { throw "$($p[0]) body: a /proc value decides an outcome: $l" }
+      if ($l -cmatch '^(if\s+)?test\b' -or $l -cmatch '^if\s') { throw "$($p[0]) body: a /proc value is tested: $l" }
+    }
   }
+  return $true }
+Case 'P5n control: P5 catches the exact regression that cost the first window' {
+  # The positive control for P5. A rule that cannot fire is worth nothing, so
+  # the two real defects are replayed and P5 must reject both.
+  $bad1 = "OK=1`ntest `"`$PVS`" = on || OK=0`n"          # the enable-body defect
+  $bad2 = "if test -z `"`$PVS`" -a -z `"`$PEE`"; then`n"  # the restore-body mirror
+  foreach ($b in @($bad1, $bad2)) {
+    $caught = $false
+    foreach ($ln in ($b -split "`n")) {
+      $l = $ln.Trim()
+      if ($l.StartsWith('#')) { continue }
+      if ($l -cnotmatch '\$P(VS|EE)\b') { continue }
+      if ($l -cmatch 'OK=0|fail |stop |\bexit\b') { $caught = $true }
+      if ($l -cmatch '^(if\s+)?test\b' -or $l -cmatch '^if\s') { $caught = $true }
+    }
+    if (-not $caught) { throw "P5 does not catch: $b" }
+  }
+  return $true }
+Case 'P6 the enable body accepts only the 404->401 TRANSITION, per gate' {
+  # Requirement 2. Both gates sit BEFORE requireAuth, so while a gate is shut
+  # the unauthenticated probe is answered BY THE GATE (404 + its own code) and
+  # once it is open the same probe reaches requireAuth (401 AUTH_REQUIRED).
+  # Only the PAIR proves the middleware let the request through. Asserted as
+  # literal text, case-sensitively: no regex, nothing to mis-escape.
+  foreach ($t in @(
+      @('shut voice-studio', 'test "$VS" = 404 -a "$VC" = VOICE_STUDIO_OFF || OK=0'),
+      @('open voice-studio', 'test "$GS" = 401 -a "$GC" = AUTH_REQUIRED || OK=0'),
+      @('shut episode-edit', 'test "$ES" = 404 -a "$EC" = EPISODE_EDIT_OFF || OK=0'),
+      @('open episode-edit', 'test "$GE" = 401 -a "$GEC" = AUTH_REQUIRED || OK=0'))) {
+    if (-not $script:B_EN.Contains($t[1])) { throw "the enable body does not require the $($t[0]) half of the transition: $($t[1])" }
+  }
+  return $true }
+Case 'P7 the enable body asserts the WRITE against the file, exactly once each' {
+  foreach ($k in @('VOICE_STUDIO', 'EPISODE_EDIT')) {
+    $lit = 'test "$(grep -c ''^' + $k + '=on$'' "$E")" -eq 1 || OK=0'
+    if (-not $script:B_EN.Contains($lit)) { throw "the enable body does not assert exactly one $k=on line in dev.env: $lit" }
+  }
+  return $true }
+Case 'P8 negative control: a shut gate cannot satisfy the transition evidence' {
+  # With both gates shut every probe answers 404 + the gate own code, so the
+  # OPEN half of each pair (401 AUTH_REQUIRED) cannot hold. Replay that state
+  # against the enable body own acceptance lines and require a refusal.
+  $shut = @{ VS='404'; VC='VOICE_STUDIO_OFF'; GS='404'; GC='VOICE_STUDIO_OFF'
+             ES='404'; EC='EPISODE_EDIT_OFF'; GE='404'; GEC='EPISODE_EDIT_OFF' }
+  $ok = (($shut.VS -ceq '404') -and ($shut.VC -ceq 'VOICE_STUDIO_OFF') -and
+         ($shut.GS -ceq '401') -and ($shut.GC -ceq 'AUTH_REQUIRED') -and
+         ($shut.ES -ceq '404') -and ($shut.EC -ceq 'EPISODE_EDIT_OFF') -and
+         ($shut.GE -ceq '401') -and ($shut.GEC -ceq 'AUTH_REQUIRED'))
+  if ($ok) { throw 'the transition evidence would pass with both gates SHUT' }
+  # and the open state must pass, or the evidence can never be satisfied --
+  # which is the unsatisfiable-condition defect in its general form.
+  $open = @{ VS='404'; VC='VOICE_STUDIO_OFF'; GS='401'; GC='AUTH_REQUIRED'
+             ES='404'; EC='EPISODE_EDIT_OFF'; GE='401'; GEC='AUTH_REQUIRED' }
+  $ok2 = (($open.VS -ceq '404') -and ($open.VC -ceq 'VOICE_STUDIO_OFF') -and
+          ($open.GS -ceq '401') -and ($open.GC -ceq 'AUTH_REQUIRED') -and
+          ($open.ES -ceq '404') -and ($open.EC -ceq 'EPISODE_EDIT_OFF') -and
+          ($open.GE -ceq '401') -and ($open.GEC -ceq 'AUTH_REQUIRED'))
+  if (-not $ok2) { throw 'the transition evidence cannot be satisfied even with both gates open' }
+  return $true }
+Case 'P9 both restore bodies keep an INDEPENDENT per-gate HTTP check' {
+  # Requirement 4. These are the assertions the removed /proc tests were
+  # standing in front of; they are now the whole of the restoration evidence.
+  foreach ($t in @(
+      @('restore voice-studio', $script:B_RS, 'test "$RS" = 404 -a "$RC" = VOICE_STUDIO_OFF || OK=0'),
+      @('restore episode-edit', $script:B_RS, 'test "$RE" = 404 -a "$REC" = EPISODE_EDIT_OFF || OK=0'),
+      @('rollback voice-studio', $script:B_UN, '"$GS" = 404 -a "$GC" = VOICE_STUDIO_OFF'),
+      @('rollback episode-edit', $script:B_UN, '"$GE" = 404 -a "$GEC" = EPISODE_EDIT_OFF'))) {
+    if (-not $t[1].Contains($t[2])) { throw "the $($t[0]) HTTP check is gone: $($t[2])" }
+  }
+  return $true }
+
+# === marker-name agreement between the window and the bodies ===============
+# Three stale one-gate marker names survived into the two-gate revision of
+# E1-window-v10.ps1 and were found by MATCHING its assertions against the
+# bodies, not by reading either. A successful enable would have been declared a
+# failure; a successful fail-closed restore would never have been recognised.
+Write-Host '== marker names: what the window asserts vs what the bodies print' -ForegroundColor Cyan
+Case 'M1 the window asserts the enable body OWN success marker' {
+  if (-not $script:B_EN.Contains('TWOGATE-RESULT=BOTH-OPEN-AWAITING-TOKEN-TESTS')) { throw 'the enable body no longer prints that marker' }
+  if (-not $TXT.Contains("-notmatch 'TWOGATE-RESULT=BOTH-OPEN-AWAITING-TOKEN-TESTS'")) { throw 'the window does not assert the marker the enable body prints' }
+  if ($TXT.Contains("'STAGEA-RESULT=")) { throw 'the window still asserts a one-gate STAGEA-RESULT marker' }
+  return $true }
+Case 'M2 the window recognises the restore and rollback OWN confirm marker' {
+  foreach ($p in @(@('restore', $script:B_RS), @('rollback', $script:B_UN))) {
+    if (-not $p[1].Contains('RESTORE2-RESULT=DISABLED-CONFIRMED')) { throw "the $($p[0]) body no longer prints RESTORE2-RESULT=DISABLED-CONFIRMED" }
+  }
+  if (([regex]::Matches($TXT, "-match 'RESTORE2-RESULT=DISABLED-CONFIRMED'")).Count -lt 2) {
+    throw 'the window does not recognise RESTORE2-RESULT on both recovery calls'
+  }
+  if ($TXT.Contains("-match 'RESTORE-RESULT=")) { throw 'the window still matches the one-gate RESTORE-RESULT marker' }
+  return $true }
+Case 'M3 every terminal marker a body prints is spelled the same way in the window' {
+  # The general rule behind M1 and M2: a marker the window never mentions is
+  # fine, but a marker it mentions with a DIFFERENT name is a silent mismatch.
+  $prefixes = @('TWOGATE-RESULT', 'RESTORE2-RESULT')
+  foreach ($p in @($script:B_EN, $script:B_RS, $script:B_UN)) {
+    foreach ($m in [regex]::Matches($p, '(?m)(TWOGATE-RESULT|RESTORE2-RESULT)=([A-Z0-9-]+)')) {
+      $full = $m.Value
+      $pre  = $m.Groups[1].Value
+      if ($TXT -cnotmatch [regex]::Escape($pre)) { continue }  # the window ignores this family entirely
+      if ($TXT -cmatch [regex]::Escape($full)) { continue }     # asserted, spelled correctly
+      foreach ($q in $prefixes) {
+        if ($q -ceq $pre) { continue }
+        if ($TXT -cmatch ($q + '=' + $m.Groups[2].Value)) { throw "the window asserts $q=$($m.Groups[2].Value) but the bodies print $full" }
+      }
+    }
+  }
+  return $true }
+Case 'M4 the restart accounting covers the known recovery chain and nothing more' {
+  # Requirement 5. The window counts what it actually did instead of carrying a
+  # fixed tolerance: Max rises for every call that COULD have restarted the
+  # API, Min only for one whose own output proves it got past the restart.
+  foreach ($n in @('ApiRestartsMin', 'ApiRestartsMax', 'RestartWhy')) {
+    if ($TXT -cnotmatch ('\$script:' + $n)) { throw "the restart accounting does not track $n" }
+  }
+  if ($TXT -cmatch '\$d -lt 0 -or \$d -gt 2') { throw 'the fixed 0..2 restart tolerance is still in place' }
+  if ($TXT -cnotmatch '\$d -lt \$lo -or \$d -gt \$hi') { throw 'the restart verdict is not bounded by the accounted range' }
+  if ($TXT -cnotmatch 'UNEXPLAINED') { throw 'an out-of-range restart is no longer reported as unexplained' }
+  return $true }
+Case 'M5 /proc carries no weight in the window own restoration verdict' {
+  # Requirement 3 on the PowerShell side.
+  if ($TXT -cnotmatch '\$disabled = \(\$httpVsRestored -and \$httpEeRestored -and \$gateAdminOk\)') {
+    throw 'the restoration verdict is no longer computed from the HTTP checks alone'
+  }
+  if ($TXT -cmatch '\$disabled = .*procCorroborates') { throw '/proc is back in the restoration verdict' }
+  if ($TXT -cnotmatch 'informational only: /proc') { throw '/proc is not labelled informational in the report' }
   return $true }
 
 # === retained artefacts ====================================================

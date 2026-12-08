@@ -105,7 +105,8 @@ GE=$(code "http://127.0.0.1:3002/api/v1/episodes/$PROBE/edit"); GEC=$(errcode)
 echo "   /episodes/:ep/edit no token:       $GE $GEC"
 echo "   /voice-studio/status no token:     $(code http://127.0.0.1:3002/api/v1/voice-studio/status) $(errcode)"
 PVS=$(procflag "$PID1" VOICE_STUDIO); PEE=$(procflag "$PID1" EPISODE_EDIT)
-echo "   running process VOICE_STUDIO='$PVS' EPISODE_EDIT='$PEE'"
+echo "   running process VOICE_STUDIO='$PVS' EPISODE_EDIT='$PEE' (INFORMATIONAL: dotenv"
+echo "   sets these in memory at runtime, so /proc cannot show them -- see the note below)"
 echo "PROC-VS|$PVS"
 echo "PROC-EE|$PEE"
 
@@ -120,10 +121,27 @@ test "$AH1" = "$AH2" && echo "   app.env UNCHANGED" || echo "   app.env CHANGED 
 OK=1
 test "$HS" = 200 || OK=0
 test "$HB" = "healthy connected production" || OK=0
+# Enablement evidence is the TRANSITION through the feature-gate middleware,
+# asked separately for each gate. With a gate shut the unauthenticated probe is
+# answered BY THE GATE itself (404 plus that gate's own code, before
+# requireAuth is ever reached); with it open the same probe passes the gate and
+# is answered by requireAuth (401 AUTH_REQUIRED). Neither half alone proves
+# anything: a 401 could be any auth refusal and a 404 could be a routing
+# accident. The PAIR proves the middleware let the request through.
+test "$VS" = 404 -a "$VC" = VOICE_STUDIO_OFF || OK=0
 test "$GS" = 401 -a "$GC" = AUTH_REQUIRED || OK=0
+test "$ES" = 404 -a "$EC" = EPISODE_EDIT_OFF || OK=0
 test "$GE" = 401 -a "$GEC" = AUTH_REQUIRED || OK=0
-test "$PVS" = on || OK=0
-test "$PEE" = on || OK=0
+# What was WRITTEN is asserted against the file, which is authoritative for the
+# write; what the RUNNING process applied is asserted by the transition above.
+test "$(grep -c '^VOICE_STUDIO=on$' "$E")" -eq 1 || OK=0
+test "$(grep -c '^EPISODE_EDIT=on$' "$E")" -eq 1 || OK=0
+# /proc is NOT consulted as evidence anywhere below. src/app.js:9 calls
+# require('dotenv').config(), so dev.env is read at RUNTIME into process.env in
+# memory; a flag set that way can never appear in /proc/<pid>/environ, which
+# records only the exec-time environment. The PROC- lines above are therefore
+# INFORMATIONAL ONLY. Corrected 2026-12-08 on Evoni's instruction after the
+# attended window rolled itself back while BOTH gates were in fact open.
 test "$AH1" = "$AH2" || OK=0
 test "$(grep -c '^GENERATION_WORKER_ENABLED=' "$E")" -eq 0 || OK=0
 test "$(grep -c '^VOICE_FROM_FOOTAGE=' "$E")" -eq 0 || OK=0
