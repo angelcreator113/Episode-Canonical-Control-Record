@@ -159,7 +159,17 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # file depends on this constant's value; flipping it is one deliberate edit,
 # visible in a diff.
 #
-# ARMED 2026-12-08 for the SECOND attended E1 window.
+# DISARMED 2026-12-08 at Evoni's instruction, Step 1 of "E1 Artifact Collision
+# Decision": the second window's preflight refused because both of its own
+# artifact names were already occupied by the FIRST window's retained residue
+# (dev.env.pre-d5b-twogate and /root/d5b-e1-twogate-failsafe.sh). Nothing was
+# changed on the box: one read-only SSM call, no gate enabled, no timer armed.
+# Her instruction is explicit -- "Do not rely on existing artifact names to
+# prevent execution" -- so the constant, not the collision, is what holds this
+# file shut. Execution is PAUSED, not spent: the authorization below remains
+# open and re-arming needs her word once the relocation evidence is reviewed.
+#
+# The authorization this file is armed under when armed:
 #
 # AUTHORIZED. Evoni, "Prime Studios -- SECOND ATTENDED E1 WINDOW AUTHORIZATION"
 # (2026-12-08), against the reviewed revision 96ed98954. ONE additional
@@ -191,7 +201,7 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # restore both gates. It does NOT cover POST /versions, a second placement, E2,
 # voice generation, a deploy, or any second run. Re-authorization is required
 # for another window: set this back to $false once the window has closed.
-$AUTHORIZED_TO_RUN = $true
+$AUTHORIZED_TO_RUN = $false
 
 # Belt and braces: a leftover PENDING hash is also a hard stop, so a partially
 # updated copy of this file cannot run either.
