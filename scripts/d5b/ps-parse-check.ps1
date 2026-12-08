@@ -1,5 +1,5 @@
 # ============================================================================
-# parse-check.ps1  --  report REAL parse errors for the d5b PowerShell files.
+# ps-parse-check.ps1  --  report REAL parse errors for the d5b PowerShell files.
 # Windows PowerShell 5.1.  Reads files; runs nothing in them.
 #
 # WHY THIS EXISTS
@@ -13,8 +13,13 @@
 #   collected, printed with line numbers, and the exit code is their count.
 #
 # USAGE
-#   powershell -ExecutionPolicy Bypass -File scripts\d5b\parse-check.ps1
-#   powershell -ExecutionPolicy Bypass -File scripts\d5b\parse-check.ps1 -Path scripts\d5b\E1-window-v9.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts\d5b\ps-parse-check.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts\d5b\ps-parse-check.ps1 -Path scripts\d5b\E1-window-v9.ps1
+#
+#   NOT named parse-check.ps1: Evoni already has an untracked script of her own
+#   at scripts/d5b/parse-check.ps1 (it takes -Path, hashes the file and scans
+#   for PS6+ parameters). Committing that name would have made git refuse her
+#   pull, and running it without -Path reports PARSE: FAILED for an empty path.
 # ============================================================================
 
 [CmdletBinding()]
@@ -29,7 +34,7 @@ if (-not $Path -or @($Path).Count -eq 0) {
     (Join-Path $here 'E1-window-v9.ps1'),
     (Join-Path $here 'A1-envelope-v1.ps1'),
     (Join-Path $here 'test-envelope-shapes.ps1'),
-    (Join-Path $here 'parse-check.ps1')
+    (Join-Path $here 'ps-parse-check.ps1')
   )
 }
 
