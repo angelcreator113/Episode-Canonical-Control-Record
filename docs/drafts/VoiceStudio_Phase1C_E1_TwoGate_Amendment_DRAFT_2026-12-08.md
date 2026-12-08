@@ -2459,3 +2459,38 @@ itself (§17.1).
 - Windows `Get-FileHash` for `RELOCATE-w4-v1.ps1` (CRLF):
   `9AEE45FFEF2E3EBA36020D81CC0F8B28073FF0BF0D9B0EAEF011C822624E4CC9`.
 - `$AUTHORIZED_TO_RUN = $false` at `E1-window-v10.ps1:324`, unchanged by this work.
+
+### §21.5 Laptop verification of the updated instructions and the prepared script
+
+Evoni, Priority 1, run on the Windows laptop on 2026-12-08. All six items, with her raw output.
+
+`git pull --ff-only` fast-forwarded **`211a35e99..b85b8647b`** — from the armed fourth-window
+revision straight past the disarm, so the tree now holds the disarmed guard. Four files, 1246
+insertions, `RELOCATE-w4-v1.ps1` created.
+
+`Get-FileHash -Algorithm SHA256`, all three exactly as predicted from this session's LF copies:
+
+```
+E1-window-v10.ps1           E506400861F1BDCFB42A673CA027975FF068191B22757E2736D48827D038BDA0
+test-twogate-decisions.ps1  68FFEFDE1191F2A9D47A95653F0D766CC8DFD684C868BACD9E6AECB161A43BE7
+RELOCATE-w4-v1.ps1          9AEE45FFEF2E3EBA36020D81CC0F8B28073FF0BF0D9B0EAEF011C822624E4CC9
+```
+
+`PARSE: OK` on `E1-window-v10.ps1` **and** on `RELOCATE-w4-v1.ps1` — the first time real
+PowerShell 5.1 has parsed the `.w4` script. §21.4's "not claimed" is now claimed, by measurement.
+
+`test-twogate-decisions.ps1`: extraction 17054 chars, all 11 functions present, region pure of I/O;
+**`passed 94, failed 0`**, with `OP5 the browser prerequisites are stated before anything is
+measured, and the redirect destination is captured` present and passing. The 93/0 run recorded
+earlier was against the pre-pull revision and is superseded.
+
+**On item 6, `AUTHORIZED_TO_RUN=false`.** The decisions suite does not print that banner — the
+payload suite does, and it was correctly not re-run, being untouched. The guard is confirmed by
+something stronger than a printed line: `E506400861…D038BDA0` is the hash of the **whole**
+`E1-window-v10.ps1`, the file committed with `$AUTHORIZED_TO_RUN = $false` at line 324. A matching
+whole-file hash proves every byte of the file, the guard assignment among them; a banner proves only
+that one line was read. If the printed line is wanted for the record,
+`powershell -ExecutionPolicy Bypass -File scripts\d5b\test-twogate-payloads.ps1` prints it with 80/0.
+
+**Still owed before any `.w4` run:** nothing offline. The script has not been run against the
+server, and is not authorized to be.
