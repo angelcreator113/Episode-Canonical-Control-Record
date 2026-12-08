@@ -747,3 +747,175 @@ SSM call was made for §10, nothing is deployed, and this document stays in
 `docs/drafts/`: it is not filed, not merged, and mints no audit record.
 
 Phase 1C remains **NO-GO**.
+
+# §11. The second window's preflight refusal, and the artefact relocation (MEASURED, 2026-12-08)
+
+## §11.1 The second attended window refused at preflight
+
+Authorized by Evoni, "SECOND ATTENDED E1 WINDOW AUTHORIZATION" (2026-12-08),
+against revision `96ed98954`. Armed at `f77083bbf` — one boolean and a dated
+note, the only non-comment line in the diff — after five validations on the
+laptop: `Get-FileHash` `6E98DDB9…2D9834D5`, `PARSE: OK`, payload suite 80/0,
+decision suite 71/0, `AUTHORIZED_TO_RUN : $true`.
+
+It stopped in the preflight, on one read-only SSM call
+`b9c82502-5f85-4eeb-b8bd-2a16b010f013`:
+
+```
+BACKUP-NEW|yes
+FAILSAFE-NEW|yes
+   retained E1 backup : refused -- dev.env.pre-d5b-twogate already exists:
+                        refusing to overwrite an unexplained file
+```
+
+**Both of this window's own artefact names were already occupied by the FIRST
+window's retained residue** (§8.9). The refusal is correct: the preflight will
+not overwrite an unexplained file at either of its own names, and the enable
+payload carries the same refusal independently (`test ! -e "$B" || fail`), so
+it was blocked twice over. It died on the backup; the failsafe file was the
+next check (`:1179`).
+
+**Nothing was changed on the box**: no dev.env write, no gate enabled, no timer
+armed, no failsafe written. Everything else in the preflight was clean — both
+routes 404 with their own codes, all four flag counts 0, dev.env 19 lines /
+`ubuntu:ubuntu|600` / `f4840e3b…`, `episode-api online/31`,
+`episode-worker online/1`, `VOICEWORKER-ONLINE|0`, HEAD `5cb75678…`.
+
+This was a preparation failure on the agent's side, not a defect in the box or
+the procedure: §8.9 recorded both artefacts as deliberately retained, and the
+readiness note for the second window flagged the fixture-line constraint but
+not this one. The preflight caught what the review did not.
+
+## §11.2 Evoni's decision
+
+"E1 Artifact Collision Decision" (2026-12-08): DECISION 1 **YES** to the
+conditional **rename**, not deletion. DECISION 2: the second-window
+authorization **remains open** because preflight stopped before any gate
+enablement, timer arming, environment write or dialogue placement — but
+execution is **PAUSED** until the collision is resolved and verified. Step 1:
+disarm immediately, and *"do not rely on existing artifact names to prevent
+execution."*
+
+Why rename rather than rename-in-code: the backup name is **hardcoded in the
+reviewed enable payload** (`twogate-enable.sh:13`, `B=$C/dev.env.pre-d5b-twogate`),
+so changing it in code would change a reviewed payload and its hash, which her
+condition 4 forbids. Freeing the names on the box leaves every payload, hash,
+assertion and recovery path untouched.
+
+## §11.3 Disarmed — Step 1
+
+`f56588928`. One boolean, the only non-comment line in the diff:
+`-$AUTHORIZED_TO_RUN = $true` / `+$AUTHORIZED_TO_RUN = $false`.
+
+## §11.4 The relocation — Steps 2 to 4
+
+`scripts/d5b/RELOCATE-w1-v1.ps1` at `8d6fde165`, CRLF
+`A49A00A77893B834B7B999A72B303115B4118D8387C4A026E77824192DF62F6F`,
+`PARSE: OK`. Three SSM calls:
+
+| # | role | CommandId | status |
+| --- | --- | --- | --- |
+| 1 | the two artefacts, the baseline and both timers (read only) | `477c8eba-f834-4440-96c6-2ea9801d6b5c` | Success |
+| 2 | rename the two colliding artefacts to `.w1` | `0afaf0b3-f268-435c-bc7d-aaac0ff6b9cf` | Success |
+| 3 | independent confirmation after the rename (read only) | `2ae67df1-4050-4bf0-88d0-ee866ca9252e` | Success |
+
+**All eleven Step 2 conditions PASS.** The three that matter most:
+
+```
+DEVENV-SHA|f4840e3b60bb419d8c1420c5ab010d0a11818138f4ab1e022e7cfd6e9db58612
+SRC-B-SHA|f4840e3b60bb419d8c1420c5ab010d0a11818138f4ab1e022e7cfd6e9db58612
+RETAINED-B-SHA|f4840e3b60bb419d8c1420c5ab010d0a11818138f4ab1e022e7cfd6e9db58612
+```
+
+The two-gate backup is **byte-identical** to the live dev.env — measured as a
+plain whole-file sha256, not inferred from the filtered fingerprint — and so is
+the retained Stage A backup. All three are the same 643 bytes. Nothing of value
+could be lost by renaming it.
+
+Both failsafe units were **gone, not merely idle**: `LoadState not-found`,
+timer and service `inactive`, `NextElapseUSecMonotonic infinity`, realtime
+empty, `LastTriggerUSec` empty, 0 listed — for the two-gate *and* the retained
+unit. A timer is treated as quiet only when all of those agree, because
+`is-active` alone returns `inactive` for a unit that never existed.
+
+The rename itself (call 2), raw:
+
+```
+PRE-B|f4840e3b…|ubuntu:ubuntu|600|643
+PRE-F|8ff73bda534a97345e1b0cb44c1c9639c450f1983b702516f9450a5cff640823|root:root|700|3448
+MOVE-RC|0|0
+POST-B-EXISTS|yes   POST-F-EXISTS|yes
+OLD-B-FREE|yes      OLD-F-FREE|yes
+POST-B|f4840e3b…|ubuntu:ubuntu|600|643
+POST-F|8ff73bda…|root:root|700|3448
+MTIME-B|2026-12-08 11:33:21.683087554 +0000
+MTIME-F|2026-12-08 14:48:59.583428945 +0000
+MOVE-RESULT=RELOCATED-CONFIRMED
+```
+
+sha256, owner, mode, size **and mtime** are identical on both sides of each
+rename, which is what a rename within one directory must produce; the payload
+aborts if any differs. `8ff73bda…` is the same wrapper hash the timer probe
+confirmed on the box during the first window (§8.8).
+
+| from | to |
+| --- | --- |
+| `/home/ubuntu/.config/episode-dev/dev.env.pre-d5b-twogate` | `…/dev.env.pre-d5b-twogate.w1` |
+| `/root/d5b-e1-twogate-failsafe.sh` | `/root/d5b-e1-twogate-failsafe.sh.w1` |
+
+Step 4, on a separate read-only call: `SRC-B-EXISTS|no`, `SRC-F2-EXISTS|no`
+(both original names free), `DST-BW-EXISTS|yes`, `DST-F2W-EXISTS|yes`,
+dev.env `19 / ubuntu:ubuntu|600 / f4840e3b…` unchanged, `APPENV-SHA|8083256607…`
+unchanged, `GATE-VS|404|VOICE_STUDIO_OFF`, `GATE-EE|404|EPISODE_EDIT_OFF`,
+`AUTH-GUARD|401`, `/health 200`, both timers still quiet, `PROBE-LISTED|0`,
+`PM2INV|episode-api|online|31`, `PM2INV|episode-worker|online|1`,
+`VOICEWORKER-ONLINE|0`, `WORKER-SAYS-DISABLED|1`,
+`REVISION|5cb756789dad23383dd8001dc4ec8132340bd0b2`.
+
+`episode-api` restarts stayed at **31** across all three calls: the relocation
+restarted nothing. **Both retained Stage A artefacts are untouched**
+(`ubuntu:ubuntu|600|643` and `root:root|700|2428`). Nothing was deleted; both
+relocated files remain on the box under `.w1`.
+
+## §11.5 Three defects in the relocation script, all caught before they acted
+
+The script refused twice before it succeeded. Each refusal was its own
+interlock or verdict logic rejecting a defect in its own payload, and **no run
+changed anything on the box** until every condition passed.
+
+| run | refusal | cause |
+| --- | --- | --- |
+| 1 (`da9874a8`) | `NOT CONFIRMED: installed revision unchanged`, `REVISION|` empty | the probe named an invented repository path `/home/ubuntu/episode-control`; the reviewed payloads use `A=$H/episode-metadata` |
+| 2 (`e0e4cd89`) | `BLOCKED: $B is not assigned the authorized literal` | the file is CRLF in a Windows working tree, and in .NET multiline mode `$` matches only before `\n`, so `^B=<literal>$` cannot match a line ending `<literal>\r\n` |
+
+The second had a **silent** twin: the rule meant to catch a retargeted `.w1`
+destination is `^BW=(\S*)$`, which under CRLF never matched, so its `foreach`
+body never ran — and a pattern that never matches reads as "nothing forbidden
+found". A visible refusal cost one run; that one was checking nothing at all.
+The offline mirror had passed because the agent's checkout is LF and the
+laptop's is CRLF, so the mirror was not faithful to the bytes the rule sees; it
+now runs every anchored rule against both line endings.
+
+A third defect was found by recollection rather than by a run, and closed
+before the second attempt: every `as()` call is now allowlisted as a **whole
+command**, because checking the first word is not enough —
+`git -C '<path>' checkout main` does not contain the substring `git checkout`.
+This is the identical hole found earlier in `BASELINE-probe-v2` and the fix was
+not carried across when this script was written. Five negative controls now
+prove the rule fires on a `git checkout`, a `git reset` smuggled through single
+quotes, a `pm2 restart`, an `rm -rf /` and a piped shell.
+
+## §11.6 Status
+
+The collision is resolved and verified. Both of the second window's artefact
+names are free; both relocated files are preserved under `.w1` with unchanged
+content and metadata; the box is otherwise exactly as §9 left it.
+
+`$AUTHORIZED_TO_RUN` is `$false` (`f56588928`). The second-window
+authorization **remains open but PAUSED**, pending Evoni's review of this
+relocation evidence; re-arming needs her word. No payload, hash, assertion,
+recovery path, feature-gate rule, test threshold or fixture was changed. No
+gate enabled, no timer armed, no Save Draft, no E2, no generation, no deploy.
+This document stays in `docs/drafts/`.
+
+Phase 1C remains **NO-GO**.
