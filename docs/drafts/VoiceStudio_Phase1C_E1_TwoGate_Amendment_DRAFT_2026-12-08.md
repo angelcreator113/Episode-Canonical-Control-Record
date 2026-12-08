@@ -113,7 +113,7 @@ A two-gate window is therefore not an extension of scope but the minimum correct
 | --- | --- | --- |
 | `scripts/d5b/E1-window-v10.ps1` | prepared; **refuses to run** with `exit 2` because `$AUTHORIZED_TO_RUN` is `$false`, before the token prompt and before any SSM call | `PARSE: OK` |
 | `scripts/d5b/test-twogate-decisions.ps1` | 71 cases over the decision region, extracted verbatim from v10 | **71 passed, 0 failed** |
-| `scripts/d5b/test-twogate-payloads.ps1` | 67 cases over the payload-inspection region, the real shipped payloads, and the timer and route-authority regressions | 55/55 at `438defffb`; the 12 added cases are **NOT YET RUN** |
+| `scripts/d5b/test-twogate-payloads.ps1` | 67 cases over the payload-inspection region, the real shipped payloads, and the timer and route-authority regressions | **67 passed, 0 failed** |
 | `scripts/d5b/payloads/` | all six bodies in plain text, so the revision is reviewable rather than base64 | — |
 | The three two-gate payloads | **AUTHORED** from the verified source, not from memory | hashes verified by local decompression |
 
@@ -162,6 +162,8 @@ because each would have produced a wrong result:
    all printed in the final report. An unexpanded placeholder is now a hard
    stop, because `__FAILSAFE_UNIT__.timer` would silently count 0 in the same
    way. The `CLEAR` procedure's own separate verification is unchanged.
+   Pinned by cases V1-V8, with V1 verified against an injected positive
+   control so the rule is known to catch a real occurrence.
 
 **The authoritative post-restoration evidence is the two HTTP gate checks**,
 made explicit on the same review. The restored verdict requires both
@@ -170,6 +172,15 @@ unauthenticated route confirmations *and* the ADMIN read of both routes; the
 shows the environment a process was *started* with rather than what the API
 now serves. A clean `/proc` with an unconfirmed route reports **NOT
 restored**. `RestoreVerdict` judges the routes first and short-circuits.
+Pinned by cases V9-V12.
+
+All three defects above share one property, and it is the reason this
+programme's standing rests on runs rather than readings: **each would have
+produced a wrong PASS, not a visible failure.** The envelope misread reported a
+sound fixture as "got 0"; the variable-blind path check let two
+backup-protection assertions pass vacuously; the one-gate timer grep would have
+reported no armed timer while this window's timer was live. None was found by
+reading the code. Each was found by running, hashing or counting it.
 
 **Nothing was enabled. No timer was armed. No fixture was created or modified. No dialogue was placed. No deployment, migration or cleanup ran. No application code, database row or production configuration was changed.**
 
