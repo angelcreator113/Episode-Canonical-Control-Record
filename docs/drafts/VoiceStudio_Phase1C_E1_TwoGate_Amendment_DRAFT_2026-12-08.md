@@ -190,6 +190,168 @@ reading the code. Each was found by running, hashing or counting it.
 - `GET /episodes/:ep/edit` and `GET /episodes/:ep/edit/findings` — **NOT TESTED live**. Their response handling is verified offline only.
 - The successful `/resolve` path, the render manifest, and `POST /versions` (E2) — unchanged from the fifth-window amendment.
 - Whether the ADMIN token used on 2026-12-08 is valid — **NOT CONFIRMED**, for the reason in §3.
-- Every two-gate result above is **OFFLINE**. No part of the two-gate procedure has touched the box: no SSM call, no `dev.env` write, no gate change, no timer. `$AUTHORIZED_TO_RUN` is `$false` and execution requires a separate authorization from Evoni.
+- Every two-gate result in sections 1 to 5 is **OFFLINE**. No part of the two-gate procedure has touched the box: no `dev.env` write, no gate change, no timer, no restart. One read-only SSM call has since been made, by a separate probe script, and is recorded in section 7; it wrote nothing. `$AUTHORIZED_TO_RUN` is `$false` and execution requires a separate authorization from Evoni.
+
+Phase 1C remains **NO-GO**.
+
+# §7. Pre-execution baseline probe (MEASURED, 2026-12-08)
+
+Authorized by Evoni, "E1 Final Readiness Decision" (2026-12-08): one fresh
+read-only development baseline probe, run from the Windows laptop. Recorded
+here on her approval of 2026-12-08; this draft still mints nothing.
+
+## §7.1 What ran
+
+| | |
+|---|---|
+| script | `scripts/d5b/BASELINE-probe-v2.ps1` at commit `efbab65ca` |
+| SHA-256 (LF, as committed) | `117864b1e0bdfed0ffab581d30739b3307ae64ef3ea093cf9567bd1059479dbd` |
+| SHA-256 (CRLF, as executed) | `440100c96637d86df0c41e5cba31ac39112be6c98e823f1d89357855158aff82` |
+| hash verified on the laptop | `Get-FileHash -Algorithm SHA256` returned `440100C9...158AFF82`, matching the reviewed revision |
+| Windows PowerShell 5.1 parse | `PARSE: OK` |
+| SSM command id | `764b294d-4001-4b94-bfab-7f759962e06e` |
+| instance / region | `i-016395bb5f7a51a0b` / `us-east-1` |
+| SSM status | `Success`; payload 5634 bytes; terminated `PROBE-DONE` |
+| writes | none. One read-only SSM call. No flag set or cleared, no file written, no service restarted, no timer armed, no HTTP method but GET |
+
+The probe reports counts and a classification (`absent` / `on` / `off` /
+`unexpected`) and never prints a flag's assignment line, an environment file or
+a process environment, per Evoni's correction of 2026-12-08. No credential,
+signed URL or environment content appears in its output or in this record.
+
+## §7.2 The ten measured verdicts
+
+| # | confirmation | verdict | measured |
+|---|---|---|---|
+| 1 | both gates absent from `dev.env` and `app.env` | **PASS** | all four `count=0 class=absent` |
+| 2 | running API behaviour consistent with both gates disabled | **PASS** | `404 VOICE_STUDIO_OFF`, `404 EPISODE_EDIT_OFF` |
+| 3 | `dev.env` fingerprint, line count, permissions | **PASS** | `f4840e3b...9db58612`, 19 lines, `ubuntu:ubuntu|600` |
+| 4 | application revision unchanged | **PASS** | `5cb756789dad23383dd8001dc4ec8132340bd0b2` |
+| 5 | `episode-api` and `episode-worker` status | **PASS** | both `online`; api 28 restarts pid 368662, worker 1 restart pid 358293 |
+| 6 | `episode-voice-worker` absent or offline | **PASS** | 0 entries, 0 online |
+| 7 | voice generation disabled | **PASS** | dev 0, app 0, process `0/absent`; worker log reports generation disabled |
+| 8 | Stage A backup and one-gate failsafe file retained | **PASS** | both present |
+| 9 | original one-gate timer inactive or absent | **PASS** | `is-active=inactive`, unit file absent, listed 0 |
+| 10 | two-gate backup, failsafe and timer not already present | **PASS** | artefacts PASS; timer PASS |
+
+**10 PASS, 0 FAIL, 0 NOT CONFIRMED.** Accepted by Evoni, 2026-12-08.
+
+## §7.3 Keyed observations, as measured
+
+```
+GATE|dev.env|EPISODE_EDIT|count=0|class=absent
+GATE|dev.env|VOICE_STUDIO|count=0|class=absent
+GATE|dev.env|VOICE_FROM_FOOTAGE|count=0|class=absent
+GATE|dev.env|GENERATION_WORKER_ENABLED|count=0|class=absent
+GATE|app.env|EPISODE_EDIT|count=0|class=absent
+GATE|app.env|VOICE_STUDIO|count=0|class=absent
+GATE|app.env|VOICE_FROM_FOOTAGE|count=0|class=absent
+GATE|app.env|GENERATION_WORKER_ENABLED|count=0|class=absent
+HEALTH|200
+GATE-VS-HTTP|404|VOICE_STUDIO_OFF
+GATE-EE-HTTP|404|EPISODE_EDIT_OFF
+AUTH-GUARD|401
+GATE-VS=DISABLED-CONFIRMED
+GATE-EE=DISABLED-CONFIRMED
+DEVENV-FP|f4840e3b60bb419d8c1420c5ab010d0a11818138f4ab1e022e7cfd6e9db58612
+DEVENV-LINES|19
+DEVENV-STAT|ubuntu:ubuntu|600
+REVISION|5cb756789dad23383dd8001dc4ec8132340bd0b2
+ENVLINK|/home/ubuntu/.config/episode-dev/dev.env
+PM2INV|episode-api|online|28|368662
+PM2INV|episode-worker|online|1|358293
+VOICEWORKER-ONLINE|0
+VOICEWORKER-PRESENT|0
+API-PID|368662
+PROC|EPISODE_EDIT|count=0|class=absent
+PROC|VOICE_STUDIO|count=0|class=absent
+PROC|VOICE_FROM_FOOTAGE|count=0|class=absent
+PROC|GENERATION_WORKER_ENABLED|count=0|class=absent
+PROC|TOTALVARS|count=18
+WORKER-SAYS-DISABLED|1
+BACKUP-RETAINED|yes
+FAILSAFE-RETAINED|yes
+TIMER-RETAINED-ACTIVE|inactive
+TIMER-RETAINED-LISTED|0
+SERVICE-RETAINED-ACTIVE|inactive
+UNITFILE-RETAINED|no
+BACKUP-NEW|no
+FAILSAFE-NEW|no
+TIMER-NEW-ACTIVE|inactive
+TIMER-NEW-LISTED|0
+UNITFILE-NEW|no
+TIMER-PROBE-LISTED|0
+PROBE-DONE
+```
+
+No value is redacted above because no value was printed: every field is a
+count, a classification token, an HTTP status, an error code, a hash, a pid, a
+process status or a yes/no existence answer. `DEVENV-FP` is a SHA-256 of
+`dev.env` with both gate lines excluded, which is a hash and not content.
+`ENVLINK` is the symlink target path (`readlink -f`), not the file.
+
+Four observations beyond the earlier record:
+
+1. **`AUTH-GUARD|401`.** A protected route answers 401 while both gate routes
+   answer 404. Both gates sit in front of `requireAuth`
+   (`voiceStudioRoutes.js:53-57`, `episodeEditRoutes.js:57`), so this
+   distinguishes a gate-driven 404 from an auth or routing artefact. It is
+   independent corroboration of verdict 2, not a restatement of it.
+2. **`is-active` alone cannot distinguish absent from idle on this systemd.**
+   `TIMER-NEW-ACTIVE|inactive` was returned for a unit that has never existed.
+   The unit-file measurement is what resolves it. Without the correction of
+   2026-12-08 the two readings would have been indistinguishable, and
+   inactivity would have been inferred from an ambiguous answer.
+3. **`episode-api` pid 368662 and 28 restarts are unchanged** from the earlier
+   record, so the API has not restarted since. The running process therefore
+   still carries the environment that was measured then — `TOTALVARS|count=18`,
+   as recorded.
+4. **`episode-worker` pid 358293** is new information rather than a change; the
+   earlier record captured its status and restart count but not its pid.
+
+## §7.4 The three confirmations Evoni required
+
+- **The measured baseline matches the earlier 2026-12-08 record.** The probe's
+  own comparison reported *no difference from the recorded state in any
+  measured field*: fingerprint `f4840e3b...`, 19 lines, `ubuntu:ubuntu|600`,
+  revision `5cb75678`, `episode-api` pid 368662 / 28 restarts, `episode-worker`
+  1 restart, all four flags absent in `dev.env`, `app.env` and the running
+  process, `episode-voice-worker` absent.
+- **The original failsafe file remains present while its timer is not armed.**
+  `/root/d5b-e1-failsafe.sh` is present (`FAILSAFE-RETAINED|yes`). Its timer
+  `d5b-e1-failsafe.timer` reports `is-active=inactive`, is listed 0 times, and
+  **its unit file does not exist** under either `/etc/systemd/system` or
+  `/run/systemd/transient`. The timer is not merely idle; it is gone. This is
+  the state the first E1 window reported when it cleared its own timer, and it
+  is why the readiness checklist's earlier expectation of a listed count of 1
+  was corrected: that expectation would have failed against a correctly clean
+  box. `d5b-e1-failsafe.service` also reports `inactive`.
+- **No two-gate artefact already exists.** `dev.env.pre-d5b-twogate` absent,
+  `/root/d5b-e1-twogate-failsafe.sh` absent, `d5b-e1-twogate-failsafe.timer`
+  unit file absent and listed 0 times, probe units listed 0 times. The
+  artefact check and the timer-state check are reported separately, so a stale
+  backup or failsafe file would refuse on its own terms whatever a timer
+  reported.
+
+## §7.5 Assessment
+
+The two-gate E1 procedure is assessed **GO-CONDITIONAL** for a separately
+authorized attended test (Evoni, 2026-12-08). The conditions carried from the
+execution-readiness checklist are: a tracked commit that flips
+`$AUTHORIZED_TO_RUN` and corrects the stale `-StageBScript` "Required" comment,
+so the executed revision is identifiable by hash; `FuseMinutes = 60` and the
+ten-minute stop-early margin kept; stopping on the first unexplained result and
+using one of the three recovery paths rather than improvising; and no
+`POST /versions`, no second placement, no E2.
+
+The risks that cannot be resolved offline are unchanged and are listed in §6
+and in the checklist: the Editor's Dialogue-tile behaviour has never been
+observed, `GET /episodes/:ep/edit` has never returned 200 to anything, the live
+HTTP-over-`/proc` evidence chain and the failsafe firing path have never run in
+two-gate form, and a restart can fail.
+
+`$AUTHORIZED_TO_RUN` remains `$false`. No gate was enabled, no timer armed, no
+dialogue placed, no E2 performed, nothing deployed. This document stays in
+`docs/drafts/`: it is not filed, not merged, and mints no audit record.
 
 Phase 1C remains **NO-GO**.
