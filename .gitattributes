@@ -16,3 +16,7 @@ package-lock.json merge=ours
 *.ico binary
 *.svg binary
 *.webp binary
+
+# Shell scripts must keep LF endings: bash cannot parse a CRLF script,
+# and `* text=auto` above would otherwise give Windows checkouts CRLF.
+scripts/d5b/*.sh text eol=lf

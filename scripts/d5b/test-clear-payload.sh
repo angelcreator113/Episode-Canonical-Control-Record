@@ -14,8 +14,13 @@ test -r "$SRC" || { echo "cannot read $SRC"; exit 2; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 
 # --- extract the payload between the $CLEAR here-string markers -------------
-awk '/^      \$CLEAR = @.$/{f=1;next} f&&/^.@$/{exit} f' "$SRC" \
-  | tr -d '\r' \
+# tr BEFORE awk. .gitattributes carries `* text=auto`, so on Windows the
+# .ps1 is checked out with CRLF and every line then ends in \r. The awk
+# patterns anchor with $, so `@'\r` does not match `@.$` and the extraction
+# silently produced nothing. Stripping CR after awk -- as the first version
+# of this file did -- is too late.
+tr -d '\r' < "$SRC" \
+  | awk '/^      \$CLEAR = @.$/{f=1;next} f&&/^.@$/{exit} f' \
   | sed "s|__UNIT__|d5b-e1-failsafe|; s|__PATH__|/root/d5b-e1-failsafe.sh|" > "$T/clear.sh"
 test -s "$T/clear.sh" || { echo "FAIL: could not extract the CLEAR payload from $SRC"; exit 2; }
 bash -n "$T/clear.sh" || { echo "FAIL: the extracted payload is not valid bash"; exit 2; }
