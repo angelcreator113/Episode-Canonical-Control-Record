@@ -1878,3 +1878,63 @@ The operator-instruction correction and the conditional report lines are therefo
 same standard as the rest of the window: hashed, parsed, run, and mutation-checked. What is **not**
 verified, and cannot be without another attended window, is that the corrected instructions lead an
 operator to a visible tile, a placement and audible playback. That remains unproven and unauthorized.
+
+---
+
+## §17 AssetBrowser fix and `.w3` preparation (Evoni, 2026-12-08)
+
+Evoni accepted the verified operator correction at `dacdbf8b2` and authorized two things: §2 of
+the AssetBrowser proposal, and offline preparation of a `.w3` relocation. `AUTHORIZED_TO_RUN`
+stays `$false`; no gate, timer, fixture, voice generation, Save Draft, E2, deployment or merge.
+
+### §17.1 The Assets tab no longer asserts an absence it did not verify — `63b67e4e5`
+
+Two lines in `frontend/src/components/EpisodeEditor/AssetBrowser.jsx`, inside the
+`tab === 'assets'` branch only: `takes.error` renders through the existing error presentation
+(`tle-empty tle-error`, `role="alert"`, `data-testid="tle-takes-unverified"`) and names the count
+it contradicts, and `!takes.error` joins the confirmed-empty condition so "No media here yet"
+withdraws while the read is unverified. Unchanged: `counts`, `takeList`, filtering, the
+approved-take tile and its meta, `Placeable`, drag-and-drop, the Audio tab, every API and every
+read. No Voice tab; no second data-fetching system; nothing in `src/`.
+
+**Evidence.** `AssetBrowserTakesUnverified.test.jsx`, six scenarios, run with the precedent
+Graphics suite: `Tests 15 passed (15)`. `npx vite build`: `built in 18.84s`. Both mutations of
+proposal §4 were run against the real component: dropping `!takes.error` kills scenarios 2 and 6;
+removing the error line kills 1 and 6; the file was restored byte-identical. The six scenarios are
+**not** accompanied by in-file copies of the two conditions — a condition asserted beside itself
+passes whatever the component does, so an earlier draft of that block was removed rather than
+shipped. ESLint cannot parse JSX under this repo's root flat config (it errors the same way on
+untouched lines of the same file), so the vitest run and the production build are the gates here.
+
+### §17.2 `RELOCATE-w3-v1.ps1`, prepared and not run — `44e729c0a`
+
+`RELOCATE-w2-v1.ps1` with the destinations moved to `.w3` and the `.w2` pair added to the retained
+set, so **four** artefacts are now preserved rather than two. Each pair is asserted present and
+readable before the rename and unchanged afterwards against this script's own pre-move measurement
+(`$w1Kept -and $w2Kept`, both in the closing verdict); the interlock refuses any `mv` naming
+either pair or the Stage A artefacts on exact word boundaries; the distinctness condition covers
+all six paths and refuses a `.w1` or `.w2` destination. The pinned wrapper sha is **derived**: the
+failsafe's bytes are the `$UNCOND2_CMD` constant in `E1-window-v10.ps1`, cited by name because the
+line moved from 1125 to 1169 since the `.w2` run, re-derived today as 3984 bytes /
+`05d4dc1d…2561c` — equal to the `.w2` value because the third window ran the same payload. If a
+future window changes that constant, the pin must be re-derived from it, never carried forward.
+
+**One real defect, found in preparation.** The MOVE payload's own `BW=` and `F2W=` were still
+`.w2`. The interlock asserts those lines equal `$DST_B`/`$DST_F`, so the run would have been
+refused rather than renaming onto an existing artefact — fail-closed, but the script would have
+been unusable. Found by listing every remaining `.w2` occurrence and classifying each, not by
+reading the diff.
+
+**Evidence.** 88 offline checks, 0 failures: `bash -n` on both payloads; the 51 forbidden
+substrings; the redirection, `rm`, `curl`, `systemctl` and `mv` rules; the four authorized
+literals; both retained pairs' `READ` assignments and all twelve keyed echoes; the
+CRLF-then-normalise pass with its negative control that the same rule misses without
+normalisation; and the pinned sha and size read **out of the script** and compared to the
+derivation, so a wrong constant fails even if its literal text was never listed. Six mutations
+were run against the shipped file and all caught: MOVE destinations left at `.w2` (6 failures),
+the `.w2` pair dropped from the interlock, `$w2Kept` dropped from the verdict, a one-nibble sha
+drift, a size drift, and a third rename smuggled into MOVE; the file was restored byte-identical
+after each. Windows SHA-256 (CRLF): `7316AB8B751B2D3B85F724328EF01D62E231FDF5D8419CCD7855D5B449DF7A04`.
+
+**Not run.** No SSM call was made. The PowerShell 5.1 parse is the laptop's to produce; this
+session has no PowerShell and claims none. Phase 1C remains NO-GO.
