@@ -97,6 +97,11 @@ function Measured($v) {
 # ---------------------------------------------------------------------------
 $TMPBODY = '/tmp/d5brel.body'
 $MV_OK = @(('mv "$B" "$BW"'), ('mv "$F2" "$F2W"'))
+# Whole-command allowlist for sudo -u ubuntu. SSM runs as root and pm2 belongs
+# to ubuntu, so these three reads go through as(); nothing else may.
+$AS_OK = @('^pm2 jlist$',
+           '^pm2 logs episode-worker --nostream --lines 200 --raw$',
+           '^git -C .\S+. rev-parse HEAD$')
 
 function Interlock($payload, $allowMove) {
   $scan = ([string]$payload).Replace('2>/dev/null', '').Replace('>/dev/null', '').Replace('2>&1', '')
@@ -150,6 +155,23 @@ function Interlock($payload, $allowMove) {
   # rm may only remove the response buffer.
   foreach ($mm in [regex]::Matches($scan, 'rm\s+[^\r\n]*')) {
     if ($mm.Value.Trim() -cne ("rm -f " + $TMPBODY)) { Die "BLOCKED: unexpected removal '$($mm.Value.Trim())'" }
+  }
+
+  # Every as() call is allowlisted as a WHOLE command. Checking only the first
+  # word is not enough: "git -C '<path>' checkout main" does not contain the
+  # substring 'git checkout', so the forbidden-substring list above would pass
+  # it. This defect was found in BASELINE-probe-v2 and is not repeated here.
+  foreach ($mm in [regex]::Matches($scan, 'as\s+"([^"]*)"')) {
+    $cmd = $mm.Groups[1].Value.Trim()
+    $ok = $false
+    foreach ($p in $AS_OK) { if ($cmd -cmatch $p) { $ok = $true; break } }
+    if (-not $ok) { Die "BLOCKED: as() runs an unallowlisted command: $cmd" }
+  }
+  foreach ($mm in [regex]::Matches($scan, "as\s+'([^']*)'")) {
+    $cmd = $mm.Groups[1].Value.Trim()
+    $ok = $false
+    foreach ($p in $AS_OK) { if ($cmd -cmatch $p) { $ok = $true; break } }
+    if (-not $ok) { Die "BLOCKED: as() runs an unallowlisted command: $cmd" }
   }
 
   # curl may only be the GET helper.
@@ -248,6 +270,8 @@ F2W=/root/d5b-e1-twogate-failsafe.sh.w1
 RB=$C/dev.env.pre-d5b-stageA
 RF=/root/d5b-e1-failsafe.sh
 U=ubuntu
+H=/home/$U
+A=$H/episode-metadata
 PROBE=00000000-0000-4000-8000-000000000000
 as() { sudo -u "$U" -H bash -lc "$1"; }
 code() { curl -s -m 15 -o /tmp/d5brel.body -w '%{http_code}' "$1"; }
@@ -318,7 +342,7 @@ try: rows=json.load(sys.stdin)
 except Exception: rows=[]
 print(len([r for r in rows if r.get("name")=="episode-voice-worker" and (r.get("pm2_env") or {}).get("status")=="online"]))')"
 echo "WORKER-SAYS-DISABLED|$(as "pm2 logs episode-worker --nostream --lines 200 --raw" | grep -c 'Generation worker is disabled')"
-echo "REVISION|$(as "git -C '/home/ubuntu/episode-control' rev-parse HEAD")"
+echo "REVISION|$(as "git -C '$A' rev-parse HEAD")"
 echo "NOW|$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 rm -f /tmp/d5brel.body
 echo READ-DONE
