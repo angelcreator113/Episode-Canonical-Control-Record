@@ -2005,3 +2005,90 @@ dev.env, which is what proves no window ever left a flag set. Deleting the older
 irreversible and gated, and nothing needs it. The standing cost is one relocation per window; the
 durable fix would be for the window's own closure to move its residue aside, which is a design
 change to the restore path and needs its own ruling.
+
+### §17.5 Accepted, and the archival improvement deferred
+
+Evoni accepted the `.w3` evidence at `3a770e524` ("Prime Studios — .w3 Relocation Accepted",
+2026-12-08) and ruled:
+
+- **Historical artefacts are not to be deleted.** `.w1`, `.w2`, `.w3` and both Stage A artefacts
+  stay on the box. Nothing in this programme may remove them.
+- **Automatic artefact archival is NOT to be implemented, and the existing recovery paths are not
+  to be modified.** The improvement sketched at the end of §17.4 — the window's own closure moving
+  its residue aside instead of leaving the two names occupied — is **DEFERRED until after E1**. It
+  is recorded here as an idea and nowhere else; no payload, restore path or failsafe wrapper
+  carries any part of it. The standing cost stays as it is: one prepared relocation per window.
+
+The environment is at baseline: both gates disabled, no timer armed, both original artefact names
+free, dev.env `f4840e3b…8612` / 19 lines / `ubuntu:ubuntu|600`, app.env `8083256607…2dd33`,
+revision `5cb756789dad23383dd8001dc4ec8132340bd0b2`.
+
+---
+
+## §18 Preparing the next execution authorization
+
+The objective is unchanged and still unproven: **place one existing approved synthetic dialogue
+take in the existing Episode Editor and hear it play.** Three windows have been spent; none has
+reached a placement. `AUTHORIZED_TO_RUN` stays `$false` through all of this preparation
+(`E1-window-v10.ps1:288`).
+
+### §18.1 What is ready, and measured
+
+| Prerequisite | State | Evidence |
+|---|---|---|
+| Window script | `E1-window-v10.ps1`, CRLF `2252F5F8…B54B` | `PARSE: OK`; decisions 93/0; payloads 80/0 (§16.8) |
+| Operator instructions | corrected: NEW tab, Assets → All, the tile, the Audio heading, the lane and the control | §16.1, OP1-OP4 |
+| Symptom capture | three gates ahead of the placement question, each recording and stopping | §16.2, OP2/OP3 |
+| Final report | cannot claim a placement it did not measure | §16.3, OP4 |
+| Early ADMIN precheck | proven live before any write, timer or restart | §14, AP1-AP18 |
+| Artefact names | both free | §17.4 |
+| Gates / timers / baseline | off, none armed, at baseline | §17.4, §17.5 |
+| Payload hashes | `093bbd27…` / `53e8760c…` / `7b0f5742…` unchanged | payload suite 80/0 |
+
+### §18.2 What is NOT in the deployed revision, deliberately
+
+The box runs `5cb756789dad…`. The AssetBrowser correction of §17.1 is committed on
+`claude/exciting-sagan-r17gjr` and is **neither merged nor deployed**, per Evoni's restriction. The
+Editor in the next window therefore behaves exactly as it did in the third window. That is
+acceptable and changes nothing about the objective: the correction only speaks when the takes read
+*fails*, and in the third window that read succeeded (one approved playable take, zero held). If
+it fails in the next window, the operator will see `Audio (0)` with no explanation — and the
+symptom gates of §16.2 will capture that instead of a bare `n`.
+
+### §18.3 What the next authorization needs to say
+
+The window itself needs no new code. What it needs is the same four things her third authorization
+carried, and nothing more:
+
+1. **Arm** `AUTHORIZED_TO_RUN` to `$true` in a tracked commit with a dated note beside the
+   constant — inside A5's 1600-character window, and case-sensitively containing `AUTHORIZED`,
+   `Evoni` and the date, or the armed script fails its own arming-gate test (the defect caught at
+   §13).
+2. **Verify** before running: the Windows SHA-256, `PARSE: OK`, decisions 93/0, payloads 80/0 with
+   `AUTHORIZED_TO_RUN : $true` and A5 passing.
+3. **A fresh ADMIN token.** The mandatory early precheck then confirms acceptance and ADMIN
+   membership before any timer, gate change, environment write or restart, and stops without side
+   effects on anything refused, unavailable, contradictory or unconfirmed.
+4. **Scope**, unchanged from the third authorization: one attended window, both gates temporarily
+   enabled, the 60-minute failsafe with its 10-minute margin, exactly one placement on the DIALOGUE
+   lane, audible playback of "Testing media delivery.", then restore and independently verify, then
+   return `AUTHORIZED_TO_RUN` to `$false` in a separate commit.
+
+### §18.4 Known before it starts
+
+- **A `.w4` relocation will be needed afterwards.** The window writes
+  `dev.env.pre-d5b-twogate` and `/root/d5b-e1-twogate-failsafe.sh` again, and the archival
+  improvement is deferred, so the names will be occupied again at closure. `RELOCATE-w3-v1.ps1` is
+  the template; the `.w3` pair joins the retained set, the wrapper pin is re-derived from
+  `$UNCOND2_CMD`, and the destinations become `.w4`.
+- **The tab cache is the known hazard.** `voiceStudioMode()` caches a definite `'off'` for the
+  life of a browser tab (§15.4). The corrected step says to use a new tab; a tab opened before
+  enablement will still fail, and that failure is now captured as a symptom rather than a mystery.
+- **What three windows have cost, and why.** Window one: a `/proc`-derived acceptance condition.
+  Window two: an expired token, spent after one arming, one write and two restarts — which is why
+  the precheck now runs first. Window three: an Editor opened in a stale tab, with instructions
+  that named a panel the Editor does not have. Each defect was found by running, hashing, matching
+  or counting; none was found by reading.
+
+Phase 1C remains NO-GO. No deployment, E2, voice generation, Save Draft, fixture change or
+application-code change is authorized by anything in §18.
