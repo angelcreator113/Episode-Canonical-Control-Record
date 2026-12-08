@@ -545,17 +545,49 @@ Case 'V12 RestoreVerdict judges the routes BEFORE anything else' {
   return $true }
 
 # === the arming gate =======================================================
-Write-Host '== execution is still not authorized' -ForegroundColor Cyan
-Case 'A1 $AUTHORIZED_TO_RUN is $false in the shipped file' {
-  if ($TXT -cnotmatch '(?m)^\$AUTHORIZED_TO_RUN\s*=\s*\$false\s*$') { throw 'AUTHORIZED_TO_RUN is not $false' }
+# These two cases used to hardcode $false, which made them assert "execution is
+# not authorized" as an invariant. Once Evoni authorized the attended window
+# that invariant is deliberately untrue, and a test that fails on an authorized
+# file reports a decision as a defect. They now assert the properties that hold
+# at EITHER setting: the constant is exactly one of the two literals, nothing
+# reaches outward before it, and a $true setting carries a recorded
+# authorization. The arming state itself is printed, not judged.
+Write-Host '== the arming gate' -ForegroundColor Cyan
+$script:ArmMatch = [regex]::Match($TXT, '(?m)^\$AUTHORIZED_TO_RUN\s*=\s*\$(false|true)\s*$')
+Write-Host "   AUTHORIZED_TO_RUN  : `$$(if ($script:ArmMatch.Success) { $script:ArmMatch.Groups[1].Value } else { '(NOT FOUND)' })"
+Case 'A1 $AUTHORIZED_TO_RUN is exactly one of the two literals, once' {
+  if (-not $script:ArmMatch.Success) { throw 'AUTHORIZED_TO_RUN is not a plain $false or $true assignment' }
+  $n = ([regex]::Matches($TXT, '(?m)^\$AUTHORIZED_TO_RUN\s*=')).Count
+  if ($n -ne 1) { throw "the constant is assigned $n times; it must be assigned exactly once" }
   return $true }
-Case 'A2 the refusal exits before any SSM call, token prompt or box read' {
-  $i = $TXT.IndexOf('$AUTHORIZED_TO_RUN = $false')
-  if ($i -lt 0) { throw 'the arming constant was not found' }
+Case 'A2 nothing reaches outward before the arming gate, at either setting' {
+  $i = $script:ArmMatch.Index
+  if ($i -lt 1) { throw 'the arming constant was not located' }
   $head = $TXT.Substring(0, $i)
   foreach ($bad in @('Invoke-WebRequest','Invoke-RestMethod','Read-Host','aws ssm','SsmSafe ')) {
     if ($head -cmatch [regex]::Escape($bad)) { throw "'$bad' appears before the arming gate" }
   }
+  return $true }
+Case 'A3 the refusal block still exists and still exits 2' {
+  if ($TXT -cnotmatch 'if \(\(-not \$AUTHORIZED_TO_RUN\)') { throw 'the refusal block is gone: an unauthorized copy could run' }
+  if ($TXT -cnotmatch 'PREPARED BUT NOT RUNNABLE') { throw 'the refusal message is gone' }
+  if ($TXT -cnotmatch '(?m)^\s*exit 2\s*$') { throw 'the refusal no longer exits 2' }
+  return $true }
+Case 'A4 a PENDING payload hash is still a hard stop, independent of arming' {
+  if ($TXT -cnotmatch "PendingHashes") { throw 'the PENDING-hash guard is gone' }
+  if ($TXT -cnotmatch 'if \(\(-not \$AUTHORIZED_TO_RUN\) -or \(@\(\$script:PendingHashes\)\.Count -gt 0\)\)') {
+    throw 'the PENDING-hash test is no longer part of the execution gate itself'
+  }
+  return $true }
+Case 'A5 if armed, the authorization is recorded next to the constant' {
+  if ($script:ArmMatch.Groups[1].Value -cne 'true') { return $true }
+  $i = $script:ArmMatch.Index
+  $from = 0
+  if ($i -gt 1600) { $from = $i - 1600 }
+  $near = $TXT.Substring($from, $i - $from)
+  if ($near -cnotmatch 'AUTHORIZED') { throw 'armed with no AUTHORIZED note above the constant' }
+  if ($near -cnotmatch 'Evoni') { throw 'armed with no named authorization above the constant' }
+  if ($near -cnotmatch '20\d\d-\d\d-\d\d') { throw 'armed with no dated authorization above the constant' }
   return $true }
 
 # ---------------------------------------------------------------------------
