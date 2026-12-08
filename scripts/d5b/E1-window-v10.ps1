@@ -360,7 +360,32 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # placed and playback was not tested. Draft section 23 holds the measurements
 # and the gate defect. That authorization is spent; no further window is
 # authorized by it.
-$AUTHORIZED_TO_RUN = $false
+#
+# Evoni, "Sixth Attended E1 Window Authorization", 2026-12-08. ONE additional
+# attended development-only window, to validate the existing Editor's dialogue
+# placement and audible playback. The fifth-window findings and the .w5
+# relocation evidence are accepted at f1a2524e8, so both artefact names are
+# free, the fifth window's restoration is confirmed and its restart accounting
+# closed at 39. Prerequisites: the executable hash, PARSE: OK, 97/97 decisions
+# (96 authorized, plus OP1b for the screenshot and absent-control checklist
+# this same authorization requires), 80/80 payloads, the operator signed in as
+# ADMIN in their normal profile, and a fresh ADMIN token for the early
+# precheck; stop if any fails. Payloads, hashes, fixtures, safety gates and
+# recovery paths are untouched. After both gates open: a NEW tab in that same
+# profile, the Editor, the approved take, the DIALOGUE lane, the placement
+# control, and a SCREENSHOT of all three carrying no token, password, signed
+# URL or unrelated private data, BEFORE anything is placed. If the control is
+# absent: place nothing, work around nothing, record the six observations,
+# answer n, let the restoration run, and implement no frontend fix during the
+# window. If every control is present: place ONCE on the DIALOGUE lane, verify
+# the placement, play the timeline and confirm "Testing media delivery." is
+# audible. No Save Draft. Then restore, verifying the baseline, the workers,
+# the restart accounting and failsafe clearance, and disarm in its own commit.
+# All historical artefacts preserved; the measured result goes in the draft.
+# No additional attempt is authorized. Phase 1C remains NO-GO pending
+# successful placement, audible playback and restoration.
+# AUTHORIZED, armed: Evoni, "Sixth Attended E1 Window Authorization", 2026-12-08.
+$AUTHORIZED_TO_RUN = $true
 
 # Belt and braces: a leftover PENDING hash is also a hard stop, so a partially
 # updated copy of this file cannot run either.
