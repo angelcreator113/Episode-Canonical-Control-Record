@@ -59,7 +59,8 @@ Write-Host "   PAYLOAD-INSPECTION : $($rp.Length) chars"
 $NEEDED = @('function PayloadBlob','function PayloadExp','function Gunzip64','function Sha256Text',
             'function PayloadBody','function BodySetsFlag','function BodyClearsFlag',
             'function BodyRestoresBoth','function BodyRestartsApi','function BodyReadsProcEnv',
-            'function BodyWritesPath','function UncondIsUnconditional','function PayloadVerdict')
+            'function BodyWritesPath','function UncondIsUnconditional','function PayloadVerdict',
+            'function ResolveVars','function ExpandLine')
 foreach ($n in $NEEDED) {
   if ($rp -notmatch [regex]::Escape($n)) { throw "extraction canary: '$n' is not in the PAYLOAD-INSPECTION region" }
 }
@@ -201,7 +202,7 @@ Case 'T1 the enable body SETS both flags to on' {
   if (-not (BodySetsFlag $script:B_EN 'EPISODE_EDIT')) { throw 'the enable body does not set EPISODE_EDIT=on' }
   return $true }
 Case 'T2 the enable body sets both in ONE printf, so one dev.env change' {
-  $one = [bool]($script:B_EN -cmatch "printf 'VOICE_STUDIO=on\\\\nEPISODE_EDIT=on\\\\n'")
+  $one = [bool]($script:B_EN -cmatch "printf 'VOICE_STUDIO=on\\nEPISODE_EDIT=on\\n'")
   if (-not $one) { throw 'the two flags are not appended by a single printf' }
   return $true }
 Case 'T3 the enable body restarts episode-api exactly once in its success path' {
@@ -259,8 +260,8 @@ Case 'P4 a body that restarts but never reads the process back is refused' {
   [void](Want $v $false 'refused'); Says $v 'process environment' }
 Case 'P5 both restore bodies assert the process value is EMPTY, not just absent from the file' {
   foreach ($p in @(@('restore', $script:B_RS), @('uncond', $script:B_UN))) {
-    if ($p[1] -cnotmatch 'test -z "\$PVS"') { throw "the $($p[0]) body does not require the process VOICE_STUDIO to be empty" }
-    if ($p[1] -cnotmatch 'test -z "\$PEE"') { throw "the $($p[0]) body does not require the process EPISODE_EDIT to be empty" }
+    if ($p[1] -cnotmatch '-z "\$PVS"') { throw "the $($p[0]) body does not require the process VOICE_STUDIO to be empty" }
+    if ($p[1] -cnotmatch '-z "\$PEE"') { throw "the $($p[0]) body does not require the process EPISODE_EDIT to be empty" }
   }
   return $true }
 
@@ -278,6 +279,9 @@ Case 'R2 no body writes or removes the retained one-gate failsafe' {
   }
   return $true }
 Case 'R3 the enable body DOES write this window own backup name' {
+  # The positive control for BodyWritesPath. A "does not write" assertion that
+  # can never fire is worth nothing, so the one write that SHOULD exist is
+  # asserted too. This is the case that exposed the literal-path defect.
   if (-not (BodyWritesPath $script:B_EN $NB)) { throw "the enable body does not write $NB" }
   return $true }
 Case 'R4 the enable body refuses a pre-existing two-gate backup' {
@@ -287,9 +291,59 @@ Case 'R5 the enable body requires the retained Stage A backup to be PRESENT' {
   if ($script:B_EN -cnotmatch 'test -f "\$RB"') { throw 'the enable body does not require the retained backup to exist' }
   return $true }
 Case 'R6 a body that cp -p onto the retained backup is refused' {
-  $bad = "#!/usr/bin/env bash`nprintf 'VOICE_STUDIO=on\nEPISODE_EDIT=on\n' >> `$E`ncp -p `"`$E`" `"/x/$RB`"`nas `"pm2 restart episode-api --update-env`"`ntr '\0' '\n' < /proc/`$P/environ`n"
+  # Must satisfy every earlier check, or this case measures check ORDER
+  # instead of backup protection. Corrected after the first real run.
+  $bad = @(
+    '#!/usr/bin/env bash',
+    'C=/home/ubuntu/.config/episode-dev',
+    'E=$C/devcfg',
+    "X=`$C/$RB",
+    "printf 'VOICE_STUDIO=on\nEPISODE_EDIT=on\n' >> `$E",
+    'cp -p "$E" "$X"',
+    "grep -v '^VOICE_STUDIO=' `$E",
+    "grep -v '^EPISODE_EDIT=' `$E",
+    'as "pm2 restart episode-api --update-env"',
+    "tr '\0' '\n' < /proc/`$P/environ",
+    "echo $NB"
+  ) -join "`n"
   $v = PayloadVerdict 'BADBACKUP' $bad 'enable' $RB $NB
   [void](Want $v $false 'refused'); Says $v $RB }
+Case 'R8 NEGATIVE CONTROL: a write to the retained backup THROUGH A VARIABLE is caught' {
+  # This is the case the first version of BodyWritesPath failed. Without
+  # variable resolution it returns $false here, and R1 and R2 -- the two
+  # assertions that protect the retained artefacts -- pass vacuously.
+  $viaVar = @(
+    '#!/usr/bin/env bash',
+    'C=/home/ubuntu/.config/episode-dev',
+    'E=$C/devcfg',
+    "X=`$C/$RB",
+    'cp -p "$E" "$X"'
+  ) -join "`n"
+  if (-not (BodyWritesPath $viaVar $RB)) { throw 'a cp -p onto the retained backup through a variable was not detected' }
+  return $true }
+Case 'R9 variable resolution does not invent writes: a read through a variable is not a write' {
+  $readOnly = @(
+    '#!/usr/bin/env bash',
+    'C=/home/ubuntu/.config/episode-dev',
+    "X=`$C/$RB",
+    'test -f "$X" || echo missing',
+    'diff "$X" /tmp/other',
+    'rm -f /tmp/scratch'
+  ) -join "`n"
+  if (BodyWritesPath $readOnly $RB) { throw 'a read through a variable counted as a write' }
+  return $true }
+Case 'R10 rm -f of a temp file on a line that also names a backup is not a removal of the backup' {
+  # The real restore bodies have exactly this shape: one line names the
+  # backup, redirects into a temp file, and removes that temp file. An
+  # unanchored rm rule would read it as deleting the backup.
+  $line = @(
+    '#!/usr/bin/env bash',
+    'C=/home/ubuntu/.config/episode-dev',
+    "B=`$C/$NB",
+    'as "grep -v x $B > /tmp/d5b.scratch && rm -f /tmp/d5b.scratch"'
+  ) -join "`n"
+  if (BodyWritesPath $line $NB) { throw 'rm -f of a temp file read as removing the backup' }
+  return $true }
 Case 'R7 BodyWritesPath does not fire on a mere presence check' {
   $mention = "#!/usr/bin/env bash`necho `"retained present: `$(test -f `"/x/$RB`" && echo yes)`"`n"
   if (BodyWritesPath $mention $RB) { throw 'a presence check counted as a write' }

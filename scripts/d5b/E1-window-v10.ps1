@@ -657,16 +657,63 @@ function BodyReadsProcEnv($body) {
   return [bool]([string]$body -cmatch '/proc/\$P/environ')
 }
 # Requirement: the retained Stage A backup is never written by this window.
-# Two write forms are possible in these bodies: a `cp -p` of dev.env onto the
-# path, or a redirection into it. Both are matched; a mere mention (a presence
-# check, or a line that reports it is still there) is not a write.
+#
+# CORRECTED 2026-12-08 after the suite's first real run. The first version
+# matched LITERAL paths only, but these bodies write through variables
+# (`cp -p \'$E\' \'$B\'`), so it missed the write it was meant to find -- and,
+# worse, the protection assertions passed vacuously: a body that DID write the
+# retained backup through a variable would also have passed. Shell assignments
+# are now resolved first, so a write through $B is seen as a write to the path
+# $B holds. Case R8 in test-twogate-payloads.ps1 is the negative control.
+#
+# Deliberately simple and line-based: these bodies assign every path at the
+# top, in order, one per `;`-separated segment. A body that computed a path
+# some other way would not resolve here -- which is why the assertions are
+# "does NOT write", so a failure to resolve cannot create a false clearance:
+# an unresolved write simply is not matched, and the body is then checked by
+# the reviewer reading scripts/d5b/payloads/.
+function ResolveVars($body) {
+  $map = @{}
+  if ($null -eq $body) { return $map }
+  foreach ($line in ([string]$body -split "`n")) {
+    foreach ($seg in ($line -split ';')) {
+      $m = [regex]::Match($seg, '^\s*([A-Za-z_][A-Za-z_0-9]*)=([^\s;#]+)\s*$')
+      if (-not $m.Success) { continue }
+      $name = $m.Groups[1].Value
+      $val  = $m.Groups[2].Value
+      # Longest name first, so $C is not substituted inside $CONFIG.
+      foreach ($k in @($map.Keys | Sort-Object -Property Length -Descending)) {
+        $val = $val.Replace('${' + $k + '}', [string]$map[$k]).Replace('$' + $k, [string]$map[$k])
+      }
+      $map[$name] = $val
+    }
+  }
+  return $map
+}
+
+function ExpandLine($line, $map) {
+  $out = [string]$line
+  foreach ($k in @($map.Keys | Sort-Object -Property Length -Descending)) {
+    $out = $out.Replace('${' + $k + '}', [string]$map[$k]).Replace('$' + $k, [string]$map[$k])
+  }
+  return $out
+}
+
+# A WRITE, not a mention. The path given is a basename, while the expanded
+# line carries the full path, so each pattern allows the directory prefix
+# between the verb and the name -- and each is anchored to the verb, so
+# `rm -f /tmp/d5b.env` on a line that also names a backup is not a removal
+# of that backup.
 function BodyWritesPath($body, $path) {
   if ($null -eq $body) { return $false }
   $esc = [regex]::Escape([string]$path)
+  $map = ResolveVars $body
   foreach ($line in ([string]$body -split "`n")) {
-    if ($line -cnotmatch $esc) { continue }
-    if ($line -cmatch 'cp\s+-p')      { return $true }
-    if ($line -cmatch '>\s*.{0,3}' + $esc) { return $true }
+    $x = ExpandLine $line $map
+    if ($x -cnotmatch $esc) { continue }
+    if ($x -cmatch ('cp\s+-p\s+\S+\s+\S*' + $esc)) { return $true }
+    if ($x -cmatch ('>\s*\S*' + $esc))                 { return $true }
+    if ($x -cmatch ('rm\s+-f\s+\S*' + $esc))          { return $true }
   }
   return $false
 }
@@ -924,7 +971,12 @@ foreach ($t in @(@('ENABLE2_CMD', $ENABLE_CMD, $HASH_ENABLE2, 'enable'),
 # The retained one-gate failsafe is never written by any body (requirement 4).
 foreach ($k in @('ENABLE2_CMD','RESTORE2_CMD','UNCOND2_CMD')) {
   if (BodyWritesPath $script:Bodies[$k] $RETAINED_FAILSAFE) { Die "$k writes ${RETAINED_FAILSAFE}: it would overwrite the retained one-gate failsafe" }
+  if (BodyWritesPath $script:Bodies[$k] $RETAINED_BACKUP)   { Die "$k writes ${RETAINED_BACKUP}: it would overwrite the retained E1 backup" }
 }
+# The positive control for the same function: the enable body MUST write this
+# window's own backup. A "does not write" assertion that can never fire is
+# worth nothing, so the one write that should exist is asserted too.
+if (-not (BodyWritesPath $script:Bodies['ENABLE2_CMD'] $BACKUP2_NAME)) { Die "ENABLE2_CMD does not write ${BACKUP2_NAME}: it would run with no backup of dev.env" }
 # The unconditional rollback must assert NOTHING about the pre-state: it is the
 # body the timer runs unattended, and it must work after a PARTIAL enablement
 # where only one flag landed.
