@@ -1958,3 +1958,50 @@ pairs each read `preserved unchanged : True`, and that the failsafe source hashe
 A relocation is a precondition for any future attended window, not a step of one: it frees the two
 names the next window's preflight would otherwise refuse to overwrite. It arms nothing and enables
 nothing. `AUTHORIZED_TO_RUN` stays `$false` and Phase 1C remains NO-GO.
+
+### §17.4 The `.w3` relocation, run and confirmed — 2026-12-08 19:14 UTC
+
+Authorized by Evoni in that session ("Run the .w3 relocation against the server now") and run by
+her on the laptop at script hash `7316AB8B751B2D3B85F724328EF01D62E231FDF5D8419CCD7855D5B449DF7A04`,
+the value this session predicted. This cloud session could not run it: `aws sts
+get-caller-identity` answered `InvalidClientTokenId`, and the container has no PowerShell, so
+re-implementing the three payloads in bash would have substituted an unvalidated procedure for the
+validated one. It was not attempted.
+
+SSM command ids: `1a3de171-62e6-4739-89e2-7f4e537efbd9` (read),
+`9e8b0904-4e68-4ff0-b9ea-c5e57190cbbc` (the two renames),
+`5798c1de-bd74-4e56-85d6-cf14cc340505` (independent confirmation). All three `Status=Success`.
+
+**All 15 Step 2 conditions PASS**, then `MOVE-RESULT=RELOCATED-CONFIRMED`, then
+`RELOCATION CONFIRMED`. The measurements:
+
+- **A rename, not a copy.** `PRE-B`/`POST-B` and `PRE-F`/`POST-F` carry identical sha, owner, mode
+  and size, and the mtimes survive unchanged — backup `2026-12-08 16:56:18.772908554 +0000`,
+  failsafe `2026-12-08 17:36:46.676176448 +0000`. `OLD-B-FREE|yes`, `OLD-F-FREE|yes`,
+  `DST-BW-EXISTS|yes`, `DST-F2W-EXISTS|yes`.
+- **The pin held.** `SRC-F2-SHA|05d4dc1d…2561c`, size 3984, equal to the derivation from the
+  shipped `$UNCOND2_CMD`. The third window wrote the same wrapper as the second, exactly as
+  predicted, so no re-derivation was needed.
+- **All four retained artefacts untouched.** `.w1 pair preserved unchanged : True` (failsafe
+  `8ff73bda…0823`, 3448 bytes — the older wrapper) and `.w2 pair preserved unchanged : True`
+  (`05d4dc1d…2561c`, 3984). Stage A present at `ubuntu:ubuntu|600|643` and `root:root|700|2428`.
+- **Nothing else moved.** dev.env fingerprint and whole-file sha both `f4840e3b…8612`, 19 lines,
+  `ubuntu:ubuntu|600`; app.env `8083256607…2dd33`; both gates `404` with their own codes
+  unauthenticated; both timers `not-found` / `inactive` / `infinity`, listed 0; revision
+  `5cb756789dad23383dd8001dc4ec8132340bd0b2`; `episode-worker` online, `VOICEWORKER-ONLINE|0`,
+  `WORKER-SAYS-DISABLED|1`.
+- **Restart accounting.** `episode-api` restarts read **35** both before and after this
+  relocation, so it restarted nothing. The `.w2` run measured 33; the +2 since then is the third
+  attended window's own enable and restore, which that window accounted for and reported as
+  "+2, accounted for (window accounts for 2..2)". Nothing is unexplained.
+
+**The two names are now free**, so a future window's preflight will no longer refuse to overwrite
+them. `AUTHORIZED_TO_RUN` stays `$false`; no gate, timer, fixture or deployment was touched by
+this, and no E1 window is authorized by it. Phase 1C remains NO-GO.
+
+**Housekeeping noted, not acted on.** Three two-gate backups now sit beside Stage A — `.w1`, `.w2`,
+`.w3` — and all four hash to `f4840e3b…8612`, i.e. they are identical copies of the baseline
+dev.env, which is what proves no window ever left a flag set. Deleting the older ones is
+irreversible and gated, and nothing needs it. The standing cost is one relocation per window; the
+durable fix would be for the window's own closure to move its residue aside, which is a design
+change to the restore path and needs its own ruling.
