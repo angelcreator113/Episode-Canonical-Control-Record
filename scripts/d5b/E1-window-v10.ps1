@@ -159,17 +159,26 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # file depends on this constant's value; flipping it is one deliberate edit,
 # visible in a diff.
 #
-# DISARMED 2026-12-08 at Evoni's instruction, Step 1 of "E1 Artifact Collision
-# Decision": the second window's preflight refused because both of its own
-# artifact names were already occupied by the FIRST window's retained residue
-# (dev.env.pre-d5b-twogate and /root/d5b-e1-twogate-failsafe.sh). Nothing was
-# changed on the box: one read-only SSM call, no gate enabled, no timer armed.
-# Her instruction is explicit -- "Do not rely on existing artifact names to
-# prevent execution" -- so the constant, not the collision, is what holds this
-# file shut. Execution is PAUSED, not spent: the authorization below remains
-# open and re-arming needs her word once the relocation evidence is reviewed.
+# RE-ARMED 2026-12-08 for the RESUMED second attended E1 window.
 #
-# The authorization this file is armed under when armed:
+# Evoni, "Resume Second Attended E1 Window" (2026-12-08): she accepts the
+# relocation evidence recorded at d5e225067 and authorizes RESUMING the
+# previously approved second window. Not a third window, and not expanded
+# functionality.
+#
+# The collision that stopped the first attempt is resolved. The first window's
+# residue is preserved under dev.env.pre-d5b-twogate.w1 and
+# /root/d5b-e1-twogate-failsafe.sh.w1; both of this window's own names are
+# free; both gates are disabled; dev.env is at the baseline (19 lines,
+# ubuntu:ubuntu|600, f4840e3b...); app.env is unchanged; no timer is live or
+# pending; both retained Stage A artefacts are untouched; episode-api restarts
+# stayed at 31 across the relocation. Draft amendment section 11 holds the
+# measurements and the three SSM command ids.
+#
+# The authorization below is the SAME one, resumed, not a new one. It returns
+# to $false in a separate tracked commit after closure.
+#
+# The authorization this file is armed under:
 #
 # AUTHORIZED. Evoni, "Prime Studios -- SECOND ATTENDED E1 WINDOW AUTHORIZATION"
 # (2026-12-08), against the reviewed revision 96ed98954. ONE additional
@@ -201,7 +210,7 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # restore both gates. It does NOT cover POST /versions, a second placement, E2,
 # voice generation, a deploy, or any second run. Re-authorization is required
 # for another window: set this back to $false once the window has closed.
-$AUTHORIZED_TO_RUN = $false
+$AUTHORIZED_TO_RUN = $true
 
 # Belt and braces: a leftover PENDING hash is also a hard stop, so a partially
 # updated copy of this file cannot run either.
