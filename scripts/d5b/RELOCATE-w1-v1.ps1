@@ -1,0 +1,537 @@
+# ============================================================================
+# RELOCATE-w1-v1.ps1  --  free the two colliding E1 artefact names, by RENAME
+# Windows PowerShell 5.1.  Authorized by Evoni, "E1 Artifact Collision
+# Decision" (2026-12-08): DECISION 1 YES to the conditional rename approach,
+# not deletion; Step 2 a narrowly scoped read-only inspection; Step 3 the
+# rename of exactly two paths, after the conditions pass; Step 4 verification.
+#
+# WHY
+#   The second attended E1 window refused at preflight: both of its own
+#   artefact names were already occupied by the FIRST window's retained
+#   residue. The backup name is hardcoded in the reviewed enable payload
+#   (twogate-enable.sh:13), so renaming it in code would change a reviewed
+#   payload and its hash. Freeing the names on the box leaves every payload,
+#   hash, assertion and recovery path untouched.
+#
+# WHAT THIS DOES
+#   1. One READ-ONLY SSM call: both gates asked separately unauthenticated,
+#      dev.env against the established baseline, a PLAIN sha256 of dev.env and
+#      of the two-gate backup so "byte-identical" is measured and not assumed,
+#      both failsafe units' load/active/pending state, the retained Stage A
+#      artefacts, the existence and metadata of the two sources, and the
+#      NON-existence of the two .w1 destinations.
+#   2. Only if EVERY condition passes: two renames, nothing else.
+#   3. One READ-ONLY SSM call confirming the new names carry unchanged hashes
+#      and metadata, the old names are free, dev.env is untouched, both gates
+#      are still disabled, no timer is live or pending, and the workers and
+#      installed revision are unchanged.
+#
+# WHAT IT NEVER DOES
+#   No deletion. No overwrite: both destinations are asserted absent, in the
+#   PowerShell assessment and again inside the move payload, which fails if
+#   either exists. No file content is modified -- a rename in the same
+#   directory changes no byte, which is why the hashes must match afterwards.
+#   Nothing touches dev.env.pre-d5b-stageA or /root/d5b-e1-failsafe.sh. No
+#   gate is enabled, no timer armed or stopped, no environment file written,
+#   no API restart, no pm2 verb, no dialogue, no deploy. The interlock refuses
+#   all of those, and refuses any mv but the two exact authorized pairs.
+#
+# USAGE
+#   powershell -ExecutionPolicy Bypass -File scripts\d5b\RELOCATE-w1-v1.ps1
+# ============================================================================
+
+[CmdletBinding()] param(
+  [string]$InstanceId = "i-016395bb5f7a51a0b",
+  [string]$Region     = "us-east-1"
+)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference    = 'SilentlyContinue'
+
+# --- the established baseline, as filed by the window and the closure -------
+$REC_FP    = 'f4840e3b60bb419d8c1420c5ab010d0a11818138f4ab1e022e7cfd6e9db58612'
+$REC_LINES = 19
+$REC_STAT  = 'ubuntu:ubuntu|600'
+$REC_APPSHA = '8083256607b482b0f2b59eaf0c2c64a906cf81efa03ea9913f4b24494ae2dd33'
+$REC_REV   = '5cb756789dad23383dd8001dc4ec8132340bd0b2'
+
+# --- the four paths this script may name as a rename source or destination --
+$SRC_B  = '/home/ubuntu/.config/episode-dev/dev.env.pre-d5b-twogate'
+$DST_B  = '/home/ubuntu/.config/episode-dev/dev.env.pre-d5b-twogate.w1'
+$SRC_F  = '/root/d5b-e1-twogate-failsafe.sh'
+$DST_F  = '/root/d5b-e1-twogate-failsafe.sh.w1'
+# --- and the two it must never write ---------------------------------------
+$RETAINED_BACKUP   = '/home/ubuntu/.config/episode-dev/dev.env.pre-d5b-stageA'
+$RETAINED_FAILSAFE = '/root/d5b-e1-failsafe.sh'
+
+$UNIT_TWOGATE  = 'd5b-e1-twogate-failsafe'
+$UNIT_RETAINED = 'd5b-e1-failsafe'
+
+$script:LastOk = 'start'
+function Head($m) { Write-Host "`n== $m" -ForegroundColor Cyan }
+function Note($m) { Write-Host $m }
+function Step($n) { $script:LastOk = $n; Write-Host "  ok: $n" -ForegroundColor DarkGray }
+function Scrub($s) {
+  $t = [string]$s
+  $t = [regex]::Replace($t, '(?i)(PASSWORD=)\S+',  '${1}REDACTED')
+  $t = [regex]::Replace($t, '(?i)(SECRET\w*=)\S+', '${1}REDACTED')
+  $t = [regex]::Replace($t, '(?i)(TOKEN=)\S+',     '${1}REDACTED')
+  $t = [regex]::Replace($t, '(?i)(_KEY=)\S+',      '${1}REDACTED')
+  $t = [regex]::Replace($t, '(?i)(postgres(ql)?://)[^@\s]+@', '${1}REDACTED@')
+  return $t
+}
+function Die($m) { throw "STOP after '$($script:LastOk)': $(Scrub $m)" }
+function Grab1($text, $pat) {
+  $m = [regex]::Match([string]$text, $pat)
+  if (-not $m.Success) { return $null }
+  return $m.Groups[1].Value
+}
+function Measured($v) {
+  if ($null -eq $v) { return $false }
+  return -not [string]::IsNullOrWhiteSpace([string]$v)
+}
+
+# ---------------------------------------------------------------------------
+# The interlock, applied to EVERY payload this script sends.
+# $allowMove is true for exactly one payload, and even then only the two
+# authorized pairs are permitted.
+# ---------------------------------------------------------------------------
+$TMPBODY = '/tmp/d5brel.body'
+$MV_OK = @(('mv "$B" "$BW"'), ('mv "$F2" "$F2W"'))
+
+function Interlock($payload, $allowMove) {
+  $scan = ([string]$payload).Replace('2>/dev/null', '').Replace('>/dev/null', '').Replace('2>&1', '')
+
+  # Never, in any payload this script sends.
+  foreach ($f in @('pm2 restart', 'pm2 stop', 'pm2 start', 'pm2 delete', 'pm2 reload',
+                   'pm2 save', 'pm2 kill', 'pm2 env',
+                   'VOICE_STUDIO=on', 'EPISODE_EDIT=on', 'GENERATION_WORKER_ENABLED=',
+                   'VOICE_FROM_FOOTAGE=',
+                   'systemd-run', 'systemctl stop', 'systemctl start', 'systemctl restart',
+                   'systemctl enable', 'systemctl disable', 'systemctl mask',
+                   'systemctl unmask', 'systemctl daemon-reload', 'systemctl kill',
+                   'systemctl reset-failed', 'systemctl set-',
+                   'psql', 'apt-get', 'pkill', 'sed -i', 'ln -s', 'truncate', 'tee ',
+                   'dd ', 'chown', 'chmod', 'cp ', 'cp -', 'rsync', 'install ',
+                   '>>', '-X POST', '-X PUT', '-X DELETE', '-X PATCH', '--data',
+                   '--upload-file', 'git checkout', 'git pull', 'git reset',
+                   'git commit', 'git clean', 'aws ')) {
+    if ($scan.Contains($f)) { Die "BLOCKED: the payload contains '$f'" }
+  }
+
+  # systemctl may only READ. The VERB is the first token after 'systemctl'
+  # that is not an option: 'systemctl show -p LoadState --value x.timer' has
+  # the verb 'show', and an earlier spelling of this rule read '-p' as the
+  # verb and would have refused this script's own correct payload. Options are
+  # skipped; the first non-option token must be a read-only verb.
+  foreach ($line in ($scan -split "`n")) {
+    if (-not $line.Contains('systemctl')) { continue }
+    foreach ($mm in [regex]::Matches($line, 'systemctl((?:\s+[^\s;|&)]+)*)')) {
+      $verb = $null
+      foreach ($tok in ($mm.Groups[1].Value -split '\s+')) {
+        if ([string]::IsNullOrWhiteSpace($tok)) { continue }
+        if ($tok.StartsWith('-')) { continue }
+        $verb = $tok; break
+      }
+      if ($null -eq $verb) { Die 'BLOCKED: a systemctl invocation names no subcommand at all' }
+      if ($verb -cmatch '^(is-active|is-enabled|is-failed|list-timers|show|cat|status)$') { continue }
+      Die "BLOCKED: '$verb' is not a read-only systemctl subcommand"
+    }
+  }
+
+  # No output redirection anywhere except the curl response buffer.
+  foreach ($line in ($scan -split "`n")) {
+    if ($line -cmatch '[^0-9&]>') {
+      if ($line -cnotmatch ([regex]::Escape('-o ' + $TMPBODY))) {
+        Die "BLOCKED: output redirection outside the response buffer: $($line.Trim())"
+      }
+    }
+  }
+
+  # rm may only remove the response buffer.
+  foreach ($mm in [regex]::Matches($scan, 'rm\s+[^\r\n]*')) {
+    if ($mm.Value.Trim() -cne ("rm -f " + $TMPBODY)) { Die "BLOCKED: unexpected removal '$($mm.Value.Trim())'" }
+  }
+
+  # curl may only be the GET helper.
+  foreach ($line in ($scan -split "`n")) {
+    if (-not $line.Contains('curl')) { continue }
+    if ($line.Trim() -cnotmatch ('^code\(\) \{ curl -s -m 15 -o ' + [regex]::Escape($TMPBODY) + ' -w ')) {
+      Die "BLOCKED: unexpected curl invocation: $($line.Trim())"
+    }
+  }
+
+  # --- the rename rule ------------------------------------------------------
+  $mvs = @()
+  foreach ($mm in [regex]::Matches($scan, '(?m)(?:^|[;&|]|\$\(|\{\s)\s*(mv\s[^;\r\n&|]*)')) {
+    $mvs += $mm.Groups[1].Value.Trim()
+  }
+  if (-not $allowMove) {
+    if ($mvs.Count -gt 0) { Die "BLOCKED: a read-only payload contains '$($mvs[0])'" }
+  }
+  else {
+    if ($mvs.Count -ne 2) { Die "BLOCKED: expected exactly 2 renames, found $($mvs.Count)" }
+    for ($i = 0; $i -lt 2; $i++) {
+      if ($mvs[$i] -cne $MV_OK[$i]) { Die "BLOCKED: rename $($i + 1) is '$($mvs[$i])', not the authorized '$($MV_OK[$i])'" }
+    }
+    # The two renames name variables, so the variables must hold exactly the
+    # four authorized literal paths and nothing else.
+    foreach ($p in @(@('B', $SRC_B), @('BW', $DST_B), @('F2', $SRC_F), @('F2W', $DST_F))) {
+      $want = '(?m)^' + $p[0] + '=' + [regex]::Escape($p[1]) + '$'
+      if ($scan -cnotmatch $want) { Die "BLOCKED: `$$($p[0]) is not assigned the authorized literal $($p[1])" }
+    }
+    # No mv may name a retained artefact, on exact word boundaries: note that
+    # d5b-e1-twogate-failsafe does NOT contain d5b-e1-failsafe.
+    foreach ($mv in $mvs) {
+      foreach ($r in @($RETAINED_BACKUP, $RETAINED_FAILSAFE, 'dev.env.pre-d5b-stageA', 'd5b-e1-failsafe.sh')) {
+        if ($mv -cmatch ('(?<![A-Za-z0-9_.-])' + [regex]::Escape($r))) { Die "BLOCKED: a rename names the retained artefact $r" }
+      }
+    }
+  }
+
+  # A retained artefact may be READ but must never appear as an assignment
+  # target of a rename destination.
+  foreach ($p in @('BW=', 'F2W=')) {
+    foreach ($mm in [regex]::Matches($scan, ('(?m)^' + $p + '(\S*)$'))) {
+      $v = $mm.Groups[1].Value
+      if ($v -cne $DST_B -and $v -cne $DST_F) { Die "BLOCKED: $p names '$v', which is not an authorized destination" }
+    }
+  }
+  return $true
+}
+
+# --- SSM -------------------------------------------------------------------
+function Ssm($label, $payload, $allowMove) {
+  [void](Interlock $payload $allowMove)
+  Head "SSM: $label"
+  $tmp = [IO.Path]::GetTempFileName(); $pf = $null
+  try {
+    [IO.File]::WriteAllText($tmp, ($payload -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding($false)))
+    $json = @{ commands = @(([IO.File]::ReadAllText($tmp)) -split "`n") } | ConvertTo-Json -Depth 4 -Compress
+    $pf = [IO.Path]::GetTempFileName()
+    [IO.File]::WriteAllText($pf, $json, (New-Object Text.UTF8Encoding($false)))
+    $cmdId = & aws ssm send-command --instance-ids $InstanceId --document-name 'AWS-RunShellScript' `
+               --parameters "file://$pf" --region $Region --query 'Command.CommandId' --output text
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($cmdId)) { Die 'send-command did not return a command id' }
+    Note "   CommandId: $cmdId"
+    $status = ''
+    for ($i = 0; $i -lt 60; $i++) {
+      Start-Sleep -Seconds 5
+      $status = & aws ssm get-command-invocation --command-id $cmdId --instance-id $InstanceId --region $Region --query 'Status' --output text 2>$null
+      if ($status -in @('Success','Failed','Cancelled','TimedOut')) { break }
+    }
+    $out = & aws ssm get-command-invocation --command-id $cmdId --instance-id $InstanceId --region $Region --query 'StandardOutputContent' --output text 2>$null
+    $err = & aws ssm get-command-invocation --command-id $cmdId --instance-id $InstanceId --region $Region --query 'StandardErrorContent' --output text 2>$null
+    $text = (($out -join "`n") -replace "`r", '')
+    Note "   Status=$status"
+    foreach ($line in ($text -split "`n")) { if ($line.Trim().Length -gt 0) { Note "  $(Scrub $line.Trim())" } }
+    if ($status -ne 'Success') { Note "   stderr: $(Scrub ($err -join ' '))" }
+    return [pscustomobject]@{ Id = $cmdId; Status = $status; Out = $text }
+  }
+  finally {
+    if (Test-Path $tmp) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
+    if ($pf -and (Test-Path $pf)) { Remove-Item $pf -Force -ErrorAction SilentlyContinue }
+  }
+}
+
+# ---------------------------------------------------------------------------
+# STEP 2: the read-only inspection
+# ---------------------------------------------------------------------------
+$READ = @'
+set -u
+C=/home/ubuntu/.config/episode-dev
+E=$C/dev.env
+AE=$C/app.env
+B=/home/ubuntu/.config/episode-dev/dev.env.pre-d5b-twogate
+BW=/home/ubuntu/.config/episode-dev/dev.env.pre-d5b-twogate.w1
+F2=/root/d5b-e1-twogate-failsafe.sh
+F2W=/root/d5b-e1-twogate-failsafe.sh.w1
+RB=$C/dev.env.pre-d5b-stageA
+RF=/root/d5b-e1-failsafe.sh
+U=ubuntu
+PROBE=00000000-0000-4000-8000-000000000000
+as() { sudo -u "$U" -H bash -lc "$1"; }
+code() { curl -s -m 15 -o /tmp/d5brel.body -w '%{http_code}' "$1"; }
+errcode() { python3 -c 'import json
+try: print(json.load(open("/tmp/d5brel.body")).get("code") or "-")
+except Exception: print("-")'; }
+sha() { if test -e "$1"; then sha256sum "$1" | cut -d" " -f1; else echo absent; fi; }
+meta() { if test -e "$1"; then stat -c "%U:%G|%a|%s" "$1"; else echo absent; fi; }
+ts() { if test -e "$1"; then stat -c "%y" "$1"; else echo absent; fi; }
+unit() {
+  echo "T-LOADSTATE-$2|$(systemctl show -p LoadState --value $1.timer 2>/dev/null)"
+  echo "T-ACTIVE-$2|$(systemctl is-active $1.timer 2>/dev/null)"
+  echo "S-ACTIVE-$2|$(systemctl is-active $1.service 2>/dev/null)"
+  echo "T-NEXT-MONO-$2|$(systemctl show -p NextElapseUSecMonotonic --value $1.timer 2>/dev/null)"
+  echo "T-NEXT-REAL-$2|$(systemctl show -p NextElapseUSecRealtime --value $1.timer 2>/dev/null)"
+  echo "T-LAST-$2|$(systemctl show -p LastTriggerUSec --value $1.timer 2>/dev/null)"
+  echo "T-LISTED-$2|$(systemctl list-timers --all --no-pager 2>/dev/null | grep -c $1)"
+}
+echo "== both gates, asked separately, no token"
+HS=$(code http://127.0.0.1:3002/health)
+echo "HEALTH|$HS"
+GS=$(code "http://127.0.0.1:3002/api/v1/voice-studio/$PROBE/studio"); GC=$(errcode)
+echo "GATE-VS|$GS|$GC"
+GE=$(code "http://127.0.0.1:3002/api/v1/episodes/$PROBE/edit"); GEC=$(errcode)
+echo "GATE-EE|$GE|$GEC"
+echo "AUTH-GUARD|$(code http://127.0.0.1:3002/api/v1/shows)"
+echo "== dev.env against the established baseline"
+echo "DEVENV-STAT|$(stat -c '%U:%G|%a' "$E")"
+echo "DEVENV-LINES|$(wc -l < "$E")"
+echo "DEVENV-FP|$(grep -v '^VOICE_STUDIO=' "$E" | grep -v '^EPISODE_EDIT=' | sha256sum | cut -d" " -f1)"
+echo "FLAG-VS|$(grep -c '^VOICE_STUDIO=' "$E")"
+echo "FLAG-EE|$(grep -c '^EPISODE_EDIT=' "$E")"
+echo "FLAG-VS-APP|$(grep -c '^VOICE_STUDIO=' "$AE")"
+echo "FLAG-EE-APP|$(grep -c '^EPISODE_EDIT=' "$AE")"
+echo "APPENV-SHA|$(sha "$AE")"
+echo "== PLAIN whole-file hashes: is the two-gate backup byte-identical to dev.env"
+echo "DEVENV-SHA|$(sha "$E")"
+echo "SRC-B-SHA|$(sha "$B")"
+echo "RETAINED-B-SHA|$(sha "$RB")"
+echo "== the two rename SOURCES: they must exist"
+echo "SRC-B-EXISTS|$(test -e "$B" && echo yes || echo no)"
+echo "SRC-B-META|$(meta "$B")"
+echo "SRC-B-MTIME|$(ts "$B")"
+echo "SRC-F2-EXISTS|$(test -e "$F2" && echo yes || echo no)"
+echo "SRC-F2-SHA|$(sha "$F2")"
+echo "SRC-F2-META|$(meta "$F2")"
+echo "SRC-F2-MTIME|$(ts "$F2")"
+echo "== the two rename DESTINATIONS: they must NOT exist"
+echo "DST-BW-EXISTS|$(test -e "$BW" && echo yes || echo no)"
+echo "DST-F2W-EXISTS|$(test -e "$F2W" && echo yes || echo no)"
+echo "== the retained Stage A artefacts: preserved, never written"
+echo "RETAINED-B-EXISTS|$(test -e "$RB" && echo yes || echo no)"
+echo "RETAINED-B-META|$(meta "$RB")"
+echo "RETAINED-F-EXISTS|$(test -e "$RF" && echo yes || echo no)"
+echo "RETAINED-F-META|$(meta "$RF")"
+echo "== both failsafe units: inactive, nothing pending"
+unit d5b-e1-twogate-failsafe TWOGATE
+unit d5b-e1-failsafe RETAINED
+echo "PROBE-LISTED|$(systemctl list-timers --all --no-pager 2>/dev/null | grep -c 'd5b-e1-probe')"
+echo "== workers and installed revision"
+as "pm2 jlist" | python3 -c 'import json,sys
+try: rows=json.load(sys.stdin)
+except Exception: rows=[]
+for r in rows:
+    print("PM2INV|%s|%s|%s" % (r.get("name"), (r.get("pm2_env") or {}).get("status"), (r.get("pm2_env") or {}).get("restart_time")))'
+echo "VOICEWORKER-ONLINE|$(as "pm2 jlist" | python3 -c 'import json,sys
+try: rows=json.load(sys.stdin)
+except Exception: rows=[]
+print(len([r for r in rows if r.get("name")=="episode-voice-worker" and (r.get("pm2_env") or {}).get("status")=="online"]))')"
+echo "WORKER-SAYS-DISABLED|$(as "pm2 logs episode-worker --nostream --lines 200 --raw" | grep -c 'Generation worker is disabled')"
+echo "REVISION|$(as "git -C '/home/ubuntu/episode-control' rev-parse HEAD")"
+echo "NOW|$(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+rm -f /tmp/d5brel.body
+echo READ-DONE
+'@
+
+$r = Ssm 'STEP 2: the two artefacts, the baseline and both timers (read only)' $READ $false
+if ($r.Status -ne 'Success') { Die "the read-only inspection returned $($r.Status)" }
+if ($r.Out -notmatch 'READ-DONE') { Die 'the read-only inspection did not run to completion' }
+Step 'state read'
+
+# ---------------------------------------------------------------------------
+# The assessment. Every one of Evoni's Step 2 conditions, each measured.
+# ---------------------------------------------------------------------------
+Head 'ASSESSMENT'
+$now = Grab1 $r.Out 'NOW\|([^\r\n]+)'
+Note "   box time now                     : $now"
+
+$gVs  = Grab1 $r.Out 'GATE-VS\|(\d+)\|';        $gVsC = Grab1 $r.Out 'GATE-VS\|\d+\|([A-Z_-]+)'
+$gEe  = Grab1 $r.Out 'GATE-EE\|(\d+)\|';        $gEeC = Grab1 $r.Out 'GATE-EE\|\d+\|([A-Z_-]+)'
+$health = Grab1 $r.Out 'HEALTH\|(\d+)'
+$fp   = Grab1 $r.Out 'DEVENV-FP\|([0-9a-f]{64})'
+$lines = Grab1 $r.Out 'DEVENV-LINES\|(\d+)'
+$stat = Grab1 $r.Out 'DEVENV-STAT\|([^|\r\n]+\|[0-7]{3,4})'
+$devSha = Grab1 $r.Out 'DEVENV-SHA\|([0-9a-f]{64}|absent)'
+$bSha   = Grab1 $r.Out 'SRC-B-SHA\|([0-9a-f]{64}|absent)'
+$appSha = Grab1 $r.Out 'APPENV-SHA\|([0-9a-f]{64}|absent)'
+$srcB   = Grab1 $r.Out 'SRC-B-EXISTS\|(\w+)';   $srcF  = Grab1 $r.Out 'SRC-F2-EXISTS\|(\w+)'
+$dstB   = Grab1 $r.Out 'DST-BW-EXISTS\|(\w+)';  $dstF  = Grab1 $r.Out 'DST-F2W-EXISTS\|(\w+)'
+$retB   = Grab1 $r.Out 'RETAINED-B-EXISTS\|(\w+)'
+$retF   = Grab1 $r.Out 'RETAINED-F-EXISTS\|(\w+)'
+$bMeta  = Grab1 $r.Out 'SRC-B-META\|([^\r\n]+)'
+$fMeta  = Grab1 $r.Out 'SRC-F2-META\|([^\r\n]+)'
+$fSha   = Grab1 $r.Out 'SRC-F2-SHA\|([0-9a-f]{64}|absent)'
+$rev    = Grab1 $r.Out 'REVISION\|([0-9a-f]{40})'
+
+# A timer is quiet only if it is neither live nor pending. 'inactive' alone is
+# not enough: it is also what a unit that never existed reports, so LoadState
+# and the two NextElapse values are read as well, and an unreadable value is
+# NOT read as quiet.
+function TimerQuiet($tag, $out) {
+  $load = Grab1 $out ("T-LOADSTATE-$tag\|([^\r\n]*)")
+  $ta   = Grab1 $out ("T-ACTIVE-$tag\|([^\r\n]*)")
+  $sa   = Grab1 $out ("S-ACTIVE-$tag\|([^\r\n]*)")
+  $mono = Grab1 $out ("T-NEXT-MONO-$tag\|([^\r\n]*)")
+  $real = Grab1 $out ("T-NEXT-REAL-$tag\|([^\r\n]*)")
+  $last = Grab1 $out ("T-LAST-$tag\|([^\r\n]*)")
+  $listed = Grab1 $out ("T-LISTED-$tag\|(\d+)")
+  Note "   $tag timer LoadState / is-active : '$load' / '$ta'   service: '$sa'"
+  Note "   $tag next mono / real            : '$mono' / '$real'   LastTrigger: '$last'   listed: $listed"
+  if (-not (Measured $load)) { return 'NOT CONFIRMED' }
+  $a = ([string]$ta).Trim().ToLower()
+  if (@('active','activating','reloading','deactivating') -ccontains $a) { return 'FAIL' }
+  $s = ([string]$sa).Trim().ToLower()
+  if (@('active','activating','reloading','deactivating') -ccontains $s) { return 'FAIL' }
+  $pending = $false
+  if ((Measured $mono) -and ([string]$mono).Trim() -cne 'infinity' -and ([string]$mono).Trim() -cne '0') { $pending = $true }
+  if ((Measured $real) -and ([string]$real).Trim() -cne 'infinity' -and ([string]$real).Trim() -cne '0') { $pending = $true }
+  if ($pending) { return 'FAIL' }
+  if ($a -ceq 'inactive' -or ([string]$load).Trim() -ceq 'not-found') { return 'PASS' }
+  return 'NOT CONFIRMED'
+}
+
+$cond = New-Object System.Collections.ArrayList
+function Cond($name, $verdict, $detail) {
+  [void]$cond.Add([pscustomobject]@{ Name = $name; V = $verdict; D = $detail })
+}
+function Yn($measured, $ok) {
+  if (-not $measured) { return 'NOT CONFIRMED' }
+  if ($ok) { return 'PASS' }
+  return 'FAIL'
+}
+
+Cond 'both feature gates disabled' (Yn ((Measured $gVs) -and (Measured $gEe) -and (Measured $gVsC) -and (Measured $gEeC)) `
+       (($gVs -ceq '404') -and ($gVsC -ceq 'VOICE_STUDIO_OFF') -and ($gEe -ceq '404') -and ($gEeC -ceq 'EPISODE_EDIT_OFF'))) `
+       "VS $gVs|$gVsC   EE $gEe|$gEeC   /health $health"
+Cond 'dev.env at the established baseline' (Yn ((Measured $fp) -and (Measured $lines) -and (Measured $stat)) `
+       (($fp -ceq $REC_FP) -and ([int]$lines -eq $REC_LINES) -and ($stat -ceq $REC_STAT))) `
+       "fp match $($fp -ceq $REC_FP), lines $lines, $stat"
+Cond 'two-gate backup byte-identical to dev.env' (Yn ((Measured $devSha) -and (Measured $bSha) -and ($bSha -cne 'absent') -and ($devSha -cne 'absent')) `
+       ($devSha -ceq $bSha)) `
+       "dev.env $devSha   backup $bSha"
+Cond 'app.env unchanged' (Yn (Measured $appSha) ($appSha -ceq $REC_APPSHA)) "sha $appSha"
+$tq = TimerQuiet 'TWOGATE' $r.Out
+$rq = TimerQuiet 'RETAINED' $r.Out
+Cond 'two-gate timer inactive, nothing pending' $tq ''
+Cond 'retained one-gate timer inactive, nothing pending' $rq ''
+Cond 'both retained Stage A artefacts preserved' (Yn ((Measured $retB) -and (Measured $retF)) (($retB -ceq 'yes') -and ($retF -ceq 'yes'))) `
+       "backup $retB, failsafe $retF"
+Cond 'both rename sources exist' (Yn ((Measured $srcB) -and (Measured $srcF)) (($srcB -ceq 'yes') -and ($srcF -ceq 'yes'))) `
+       "backup $srcB, failsafe $srcF"
+Cond 'both .w1 destinations do NOT exist' (Yn ((Measured $dstB) -and (Measured $dstF)) (($dstB -ceq 'no') -and ($dstF -ceq 'no'))) `
+       "dest backup exists=$dstB, dest failsafe exists=$dstF"
+Cond 'both sources: hash, owner and permissions read' (Yn ((Measured $bMeta) -and (Measured $fMeta) -and (Measured $fSha)) `
+       (($bMeta -cne 'absent') -and ($fMeta -cne 'absent') -and ($fSha -cne 'absent'))) `
+       "backup $bMeta sha $bSha | failsafe $fMeta sha $fSha"
+Cond 'installed revision unchanged' (Yn (Measured $rev) ($rev -ceq $REC_REV)) "$rev"
+
+Write-Host ''
+foreach ($c in $cond) {
+  $col = 'Green'; if ($c.V -ceq 'FAIL') { $col = 'Red' } elseif ($c.V -cne 'PASS') { $col = 'Yellow' }
+  Write-Host ("   {0,-14} {1}" -f $c.V, $c.Name) -ForegroundColor $col
+  if ($c.D) { Write-Host "                  $($c.D)" -ForegroundColor DarkGray }
+}
+$bad = @($cond | Where-Object { $_.V -cne 'PASS' })
+if ($bad.Count -gt 0) {
+  Write-Host ''
+  Write-Host 'NOT RELOCATING. One or more conditions did not pass:' -ForegroundColor Red
+  foreach ($c in $bad) { Write-Host "   $($c.V): $($c.Name)" -ForegroundColor Red }
+  Write-Host 'Nothing was changed on the box. Report this output and stop.' -ForegroundColor Red
+  exit 3
+}
+Step 'every Step 2 condition passed'
+
+# ---------------------------------------------------------------------------
+# STEP 3: the two renames, and nothing else
+# ---------------------------------------------------------------------------
+$MOVE = @'
+set -u
+B=/home/ubuntu/.config/episode-dev/dev.env.pre-d5b-twogate
+BW=/home/ubuntu/.config/episode-dev/dev.env.pre-d5b-twogate.w1
+F2=/root/d5b-e1-twogate-failsafe.sh
+F2W=/root/d5b-e1-twogate-failsafe.sh.w1
+stop() { echo "ABORT: $1"; echo MOVE-RESULT=ABORTED-NO-CHANGE; exit 10; }
+test -e "$B"   || stop "the backup source $B is missing"
+test -e "$F2"  || stop "the failsafe source $F2 is missing"
+test ! -e "$BW"  || stop "the destination $BW already exists"
+test ! -e "$F2W" || stop "the destination $F2W already exists"
+SB=$(sha256sum "$B" | cut -d" " -f1);  MB=$(stat -c "%U:%G|%a|%s" "$B");  TB=$(stat -c "%y" "$B")
+SF=$(sha256sum "$F2" | cut -d" " -f1); MF=$(stat -c "%U:%G|%a|%s" "$F2"); TF=$(stat -c "%y" "$F2")
+echo "PRE-B|$SB|$MB"
+echo "PRE-F|$SF|$MF"
+mv "$B" "$BW"
+RB1=$?
+mv "$F2" "$F2W"
+RF1=$?
+echo "MOVE-RC|$RB1|$RF1"
+echo "POST-B-EXISTS|$(test -e "$BW" && echo yes || echo no)"
+echo "POST-F-EXISTS|$(test -e "$F2W" && echo yes || echo no)"
+echo "OLD-B-FREE|$(test -e "$B" && echo NO-STILL-THERE || echo yes)"
+echo "OLD-F-FREE|$(test -e "$F2" && echo NO-STILL-THERE || echo yes)"
+SB2=$(sha256sum "$BW" | cut -d" " -f1);  MB2=$(stat -c "%U:%G|%a|%s" "$BW");  TB2=$(stat -c "%y" "$BW")
+SF2=$(sha256sum "$F2W" | cut -d" " -f1); MF2=$(stat -c "%U:%G|%a|%s" "$F2W"); TF2=$(stat -c "%y" "$F2W")
+echo "POST-B|$SB2|$MB2"
+echo "POST-F|$SF2|$MF2"
+test "$SB" = "$SB2" || stop "the backup hash changed across the rename"
+test "$SF" = "$SF2" || stop "the failsafe hash changed across the rename"
+test "$MB" = "$MB2" || stop "the backup owner, mode or size changed across the rename"
+test "$MF" = "$MF2" || stop "the failsafe owner, mode or size changed across the rename"
+test "$TB" = "$TB2" || stop "the backup mtime changed across the rename"
+test "$TF" = "$TF2" || stop "the failsafe mtime changed across the rename"
+echo "MTIME-B|$TB2"
+echo "MTIME-F|$TF2"
+if test "$RB1" -eq 0 -a "$RF1" -eq 0; then echo MOVE-RESULT=RELOCATED-CONFIRMED; else echo MOVE-RESULT=NOT-CONFIRMED-INVESTIGATE; fi
+echo MOVE-DONE
+'@
+
+$m = Ssm 'STEP 3: rename the two colliding artefacts to .w1 (no deletion)' $MOVE $true
+if ($m.Out -match 'MOVE-RESULT=ABORTED-NO-CHANGE') { Die 'the move payload aborted; nothing was renamed -- read its ABORT line above' }
+if ($m.Status -ne 'Success') { Die "the move payload returned $($m.Status)" }
+if ($m.Out -notmatch 'MOVE-RESULT=RELOCATED-CONFIRMED') { Die 'the move payload did not confirm the relocation' }
+Step 'both artefacts renamed, hashes and metadata unchanged'
+
+# ---------------------------------------------------------------------------
+# STEP 4: independent confirmation, on a separate read-only call
+# ---------------------------------------------------------------------------
+$AFTER = $READ.Replace('echo READ-DONE', 'echo AFTER-DONE').Replace('READ-DONE', 'AFTER-DONE')
+$a = Ssm 'STEP 4: independent confirmation after the rename (read only)' $AFTER $false
+if ($a.Status -ne 'Success') { Die "the confirmation call returned $($a.Status)" }
+if ($a.Out -notmatch 'AFTER-DONE') { Die 'the confirmation call did not run to completion' }
+
+Head 'CLOSURE'
+$aSrcB = Grab1 $a.Out 'SRC-B-EXISTS\|(\w+)';  $aSrcF = Grab1 $a.Out 'SRC-F2-EXISTS\|(\w+)'
+$aDstB = Grab1 $a.Out 'DST-BW-EXISTS\|(\w+)'; $aDstF = Grab1 $a.Out 'DST-F2W-EXISTS\|(\w+)'
+$aFp   = Grab1 $a.Out 'DEVENV-FP\|([0-9a-f]{64})'
+$aSha  = Grab1 $a.Out 'DEVENV-SHA\|([0-9a-f]{64}|absent)'
+$aStat = Grab1 $a.Out 'DEVENV-STAT\|([^|\r\n]+\|[0-7]{3,4})'
+$aLines = Grab1 $a.Out 'DEVENV-LINES\|(\d+)'
+$aVs = Grab1 $a.Out 'GATE-VS\|(\d+)\|';  $aVsC = Grab1 $a.Out 'GATE-VS\|\d+\|([A-Z_-]+)'
+$aEe = Grab1 $a.Out 'GATE-EE\|(\d+)\|';  $aEeC = Grab1 $a.Out 'GATE-EE\|\d+\|([A-Z_-]+)'
+$aRev = Grab1 $a.Out 'REVISION\|([0-9a-f]{40})'
+$aApp = Grab1 $a.Out 'APPENV-SHA\|([0-9a-f]{64}|absent)'
+$aTq = TimerQuiet 'TWOGATE' $a.Out
+$aRq = TimerQuiet 'RETAINED' $a.Out
+
+$newB = Grab1 $m.Out 'POST-B\|([0-9a-f]{64})\|([^\r\n]+)'
+$newF = Grab1 $m.Out 'POST-F\|([0-9a-f]{64})\|([^\r\n]+)'
+Note "   old names free                    : backup $(if ($aSrcB -ceq 'no') { 'yes' } else { "NO ($aSrcB)" })   failsafe $(if ($aSrcF -ceq 'no') { 'yes' } else { "NO ($aSrcF)" })"
+Note "   new names present                 : backup $aDstB   failsafe $aDstF"
+Note "   renamed backup  sha               : $newB"
+Note "   renamed failsafe sha              : $newF"
+Note "   dev.env fingerprint / whole-file  : $aFp / $aSha"
+Note "   dev.env lines / owner+mode        : $aLines / $aStat"
+Note "   app.env sha                       : $aApp"
+Note "   both gates (no token)             : VS $aVs|$aVsC   EE $aEe|$aEeC"
+Note "   two-gate timer / retained timer   : $aTq / $aRq"
+Note "   installed revision                : $aRev"
+foreach ($line in ($a.Out -split "`n")) { if ($line -cmatch '^(PM2INV|VOICEWORKER-ONLINE|WORKER-SAYS-DISABLED)\|') { Note "   $($line.Trim())" } }
+
+$ok = (($aSrcB -ceq 'no') -and ($aSrcF -ceq 'no') -and ($aDstB -ceq 'yes') -and ($aDstF -ceq 'yes') -and
+       ($aFp -ceq $REC_FP) -and ([int]$aLines -eq $REC_LINES) -and ($aStat -ceq $REC_STAT) -and
+       ($aApp -ceq $REC_APPSHA) -and ($aRev -ceq $REC_REV) -and
+       ($aVs -ceq '404') -and ($aVsC -ceq 'VOICE_STUDIO_OFF') -and ($aEe -ceq '404') -and ($aEeC -ceq 'EPISODE_EDIT_OFF') -and
+       ($aTq -ceq 'PASS') -and ($aRq -ceq 'PASS'))
+
+Write-Host ''
+if ($ok) {
+  Write-Host 'RELOCATION CONFIRMED. Both names free, both artefacts preserved under .w1,' -ForegroundColor Green
+  Write-Host 'dev.env and app.env unchanged, both gates disabled, no timer live or pending.' -ForegroundColor Green
+} else {
+  Write-Host 'RELOCATION NOT FULLY CONFIRMED -- read the measurements above and investigate.' -ForegroundColor Red
+}
+Write-Host ''
+Write-Host "SSM command ids: $($r.Id), $($m.Id), $($a.Id)"
+Write-Host 'Paste everything above, from the first == line, back for review.'
+Write-Host 'E1 is NOT re-armed by this script: $AUTHORIZED_TO_RUN stays $false.' -ForegroundColor Yellow
+if (-not $ok) { exit 4 }
