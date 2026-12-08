@@ -216,9 +216,26 @@ verification, untouched. The final report prints the two-gate timer's measured c
 `item_id`, the retained artifacts, and the two NOT PERFORMED lines.
 
 **What you should require to see before calling the window closed:** both gate checks
-reading DISABLED-CONFIRMED, `VERIFY-TIMER-TWOGATE` back to 0 (or the unit inactive),
-`VERIFY-TIMER-RETAINED` still 1, `dev.env` fingerprint back to `f4840e3b…`, `episode-worker`
-still online, `episode-voice-worker` still absent.
+reading DISABLED-CONFIRMED, the two-gate unit **inactive** (`VERIFY-TIMER-TWOGATE-ACTIVE`
+not `active`), `dev.env` fingerprint back to `f4840e3b…`, `episode-worker` still online,
+`episode-voice-worker` still absent.
+
+**Correction, Evoni 2026-12-08.** An earlier draft of this section expected
+`VERIFY-TIMER-RETAINED` to read 1. That was wrong: the original E1 window reported its own
+timer **cleared**, so an armed one-gate timer is not the expected state. The requirement is:
+
+- retained **file** `/root/d5b-e1-failsafe.sh` — **present**, untouched;
+- retained **timer** unit `d5b-e1-failsafe` — **not armed** (`systemctl is-active` reporting
+  anything other than `active`).
+
+`systemctl list-timers --all` lists inactive and dead units as well as armed ones, so the
+`VERIFY-TIMER-RETAINED` **count says nothing about whether the timer is armed**; it is a
+diagnostic only. `is-active` is the deciding measurement.
+
+No change to `E1-window-v10.ps1` is needed for this, and none was made. The script requires
+only the retained **file**: `:1129` dies if `/root/d5b-e1-failsafe.sh` is missing, and
+`$retainedKept` (`:1788`) tests file existence. `$fsRet` (`:2019`, printed at `:2030`) is
+reported but is not part of any gate, so it cannot wrongly pass or wrongly block the window.
 
 ## 8. Remaining risks that cannot be resolved offline
 
