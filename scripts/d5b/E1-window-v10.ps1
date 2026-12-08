@@ -1843,17 +1843,59 @@ Step 'failsafe armed'
   # OPERATOR STEP -- the single POST /dialogue, by hand, in the Editor
   # ======================================================================
   Write-Host ''
+  # Rewritten under Evoni, "Prime Studios -- Voice UI Audit Decision"
+  # (2026-12-08), after the read-only UI audit recorded as draft amendment
+  # section 15. Operator-facing text only: no gate, payload, hash, recovery
+  # path, threshold or fixture datum changes with it.
+  #
+  # WHY THE WORDING CHANGED. The Episode Editor has NO Voice tab and never
+  # did (AssetBrowser.jsx TABS: Assets, Existing work, Scenes, Audio,
+  # Graphics, Text, Transitions). An approved take renders as a tile in the
+  # ASSETS tab under the All chip (meta "Approved take") and as a row in the
+  # AUDIO tab under "Dialogue: approved takes". The old step said "find the
+  # Dialogue tile", which names neither place.
+  #
+  # AND WHY THE NEW TAB MATTERS. voiceStudioApi.js caches the gate answer in a
+  # module-level promise, "asked once per page load"; a definite 'off' is
+  # cached for the LIFE OF THE BROWSER TAB (only a failed check clears it).
+  # The Editor's own reads fire once on mount. So a tab that had the app open
+  # before this window enabled the gates keeps answering "off" however much
+  # the operator navigates. A NEW tab, opened now, is the fix -- and it costs
+  # nothing.
   Write-Host '================= OPERATOR STEP ==================' -ForegroundColor Green
-  Write-Host "  1. Open:  $SiteBase/episodes/$EPISODE_ID/editor" -ForegroundColor Green
-  Write-Host '     (sign in as ADMIN in that browser if prompted)'
-  Write-Host '  2. In the left panel find the Dialogue tile:'
-  Write-Host "        `"Beat $BEAT . line $($LINE_INDEX + 1)`"  -  meta `"Approved take`""
-  Write-Host '  3. Place it ONCE on the DIALOGUE lane: drag it there, or select'
-  Write-Host '     the beat and use the + button on that tile. This is the'
-  Write-Host '     single authorized POST /dialogue.'
-  Write-Host '  4. Confirm it appears in the Dialogue lane (not Scene, not PIP).'
-  Write-Host '  5. Play the timeline across the placement and LISTEN.'
+  Write-Host '  Both gates are verified enabled. Work in a NEW browser tab.' -ForegroundColor Green
+  Write-Host ''
+  Write-Host '  1. Open a NEW browser tab -- do NOT reuse a tab that had this' -ForegroundColor Green
+  Write-Host '     app open before the gates were enabled a moment ago. That' -ForegroundColor Green
+  Write-Host '     tab has the old "off" answer cached and will keep using it.' -ForegroundColor Green
+  Write-Host "     In the new tab open:  $SiteBase/episodes/$EPISODE_ID/editor" -ForegroundColor Green
+  Write-Host '     (sign in as ADMIN there if prompted)'
+  Write-Host '  2. Confirm the EDITOR ITSELF loads: the timeline and the left'
+  Write-Host '     media panel are on screen. If instead you see "The episode'
+  Write-Host '     edit is switched off", or "Episode not found", or an error'
+  Write-Host '     card, STOP -- that is the symptom, and nothing is placed.'
+  Write-Host '  3. In the left media panel select the ASSETS tab, then the ALL'
+  Write-Host '     chip. (Both are the defaults; select them anyway.)'
+  Write-Host '  4. Find the tile named:'
+  Write-Host "        `"Beat $BEAT . line $($LINE_INDEX + 1)`"   with the meta `"Approved take`""
+  Write-Host '     The chip row should read Audio (1) or more.'
+  Write-Host '  5. If it is not there, check the AUDIO tab instead: it lists the'
+  Write-Host '     same take under the heading "Dialogue: approved takes".'
+  Write-Host '  6. Confirm BOTH of these before placing anything:'
+  Write-Host '        - the timeline has a DIALOGUE lane, and'
+  Write-Host '        - the tile carries a placement control: a + button on it,'
+  Write-Host '          or it can be dragged. With no + and no drag you are not'
+  Write-Host '          being treated as ADMIN in that browser -- STOP.'
+  Write-Host '  7. Place it ONCE on the DIALOGUE lane: drag it there, or use the'
+  Write-Host '     + button on the tile. This is the single authorized'
+  Write-Host '     POST /dialogue. Confirm it appears in the DIALOGUE lane (not'
+  Write-Host '     Scene, not PIP), then play the timeline across it and LISTEN.'
   Write-Host "        expected speech: `"$EXPECT_WORDS`""
+  Write-Host ''
+  Write-Host '  If the tile, the placement control or the Dialogue lane is' -ForegroundColor Yellow
+  Write-Host '  MISSING: answer n below and describe exactly what you saw. Do' -ForegroundColor Yellow
+  Write-Host '  NOT place anything. The symptom is the evidence this window is' -ForegroundColor Yellow
+  Write-Host '  for; a guess about it is worth nothing.' -ForegroundColor Yellow
   Write-Host ''
   Write-Host '  DO NOT press "Save Draft" - that is POST /versions and is NOT' -ForegroundColor Yellow
   Write-Host '  authorized. Do not place anything else, move or delete anything.' -ForegroundColor Yellow
@@ -1861,6 +1903,30 @@ Step 'failsafe armed'
   Write-Host "  $($expiry.AddMinutes(-10).ToString('HH:mm:ss')) rather than race it." -ForegroundColor Yellow
   Write-Host '==================================================' -ForegroundColor Green
   Write-Host ''
+  # Step 2 and steps 4-6 are asked BEFORE the placement question, so a missing
+  # Editor, tile, control or lane is recorded as its own symptom instead of
+  # arriving as a bare 'n' with no located cause (draft amendment 14.10).
+  # Every answer but 'y' still hard-stops, exactly as before.
+  $loaded = Read-Host 'Did the Editor itself load, with the timeline and the media panel? (y/n)'
+  if ($loaded -ne 'y') {
+    $sym = Read-Host 'What did the page show instead? (one line, for the record)'
+    Rec "operator: the Editor did not load. Symptom: $(Scrub $sym)"
+    Die "the Editor did not load for the operator; symptom recorded: $(Scrub $sym)"
+  }
+  $seen = Read-Host "Is the tile `"Beat $BEAT . line $($LINE_INDEX + 1)`" / `"Approved take`" visible in Assets > All, or under Audio? (y/n)"
+  if ($seen -ne 'y') {
+    $sym = Read-Host 'What was on the Assets > All and Audio tabs instead? (one line, incl. the Audio (n) count)'
+    Rec "operator: the approved-take tile was NOT visible. Symptom: $(Scrub $sym)"
+    Die "the approved-take tile was not visible to the operator; symptom recorded: $(Scrub $sym)"
+  }
+  $ctrl = Read-Host 'Are BOTH the DIALOGUE lane and a placement control (+ or drag) present? (y/n)'
+  if ($ctrl -ne 'y') {
+    $sym = Read-Host 'Which was missing, the lane or the control, and what did you see? (one line)'
+    Rec "operator: the lane or the placement control was missing. Symptom: $(Scrub $sym)"
+    Die "the Dialogue lane or the placement control was missing; symptom recorded: $(Scrub $sym)"
+  }
+  Rec 'operator: Editor loaded in a new tab; the approved-take tile, the Dialogue lane and a placement control were all visible'
+  Step 'operator confirmed the Editor, the tile, the lane and the control'
   $placed = Read-Host 'Was the line placed in the Dialogue lane? (y/n)'
   if ($placed -ne 'y') { Die "operator answered '$placed' to the placement step; nothing further is attempted" }
   $lane = Read-Host 'Did it land in the DIALOGUE lane specifically? (y/n)'
@@ -2375,10 +2441,28 @@ fi
   Write-Host "   retained one-gate timer $RETAINED_UNIT.timer listed      : $fsRet"
   Write-Host "   probe units listed at verification                       : $(if ($null -eq $probeLeft) { '(not measured)' } else { $probeLeft })"
   Write-Host "   initial edit_revision  : $($script:RevBefore)"
-  Write-Host "   final edit_revision    : $($script:RevAfter)"
-  Write-Host "   placement item_id      : $($script:ItemId)"
-  Write-Host "   placement retained     : yes (authorized; for a future E2)"
-  Write-Host "   soft-delete route      : DELETE $ApiBase/episodes/$EPISODE_ID/edit/dialogue/$($script:ItemId)"
+  # These four lines are printed ONLY on actual successful placement evidence
+  # (Evoni, "Voice UI Audit Decision", 2026-12-08). They used to print
+  # unconditionally: "placement retained : yes" is a standing statement of
+  # POLICY -- that a placement, once made, is not cleaned up -- and in a window
+  # that placed nothing it read as a record of a placement that never happened,
+  # beside an empty item_id and a soft-delete URL ending in nothing (draft
+  # amendment 14.7). The evidence is what A6 measured and validated and
+  # nothing weaker: a uuid item_id (NeedUuid) and an integer final revision
+  # (NeedInt), neither of which is set unless exactly one placement was found.
+  $placementProven = ((Measured $script:ItemId) -and (Measured $script:RevAfter))
+  if ($placementProven) {
+    Write-Host "   final edit_revision    : $($script:RevAfter)"
+    Write-Host "   placement item_id      : $($script:ItemId)"
+    Write-Host "   placement retained     : yes (authorized; for a future E2)"
+    Write-Host "   soft-delete route      : DELETE $ApiBase/episodes/$EPISODE_ID/edit/dialogue/$($script:ItemId)"
+  }
+  else {
+    Write-Host "   final edit_revision    : NOT PERFORMED (nothing was placed)"
+    Write-Host "   placement item_id      : NOT PERFORMED (nothing was placed)"
+    Write-Host "   placement retained     : NOT PERFORMED (nothing was placed, so nothing is retained)"
+    Write-Host "   soft-delete route      : NOT PERFORMED (there is no placement to remove)"
+  }
   Write-Host "   this window's failsafe : $FAILSAFE_PATH (root:root 700, not deleted)"
   Write-Host "   retained E1 failsafe   : $RETAINED_FAILSAFE (untouched)"
   Write-Host "   retained E1 backup     : $RETAINED_BACKUP (untouched)"

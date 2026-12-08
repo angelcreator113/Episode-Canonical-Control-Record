@@ -475,6 +475,71 @@ Case 'AP18 a failed precheck stops the window and arms nothing' {
   if ($tail -notmatch 'Die "credential precheck') { throw 'a failed precheck does not stop the window' }
   return $true }
 
+# --- OP: the operator step, rewritten under the Voice UI Audit Decision -----
+# These are structural: they read the shipped window script. The operator step
+# cannot be exercised without a human at a browser, so what IS checkable is
+# that the instructions name the two real locations, that the three new
+# symptom gates sit BEFORE the placement question, and that the report cannot
+# claim a placement it did not measure.
+
+Case 'OP1 the operator step names the new tab and both real take locations' {
+  $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
+  $at = $txt.IndexOf('================= OPERATOR STEP ==================')
+  if ($at -lt 0) { throw 'the OPERATOR STEP banner is gone' }
+  $len = 4000
+  if (($at + $len) -gt $txt.Length) { $len = $txt.Length - $at }
+  $blk = $txt.Substring($at, $len)
+  foreach ($m in @('NEW browser tab', 'ASSETS tab', 'ALL', 'Approved take',
+                   'AUDIO tab', 'Dialogue: approved takes', 'DIALOGUE lane',
+                   'placement control')) {
+    if ($blk -cnotmatch [regex]::Escape($m)) { throw "the operator step no longer says: $m" }
+  }
+  # the old wording named a place that does not exist in the Editor
+  if ($blk -cmatch 'Voice tab') { throw 'the operator step points at a Voice tab, which the Editor does not have' }
+  return $true }
+
+Case 'OP2 the three symptom gates come BEFORE the placement question' {
+  $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
+  $placed = $txt.IndexOf("$" + "placed = Read-Host 'Was the line placed in the Dialogue lane?")
+  if ($placed -lt 0) { throw 'the placement question is gone' }
+  foreach ($g in @("$" + "loaded = Read-Host", "$" + "seen = Read-Host", "$" + "ctrl = Read-Host")) {
+    $at = $txt.IndexOf($g)
+    if ($at -lt 0)       { throw "operator gate missing: $g" }
+    if ($at -gt $placed) { throw "operator gate '$g' is asked AFTER the placement question" }
+  }
+  return $true }
+
+Case 'OP3 each symptom gate records the symptom, scrubs it, and stops' {
+  $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
+  foreach ($g in @("$" + "loaded", "$" + "seen", "$" + "ctrl")) {
+    $at = $txt.IndexOf($g + ' = Read-Host')
+    $len = 700
+    if (($at + $len) -gt $txt.Length) { $len = $txt.Length - $at }
+    $blk = $txt.Substring($at, $len)
+    if ($blk -cnotmatch ([regex]::Escape($g) + ' -ne ' + [regex]::Escape("'y'"))) { throw "$g is not compared against 'y'" }
+    if ($blk -cnotmatch 'Rec "operator:')       { throw "$g does not record the symptom" }
+    if ($blk -cnotmatch 'Symptom: \$\(Scrub ')  { throw "$g records a symptom that is not scrubbed" }
+    if ($blk -cnotmatch 'Die ')                 { throw "$g does not stop the window" }
+  }
+  return $true }
+
+Case 'OP4 the placement report lines are gated on measured placement evidence' {
+  $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
+  if ($txt -cnotmatch '\$placementProven = \(\(Measured \$script:ItemId\) -and \(Measured \$script:RevAfter\)\)') {
+    throw 'the report no longer derives placementProven from the two measured values'
+  }
+  $at = $txt.IndexOf("$" + "placementProven = ")
+  $len = 1400
+  if (($at + $len) -gt $txt.Length) { $len = $txt.Length - $at }
+  $blk = $txt.Substring($at, $len)
+  if ($blk -cnotmatch 'if \(\$placementProven\) \{') { throw 'the four lines are not inside if ($placementProven)' }
+  # the policy sentence must exist only on the proven branch
+  $yes = ([regex]::Matches($txt, [regex]::Escape('placement retained     : yes'))).Count
+  if ($yes -ne 1) { throw "'placement retained : yes' appears $yes times; it must appear once, on the proven branch" }
+  $nots = ([regex]::Matches($blk, 'NOT PERFORMED')).Count
+  if ($nots -lt 4) { throw "only $nots NOT PERFORMED lines on the unproven branch; all four must print it" }
+  return $true }
+
 # ---------------------------------------------------------------------------
 Write-Host ''
 Write-Host "passed $($script:pass), failed $($script:fail)" -ForegroundColor $(if ($script:fail -eq 0) { 'Green' } else { 'Red' })
