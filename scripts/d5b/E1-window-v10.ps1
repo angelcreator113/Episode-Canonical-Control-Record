@@ -344,8 +344,23 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # stays in drafts. Return this constant to $false in a separate tracked commit
 # after closure. Phase 1C remains NO-GO pending measured placement, playback
 # and restoration.
-# AUTHORIZED, armed: Evoni, "Fifth Attended E1 Window Authorization", 2026-12-08.
-$AUTHORIZED_TO_RUN = $true
+# SPENT, the fifth window: it ran on 2026-12-08 and closed WITHOUT placing
+# anything. Everything up to the operator step passed -- the precheck
+# CONFIRMED ADMIN before any write, the wrapper was written and proven by a
+# timer firing with no client attached, the failsafe armed 20:48:09 UTC for
+# 21:48:09, both gates opened on one dev.env change and one episode-api
+# restart (37 -> 38), A1 found the approved take playable and signed for 900s
+# with zero held, A2 recorded edit_revision 0 with zero placements and the
+# take playable=True state=current, and A3 found dialogue_unplaced for beat 1
+# line 0. The BROWSER ALSO REACHED THE EDITOR this time: the prerequisites
+# block did its job and the fourth window's sign-in defect did not recur.
+# The window then died at the FIRST symptom gate on an OPERATOR TYPO -- 'yy'
+# was typed instead of 'y', and the gate compared -ne 'y', so a double
+# keystroke was read as "the Editor did not load". It had loaded. Nothing was
+# placed and playback was not tested. Draft section 23 holds the measurements
+# and the gate defect. That authorization is spent; no further window is
+# authorized by it.
+$AUTHORIZED_TO_RUN = $false
 
 # Belt and braces: a leftover PENDING hash is also a hard stop, so a partially
 # updated copy of this file cannot run either.
