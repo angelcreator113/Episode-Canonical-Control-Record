@@ -159,7 +159,14 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # file depends on this constant's value; flipping it is one deliberate edit,
 # visible in a diff.
 #
-# AUTHORIZED. Evoni, "Authorize the attended two-gate E1 test" (2026-12-08),
+# DISARMED again 2026-12-08 after the attended window ran and rolled itself
+# back. The window's authorization is spent; a second window needs a new one.
+# Do NOT re-arm before the enable body's unsatisfiable /proc assertion is
+# fixed: as it stands the window CANNOT confirm enablement and will always
+# roll back, costing two more episode-api restarts for nothing.
+#
+# The authorization this file ran under, for the record:
+# AUTHORIZED (SPENT). Evoni, "Authorize the attended two-gate E1 test" (2026-12-08),
 # following her GO-CONDITIONAL assessment of the same date and the
 # pre-execution baseline probe recorded in the draft amendment section 7
 # (10 PASS, 0 FAIL, 0 NOT CONFIRMED; SSM 764b294d-4001-4b94-bfab-7f759962e06e).
@@ -168,7 +175,7 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # restore both gates. It does NOT cover POST /versions, a second placement, E2,
 # voice generation, a deploy, or any second run. Re-authorization is required
 # for another window: set this back to $false once the window has closed.
-$AUTHORIZED_TO_RUN = $true
+$AUTHORIZED_TO_RUN = $false
 
 # Belt and braces: a leftover PENDING hash is also a hard stop, so a partially
 # updated copy of this file cannot run either.
