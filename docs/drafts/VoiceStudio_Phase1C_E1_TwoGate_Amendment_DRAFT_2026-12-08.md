@@ -1405,3 +1405,174 @@ nothing else in any script** — and it would now be proved, or refused, before
 the window writes anything at all.
 
 Phase 1C remains **NO-GO**.
+
+---
+
+# §14 The attended window of 2026-12-08 17:3x-17:4x UTC — the precheck worked; **the placement did not happen**
+
+Authorized by Evoni, **"Prime Studios — E1 Attended Test Authorization"**
+(2026-12-08), armed at `8be9a2aa4`, disarmed at `e3bff026c`.
+
+## §14.1 The headline, stated plainly
+
+**E1 is still unproven.** The operator answered `n` at the placement step, so
+**no dialogue was placed** and **audible playback was NOT tested**. Nothing in
+this window licenses a claim about the Editor's placement or playback
+behaviour.
+
+What *was* proven is the thing this window was prepared for: the credential is
+now validated **before** the box is touched.
+
+## §14.2 Pre-arming verification on the laptop
+
+`E1-window-v10.ps1` SHA-256 `38B660AAA5130B9EEFA48645E935D2FF6254C8C76DD347E4B72C2B25A3F9569D`
+as predicted, `PARSE: OK`, **89/0** decision tests, **80/0** payload tests with
+`AUTHORIZED_TO_RUN : $true` and `A5` passing.
+
+`A5` passing is not incidental. My first spelling of the authorization note ran
+past the 1600 characters `A5` inspects above the constant, and the only other
+occurrence of the word was lowercase, which `-cnotmatch 'AUTHORIZED'` rejects.
+**The armed script would have failed its own arming-gate test.** The Python
+mirror caught it before the commit; the note now ends with a one-line
+`AUTHORIZED, armed: Evoni, …, 2026-12-08.` immediately above the constant.
+Fourth entry in the §10.3 pattern: found by running a check, not by reading.
+
+## §14.3 **The early precheck did its job**
+
+```
+== PRECHECK  the token is accepted AND carries ADMIN (before anything is written)
+   GET /shows                      -> 200 (2xx)
+       requireAuth ONLY: acceptance by the verifier, NOT ADMIN membership
+   GET /admin/rate-limit-refusals -> 200 (2xx)
+       requireAuth + authorize(['ADMIN']): the authorization decision
+  REC: token precheck: confirmed -- ADMIN confirmed: the ADMIN-protected GET
+       returned 200 through requireAuth + authorize(['ADMIN']); GET /shows answered 200
+  ok: ADMIN credential confirmed before any write
+```
+
+It ran **after** PHASES 0-3 and **before** PHASE 4, exactly where §13.3 placed
+it: no wrapper file, no probe timer, no failsafe, no `dev.env` change, no
+restart had happened. Token length 1155, never printed. Had this token been
+stale like §12's, the window would have ended there having written nothing —
+against §12's cost of one arming, one `dev.env` write and two restarts.
+
+The design point held under live conditions: `/shows` answered **200**, which
+on its own proves only that the verifier accepted the token. ADMIN was decided
+by the `authorize(['ADMIN'])` route, as Evoni required.
+
+## §14.4 The ten SSM calls
+
+| # | purpose | command id |
+|---|---|---|
+| 1 | P1-P4, F1-F3, systemd, revision (read only) | `0286efac-e76b-42f2-9917-95be56eb0b09` |
+| 2 | S1-S5 fixture state (read only) | `ff6da96f-1585-471e-bc13-efbd3f55cd0b` |
+| 3 | write the failsafe wrapper | `8973c97c-58ce-4466-80e4-3f9c10b3efee` |
+| 4 | arm two transient probe units | `cba8e44d-ad8b-4b97-9d06-3433ddeb1356` |
+| 5 | read the probe journal | `cde50cf1-6823-4c24-ae0d-d252f80b048f` |
+| 6 | arm the 60-minute failsafe | `70cb0a87-f5c5-4172-a464-61f983f34677` |
+| 7 | enable both gates | `b27c7335-c577-422f-b4f0-adaf62d46ecd` |
+| 8 | `restore2.sh` | `28641a36-2717-4242-9f71-bcef22d644a3` |
+| 9 | verify restoration | `7cb303c1-…-23a73d3c987d` — **partially transcribed**; the full id is in the operator's console output, which is authoritative. It is not reproduced in full here rather than guess the middle groups. |
+| 10 | clear the failsafe | `f06d42f1-4e0f-44c2-b136-49510a1aaa39` |
+
+## §14.5 Enablement — third successful two-gate open
+
+One `dev.env` write, one restart, the payload's own acceptance block satisfied:
+`TWOGATE-RESULT=BOTH-OPEN-AWAITING-TOKEN-TESTS`, `SCRIPT-RC=0`. Both gates
+transitioned from `404` + their own codes to `401 AUTH_REQUIRED` unauthenticated,
+and answered `200` as ADMIN. `episode-api` 33 → 34, pid 373063 → 374315.
+`app.env` sha `8083256607b4…` identical before and after. `episode-worker`
+online with 1 restart throughout; `episode-voice-worker` absent;
+`GENERATION_WORKER_ENABLED` and `VOICE_FROM_FOOTAGE` absent from both files.
+
+The failsafe was armed 17:39:39 UTC, expiring 18:39:39 UTC, with
+`PROBE-UNITS|0` at arming. The probe journal shows both the previous window's
+16:54:21 entries and this window's 17:38:31 entries — the probe units are
+transient and the journal retains both; that is not an anomaly.
+
+## §14.6 What the API reported with the gates open
+
+- **A1** `GET /voice-studio/:ep/playable`: `script_revision sr1-2c235705c772…`,
+  **1 playable take, 0 held**, approval `cee9ba74-…`, source
+  `2f7450bb-…` / sha256 `72ec9529…` matching the window-5 record, `audio_url`
+  signed `X-Amz-Expires=900` (present, not printed).
+- **A2** `GET /episodes/:ep/edit`: `edit_revision 0`, 0 timeline items, **0
+  dialogue placements**, 1 `voiceTakes` entry with `playable=True`,
+  `state=current`, empty `reason`, beat 1 line 0.
+- **A3** `GET /episodes/:ep/edit/findings`: `ready=False`, blocking 15,
+  warning 0 — fourteen `scene_missing` (beats 1-14) plus
+  **`dialogue_unplaced` for beat 1 line 0**, and no `dialogue_take_not_current`.
+  The `scene_missing` findings are expected on this synthetic episode and are
+  not asserted on.
+
+So the system's own answer, up to the moment of placement, was that the
+approved take was playable and the line was waiting to be placed. The script
+stopped at the operator prompt; **no `POST /dialogue` was ever issued.**
+
+## §14.7 Two lines of the final report that must not be misread
+
+The template prints, unconditionally:
+
+```
+   placement item_id      : 
+   placement retained     : yes (authorized; for a future E2)
+   soft-delete route      : DELETE .../edit/dialogue/
+   final edit_revision    : 
+```
+
+`placement retained : yes` is a **standing statement of policy** — that a
+placement, if made, is not cleaned up — and not a measurement that one exists.
+`item_id`, `final edit_revision` and the soft-delete id are empty because the
+script stopped before any placement or any second read. The measured facts are
+S4's `0` placements beforehand and no `POST` in the transcript. **No row was
+written.** This wording should be tightened before a next window so the report
+cannot be read as recording a placement that did not occur.
+
+## §14.8 Restoration — complete, every assertion passed
+
+`RESTORE2-RESULT=DISABLED-CONFIRMED`, `SCRIPT-RC=0`.
+
+- Both flag lines removed in one in-place edit; `dev.env` **19 lines, diff
+  against the two-gate backup empty**, owner/mode `ubuntu:ubuntu 600`,
+  fingerprint `f4840e3b…` → `f4840e3b…`.
+- `episode-api` restarted once more, 34 → 35, pid 374315 → 374547.
+- Both gates independently confirmed shut over HTTP: `AFTER-VS|404|VOICE_STUDIO_OFF`,
+  `AFTER-EE|404|EPISODE_EDIT_OFF`, unauthenticated **and** as ADMIN, plus
+  `/voice-studio/status` 404 and the `/api/v1/shows` 401 guard.
+- `app.env` unchanged. `episode-worker` online/1, `episode-voice-worker`
+  absent, worker still reports generation disabled.
+- **Restart accounting: `+2, accounted for (window accounts for 2..2)`**, with
+  its working printed: the enable payload's restart and `restore2.sh`'s. 33 at
+  preflight, 35 at verification.
+- The `/proc` line is labelled informational and is explicitly noted as unable
+  to fail — the §8.4 regression stays fixed.
+
+**The failsafe cleared itself**, because every restoration assertion passed:
+`CLEAR-LOADSTATE|not-found`, timer and service `inactive`,
+`CLEAR-NEXT-MONO|infinity`, `CLEAR-ARMED-COUNT|0`, with the wrapper file
+retained (`-rwx------ root root 3984`). No timer is live or pending.
+
+## §14.9 Residue and status
+
+Left on the box, deliberately: `dev.env.pre-d5b-twogate` and
+`/root/d5b-e1-twogate-failsafe.sh` (3984 bytes, sha `05d4dc1d…`) — so the
+collision will recur on any next attempt and a `.w3` relocation would be
+needed, `RELOCATE-w2-v1.ps1` being the template. `.w1`, `.w2` and both Stage A
+artefacts are untouched.
+
+NOT PERFORMED: the dialogue placement, audible playback, Save Draft /
+`POST /versions`, E2, voice generation, any fixture change, any deployment.
+
+`$AUTHORIZED_TO_RUN` is `$false` (`e3bff026c`), disarmed immediately after
+closure. This authorization is spent and expressly covers no further attempt.
+
+## §14.10 The one thing this window cannot tell us
+
+The script records the operator's answer, not the reason for it. Why the
+placement did not happen — the tile absent, the lane not accepting the drop,
+an error in the Editor, a deliberate stop, or something else — is **not
+measured anywhere in this transcript** and must not be inferred. Until it is
+stated, the defect (if any) is unlocated, and no fix, and no further window,
+should be designed on a guess.
+
+Phase 1C remains **NO-GO**.
