@@ -2329,3 +2329,133 @@ wrapper at `/root/d5b-e1-twogate-failsafe.sh` and the two-gate backup the restor
 "still present". A **`.w4` relocation is owed before any further window**, prepared the way `.w3`
 was, with the `.w3` pair joining the retained set and the wrapper pin re-derived from
 `$UNCOND2_CMD`.
+
+## §21 The `.w4` relocation, prepared offline
+
+Evoni, "Fourth E1 Restoration Accepted and .w4 Preparation Approved" (2026-12-08), Priority 2:
+prepare the `.w4` relocation **offline only**, using the reviewed `.w3` procedure as the reference.
+`scripts/d5b/RELOCATE-w4-v1.ps1`, 777 lines. **No SSM call was made and nothing on the server was
+touched in preparing it.**
+
+### §21.1 What it is
+
+`RELOCATE-w3-v1.ps1` with the two destinations moved from `.w3` to `.w4`, the `.w3` pair added to
+the retained set, the wrapper pin re-derived, two new conditions and one rewritten one. Each of
+Evoni's bullets, and where it lives:
+
+| Her requirement | Where it is met |
+|---|---|
+| Preserve both original Stage A artefacts | `$RETAINED_BACKUP` / `$RETAINED_FAILSAFE`; read before, asserted present, named in the interlock's forbidden-rename list |
+| Preserve `.w1`, `.w2` and `.w3` pairs unchanged | three `Cond`s before the move; `$w1Kept -and $w2Kept -and $w3Kept` in the closing verdict, each judged against **this run's own** pre-move hash and metadata, not a remembered constant |
+| Exact `.w4` destination names | `$DST_B` / `$DST_F`, re-asserted as literals inside the move payload (`^BW=<literal>$`) |
+| Fail if either destination is occupied | `Cond 'both .w4 destinations do NOT exist'` in PowerShell, **and again** `test ! -e "$BW" || stop` inside the payload, which aborts with `MOVE-RESULT=ABORTED-NO-CHANGE` |
+| Derive and verify the failsafe hash from `$UNCOND2_CMD` | `$REC_F4_SHA` / `$REC_F4_SIZE`, re-derived below; compared to the measured source in a `Cond` |
+| Live backup matches the restored `dev.env` baseline | **new** `Cond 'the live backup IS the restored dev.env baseline, byte for byte'` |
+| Both gates disabled, no live or pending failsafe | `Cond 'both feature gates disabled'` (404 + each gate's own code) and `TimerQuiet` on both units, which treats an unreadable value as NOT CONFIRMED, never as quiet |
+| Preserve hashes, ownership, permissions, sizes, mtimes | the payload records `sha256`, `%U:%G|%a|%s` and `%y` before and after each rename and `stop`s on any difference |
+| LF/CRLF tests, positive and negative controls, mutation checks | §21.3 |
+
+### §21.2 The two new assertions, and why
+
+**The live backup must BE the restored baseline.** The `.w3` version proved the backup was
+byte-identical to `dev.env`; it did not prove *which file that is*. The new condition requires the
+backup's plain `sha256` to equal `$REC_FP` = `f4840e3b…8612` — the value §19.1 verified from the
+restore's own empty diff — and requires both flag counts in `dev.env` to be `0`, because that
+equality holds only while the flag-stripped fingerprint is taken over the whole file. A relocation
+attempted with a gate still open now fails here instead of silently filing a half-open `dev.env` as
+the baseline.
+
+**Distinctness is counted, not spelled out.** The `.w3` script wrote fourteen `-cne` comparisons by
+hand for six paths. Twelve paths need sixty-six, which is exactly how a missing one hides. The
+`.w4` script sorts the twelve constants `-CaseSensitive -Unique` and requires twelve distinct
+strings, asserts separately that no destination equals a retained path, and asserts that the two
+**sources carry no `.wN` suffix at all** — so a half-edited copy of this script cannot rename a
+retained artefact even if someone edits a destination into a source.
+
+**The wrapper pin, re-derived on 2026-12-08, not remembered.** `E1-window-v10.ps1` PHASE 4 writes
+the wrapper as `$b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($UNCOND_CMD))`
+piped through `printf %s … | base64 -d`, so the file's bytes **are** the ASCII bytes of
+`$UNCOND2_CMD` and `sha256` of that constant is the file's `sha256` by construction. Re-derived
+from the shipped constant:
+
+```
+size  : 3984
+sha256: 05d4dc1d80c1ca5d2be5e1d5ba708efb4132657f2d4ba215cfd9c2f3f1d2561c
+```
+
+Unchanged from the `.w2` and `.w3` runs, because the third and fourth windows ran the same payload,
+and corroborated independently by the fourth window's own clear call, which listed the retained
+file as `-rwx------ 1 root root 3984 Dec  8 19:30`. The constant is cited by **name**, never by
+line: it has now moved three times (1125 → 1169 → 1246). The mirror reads the pin **out of** the
+script and compares it to the derivation, so a wrong constant fails even if its literal text was
+never listed in a test.
+
+### §21.3 Offline evidence
+
+`check_relocate_w4.py` mirrors the interlock and the assessment and runs from the repo root.
+**153 checks, 0 failures.** It covers: both payloads parsing under `bash -n`; all 48 forbidden
+substrings against both payloads; the redirection, `rm`, `curl`, `systemctl`-read-only and
+whole-command `as()` rules; exactly two renames in the move payload and none in the read-only one;
+each of the four path literals anchored; all eight retained names forbidden as rename targets;
+every `stop` guard present in the payload; all six retained `.wN` reads emitted, grabbed before
+and after, and compared to this run's own measurements; the pin derived; the baseline condition;
+twelve distinct path constants; and that no other file in the repository references the script.
+
+**LF/CRLF.** The file is LF here and CRLF in the Windows tree (`.gitattributes` has `* text=auto`).
+The mirror asserts the script normalises `` `r`n `` and `` `r `` to `` `n `` before every rule and that
+the SSM sender strips CR before sending, then proves the point both ways: a CRLF copy of the move
+payload still parses as shell and still matches every anchored path rule **after** normalisation,
+and **without** it defeats all four at once. That is the bug that cost a run of the `.w2` script and
+was silent in one rule.
+
+**Mutation checks: 22 applied to the real script, 22 caught.**
+
+```
+CAUGHT   a destination retargeted at the .w3 artefact
+CAUGHT   the MOVE payload still writing .w3
+CAUGHT   a MOVE destination pointed at dev.env itself
+CAUGHT   a third rename smuggled into MOVE
+CAUGHT   a copy added to the read-only payload
+CAUGHT   a restart added to the read-only payload
+CAUGHT   an rm of a real file added to MOVE
+CAUGHT   the destination-absent guard removed
+CAUGHT   the hash-preservation check removed
+CAUGHT   the mtime-preservation check removed
+CAUGHT   the wrapper pin drifted by one nibble
+CAUGHT   the wrapper size wrong
+CAUGHT   the baseline fingerprint drifted
+CAUGHT   the .w3 pair dropped from the retained set
+CAUGHT   the .w3 reads dropped from the payload
+CAUGHT   the .w3 preservation dropped from the closing verdict
+CAUGHT   the .w3 pair removed from the interlock forbid list
+CAUGHT   the restored-baseline condition weakened to ignore the flags
+CAUGHT   the line-ending normalisation removed
+CAUGHT   the CR strip removed from the SSM sender
+CAUGHT   distinctness no longer counted
+CAUGHT   a duplicate path constant
+
+mutations: 22, missed: 0
+```
+
+Four of those twenty-two first came back `SKIP(ambiguous 2)` rather than caught: their anchor text
+appears **twice** in the script, because the confirmation call is built as
+`$AFTER = $READ.Replace('echo READ-DONE', 'echo AFTER-DONE')` and the move payload repeats the same
+four path assignments the read payload makes. An ambiguous mutation proves nothing, so each was
+re-anchored on text unique to the payload it belongs to and then re-run. Recorded because a skipped
+mutation that reads as a pass is the same failure as a test that asserts a copy of itself beside
+itself (§17.1).
+
+`pslint.py`: *balanced; no PS7-only syntax; all strings and here-strings closed; ASCII only.*
+
+### §21.4 What is still owed, and what is not claimed
+
+- **`PARSE: OK` is NOT claimed.** No PowerShell runs in this session. Only
+  `powershell -ExecutionPolicy Bypass -File scripts\d5b\ps-parse-check.ps1 scripts\d5b\RELOCATE-w4-v1.ps1`
+  on the laptop proves PowerShell 5.1 parses what is written here, and the `.w2` run is the standing
+  reason that matters.
+- **Nothing has been run against the server.** The destinations are **expected** to be absent and
+  the sources **expected** to be present, from the fourth window's own restore and clear output —
+  expected, not measured. The script measures all four itself and refuses on any surprise.
+- Windows `Get-FileHash` for `RELOCATE-w4-v1.ps1` (CRLF):
+  `9AEE45FFEF2E3EBA36020D81CC0F8B28073FF0BF0D9B0EAEF011C822624E4CC9`.
+- `$AUTHORIZED_TO_RUN = $false` at `E1-window-v10.ps1:324`, unchanged by this work.
