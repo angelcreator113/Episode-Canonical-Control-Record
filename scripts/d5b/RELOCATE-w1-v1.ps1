@@ -104,7 +104,16 @@ $AS_OK = @('^pm2 jlist$',
            '^git -C .\S+. rev-parse HEAD$')
 
 function Interlock($payload, $allowMove) {
-  $scan = ([string]$payload).Replace('2>/dev/null', '').Replace('>/dev/null', '').Replace('2>&1', '')
+  # Line endings are normalised FIRST. This file is CRLF in a Windows working
+  # tree (.gitattributes has * text=auto), so a here-string's lines end "`r`n".
+  # In .NET multiline mode '$' matches only before a '`n', so an anchored rule
+  # such as '^B=<literal>$' CANNOT match a line ending "<literal>`r`n": the
+  # '`r' is an unconsumed character. That cost a run of this script -- and in
+  # the destination rule below the same bug was SILENT, because a pattern that
+  # never matches makes a foreach body that never executes, which reads as
+  # 'nothing forbidden found'. Every rule here now sees LF only.
+  $scan = ([string]$payload).Replace("`r`n", "`n").Replace("`r", "`n")
+  $scan = $scan.Replace('2>/dev/null', '').Replace('>/dev/null', '').Replace('2>&1', '')
 
   # Never, in any payload this script sends.
   foreach ($f in @('pm2 restart', 'pm2 stop', 'pm2 start', 'pm2 delete', 'pm2 reload',
