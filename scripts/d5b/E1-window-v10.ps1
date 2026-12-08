@@ -442,6 +442,37 @@ function Scrub($s) {
   return $t
 }
 function Die($m) { throw "STOP after '$($script:LastOk)': $(Scrub $m)" }
+
+# AskYN -- read a yes/no answer from the operator.
+#
+# The fifth window (2026-12-08) died at its first symptom gate because the
+# operator typed 'yy'. Every gate compared -ne 'y', so a double keystroke was
+# indistinguishable from "the Editor did not load" -- and it was NOT: the
+# Editor had loaded, the tile was on screen. An attended window was spent on a
+# keystroke, and worse, the amendment would have recorded a browser symptom
+# that never happened.
+#
+# The defect is that ONE comparison carried TWO different meanings: "the
+# operator reports a failure" and "the operator's answer was not understood".
+# Those must never be the same branch. Here:
+#   * 'y', 'Y', 'yes', 'YES', with any surrounding whitespace -> 'y'
+#   * 'n', 'N', 'no',  'NO',  with any surrounding whitespace -> 'n'
+#   * ANYTHING ELSE, including empty, re-asks. It is not an answer.
+# After $MaxTries unrecognised answers it throws a DISTINCT error naming the
+# attempts, so the transcript can never be read as a reported failure. It
+# fails closed -- it cannot return 'y' without the operator typing yes -- and
+# it is the only way these gates are read.
+function AskYN($prompt, $MaxTries) {
+  if ($null -eq $MaxTries -or [int]$MaxTries -lt 1) { $MaxTries = 3 }
+  for ($i = 1; $i -le [int]$MaxTries; $i++) {
+    $raw = Read-Host $prompt
+    $a = ([string]$raw).Trim().ToLowerInvariant()
+    if ($a -ceq 'y' -or $a -ceq 'yes') { return 'y' }
+    if ($a -ceq 'n' -or $a -ceq 'no')  { return 'n' }
+    Write-Host "   '$raw' is not an answer. Type y or n (yes or no). Attempt $i of $MaxTries." -ForegroundColor Yellow
+  }
+  Die "the operator gave no recognisable y/n answer in $MaxTries attempts; this is NOT a reported failure and NOTHING was placed"
+}
 function NeedUuid($v, $what) {
   if ($v -isnot [string] -or $v -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { Die "$what is not a uuid" }
   return $v
@@ -2027,33 +2058,35 @@ Step 'failsafe armed'
   # Step 2 and steps 4-6 are asked BEFORE the placement question, so a missing
   # Editor, tile, control or lane is recorded as its own symptom instead of
   # arriving as a bare 'n' with no located cause (draft amendment 14.10).
-  # Every answer but 'y' still hard-stops, exactly as before.
-  $loaded = Read-Host 'Did the Editor itself load, with the timeline and the media panel? (y/n)'
-  if ($loaded -ne 'y') {
+  # Every explicit 'n' still hard-stops, exactly as before. What changed after
+  # the fifth window is that an answer the script cannot READ ('yy', '', 'Y '
+  # ...) now re-asks instead of being counted as a reported failure: see AskYN.
+  $loaded = AskYN 'Did the Editor itself load, with the timeline and the media panel? (y/n)' 3
+  if ($loaded -cne 'y') {
     $sym = Read-Host 'Where did it send you (the address bar) and what did the page show? (one line)'
     Rec "operator: the Editor did not load. Symptom: $(Scrub $sym)"
     Die "the Editor did not load for the operator; symptom recorded: $(Scrub $sym)"
   }
-  $seen = Read-Host "Is the tile `"Beat $BEAT . line $($LINE_INDEX + 1)`" / `"Approved take`" visible in Assets > All, or under Audio? (y/n)"
-  if ($seen -ne 'y') {
+  $seen = AskYN "Is the tile `"Beat $BEAT . line $($LINE_INDEX + 1)`" / `"Approved take`" visible in Assets > All, or under Audio? (y/n)" 3
+  if ($seen -cne 'y') {
     $sym = Read-Host 'What was on the Assets > All and Audio tabs instead? (one line, incl. the Audio (n) count)'
     Rec "operator: the approved-take tile was NOT visible. Symptom: $(Scrub $sym)"
     Die "the approved-take tile was not visible to the operator; symptom recorded: $(Scrub $sym)"
   }
-  $ctrl = Read-Host 'Are BOTH the DIALOGUE lane and a placement control (+ or drag) present? (y/n)'
-  if ($ctrl -ne 'y') {
+  $ctrl = AskYN 'Are BOTH the DIALOGUE lane and a placement control (+ or drag) present? (y/n)' 3
+  if ($ctrl -cne 'y') {
     $sym = Read-Host 'Which was missing, the lane or the control, and what did you see? (one line)'
     Rec "operator: the lane or the placement control was missing. Symptom: $(Scrub $sym)"
     Die "the Dialogue lane or the placement control was missing; symptom recorded: $(Scrub $sym)"
   }
   Rec 'operator: Editor loaded in a new tab; the approved-take tile, the Dialogue lane and a placement control were all visible'
   Step 'operator confirmed the Editor, the tile, the lane and the control'
-  $placed = Read-Host 'Was the line placed in the Dialogue lane? (y/n)'
-  if ($placed -ne 'y') { Die "operator answered '$placed' to the placement step; nothing further is attempted" }
-  $lane = Read-Host 'Did it land in the DIALOGUE lane specifically? (y/n)'
-  if ($lane -ne 'y')   { Die "operator answered '$lane' to the dialogue-lane question" }
-  $heard = Read-Host "Was `"$EXPECT_WORDS`" audible at the placement? (y/n)"
-  if ($heard -ne 'y')  { Die "operator answered '$heard' to the audible-playback question" }
+  $placed = AskYN 'Was the line placed in the Dialogue lane? (y/n)' 3
+  if ($placed -cne 'y') { Die "operator answered '$placed' to the placement step; nothing further is attempted" }
+  $lane = AskYN 'Did it land in the DIALOGUE lane specifically? (y/n)' 3
+  if ($lane -cne 'y')   { Die "operator answered '$lane' to the dialogue-lane question" }
+  $heard = AskYN "Was `"$EXPECT_WORDS`" audible at the placement? (y/n)" 3
+  if ($heard -cne 'y')  { Die "operator answered '$heard' to the audible-playback question" }
   Rec 'operator: placed in the Dialogue lane = y; audible at the placement = y'
   Step 'operator confirmed placement and audible playback'
 

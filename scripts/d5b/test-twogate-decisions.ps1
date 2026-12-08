@@ -503,12 +503,12 @@ Case 'OP2 the three symptom gates come BEFORE the placement question' {
   # Single-quoted throughout: a PowerShell array literal binds + across the
   # commas, so @("$" + "a", "$" + "b") adds "$" to an ARRAY and stringifies it
   # into one element. Caught on the laptop, 2026-12-08.
-  $placed = $txt.IndexOf('$placed = Read-Host')
+  $placed = $txt.IndexOf('$placed = AskYN')
   if ($placed -lt 0) { throw 'the placement question is gone' }
-  if ($txt -cnotmatch "placed = Read-Host 'Was the line placed in the Dialogue lane") {
+  if ($txt -cnotmatch "placed = AskYN 'Was the line placed in the Dialogue lane") {
     throw 'the placement question no longer asks about the Dialogue lane'
   }
-  foreach ($g in @('$loaded = Read-Host', '$seen = Read-Host', '$ctrl = Read-Host')) {
+  foreach ($g in @('$loaded = AskYN', '$seen = AskYN', '$ctrl = AskYN')) {
     $at = $txt.IndexOf($g)
     if ($at -lt 0)       { throw "operator gate missing: $g" }
     if ($at -gt $placed) { throw "operator gate '$g' is asked AFTER the placement question" }
@@ -518,12 +518,12 @@ Case 'OP2 the three symptom gates come BEFORE the placement question' {
 Case 'OP3 each symptom gate records the symptom, scrubs it, and stops' {
   $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
   foreach ($g in @('$loaded', '$seen', '$ctrl')) {
-    $at = $txt.IndexOf($g + ' = Read-Host')
+    $at = $txt.IndexOf($g + ' = AskYN')
     if ($at -lt 0) { throw "operator gate missing: $g" }
     $len = 700
     if (($at + $len) -gt $txt.Length) { $len = $txt.Length - $at }
     $blk = $txt.Substring($at, $len)
-    if ($blk -cnotmatch ([regex]::Escape($g) + " -ne 'y'")) { throw "$g is not compared against 'y'" }
+    if ($blk -cnotmatch ([regex]::Escape($g) + " -cne 'y'")) { throw "$g is not compared case-sensitively against 'y'" }
     if ($blk -cnotmatch 'Rec "operator:')       { throw "$g does not record the symptom" }
     if ($blk -cnotmatch 'Symptom: \$\(Scrub ')  { throw "$g records a symptom that is not scrubbed" }
     if ($blk -cnotmatch 'Die ')                 { throw "$g does not stop the window" }
@@ -581,6 +581,96 @@ Case 'OP5 the browser prerequisites are stated before anything is measured, and 
   if ($txt -cnotmatch "Read-Host 'Where did it send you \(the address bar\) and what did the page show") {
     throw 'the first symptom gate no longer asks where the redirect went'
   }
+  return $true }
+
+Case 'OP6 every y/n gate is read through AskYN, and no gate reads one raw' {
+  $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
+  if ($txt -cnotmatch '(?m)^function AskYN\(\$prompt, \$MaxTries\) \{') { throw 'AskYN is gone' }
+  # all six gates go through it
+  foreach ($g in @('$loaded', '$seen', '$ctrl', '$placed', '$lane', '$heard')) {
+    if ($txt -cnotmatch ([regex]::Escape($g) + ' = AskYN ')) { throw "$g is not read through AskYN" }
+    if ($txt -cmatch ([regex]::Escape($g) + ' = Read-Host')) { throw "$g still reads a raw Read-Host" }
+  }
+  # NO y/n question anywhere is asked with a bare Read-Host. The three symptom
+  # prompts and the token prompt are free text, not y/n, and stay Read-Host.
+  foreach ($line in ($txt -split "`n")) {
+    if ($line -cnotmatch 'Read-Host') { continue }
+    if ($line -cmatch '\(y/n\)') { throw "a y/n question is asked with a raw Read-Host: $($line.Trim())" }
+  }
+  # and the only Read-Host inside AskYN is the one it wraps
+  $at = $txt.IndexOf('function AskYN(')
+  $end = $txt.IndexOf("`n}", $at)
+  if ($end -lt 0) { throw 'AskYN has no closing brace at column 0' }
+  $fn = $txt.Substring($at, $end - $at)
+  if (([regex]::Matches($fn, 'Read-Host')).Count -ne 1) { throw 'AskYN does not read exactly once per attempt' }
+  if ($fn -cnotmatch 'Die ') { throw 'AskYN does not fail closed after its attempts' }
+  return $true }
+
+Case 'OP7 AskYN behaviour: only yes is yes, only no is no, anything else re-asks' {
+  # BEHAVIOURAL, not textual: the real function is extracted from the shipped
+  # file and run, with Read-Host and Die shadowed by local functions. A
+  # function definition takes precedence over a cmdlet in PowerShell command
+  # resolution, so the real AskYN body reads the queue below.
+  $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
+  $at = $txt.IndexOf('function AskYN(')
+  if ($at -lt 0) { throw 'AskYN is gone' }
+  $end = $txt.IndexOf("`n}", $at)
+  if ($end -lt 0) { throw 'AskYN has no closing brace at column 0' }
+  $src = $txt.Substring($at, ($end - $at) + 2)
+  $script:Q = New-Object System.Collections.Queue
+  $script:Asked = 0
+  function Read-Host { param([Parameter(Position=0)]$Prompt, [switch]$AsSecureString)
+    $script:Asked++
+    if ($script:Q.Count -eq 0) { throw 'AskYN asked for more input than the case supplied' }
+    return $script:Q.Dequeue() }
+  function Die($m) { throw "DIED: $m" }
+  function Write-Host { param([Parameter(ValueFromRemainingArguments=$true)]$a) }
+  Invoke-Expression $src
+
+  # 1. the answers that MUST mean yes, including the whitespace and case that
+  #    a tired operator produces at 16:40 local
+  foreach ($yes in @('y', 'Y', 'yes', 'YES', 'Yes', ' y', 'y ', '  yes  ')) {
+    $script:Q = New-Object System.Collections.Queue; $script:Q.Enqueue($yes)
+    $got = AskYN 'q' 3
+    if ($got -cne 'y') { throw "'$yes' was not read as yes (got '$got')" }
+  }
+  # 2. the answers that MUST mean no -- and ONLY these
+  foreach ($no in @('n', 'N', 'no', 'NO', ' n ')) {
+    $script:Q = New-Object System.Collections.Queue; $script:Q.Enqueue($no)
+    $got = AskYN 'q' 3
+    if ($got -cne 'n') { throw "'$no' was not read as no (got '$got')" }
+  }
+  # 3. THE FIFTH WINDOW'S DEFECT: 'yy' is not an answer. It must NOT be read
+  #    as no, and it must NOT be read as yes. It must re-ask.
+  $script:Q = New-Object System.Collections.Queue
+  $script:Q.Enqueue('yy'); $script:Q.Enqueue('y')
+  $script:Asked = 0
+  $got = AskYN 'q' 3
+  if ($got -cne 'y')     { throw "after 'yy' then 'y' the answer was '$got', not yes" }
+  if ($script:Asked -ne 2) { throw "'yy' did not re-ask: the prompt ran $($script:Asked) time(s)" }
+  # 4. the other unreadable answers re-ask too, and an empty line is one
+  foreach ($junk in @('', ' ', 'yy', 'nn', 'yep', 'ok', 'Y!', '1')) {
+    $script:Q = New-Object System.Collections.Queue
+    $script:Q.Enqueue($junk); $script:Q.Enqueue('n')
+    $script:Asked = 0
+    $got = AskYN 'q' 3
+    if ($got -cne 'n')       { throw "'$junk' then 'n' gave '$got'" }
+    if ($script:Asked -ne 2) { throw "'$junk' was accepted as an answer instead of re-asking" }
+  }
+  # 5. it fails CLOSED, and the failure is distinguishable from a reported 'n'
+  $script:Q = New-Object System.Collections.Queue
+  'yy','yy','yy' | ForEach-Object { $script:Q.Enqueue($_) }
+  $threw = $false; $msg = ''
+  try { [void](AskYN 'q' 3) } catch { $threw = $true; $msg = [string]$_ }
+  if (-not $threw) { throw 'three unreadable answers did not stop the window' }
+  if ($msg -cnotmatch 'NOT a reported failure') { throw "the give-up message does not distinguish itself from a reported failure: $msg" }
+  if ($msg -cnotmatch 'NOTHING was placed')     { throw 'the give-up message does not say nothing was placed' }
+  # 6. it can never invent a yes: with no yes in the queue it must not return one
+  $script:Q = New-Object System.Collections.Queue
+  'maybe','sure','ok' | ForEach-Object { $script:Q.Enqueue($_) }
+  $leaked = $false
+  try { if ((AskYN 'q' 3) -ceq 'y') { $leaked = $true } } catch { }
+  if ($leaked) { throw 'AskYN returned yes without the operator typing yes' }
   return $true }
 
 # ---------------------------------------------------------------------------

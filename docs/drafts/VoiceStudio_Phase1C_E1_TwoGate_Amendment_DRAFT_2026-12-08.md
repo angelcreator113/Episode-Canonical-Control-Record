@@ -2612,3 +2612,118 @@ implement automatic artifact archival"), and it stays deferred.
 `AUTHORIZED_TO_RUN = $false`, untouched by this script, which arms nothing.
 **Phase 1C remains NO-GO:** the objective is still one approved synthetic dialogue take placed in
 the existing Episode Editor, with audible playback and verified restoration.
+
+## §23 The fifth window, and the gate that spent it
+
+Armed at `120f99ab1`, hash `07010EF2…8944` confirmed on the laptop, `PARSE: OK`, decisions 94/0,
+payloads 80/0 with `AUTHORIZED_TO_RUN : $true`. Disarmed at `c9a5a7fcb`.
+
+### §23.1 What the window measured before it stopped
+
+Everything up to the operator step passed, and further than any window before it.
+
+- Caller `arn:aws:iam::637423256673:user/evoni-admin`, SSM `Online`, three payloads decompressed
+  and `VERIFIED` against their reviewed hashes.
+- Preflight: both gates 404 with their own codes, all four flag counts 0, `dev.env`
+  `f4840e3b…8612` / 19 lines / `ubuntu:ubuntu|600`, **both `.w4`-freed names free again**
+  (`BACKUP-NEW|no`, `FAILSAFE-NEW|no` — the relocation of §22 doing its job), `episode-api` 37.
+- Fixture: one approval in force, candidate live, revision latest, association current, source
+  sha256 `72ec9529…ebf9`, zero existing placements, `edit_revision` no row.
+- **Precheck CONFIRMED ADMIN before anything was written:** `GET /shows` 200 and
+  `GET /admin/rate-limit-refusals` 200 through `requireAuth + authorize(['ADMIN'])`.
+- Wrapper written, `root:root 700`, parses, own sha256 `05d4dc1d…2561c` — **and then confirmed by
+  the timer probe itself**, which fired at 20:46:56 with no client attached and logged that same
+  hash. A fifth independent route to the number §21.2 derived offline.
+- Failsafe armed 20:48:09 UTC for 21:48:09. Both gates opened on **one** `dev.env` change and
+  **one** `episode-api` restart, 37 → 38, pid 376320 → 377640, `app.env UNCHANGED`,
+  `TWOGATE-RESULT=BOTH-OPEN-AWAITING-TOKEN-TESTS`, both routes 200 as ADMIN.
+- A1: one playable take, held 0, approval `cee9ba74…`, source and sha256 matching, signed 900s.
+  A2: `edit_revision 0`, 0 timeline items, 0 dialogue placements, the take `playable=True
+  state=current`. A3: `dialogue_unplaced` for beat 1 line 0, 15 blocking / 0 warnings.
+- **The browser reached the Editor.** The fourth window's sign-in defect did not recur: the
+  prerequisites block worked. The operator's screenshot shows the editor URL, the timeline, the
+  media panel, the tile `Beat 1 · line 1` / `Approved take`, `All (1)`, `Audio (1)`, and in the
+  header `Edit revision 0` and `15 blocking · 0 warnings` — matching A2 and A3 exactly, which is
+  independent corroboration that the browser was on the same episode in the same state.
+
+Steps 1 to 4 of the seven passed. Steps 5, 6 and 7 are **unverified**: nothing was placed and
+playback was never tested.
+
+### §23.2 Why it stopped: a defect in my own gate, not in the system
+
+The operator typed **`yy`** at the first symptom gate. The gate read `if ($loaded -ne 'y')`, so a
+double keystroke took the failure branch, and the window died with a recorded "the Editor did not
+load" — **which is false**. It had loaded. An attended window was spent on a keystroke, and the
+amendment came within one typed line of recording a browser symptom that never happened.
+
+The defect is precise, and it is mine: **one comparison carried two different meanings.** "The
+operator reports a failure" and "the operator's answer was not understood" were the same branch.
+They must never be. All six operator gates had it — the three symptom gates and the three original
+placement questions.
+
+### §23.3 The fix
+
+A single helper, `AskYN($prompt, $MaxTries)`, now reads every y/n gate:
+
+- `y`, `Y`, `yes`, `YES`, with any surrounding whitespace → `'y'`.
+- `n`, `N`, `no`, `NO`, likewise → `'n'`.
+- **Anything else, including empty, re-asks.** It is not an answer.
+- After `$MaxTries` (3) unreadable answers it `Die`s with a message that says in words it is
+  **"NOT a reported failure"** and that **"NOTHING was placed"**, so no transcript can ever be read
+  as a browser symptom when it was a keyboard one.
+
+It fails closed: it cannot return `'y'` without the operator typing yes. All six gates call it and
+compare `-cne 'y'`. The three symptom prompts and the token prompt stay `Read-Host`, because they
+are free text, not y/n — five call sites remain, and the mirror asserts exactly that number.
+
+### §23.4 Evidence, and what is not yet proven
+
+Two new cases in the decision suite, **94 → 96**:
+
+- **OP6**, textual: every one of the six gates is read through `AskYN`, none reads a raw
+  `Read-Host`, no `(y/n)` question anywhere is asked with a bare `Read-Host`, and `AskYN` itself
+  reads exactly once per attempt and fails closed.
+- **OP7**, behavioural — it extracts the **real** function from the shipped file, shadows
+  `Read-Host` and `Die` with local functions (a function outranks a cmdlet in PowerShell command
+  resolution) and runs it against a queue of answers. It asserts all eight yes-forms, all five
+  no-forms, that **`yy` re-asks rather than meaning no**, that seven other junk answers re-ask,
+  that three unreadable answers stop the window with the distinguishable message, and that it can
+  never return yes without a yes being typed.
+
+`check_askyn.py`: **43 checks, 0 failures, 7 of 7 mutations caught** — including yes widened to
+`StartsWith('y')`, no widened back to `-cne 'y'` (the original defect, reintroduced), the trim and
+lower dropped, the give-up turned into a silent `'n'`, a gate put back on a raw `Read-Host`, a
+comparison loosened back to `-ne`, and the distinguishing words removed. pslint clean on both files.
+
+**Not proven here:** OP7's behaviour. No PowerShell runs in this session, so the *mirror* proves
+the decision table is written as intended and only the laptop proves PowerShell executes it that
+way. That distinction is the whole reason OP7 exists as a PowerShell case and not as another
+Python assertion.
+
+### §23.5 A second defect, found while fixing the first
+
+Three of my offline mirrors — `check_op.py`, `check_op5.py`, `check_precheck.py` — had **no
+`sys.exit`**. They printed their failures and returned 0. My own sweep reported them as `OK` on the
+exit code, so `check_op` had been reporting `OK` while failing 16 assertions, and `check_op5` while
+failing 3. Both were stale against text that had moved; neither said so in a way I was reading.
+
+Worse, both took a slice at a missing anchor (`T.find(...)` returning `-1`), which yields an empty
+string and turns every assertion below it into a silent pass. That is the same failure shape as the
+interlock rule whose pattern never matched (§13) and the in-file "mutation checks" that asserted
+copies of themselves (§17.1) — the third time this programme has produced a check that cannot fail.
+
+All three now exit non-zero, a missing anchor is itself an assertion, and the sweep reads output
+rather than exit codes. Recorded because the finding is about the method, not the file.
+
+### §23.6 State
+
+`AUTHORIZED_TO_RUN = $false` at line 363. Laptop hashes to verify after a pull:
+
+```
+E1-window-v10.ps1           8C561DFBB67C8408F056E6FF56D4566EBC61721C91F0F928E0373D14214084A6
+test-twogate-decisions.ps1  0895F323C8A1CDA73A4ACB26E9E7CE80BBBAA4F822B41F03D6B05B7AEC7C9A68
+```
+
+Expect `PARSE: OK` and **96/0**; the payload suite is untouched at 80/0. A **`.w5` relocation is
+owed** before any sixth window: both names are occupied again by this window's backup and its
+3984-byte wrapper. **Phase 1C remains NO-GO.**
