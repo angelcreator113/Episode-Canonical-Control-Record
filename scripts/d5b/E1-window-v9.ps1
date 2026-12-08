@@ -200,11 +200,14 @@ function Keys($o) {
   return [string]::Join(',', $n)
 }
 function Unwrap($resp, $what) {
-  if ($null -eq $resp) { Die "$what: the response had no body" }
-  if (-not (HasKey $resp 'success')) { Die "$what: no 'success' field -- not the documented envelope (keys: $(Keys $resp))" }
-  if (-not [bool]$resp.success)      { Die "$what: the server answered success=false" }
-  if (-not (HasKey $resp 'data'))    { Die "$what: 'success' present but no 'data' payload (keys: $(Keys $resp))" }
-  if ($null -eq $resp.data)          { Die "$what: the 'data' payload is null" }
+  # ${what}, not $what: inside a double-quoted string PowerShell reads "${what}:"
+  # as a drive-qualified variable (like $env: or $script:) and refuses to parse
+  # the file. Caught by the laptop's parse check, 2026-12-08.
+  if ($null -eq $resp) { Die "${what}: the response had no body" }
+  if (-not (HasKey $resp 'success')) { Die "${what}: no 'success' field -- not the documented envelope (keys: $(Keys $resp))" }
+  if (-not [bool]$resp.success)      { Die "${what}: the server answered success=false" }
+  if (-not (HasKey $resp 'data'))    { Die "${what}: 'success' present but no 'data' payload (keys: $(Keys $resp))" }
+  if ($null -eq $resp.data)          { Die "${what}: the 'data' payload is null" }
   return $resp.data
 }
 
