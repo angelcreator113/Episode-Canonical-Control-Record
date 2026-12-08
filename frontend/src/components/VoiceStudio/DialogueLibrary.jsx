@@ -314,7 +314,7 @@ export default function DialogueLibrary({ episodeId, arranged, statusLabel, audi
                     {approved ? (
                       <span className="vs-lib-approved">
                         <button type="button" className="vs-icon" aria-label={playing ? 'Stop' : 'Play the approved take'}
-                          onClick={() => (playing ? audition.stop() : audition.play(approved.id, approved.audio_url, approved.in_ms, approved.out_ms))}>
+                          onClick={() => (playing ? audition.stop() : audition.play(approved.id, approved.audio_url, approved.in_ms, approved.out_ms, approved.audio_unavailable))}>
                           {playing ? <Square size={14} aria-hidden="true" /> : <Play size={14} aria-hidden="true" />}
                         </button>
                         Approved take: {approved.label || 'take'} · {formatMs(takeRange(approved).ms)}

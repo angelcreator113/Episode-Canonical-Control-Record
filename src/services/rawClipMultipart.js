@@ -34,9 +34,8 @@
 
 const {
   CreateMultipartUploadCommand, UploadPartCommand, CompleteMultipartUploadCommand,
-  AbortMultipartUploadCommand, PutObjectCommand, GetObjectCommand,
+  AbortMultipartUploadCommand, PutObjectCommand,
 } = require('@aws-sdk/client-s3');
-const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const { requireAssetBucket } = require('./assetBucket');
 const clips = require('./rawClipsService');
 const media = require('./rawClipMedia');
@@ -182,8 +181,12 @@ function startExpirySweeper() {
   return sweeper;
 }
 
-/** A short-lived signed link to read the file (ffprobe and ffmpeg read only what they need). */
-const readLink = (key) => getSignedUrl(media.getS3(), new GetObjectCommand({ Bucket: requireAssetBucket(), Key: key }), { expiresIn: 10 * 60 });
+/**
+ * A short-lived signed link to read the file (ffprobe and ffmpeg read only what
+ * they need). Delegates to the one signer in rawClipMedia, passing this path's
+ * own ten minutes explicitly so Voice Studio's longer default cannot change it.
+ */
+const readLink = (key) => media.signedUrl(key, 10 * 60);
 
 /**
  * { duration_seconds, width, height, hasVideo } read through the signed

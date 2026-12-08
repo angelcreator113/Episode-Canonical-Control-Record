@@ -28,13 +28,14 @@
  */
 
 const { userInGroup } = require('../middleware/auth');
+const media = require('./rawClipMedia');
 
 const TABLE = 'script_voice_clips';
 const NOT_READY = "Voice clips aren't switched on yet: the database update that adds them (20261020120000) hasn't run.";
 const MAX_SECONDS = 600;
 const NOT_YOURS = "Someone else recorded this line's clip. Only they or an admin can replace or remove it.";
 
-const COLUMNS = `id, episode_id, beat_number, line_index, speaker, line_text, url, content_type,
+const COLUMNS = `id, episode_id, beat_number, line_index, speaker, line_text, s3_key, url, content_type,
   duration_seconds, file_size_bytes, created_by, created_at, updated_at`;
 
 class VoiceClipError extends Error {
@@ -117,11 +118,22 @@ function readFields(body = {}) {
   };
 }
 
-const shape = (row) => (row ? {
-  ...row,
-  duration_seconds: row.duration_seconds == null ? null : Number(row.duration_seconds),
-  file_size_bytes: row.file_size_bytes == null ? null : Number(row.file_size_bytes),
-} : row);
+/**
+ * The row as the client sees it. `url` is a short-lived signed GET computed from
+ * s3_key on every read; the stored url column (NOT NULL since migration
+ * 20261020120000) keeps its unsigned value and is deliberately not returned, and
+ * s3_key itself is dropped -- this payload feeds players, not the render manifest.
+ */
+const shape = async (row) => {
+  if (!row) return row;
+  const { s3_key: key, ...rest } = row;
+  return {
+    ...rest,
+    url: key ? await media.signedUrl(key) : null,
+    duration_seconds: row.duration_seconds == null ? null : Number(row.duration_seconds),
+    file_size_bytes: row.file_size_bytes == null ? null : Number(row.file_size_bytes),
+  };
+};
 
 async function findEpisode(sequelize, episodeId) {
   const [[episode]] = await sequelize.query(
@@ -138,7 +150,7 @@ async function listClips(sequelize, episodeId) {
       `SELECT ${COLUMNS} FROM ${TABLE} WHERE episode_id = :episodeId AND deleted_at IS NULL
         ORDER BY beat_number ASC, line_index ASC`,
       { replacements: { episodeId } });
-    return (rows || []).map(shape);
+    return Promise.all((rows || []).map(shape));
   });
 }
 
@@ -197,7 +209,7 @@ async function saveClip(sequelize, clip, user) {
         },
         transaction,
       });
-    return { clip: shape(row), replaced: (old || [])[0]?.id || null };
+    return { clip: await shape(row), replaced: (old || [])[0]?.id || null };
   }));
 }
 

@@ -40,9 +40,11 @@ export function VoiceMicButton({ clip, open, onClick, speaker, disabled = false,
  * under the buttons (the teleprompter's headphones note). onBusy(busy): told
  * whenever a clip starts recording or waits unsaved, and when it no longer
  * does (and on closing), so the teleprompter can ask before it is lost
- * (Teleprompter audit 11).
+ * (Teleprompter audit 11). onFailed(): told once per (clip, url) when the
+ * saved clip will not play, so the page can re-read the episode's clips --
+ * a clip's url is a short-lived signed link and may simply have expired.
  */
-export default function VoiceRecordPanel({ episodeId, line, clip = null, onSaved, onRemoved, onNotReady, onClose, onBusy, note = null, testId = 'vr-panel' }) {
+export default function VoiceRecordPanel({ episodeId, line, clip = null, onSaved, onRemoved, onNotReady, onClose, onBusy, onFailed = null, note = null, testId = 'vr-panel' }) {
   const rec = useVoiceRecorder();
   const busy = rec.status === 'starting' || rec.status === 'recording' || (rec.status === 'review' && !!rec.take);
   const onBusyRef = useRef(onBusy);
@@ -53,6 +55,32 @@ export default function VoiceRecordPanel({ episodeId, line, clip = null, onSaved
   const [error, setError] = useState(null);
   const stale = isStale(clip, line.text);
   const where = `beat ${line.beatNumber}, line ${line.lineIndex + 1}`;
+  // One refresh per (clip, url): a missing or forbidden object fails again and
+  // is then left alone, with the message below rather than another read.
+  const triedRef = useRef(new Set());
+  const retriesRef = useRef(new Map());
+  const [clipFailed, setClipFailed] = useState(false);
+  // Playing a clip to its end proves the object is there, so its refresh
+  // budget goes back (onEnded below). A clip that dies part-way never refills,
+  // so a run of failures still terminates.
+  const clipError = () => {
+    // Never log the url: a signed link is a credential.
+    const pair = `${clip?.id}\u0000${clip?.url || ''}`;
+    const used = retriesRef.current.get(clip?.id) || 0;
+    // Each read signs a new url, so the pair bound alone would never repeat for
+    // a missing object: two reads per clip at most, then the message stands.
+    if (onFailed && !triedRef.current.has(pair) && used < 2) {
+      triedRef.current.add(pair);
+      retriesRef.current.set(clip?.id, used + 1);
+      Promise.resolve().then(() => onFailed()).catch((err) => {
+        console.error('[VoiceRecord] re-reading the clip failed:', err?.message || err);
+        setClipFailed(true);
+      });
+      return;
+    }
+    console.error('[VoiceRecord] the saved clip would not play for clip', clip?.id);
+    setClipFailed(true);
+  };
 
   const fail = (err, fallback) => {
     if (isNotReady(err)) { onNotReady?.(); setError(VOICE_NOT_READY); return; }
@@ -119,7 +147,8 @@ export default function VoiceRecordPanel({ episodeId, line, clip = null, onSaved
         <>
           {clip && (
             <>
-              <audio className="vr-audio" src={clip.url} controls data-testid="vr-clip-audio" />
+              <audio className="vr-audio" src={clip.url} controls data-testid="vr-clip-audio" onError={clipError}
+                onEnded={() => retriesRef.current.delete(clip.id)} />
               <p className="vr-meta">{stale ? <span className="vr-stale" data-testid="vr-stale"><AlertTriangle size={14} aria-hidden="true" /> The line changed since this was recorded. It was: “{clip.line_text}”</span> : <>Saved clip{len ? ` · ${clock(len)}` : ''}</>}</p>
             </>
           )}
@@ -131,6 +160,7 @@ export default function VoiceRecordPanel({ episodeId, line, clip = null, onSaved
       )}
       {note && <p className="vr-note" data-testid="vr-note">{note}</p>}
       {(error || rec.error) && <p className="vr-error" role="alert" data-testid="vr-error">{error || rec.error}</p>}
+      {clipFailed && !error && !rec.error && <p className="vr-error" role="alert" data-testid="vr-clip-failed">This clip&rsquo;s audio couldn&rsquo;t be played.</p>}
     </div>
   );
 }

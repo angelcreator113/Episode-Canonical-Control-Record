@@ -50,6 +50,9 @@ studio.setMedia({
   },
   sha256File: async (p) => crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex'),
   async upload(p, key) { stored.set(key, fs.readFileSync(p)); return `https://s3.example/${key}`; },
+  // D5b: a take plays from a short-lived signed GET. Stubbed so no test signs
+  // for real; async, as the real signer is.
+  url: async (key) => `https://s3.example/${key}?X-Amz-Signature=stub`,
   tmpPath: async (name) => path.join(TMP, `${name}-${uuid()}`),
   removeFile: async () => {},
 });

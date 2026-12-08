@@ -29,14 +29,19 @@ const uuid = () => crypto.randomUUID();
 const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
 const rows = async (sql, replacements = {}) => (await run(sql, replacements))[0];
 
-// The fake probe: a URL's measured length, or a failure.
+// The fake probe: a URL's measured length, or a failure. `url` stands in for
+// the signer: a take's audio_url is a short-lived signed GET (D5b), computed on
+// every read, and no test signs for real.
 const PROBES = new Map();
+const signedStub = async (key) => `https://s3.example/${key}?X-Amz-Signature=stub`;
 svc.setMedia({
   async probeUrl(url) {
     if (!PROBES.has(url)) throw new Error(`ffprobe could not open ${url}`);
     return PROBES.get(url);
   },
+  url: signedStub,
 });
+studio.setMedia({ url: signedStub });
 
 const EDIT_TABLES = ['edit_versions', 'timeline_audio_items', 'timeline_items', 'episode_pip_visibility', 'episode_pip_settings', 'episode_prime_segments', 'episode_scene_clips', 'episode_beat_production', 'episode_edit_state'];
 const SCRIPT = [
@@ -215,7 +220,7 @@ const SCRIPT = [
     await run(`INSERT INTO scene_angles (id, scene_set_id, angle_name, angle_label, video_clip_url, created_at, updated_at) VALUES (:angle, :setId, 'SLOW', 'Slow', :slowUrl, NOW(), NOW())`, { angle, setId, slowUrl });
     let release;
     const gate = new Promise((r) => { release = r; });
-    svc.setMedia({ probeUrl: async (url) => { if (url === slowUrl) { await gate; return { hasVideo: true, duration_ms: 4000 }; } throw new Error('no'); } });
+    svc.setMedia({ url: signedStub, probeUrl: async (url) => { if (url === slowUrl) { await gate; return { hasVideo: true, duration_ms: 4000 }; } throw new Error('no'); } });
     try {
       const r0 = await rev(w.ep);
       const placing = svc.placeSceneClip(sequelize, { episodeId: w.ep, editRevision: r0, userId: USER, body: { beat_number: 1, source_kind: 'angle_video', source_id: angle } });
@@ -225,7 +230,7 @@ const SCRIPT = [
       release();
       await expectRefusal(placing, 409, 'EDIT_CHANGED');
     } finally {
-      svc.setMedia({ async probeUrl(url) { if (!PROBES.has(url)) throw new Error(`ffprobe could not open ${url}`); return PROBES.get(url); } });
+      svc.setMedia({ url: signedStub, async probeUrl(url) { if (!PROBES.has(url)) throw new Error(`ffprobe could not open ${url}`); return PROBES.get(url); } });
     }
   });
 
@@ -643,6 +648,105 @@ const SCRIPT = [
   const placeLine = async (w, take, anchor) => svc.placeDialogue(sequelize, await as(w.ep, { body: { approval_id: take.approval_id, association_id: take.association.id, ...anchor } }));
   const dialogueOf = async (ep) => (await svc.mixPlanOf(sequelize, { episodeId: ep })).mix.dialogue;
   const findingsOf = async (ep, prefix = 'dialogue') => (await svc.reviewReadiness(sequelize, { episodeId: ep })).findings.filter((f) => f.code.startsWith(prefix));
+
+  test('M1b D5b: with no bucket the edit still loads -- rows, beats and dialogue intact, only the take audio marked unavailable', async () => {
+    const w = await world({ script: VOICE_SCRIPT });
+    await fillBeats(w);
+    const a = await approvedTake(w.ep, 1, 0);
+    await placeLine(w, a, { anchor_kind: 'beat_start', anchor_beat: 1, offset_ms: 1500 });
+
+    const ok = await svc.loadEdit(sequelize, { episodeId: w.ep });
+    const keyed = Object.values(ok.edit.voiceTakes);
+    expect(keyed).toHaveLength(1);
+    expect(keyed[0].audio_url).toBe(await signedStub(keyed[0].s3_key));
+    expect(keyed[0].s3_key).toBeTruthy();
+
+    // Only assetBucket's own 503 is recognised, and it costs the audio alone:
+    // the edit's rows, beats and placements are not media.
+    const noBucket = () => { const e = new Error('No S3 bucket is set on the server (S3_PRIMARY_BUCKET)'); e.status = 503; throw e; };
+    const restore = {
+      async probeUrl(url) { if (!PROBES.has(url)) throw new Error(`ffprobe could not open ${url}`); return PROBES.get(url); },
+      url: signedStub,
+    };
+    svc.setMedia({ ...restore, url: async () => noBucket() });
+    try {
+      const out = await svc.loadEdit(sequelize, { episodeId: w.ep });
+      expect(out.edit_revision).toBe(ok.edit_revision);
+      expect(out.edit.beatModes).toEqual(ok.edit.beatModes);
+      expect(out.edit.beatDurations).toEqual(ok.edit.beatDurations);
+      expect(out.rows).toEqual(ok.rows); // every live row, unchanged
+      const take = Object.values(out.edit.voiceTakes)[0];
+      expect(take.audio_url).toBeNull();
+      expect(take.audio_unavailable).toBe('BUCKET_NOT_CONFIGURED');
+      // The durable reference stays: the render manifest is built from it.
+      expect(take.s3_key).toBe(keyed[0].s3_key);
+      // The mix plan still has its dialogue: it never needed a signed link.
+      expect(await dialogueOf(w.ep)).toHaveLength(1);
+
+      // Anything else still fails the read rather than quietly playing nothing.
+      svc.setMedia({ ...restore, url: async () => { throw new TypeError('bucket of undefined'); } });
+      await expect(svc.loadEdit(sequelize, { episodeId: w.ep })).rejects.toThrow(TypeError);
+    } finally { svc.setMedia(restore); }
+  });
+
+  test('M9b the edit sender: a recognised status is kept, a 5xx message and every internal code are withheld, the typed code is not', async () => {
+    const w = await world({ script: VOICE_SCRIPT });
+    await fillBeats(w);
+    await approvedTake(w.ep, 1, 0);
+    const prev = process.env.EPISODE_EDIT;
+    process.env.EPISODE_EDIT = 'on';
+    const restore = {
+      async probeUrl(url) { if (!PROBES.has(url)) throw new Error(`ffprobe could not open ${url}`); return PROBES.get(url); },
+      url: signedStub,
+    };
+    const read = () => request(app).get(`/api/v1/episodes/${w.ep}/edit`).set('Authorization', `Bearer ${adminToken}`);
+    try {
+      // With the signer working the read answers, so the failures below are the
+      // signer's and nothing else's.
+      expect((await read()).status).toBe(200);
+
+      // An unrecognised 5xx: the status the thrower meant is kept, its message
+      // and its code are not sent on. `code` here is a Node errno, a Postgres
+      // SQLSTATE or an SDK name -- internal detail (Evoni, 2026-12-07).
+      for (const spec of [
+        { status: 502, message: 'the S3 put failed from /srv/app/tmp', code: 'AccessDenied' },
+        { status: 500, message: 'select from voice_source_assets failed', code: '23505' },
+      ]) {
+        svc.setMedia({ ...restore, url: async () => { throw Object.assign(new Error(spec.message), { status: spec.status, code: spec.code }); } });
+        const res = await read();
+        expect(res.status).toBe(spec.status);
+        expect(res.body.error).toBe('Something went wrong. Nothing was changed.');
+        expect(res.body).not.toHaveProperty('code');
+        expect(JSON.stringify(res.body)).not.toContain(spec.code);
+        expect(JSON.stringify(res.body)).not.toContain('/srv/app');
+      }
+
+      // A 4xx keeps its message, as it always did, and still carries no code.
+      svc.setMedia({ ...restore, url: async () => { throw Object.assign(new Error('that edit is closed'), { status: 403, code: 'EACCES' }); } });
+      const forbidden = await read();
+      expect(forbidden.status).toBe(403);
+      expect(forbidden.body.error).toBe('that edit is closed');
+      expect(forbidden.body).not.toHaveProperty('code');
+
+      // An error with no status at all is still a generic 500.
+      svc.setMedia({ ...restore, url: async () => { throw new TypeError('bucket of undefined'); } });
+      const boom = await read();
+      expect(boom.status).toBe(500);
+      expect(boom.body.error).toBe('Something went wrong. Nothing was changed.');
+
+      // And the typed branch is untouched: EditError's code is public and the
+      // page reads it. A bad anchor is the nearest typed refusal on this router.
+      svc.setMedia(restore);
+      const r = (await read()).body.data.edit_revision;
+      const typed = await request(app).post(`/api/v1/episodes/${w.ep}/edit/dialogue`).set('Authorization', `Bearer ${adminToken}`)
+        .send({ edit_revision: r, approval_id: uuid(), association_id: uuid(), anchor_kind: 'line_start', anchor_ref: uuid() });
+      expect(typed.status).toBe(400);
+      expect(typed.body.code).toBe('BAD_ANCHOR');
+    } finally {
+      svc.setMedia(restore);
+      if (prev === undefined) delete process.env.EPISODE_EDIT; else process.env.EPISODE_EDIT = prev;
+    }
+  });
 
   test('dialogue: beat-relative and absolute placements play the approved trim; unplaced approved lines block; line marks are refused', async () => {
     const w = await world({ script: VOICE_SCRIPT });

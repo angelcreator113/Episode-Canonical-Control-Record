@@ -135,6 +135,14 @@ export function eventVolume(ev, t) {
   return { volume: Math.max(0, Math.min(1, gain * shape)), clipped: gain > 1.0001 };
 }
 
+// Why an approved take has no file to play. Two different facts: the server
+// could not sign a link because this server has no media bucket configured
+// (which it reports as audio_unavailable 'BUCKET_NOT_CONFIGURED'), or the file
+// is genuinely not there. Neither sentence claims the stored object was
+// checked -- nothing in this path reads S3 (Evoni, 2026-12-07).
+const DIALOGUE_BUCKET_NOT_CONFIGURED = "Audio playback is unavailable: the server's media bucket is not configured.";
+const DIALOGUE_MISSING = "The approved take's file is missing";
+
 /** The file a mix event plays, or why it has none. */
 function eventSource(ev, media) {
   if (ev.kind === 'commentary') {
@@ -143,7 +151,11 @@ function eventSource(ev, media) {
   }
   if (ev.kind === 'dialogue') {
     const take = media.takes.get(String(ev.approval_id));
-    return take?.audio_url ? { url: take.audio_url } : { url: null, missing: "The approved take's file is missing" };
+    if (take?.audio_url) return { url: take.audio_url };
+    // Only the one recognised marker is read. Any other value -- including one
+    // this build does not know -- keeps the message it always gave.
+    const unavailable = take?.audio_unavailable === 'BUCKET_NOT_CONFIGURED';
+    return { url: null, missing: unavailable ? DIALOGUE_BUCKET_NOT_CONFIGURED : DIALOGUE_MISSING };
   }
   return { url: null, missing: 'No file yet: the music and SFX library is pending (R8.8)' };
 }

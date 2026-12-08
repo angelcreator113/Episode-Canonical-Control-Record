@@ -33,6 +33,7 @@ const os = require('os');
 const path = require('path');
 const { pipeline } = require('stream/promises');
 const { S3Client, PutObjectCommand, GetObjectCommand, HeadObjectCommand, DeleteObjectCommand } = require('@aws-sdk/client-s3');
+const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const clips = require('./rawClipsService');
 const { openSource } = require('./rawClipSource');
 const { KeyNoRoomError, friendlyKeyError } = require('./rawClipErrors');
@@ -63,6 +64,23 @@ const getS3 = () => {
 };
 
 const publicUrl = (key) => `https://${BUCKET}.s3.${REGION}.amazonaws.com/${key}`;
+
+// The default life of a signed link. Fifteen minutes because one voice take can
+// be ten (voiceStudioService MAX_SECONDS), so a shorter default would expire
+// part-way through a legal take. Callers that want another life pass one:
+// rawClipMultipart.readLink keeps its own ten minutes, which is for ffprobe and
+// ffmpeg rather than for a listener.
+const SIGNED_URL_SECONDS = 15 * 60;
+
+/**
+ * A short-lived signed GET for one stored object: the only signer in the app.
+ * It is a local SigV4 computation over the cached client's credentials -- no
+ * AWS call -- so signing every row of a list costs nothing but HMACs.
+ *
+ * Signed links are credentials. Never persist one, never log one.
+ */
+const signedUrl = (key, expiresIn = SIGNED_URL_SECONDS) =>
+  getSignedUrl(getS3(), new GetObjectCommand({ Bucket: requireAssetBucket(), Key: key }), { expiresIn });
 const clipPrefix = (episodeId, clipId) => `episodes/${episodeId}/raw-clips/${clipId}`;
 
 async function tmpPath(name) {
@@ -526,7 +544,7 @@ async function freeBytes(dir = TMP_DIR) {
 }
 
 module.exports = {
-  BUCKET, TMP_DIR, TMP_MAX_AGE_MS, FFMPEG, FFPROBE, publicUrl, clipPrefix, tmpPath, removeFile, getS3, openStoredFile,
+  BUCKET, TMP_DIR, TMP_MAX_AGE_MS, FFMPEG, FFPROBE, publicUrl, signedUrl, SIGNED_URL_SECONDS, clipPrefix, tmpPath, removeFile, getS3, openStoredFile,
   run, uploadFile, downloadFile, deleteStoredObject, inspect, enqueueKey, cancelKey, activeIds, keyProgress, startedAt, storeRetry, paceCheck, roomToKey, keyClip,
   sweepTmp, startTmpSweeper, freeBytes,
 };

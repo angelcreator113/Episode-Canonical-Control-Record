@@ -25,6 +25,7 @@ jest.mock('../../../src/services/rawClipMedia', () => {
     TMP_DIR: path.join(os.tmpdir(), 'voice-clips-test'),
     uploadFile: jest.fn(async (_p, key) => `https://bucket/${key}`),
     removeFile: jest.fn(async () => {}),
+    signedUrl: jest.fn(async (key) => `https://s3.example/${key}?X-Amz-Signature=stub&X-Amz-Expires=900`),
   };
 });
 
@@ -36,6 +37,16 @@ app.use(express.json());
 app.use('/api/v1/script-voice-clips', router);
 const EP = '11111111-1111-4111-8111-111111111111';
 const AUDIO = Buffer.from('not really audio');
+// A clip has TWO urls and they are not interchangeable (D5b; Evoni,
+// 2026-12-07). The `url` COLUMN is the unsigned one written at upload and is
+// NOT NULL in the table (migration 20261020120000); what a read hands back is
+// a short-lived signed GET computed from `s3_key`, through the one seam above.
+// Every row fixture below therefore carries both, as a live row must, and the
+// tests hold the two apart: the stored one must never be served as the
+// delivery url, and a row with no key must not be dressed up as a valid one.
+const KEY = `episodes/${EP}/voice-clips/v1.webm`;
+const STORED_URL = `https://bucket/${KEY}`;
+const signed = (key) => `https://s3.example/${key}?X-Amz-Signature=stub&X-Amz-Expires=900`;
 let tableThere;
 
 beforeEach(() => {
@@ -46,7 +57,7 @@ beforeEach(() => {
     if (/to_regclass/.test(sql)) return [[{ reg: tableThere ? 'script_voice_clips' : null }]];
     if (/FROM episodes WHERE id/.test(sql)) return [[{ id: EP }]];
     if (/^\s*UPDATE script_voice_clips SET deleted_at/.test(sql) && /line_index = :line/.test(sql)) return [[{ id: 'old-clip' }]];
-    if (/^\s*INSERT INTO script_voice_clips/.test(sql)) return [[{ id: opts.replacements.id, beat_number: opts.replacements.beat, line_index: opts.replacements.line, duration_seconds: String(opts.replacements.duration) }]];
+    if (/^\s*INSERT INTO script_voice_clips/.test(sql)) return [[{ id: opts.replacements.id, beat_number: opts.replacements.beat, line_index: opts.replacements.line, duration_seconds: String(opts.replacements.duration), s3_key: opts.replacements.s3Key, url: opts.replacements.url }]];
     return [[]];
   });
 });
@@ -64,6 +75,13 @@ test('an upload goes to S3 and replaces the line’s earlier clip, in one transa
   expect(res.body.replaced).toBe('old-clip');
   expect(res.body.data).toMatchObject({ beat_number: 8, line_index: 0, duration_seconds: 2.35 });
   expect(media.uploadFile).toHaveBeenCalledWith(expect.any(String), expect.stringMatching(new RegExp(`^episodes/${EP}/voice-clips/[^/]+\\.webm$`)), 'audio/webm');
+  // The key the file went to is the key the link is signed from, and the link
+  // is what comes back -- not the unsigned column the insert stored.
+  const wroteTo = media.uploadFile.mock.calls[0][1];
+  expect(media.signedUrl).toHaveBeenCalledWith(wroteTo);
+  expect(res.body.data.url).toBe(signed(wroteTo));
+  expect(res.body.data.url).not.toBe(`https://bucket/${wroteTo}`);
+  expect(res.body.data.s3_key).toBeUndefined();
   const calls = mockQuery.mock.calls.map(([sql, o]) => [sql.trim().split(/\s+/).slice(0, 3).join(' '), o.transaction]);
   expect(calls).toEqual(expect.arrayContaining([['UPDATE script_voice_clips SET', 'tx'], ['INSERT INTO script_voice_clips', 'tx']]));
   const insert = mockQuery.mock.calls.find(([sql]) => /INSERT INTO/.test(sql))[1].replacements;
@@ -103,12 +121,45 @@ test('before the migration: 409 and nothing goes to S3; the list and delete say 
 test('list and delete; a bad id is a 404', async () => {
   mockQuery.mockImplementation(async (sql) => {
     if (/FOR UPDATE/.test(sql)) return [[{ id: 'v1', created_by: 'u1' }]];
-    return /^\s*SELECT/.test(sql) ? [[{ id: 'v1', duration_seconds: '1.50', file_size_bytes: '2048' }]] : [[{ id: 'v1' }]];
+    return /^\s*SELECT/.test(sql)
+      ? [[{ id: 'v1', duration_seconds: '1.50', file_size_bytes: '2048', s3_key: KEY, url: STORED_URL }]]
+      : [[{ id: 'v1' }]];
   });
   const list = await request(app).get(`/api/v1/script-voice-clips/${EP}`);
-  expect(list.body.data).toEqual([{ id: 'v1', duration_seconds: 1.5, file_size_bytes: 2048 }]);
+  // The whole payload, so a column appearing or going missing is caught: the
+  // numbers are numbers, the delivery url is the signed one, and s3_key and
+  // the stored column are both absent.
+  expect(list.body.data).toEqual([{ id: 'v1', duration_seconds: 1.5, file_size_bytes: 2048, url: signed(KEY) }]);
+  expect(media.signedUrl).toHaveBeenCalledWith(KEY);
+  expect(list.body.data[0].url).not.toBe(STORED_URL);
+  expect(JSON.stringify(list.body)).not.toContain(STORED_URL);
   const del = await request(app).delete(`/api/v1/script-voice-clips/${EP}/22222222-2222-4222-8222-222222222222`);
   expect(del.status).toBe(200);
   expect((await request(app).get('/api/v1/script-voice-clips/nope')).status).toBe(404);
   expect((await request(app).delete(`/api/v1/script-voice-clips/${EP}/nope`)).status).toBe(404);
+});
+
+test('a row with no s3_key is not dressed up as a playable one, and no S3 call is made', async () => {
+  // The table has had s3_key NOT NULL since it was created, so this row cannot
+  // exist live. If one ever reached a read, the payload must say it has no
+  // audio rather than fall back to the stored column -- and the signer must not
+  // be asked for a link to nothing.
+  mockQuery.mockImplementation(async (sql) => (/^\s*SELECT/.test(sql)
+    ? [[{ id: 'v1', duration_seconds: '1.50', file_size_bytes: '2048', url: STORED_URL }]]
+    : [[]]));
+  const list = await request(app).get(`/api/v1/script-voice-clips/${EP}`);
+  expect(list.status).toBe(200);
+  expect(list.body.data).toEqual([{ id: 'v1', duration_seconds: 1.5, file_size_bytes: 2048, url: null }]);
+  expect(media.signedUrl).not.toHaveBeenCalled();
+});
+
+test('nothing in this file can reach S3: the media module is the stand-in throughout', () => {
+  // The three functions the routes and service use are all jest mocks, so no
+  // AWS client is constructed and no request leaves the process. The signer's
+  // answers name a stub host, never an AWS one.
+  for (const name of ['uploadFile', 'removeFile', 'signedUrl']) {
+    expect(jest.isMockFunction(media[name])).toBe(true);
+  }
+  expect(signed(KEY)).not.toMatch(/amazonaws\.com/);
+  expect(require.cache[require.resolve('@aws-sdk/client-s3')]).toBeUndefined();
 });
