@@ -1118,3 +1118,208 @@ spent and was explicitly not authorization for a third window. This document
 stays in `docs/drafts/`.
 
 Phase 1C remains **NO-GO**.
+
+---
+
+# §13 Early credential precheck, and the `.w2` artefact preservation — prepared offline
+
+Authorized by Evoni, **"E1 Token Precheck and Artifact Preservation"**
+(2026-12-08): Priority 1, *offline preparation only* of an early token
+precheck; Priority 2, a controlled relocation to `.w2`; Priority 3, this
+record. `$AUTHORIZED_TO_RUN` stays `$false` throughout. No SSM call was made
+for Priority 1.
+
+## §13.1 The inspection Evoni required, and what it overturned
+
+> "Inspect the existing `GET /api/v1/shows` route to determine exactly what a
+> successful response proves."
+
+It proves **less than §12.7 item 2 assumed**. `src/routes/shows.js:128` is
+
+```js
+router.get('/', requireAuth, async (req, res) => {
+```
+
+— `requireAuth` **alone**, with no `authorize([...])`. A 200 from it therefore
+proves that the verifier accepted the token and proves **nothing whatever**
+about ADMIN membership. §12.7 item 2 named that route as the precheck; that
+recommendation was wrong on the authorization half, and the instruction's own
+condition — *"Do not treat any authenticated 200 response as proof of ADMIN
+membership without supporting source evidence"* — is what the inspection
+confirms rather than contradicts. The correction is recorded here rather than
+by editing §12.7.
+
+Three further facts from source, all at the deployed pin
+`5cb756789dad23383dd8001dc4ec8132340bd0b2`:
+
+1. **`requireAuth` cannot be degraded.** `src/middleware/auth.js:621`:
+   *"requireAuth is strict — no degradeOnInfraFailure option."* That option
+   exists only on `optionalAuth` (`auth.js:310-311, 436-441`), where an
+   infrastructure failure may set `req.user = null` and call `next()`. There is
+   therefore **no path** on which an unverified request reaches a
+   `requireAuth` handler, which is what makes a 200 mean something.
+2. **`authorize(['ADMIN'])` is the authoritative group test.**
+   `auth.js:509-531` reads `req.user.groups`, which `requireAuth` fills from
+   the **verified** token claims (`auth.js:601-607`,
+   `groups: decoded['cognito:groups'] || decoded.groups || []`), and refuses a
+   non-member with **403 `AUTH_GROUP_REQUIRED`**. It is the same mechanism the
+   window's later ADMIN requests depend on, which is why it is the right thing
+   to precheck.
+3. **`/shows` has a third outcome.** Its handler can answer **503**
+   `{error:'Show model not loaded'}` while models initialize — emitted *after*
+   `requireAuth` passed, so that 503 is a service answer and not an
+   authentication answer. A precheck that read 503 as a credential failure
+   would be wrong.
+
+## §13.2 The probe chosen, and why
+
+`GET /api/v1/admin/rate-limit-refusals` — `src/routes/admin.js:53`, mounted at
+`src/app.js:742`:
+
+```js
+router.get('/rate-limit-refusals', requireAuth, authorize(['ADMIN']), (req, res) => {
+```
+
+It is read-only in the strongest sense available: a **synchronous** handler
+reading only this process's in-memory refusals list. No database, no fixture,
+no write, and no rate limiter of its own (`queryLimiter` in that file is not
+applied to it). It is present at the deployed pin, verified with
+`git cat-file`. A 200 from it is the authoritative confirmation that the token
+is accepted **and** carries ADMIN.
+
+## §13.3 Where it runs
+
+`E1-window-v10.ps1` previously read the token *after* PHASE 6 armed the
+failsafe and used it *after* both gates were enabled — which is how §12 spent
+one arming, one `dev.env` write and two `episode-api` restarts on an expired
+credential. The token read has been **moved** (not copied; asserted by test
+AP17) to immediately after `Step 'fixture state confirmed'`, which is:
+
+* before **PHASE 6**, the failsafe arming;
+* before **PHASE 5**, the probe timer — so before *any* timer arming;
+* before **PHASE 4**, the wrapper file — so before *any* write to the box;
+* before the `try {` that opens the restoring region — so before any
+  environment change of any kind.
+
+A refusal there therefore costs nothing and needs no restoration: the `Die`
+leaves the box exactly as PHASES 0-3 measured it. The ordering is asserted
+textually by test AP16 against the four phase markers and the `try` comment,
+so a future reorder fails offline.
+
+The later authenticated checks are **unchanged**: A1-A6, the placement checks
+and the ADMIN-side restoration confirmation all still run, against the same
+in-memory header.
+
+## §13.4 The decision table
+
+`AuthPrecheckVerdict` lives inside the `GATE-DECISIONS` region, so
+`test-twogate-decisions.ps1` extracts and executes the shipped text. It is
+pure: two measured `(status, code)` pairs in, one verdict out.
+
+| ADMIN probe | meaning | state |
+|---|---|---|
+| 200 | token verified **and** ADMIN claim present | **confirmed** |
+| 401 `AUTH_INVALID_TOKEN` | the verifier rejected the token as invalid or expired | refused |
+| 403 `AUTH_GROUP_REQUIRED` | verified, but no ADMIN group in the claims | refused |
+| 401 `AUTH_REQUIRED` / `AUTH_INVALID_FORMAT` | our own header never arrived, or is malformed | refused |
+| 503 `AUTH_SERVICE_UNAVAILABLE` | Cognito/JWKS unreachable | unconfirmed |
+| 500 `AUTH_CONFIG_MISSING` | authentication misconfigured on the box | unconfirmed |
+| 404 | the probe route is not served by the deployed revision | unconfirmed |
+| 0, or anything else | no credential verdict was given | unconfirmed |
+
+Only **confirmed** lets the window continue. The two failing states are kept
+apart on purpose: *refused* is a verdict on the credential, *unconfirmed* is
+not, and the script prints different guidance for each. A `/shows` 200 is
+never allowed to rescue a non-200 ADMIN answer; and where the ADMIN probe says
+200 while `/shows` reports 401, 403 or `AUTH_SERVICE_UNAVAILABLE`, the pairing
+is impossible and reads **unconfirmed** rather than confirmed.
+
+The token is never printed (only its length), never written to disk, and
+`Scrub()` already redacts `Bearer` material from everything the script prints.
+No application authentication code was touched.
+
+## §13.5 Controls, with no live credential
+
+Eighteen new cases, `AP1`-`AP18`, in `test-twogate-decisions.ps1`. Every input
+is a synthetic `(status, code)` pair of exactly the shape `TryApi` returns:
+
+* **AP1** positive control — ADMIN 200 with `/shows` 200 is confirmed.
+* **AP2** the **expired-token** outcome, the pair §12.3 actually measured:
+  401 `AUTH_INVALID_TOKEN` is *refused* and names the code.
+* **AP3** the **non-ADMIN** outcome: 403 `AUTH_GROUP_REQUIRED` is *refused*
+  even though `/shows` returned 200 — the condition Evoni named.
+* **AP4/AP5** service unavailability and misconfiguration are *unconfirmed*,
+  not refused.
+* **AP6** our own header defects are refusals.
+* **AP7/AP8** no answer, and an undeployed probe route, are *unconfirmed*.
+* **AP9** a `/shows` 503 (models initializing) does not block a good ADMIN 200.
+* **AP10** the three impossible pairings are *unconfirmed*.
+* **AP11** property: for **every** non-200 ADMIN answer, a `/shows` 200 never
+  confirms.
+* **AP12** property over a 14 x 6 x 5 matrix: `Ok` is true only when the ADMIN
+  probe returned 200, `Ok` and `State` never disagree, and every verdict
+  carries a reason.
+* **AP13** rejection and unavailability never share a state.
+* **AP14** codes are compared **case-sensitively** (`-ceq`): `auth_group_required`
+  is not read as the known code.
+* **AP15** no verdict text can carry `Bearer`, a JWT prefix or a URL.
+* **AP16/AP17/AP18** the placement, the single token read, and that a failed
+  precheck actually stops the window.
+
+The AP cases mirror in Python as well, with the `-like` wildcard semantics
+reproduced — which caught one real defect before shipping: `Says $v
+"authorize(['ADMIN'])"` can never match, because PowerShell `-like` reads
+`['ADMIN']` as a character class, not literal text. The assertion was silently
+unfalsifiable in exactly the way §10.3 describes. It is now
+`Says $v 'returned 200 through requireAuth'`.
+
+## §13.6 Priority 2 — `RELOCATE-w2-v1.ps1`, prepared, not yet run
+
+`RELOCATE-w1-v1.ps1` (§11.4) with the two destinations moved from `.w1` to
+`.w2` and four conditions added. Sources and destinations:
+
+| | source | destination |
+|---|---|---|
+| backup | `/home/ubuntu/.config/episode-dev/dev.env.pre-d5b-twogate` | `…dev.env.pre-d5b-twogate.w2` |
+| failsafe | `/root/d5b-e1-twogate-failsafe.sh` | `/root/d5b-e1-twogate-failsafe.sh.w2` |
+
+The `.w1` preconditions are kept verbatim: both gates disabled as served,
+`dev.env` at the established baseline (`f4840e3b…`, 19 lines,
+`ubuntu:ubuntu|600`), the two-gate backup byte-identical to `dev.env`,
+`app.env` unchanged, both failsafe units neither live nor pending, both
+retained Stage A artefacts present, both sources present with hash, owner and
+mode read, both `.w2` destinations **absent**, and the installed revision
+unchanged. Added:
+
+1. **The `.w1` pair is itself retained now.** It is asserted present and
+   readable before the rename, and its hash *and* metadata are asserted
+   unchanged afterwards — judged against what this same script measured on the
+   earlier call, not against any remembered constant. `.w1` is also added to
+   the interlock's retained-artefact guard list.
+2. **The failsafe source is asserted to be the second window's wrapper byte
+   for byte**, sha `05d4dc1d80c1ca5d2be5e1d5ba708efb4132657f2d4ba215cfd9c2f3f1d2561c`,
+   3984 bytes. That value is **derived, not remembered**: the wrapper's bytes
+   *are* the `UNCOND2_CMD` constant at `E1-window-v10.ps1:1125` (PHASE 4 writes
+   it with `printf %s <base64> | base64 -d`), so its sha256 follows from the
+   shipped text — and it computes to exactly what §12 measured as
+   `WRAPPER-SHA|`.
+3. **No destination may be a `.w1` path**, and all four paths are asserted
+   pairwise distinct.
+4. The closure verdict now also requires `.w1` preservation.
+
+The interlock is unchanged in substance and still refuses everything but the
+two authorized renames and the read-only verbs. Its Python mirror was re-run
+against the `.w2` script, including the CRLF controls that cost §11.5 a run:
+each of the four literal-assignment rules is proven to match **after**
+normalization and to **miss before** it, so the normalization is load-bearing
+and tested. 0 failures.
+
+## §13.7 Status
+
+Prepared and verified offline only. Nothing was armed, enabled, written or
+deployed; no SSM call was made for Priority 1. The relocation needs one
+command on the laptop and three SSM calls, and its evidence is not yet in this
+document. `$AUTHORIZED_TO_RUN` remains `$false`. No Save Draft, E2, voice
+generation, fixture change, application-code change or deployment.
+
+Phase 1C remains **NO-GO**.

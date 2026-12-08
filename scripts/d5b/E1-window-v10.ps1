@@ -63,7 +63,9 @@
 #   The eight corrections authorized are marked "v9:" where they are made.
 #
 # WHAT THIS DOES
-#   Read-only preflight (P1-P11, F1-F3, S1-S5) -> writes ONE wrapper file on
+#   Read-only preflight (P1-P11, F1-F3, S1-S5) -> EARLY CREDENTIAL PRECHECK
+#   (the ADMIN token is proved accepted and ADMIN-bearing against two existing
+#   GET routes, before anything is written) -> writes ONE wrapper file on
 #   the box -> side-effect-free timer probe -> arms a 60-minute restoration
 #   failsafe -> enables VOICE_STUDIO using the REVIEWED Stage B payload ->
 #   API reads -> PAUSES for the operator to place ONE dialogue line in the
@@ -83,7 +85,9 @@
 #
 # SECRETS
 #   The ADMIN access token is read with -AsSecureString, held in memory only,
-#   and never printed. Scrub() strips signatures, credentials and bearer
+#   and never printed. The early precheck sends it to two existing GET routes
+#   in the same in-memory header and prints only their status and error code,
+#   never the token, its length aside, and never persists it anywhere. Scrub() strips signatures, credentials and bearer
 #   tokens from everything this script writes to the console. Database
 #   credentials are read on the box from dev.env by the reviewed psql idiom
 #   and are never transmitted or printed. No AWS secret is read or shown.
@@ -149,6 +153,14 @@ $RETAINED_UNIT     = 'd5b-e1-failsafe'
 # --- this window's own names ----------------------------------------------
 $BACKUP2_NAME  = 'dev.env.pre-d5b-twogate'
 $FAILSAFE_PATH = '/root/d5b-e1-twogate-failsafe.sh'
+
+# The ADMIN-protected GET used by the early credential precheck. Chosen
+# because it is read-only in the strongest sense available: src/routes/admin.js
+# :53 is `requireAuth, authorize(['ADMIN'])` with a SYNCHRONOUS handler that
+# reads only this process's in-memory rate-limit refusals list -- no database,
+# no fixture, no write, and no rate limiter of its own. It is present at the
+# deployed pin 5cb756789dad23383dd8001dc4ec8132340bd0b2.
+$ADMIN_PROBE_PATH = '/admin/rate-limit-refusals'
 $UNIT_FAILSAFE = 'd5b-e1-twogate-failsafe'
 $UNIT_PROBE_ID = 'd5b-e1-probe-id'
 $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
@@ -633,6 +645,106 @@ function SingleWriteVerdict($placements, $revBefore, $revAfter) {
   $d = [int]$revAfter - [int]$revBefore
   if ($d -ne 1) { return Verdict $false 'refused' "edit_revision moved by $d, expected exactly 1: an unauthorized additional write" }
   return Verdict $true 'confirmed' 'exactly one placement and one revision'
+}
+# --- early ADMIN credential precheck --------------------------------------
+# Added under "E1 Token Precheck and Artifact Preservation" (Evoni,
+# 2026-12-08), Priority 1. It turns the two measured probe answers into one
+# verdict. It reuses the application's OWN authentication and authorization;
+# it is not a second authentication system, it holds no key material and it
+# decides nothing the server did not already decide.
+#
+# WHAT EACH PROBE PROVES, read from source at the deployed pin:
+#
+#   GET /api/v1/shows  --  src/routes/shows.js:128 is
+#     `router.get('/', requireAuth, ...)`: requireAuth ALONE, with NO
+#     authorize([...]). A 200 therefore proves the verifier accepted the
+#     token and proves NOTHING WHATEVER about group membership. It is used
+#     here only to corroborate acceptance and to detect an impossible
+#     pairing. It is never, on its own, allowed to confirm ADMIN
+#     (Evoni, 2026-12-08: "Do not treat any authenticated 200 response as
+#     proof of ADMIN membership without supporting source evidence").
+#     Its handler can also answer 503 {error:'Show model not loaded'} while
+#     the models initialize -- emitted AFTER requireAuth has passed, so that
+#     503 is a service answer, not an authentication answer.
+#
+#   GET /api/v1/admin/rate-limit-refusals  --  src/routes/admin.js:53 is
+#     `requireAuth, authorize(['ADMIN'])`, mounted at src/app.js:742.
+#     authorize() (src/middleware/auth.js:509-531) tests req.user.groups,
+#     which requireAuth fills from the VERIFIED token claims
+#     (src/middleware/auth.js:601-607, `groups: decoded['cognito:groups']`),
+#     and refuses a non-member with 403 AUTH_GROUP_REQUIRED. Its handler is
+#     synchronous and reads only this process's in-memory refusals list: no
+#     database, no write, no fixture, no rate limiter on that route. A 200
+#     is therefore the authoritative confirmation that the token is accepted
+#     AND carries ADMIN -- the same mechanism the window's later ADMIN
+#     requests rely on, which is why it is the right precheck for them.
+#
+#   requireAuth is strict: "requireAuth is strict -- no degradeOnInfraFailure
+#     option" (src/middleware/auth.js:621). degradeOnInfraFailure exists only
+#     on optionalAuth. There is no path on which an UNVERIFIED request reaches
+#     either handler, so a 200 cannot have come from a degraded verifier.
+#
+# AUTHENTICATION REJECTION vs SERVICE UNAVAILABILITY. Both stop the window,
+# but they are never conflated: a rejection is a verdict on the credential
+# and refuses; an unavailable or unexpected service answer is NOT a verdict
+# on the credential and reads 'unconfirmed'.
+#   401 AUTH_INVALID_TOKEN        verifier rejected the token    -> refused
+#   403 AUTH_GROUP_REQUIRED       verified, but not in ADMIN      -> refused
+#   401 AUTH_REQUIRED / _FORMAT   our header never arrived / bad  -> refused
+#   503 AUTH_SERVICE_UNAVAILABLE  Cognito/JWKS unreachable        -> unconfirmed
+#   500 AUTH_CONFIG_MISSING       auth misconfigured on the box   -> unconfirmed
+#   404                           probe route not deployed        -> unconfirmed
+#   0 / anything else             no credential verdict was given -> unconfirmed
+# Only 'confirmed' lets the window continue; both other states fail closed.
+function AuthPrecheckVerdict($showsStatus, $showsCode, $adminStatus, $adminCode) {
+  if (-not (Measured $adminStatus) -or [int]$adminStatus -eq 0) {
+    return Verdict $false 'unconfirmed' 'the ADMIN-protected probe did not answer: ADMIN authorization is unconfirmed'
+  }
+  $as = [int]$adminStatus
+  $ac = [string]$adminCode
+  if ($as -eq 401) {
+    if ($ac -ceq 'AUTH_INVALID_TOKEN')   { return Verdict $false 'refused' 'the verifier rejected the token as invalid or expired (401 AUTH_INVALID_TOKEN)' }
+    if ($ac -ceq 'AUTH_REQUIRED')        { return Verdict $false 'refused' 'the ADMIN probe answered 401 AUTH_REQUIRED: no Authorization header reached the route' }
+    if ($ac -ceq 'AUTH_INVALID_FORMAT')  { return Verdict $false 'refused' 'the ADMIN probe answered 401 AUTH_INVALID_FORMAT: the Bearer header is malformed' }
+    return Verdict $false 'refused' "the ADMIN probe was refused 401 with code '$ac'"
+  }
+  if ($as -eq 403) {
+    if ($ac -ceq 'AUTH_GROUP_REQUIRED')  { return Verdict $false 'refused' 'the token is accepted but its verified claims carry no ADMIN group (403 AUTH_GROUP_REQUIRED)' }
+    return Verdict $false 'refused' "the ADMIN probe was forbidden 403 with code '$ac'"
+  }
+  if ($as -eq 503) {
+    if ($ac -ceq 'AUTH_SERVICE_UNAVAILABLE') { return Verdict $false 'unconfirmed' 'the authentication service is unavailable (503 AUTH_SERVICE_UNAVAILABLE): that is not a verdict on the credential' }
+    return Verdict $false 'unconfirmed' "the ADMIN probe answered 503 with code '$ac': the service is unavailable, the credential was not judged"
+  }
+  if ($as -eq 500) {
+    if ($ac -ceq 'AUTH_CONFIG_MISSING')  { return Verdict $false 'unconfirmed' 'authentication is misconfigured on the box (500 AUTH_CONFIG_MISSING): that is not a verdict on the credential' }
+    return Verdict $false 'unconfirmed' "the ADMIN probe answered 500 with code '$ac': ADMIN authorization is unconfirmed"
+  }
+  if ($as -eq 404) {
+    return Verdict $false 'unconfirmed' 'the ADMIN-protected probe route is not served by the deployed revision: ADMIN authorization cannot be confirmed through it'
+  }
+  if ($as -ne 200) {
+    return Verdict $false 'unconfirmed' "the ADMIN probe answered $as with code '$ac': ADMIN authorization is unconfirmed"
+  }
+  # The ADMIN probe answered 200. Corroborate with the requireAuth-only probe.
+  # An impossible pairing -- ADMIN 200 while plain authentication is refused,
+  # or while the verifier reports ITSELF unavailable -- means one of the two
+  # answers is not describing this credential. Refuse to proceed on it.
+  if (-not (Measured $showsStatus) -or [int]$showsStatus -eq 0) {
+    return Verdict $false 'unconfirmed' 'the ADMIN probe returned 200 but the authentication probe did not answer: acceptance is uncorroborated'
+  }
+  $ss = [int]$showsStatus
+  $sc = [string]$showsCode
+  if ($ss -eq 401 -or $ss -eq 403) {
+    return Verdict $false 'unconfirmed' "contradiction: the ADMIN probe returned 200 while GET /shows returned $ss ($sc)"
+  }
+  if ($ss -eq 503 -and $sc -ceq 'AUTH_SERVICE_UNAVAILABLE') {
+    return Verdict $false 'unconfirmed' 'contradiction: the ADMIN probe returned 200 while the verifier reported itself unavailable'
+  }
+  # Any other answer from /shows came from a route the token had ALREADY
+  # passed requireAuth on (e.g. the handler's own 503 'Show model not
+  # loaded'), so it does not weaken the ADMIN confirmation.
+  return Verdict $true 'confirmed' "ADMIN confirmed: the ADMIN-protected GET returned 200 through requireAuth + authorize(['ADMIN']); GET /shows answered $ss"
 }
 # endregion GATE-DECISIONS
 
@@ -1354,6 +1466,67 @@ foreach ($ln in @('S1 pinned vs episode script_seq', 'S1 reconfirmations')) {
 Step 'fixture state confirmed'
 
 # ============================================================================
+# ADMIN token + EARLY CREDENTIAL PRECHECK
+# "E1 Token Precheck and Artifact Preservation" (Evoni, 2026-12-08), Priority 1
+#
+# This block used to sit AFTER the failsafe was armed and both gates enabled.
+# That is how the second attended window (2026-12-08) spent one arming, one
+# dev.env write and two episode-api restarts before discovering that the
+# token had expired: both routes answered 401 AUTH_INVALID_TOKEN with the
+# gates already open. It now runs HERE, which is:
+#   * before PHASE 6 (the failsafe arming),
+#   * before PHASE 5 (the probe timer) -- so before ANY timer arming,
+#   * before PHASE 4 (the wrapper file) -- so before ANY write to the box,
+#   * before the try{} that opens the restoring region, and therefore before
+#     any environment change of any kind.
+# Nothing has been written at this point, so a refused credential costs
+# nothing and needs no restoration: the Die below leaves the box exactly as
+# PHASE 0-3 measured it.
+#
+# It does NOT replace the authenticated checks later in the window. A1-A6,
+# the placement checks and the ADMIN-side restoration confirmation are
+# unchanged and still run against the same in-memory header.
+# ============================================================================
+Head 'ADMIN access token'
+Note '   Paste the ADMIN access token. It is not echoed, not logged, not stored.'
+$sec = Read-Host 'ADMIN access token (not echoed)' -AsSecureString
+$bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+try { $script:AT = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+if ([string]::IsNullOrWhiteSpace($script:AT) -or $script:AT.Length -lt 200) { Die 'that does not look like an access token' }
+$script:H = @{ Authorization = "Bearer $($script:AT)" }
+Note "   token held in memory only; length $($script:AT.Length)"
+Step 'token in memory'
+
+Head 'PRECHECK  the token is accepted AND carries ADMIN (before anything is written)'
+Note '   Two existing GET routes, reusing the application''s own verifier and'
+Note '   authorize([''ADMIN'']). No write, no fixture, no database row touched.'
+# OnlyGet (the method interlock) applies to both calls, as it does everywhere.
+$pcShows = TryApi 'get' '/shows'
+$pcAdmin = TryApi 'get' $ADMIN_PROBE_PATH
+Note "   GET /shows                      -> $($pcShows.Status) $($pcShows.Code)"
+Note "       requireAuth ONLY: acceptance by the verifier, NOT ADMIN membership"
+Note "   GET $ADMIN_PROBE_PATH -> $($pcAdmin.Status) $($pcAdmin.Code)"
+Note "       requireAuth + authorize(['ADMIN']): the authorization decision"
+$pc = AuthPrecheckVerdict $pcShows.Status $pcShows.Code $pcAdmin.Status $pcAdmin.Code
+Rec "token precheck: $($pc.State) -- $($pc.Why)"
+if (-not $pc.Ok) {
+  Write-Host ''
+  Write-Host "  CREDENTIAL PRECHECK $(([string]$pc.State).ToUpper()): $($pc.Why)" -ForegroundColor Red
+  Write-Host '  Nothing was written to the box: no wrapper file, no timer, no dev.env change,' -ForegroundColor Yellow
+  Write-Host '  no API restart. Both gates are still closed and the fixture is untouched.' -ForegroundColor Yellow
+  if (([string]$pc.State) -eq 'refused') {
+    Write-Host '  This is a verdict on the CREDENTIAL. Obtain a current ADMIN access token.' -ForegroundColor Yellow
+  }
+  else {
+    Write-Host '  This is NOT a verdict on the credential: the service did not judge it.' -ForegroundColor Yellow
+    Write-Host '  Report the two measured answers; do not retry blind and do not improvise.' -ForegroundColor Yellow
+  }
+  Die "credential precheck $($pc.State): $($pc.Why)"
+}
+Step 'ADMIN credential confirmed before any write'
+
+# ============================================================================
 # EVERYTHING BELOW RESTORES IN finally{}
 # The try opens HERE, before the first write of any kind, so that a failure
 # between writing the wrapper, arming the timer and the window itself still
@@ -1473,20 +1646,6 @@ Rec "failsafe armed $($armedUtc.ToString('yyyy-MM-dd HH:mm:ss')) UTC ($($armedLo
 Write-Host "`n  *** FAILSAFE ARMED. It expires at $($expiryLocal.ToString('HH:mm:ss')) local ($($expiryUtc.ToString('HH:mm:ss')) UTC)." -ForegroundColor Yellow
 Write-Host "  *** If it fires mid-window the gate closes and E1 STOPS. Do not race it." -ForegroundColor Yellow
 Step 'failsafe armed'
-
-# ============================================================================
-# ADMIN token (in memory only, never printed)
-# ============================================================================
-Head 'ADMIN access token'
-Note '   Paste the ADMIN access token. It is not echoed, not logged, not stored.'
-$sec = Read-Host 'ADMIN access token (not echoed)' -AsSecureString
-$bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-try { $script:AT = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
-finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-if ([string]::IsNullOrWhiteSpace($script:AT) -or $script:AT.Length -lt 200) { Die 'that does not look like an access token' }
-$script:H = @{ Authorization = "Bearer $($script:AT)" }
-Note "   token held in memory only; length $($script:AT.Length)"
-Step 'token in memory'
 
 # ============================================================================
 # THE WINDOW -- everything below restores in finally{}

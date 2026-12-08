@@ -54,7 +54,8 @@ Write-Host "   E1-window-v10.ps1 GATE-DECISIONS : $($rg.Length) chars"
 
 $NEEDED = @('function Verdict','function Measured','function BaselineVerdict','function BackupVerdict',
             'function FailsafeNameVerdict','function RouteVerdict','function EnableVerdict',
-            'function RestoreVerdict','function FailsafeFiredVerdict','function SingleWriteVerdict')
+            'function RestoreVerdict','function FailsafeFiredVerdict','function SingleWriteVerdict',
+            'function AuthPrecheckVerdict')
 foreach ($n in $NEEDED) {
   if ($rg -notmatch [regex]::Escape($n)) { throw "extraction canary: '$n' is not in the extracted region" }
 }
@@ -323,6 +324,155 @@ Case 'UC3 "refused" is reserved for a measured failure: no case here refuses on 
     if ([string]$p.ok.State -ne 'refused')     { throw "the measured case was not 'refused': $($p.ok.State) / $($p.ok.Why)" }
     if ([string]$p.un.State -ne 'unconfirmed') { throw "the unmeasured case read as '$($p.un.State)': $($p.un.Why)" }
   }
+  return $true }
+
+# ---------------------------------------------------------------------------
+# AP* -- the early ADMIN credential precheck
+# ("E1 Token Precheck and Artifact Preservation", Evoni, 2026-12-08)
+#
+# No live credential appears anywhere below. Every case is a SYNTHETIC pair of
+# (status, code) answers of exactly the shape TryApi returns, including the
+# expired-token outcome the second attended window actually measured
+# (401 AUTH_INVALID_TOKEN) and the non-ADMIN outcome
+# (403 AUTH_GROUP_REQUIRED), which cannot be produced on the box without
+# holding a non-ADMIN token.
+# ---------------------------------------------------------------------------
+Write-Host ''
+Write-Host '== AP  early ADMIN credential precheck' -ForegroundColor Cyan
+
+Case 'AP1 positive control: ADMIN GET 200 with the plain GET also 200 is confirmed' {
+  $v = AuthPrecheckVerdict 200 '(2xx)' 200 '(2xx)'
+  [void](Expect $v $true 'confirmed')
+  return (Says $v 'returned 200 through requireAuth') }
+
+Case 'AP2 expired or invalid token: 401 AUTH_INVALID_TOKEN is REFUSED and names the code' {
+  # This is the pair the second attended window measured on 2026-12-08.
+  $v = AuthPrecheckVerdict 401 'AUTH_INVALID_TOKEN' 401 'AUTH_INVALID_TOKEN'
+  [void](Expect $v $false 'refused')
+  return (Says $v 'AUTH_INVALID_TOKEN') }
+
+Case 'AP3 non-ADMIN: 403 AUTH_GROUP_REQUIRED is REFUSED even though the plain GET returned 200' {
+  $v = AuthPrecheckVerdict 200 '(2xx)' 403 'AUTH_GROUP_REQUIRED'
+  [void](Expect $v $false 'refused')
+  return (Says $v 'no ADMIN group') }
+
+Case 'AP4 service unavailability is NOT a credential refusal: 503 AUTH_SERVICE_UNAVAILABLE is unconfirmed' {
+  $v = AuthPrecheckVerdict 503 'AUTH_SERVICE_UNAVAILABLE' 503 'AUTH_SERVICE_UNAVAILABLE'
+  [void](Expect $v $false 'unconfirmed')
+  return (Says $v 'not a verdict on the credential') }
+
+Case 'AP5 auth misconfiguration: 500 AUTH_CONFIG_MISSING is unconfirmed, not refused' {
+  $v = AuthPrecheckVerdict 500 'AUTH_CONFIG_MISSING' 500 'AUTH_CONFIG_MISSING'
+  return (Expect $v $false 'unconfirmed') }
+
+Case 'AP6 our own header defects are refusals: AUTH_REQUIRED and AUTH_INVALID_FORMAT' {
+  [void](Expect (AuthPrecheckVerdict 401 'AUTH_REQUIRED' 401 'AUTH_REQUIRED') $false 'refused')
+  [void](Expect (AuthPrecheckVerdict 401 'AUTH_INVALID_FORMAT' 401 'AUTH_INVALID_FORMAT') $false 'refused')
+  return $true }
+
+Case 'AP7 no answer at all from the ADMIN probe is unconfirmed' {
+  [void](Expect (AuthPrecheckVerdict 200 '(2xx)' 0 '(no body recovered)') $false 'unconfirmed')
+  [void](Expect (AuthPrecheckVerdict 200 '(2xx)' $null $null) $false 'unconfirmed')
+  return $true }
+
+Case 'AP8 the ADMIN probe route not being deployed is unconfirmed, never confirmed' {
+  $v = AuthPrecheckVerdict 200 '(2xx)' 404 '(body not json)'
+  [void](Expect $v $false 'unconfirmed')
+  return (Says $v 'not served by the deployed revision') }
+
+Case 'AP9 the /shows handler 503 (models initializing) does not block a good ADMIN 200' {
+  # That 503 is emitted AFTER requireAuth passed, so it is a service answer,
+  # not an authentication answer.
+  $v = AuthPrecheckVerdict 503 '(none in body)' 200 '(2xx)'
+  return (Expect $v $true 'confirmed') }
+
+Case 'AP10 contradiction: ADMIN 200 while the plain GET is refused is unconfirmed' {
+  [void](Expect (AuthPrecheckVerdict 401 'AUTH_INVALID_TOKEN' 200 '(2xx)') $false 'unconfirmed')
+  [void](Expect (AuthPrecheckVerdict 503 'AUTH_SERVICE_UNAVAILABLE' 200 '(2xx)') $false 'unconfirmed')
+  [void](Expect (AuthPrecheckVerdict 0 '(no body recovered)' 200 '(2xx)') $false 'unconfirmed')
+  return $true }
+
+Case 'AP11 a 200 from the requireAuth-only route can NEVER confirm ADMIN on its own' {
+  # Evoni, 2026-12-08: "Do not treat any authenticated 200 response as proof
+  # of ADMIN membership without supporting source evidence." GET /shows is
+  # requireAuth ALONE (src/routes/shows.js:128), so for every answer the
+  # ADMIN-protected route can give except 200, a /shows 200 must not rescue it.
+  foreach ($a in @(@(401,'AUTH_INVALID_TOKEN'), @(401,'AUTH_REQUIRED'), @(401,'AUTH_INVALID_FORMAT'),
+                   @(403,'AUTH_GROUP_REQUIRED'), @(503,'AUTH_SERVICE_UNAVAILABLE'), @(500,'AUTH_CONFIG_MISSING'),
+                   @(404,'(body not json)'), @(429,'(none in body)'), @(0,'(no body recovered)'))) {
+    $v = AuthPrecheckVerdict 200 '(2xx)' $a[0] $a[1]
+    if ([bool]$v.Ok) { throw "a /shows 200 confirmed ADMIN while the ADMIN probe answered $($a[0]) $($a[1]): $($v.Why)" }
+    if ([string]$v.State -eq 'confirmed') { throw "state 'confirmed' with the ADMIN probe at $($a[0])" }
+  }
+  return $true }
+
+Case 'AP12 fail closed: only an ADMIN-probe 200 can ever return Ok' {
+  foreach ($as in @(0,200,201,204,301,400,401,403,404,429,500,502,503,504)) {
+    foreach ($ac in @('(2xx)','AUTH_INVALID_TOKEN','AUTH_GROUP_REQUIRED','AUTH_SERVICE_UNAVAILABLE','AUTH_CONFIG_MISSING','(none in body)')) {
+      foreach ($ss in @(0,200,401,403,503)) {
+        $v = AuthPrecheckVerdict $ss '(none in body)' $as $ac
+        if ([bool]$v.Ok -and $as -ne 200) { throw "Ok with the ADMIN probe at $as ($ac)" }
+        if ([bool]$v.Ok -ne ([string]$v.State -eq 'confirmed')) { throw "Ok and State disagree at admin=$as shows=$ss" }
+        if ([string]$v.Why -eq '') { throw "no reason given at admin=$as ($ac) shows=$ss" }
+      }
+    }
+  }
+  return $true }
+
+Case 'AP13 a rejection and an unavailability are never folded together' {
+  $rej = AuthPrecheckVerdict 200 '(2xx)' 401 'AUTH_INVALID_TOKEN'
+  $una = AuthPrecheckVerdict 200 '(2xx)' 503 'AUTH_SERVICE_UNAVAILABLE'
+  if ([string]$rej.State -ne 'refused')     { throw "a token rejection read as '$($rej.State)'" }
+  if ([string]$una.State -ne 'unconfirmed') { throw "a service failure read as '$($una.State)'" }
+  if ([string]$rej.State -eq [string]$una.State) { throw 'rejection and unavailability share a state' }
+  return $true }
+
+Case 'AP14 codes are compared case-sensitively: a lookalike code is not read as the known one' {
+  $v = AuthPrecheckVerdict 200 '(2xx)' 403 'auth_group_required'
+  [void](Expect $v $false 'refused')
+  return (Says $v 'with code') }
+
+Case 'AP15 the verdict never carries token material or a URL' {
+  foreach ($as in @(0,200,401,403,404,500,503)) {
+    $v = AuthPrecheckVerdict 200 '(2xx)' $as 'AUTH_INVALID_TOKEN'
+    if ([string]$v.Why -cmatch 'Bearer|eyJ|https?://') { throw "the reason leaks a header, token or URL: $($v.Why)" }
+  }
+  return $true }
+
+# --- where the precheck sits in the window (a property of the FILE) --------
+Case 'AP16 the precheck runs before the wrapper file, before both timers and before the restoring try{}' {
+  $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
+  $call = $txt.IndexOf('$pc = AuthPrecheckVerdict ')
+  if ($call -lt 0) { throw 'the precheck is never called in E1-window-v10.ps1' }
+  foreach ($m in @('# PHASE 4 -- write the failsafe wrapper',
+                   '# PHASE 5 -- side-effect-free timer probe',
+                   '# PHASE 6 -- arm the 60-minute failsafe BEFORE the gate is enabled',
+                   '# EVERYTHING BELOW RESTORES IN finally{}')) {
+    $at = $txt.IndexOf($m)
+    if ($at -lt 0)    { throw "marker not found in the window script: $m" }
+    if ($call -gt $at) { throw "the precheck is called AFTER '$m'" }
+  }
+  return $true }
+
+Case 'AP17 the token is read exactly once, and the precheck follows that read' {
+  $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
+  # Count the READ itself, not the word: the file's header comment mentions
+  # -AsSecureString when it describes how the token is handled.
+  $n = ([regex]::Matches($txt, [regex]::Escape("Read-Host 'ADMIN access token (not echoed)' -AsSecureString"))).Count
+  if ($n -ne 1) { throw "the token is read $n times; the block must have been MOVED, not copied" }
+  $read = $txt.IndexOf("Read-Host 'ADMIN access token (not echoed)' -AsSecureString")
+  $call = $txt.IndexOf('$pc = AuthPrecheckVerdict ')
+  if ($call -lt $read) { throw 'the precheck is called before the token is read' }
+  return $true }
+
+Case 'AP18 a failed precheck stops the window and arms nothing' {
+  $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
+  $call = $txt.IndexOf('$pc = AuthPrecheckVerdict ')
+  $len = 1600
+  if (($call + $len) -gt $txt.Length) { $len = $txt.Length - $call }
+  $tail = $txt.Substring($call, $len)
+  if ($tail -notmatch 'if \(-not \$pc\.Ok\)') { throw 'the precheck verdict is never acted on' }
+  if ($tail -notmatch 'Die "credential precheck') { throw 'a failed precheck does not stop the window' }
   return $true }
 
 # ---------------------------------------------------------------------------
