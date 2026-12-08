@@ -548,6 +548,33 @@ Case 'OP4 the placement report lines are gated on measured placement evidence' {
   if ($nots -lt 4) { throw "only $nots NOT PERFORMED lines on the unproven branch; all four must print it" }
   return $true }
 
+Case 'OP1b the operator step carries the screenshot and the absent-control checklist' {
+  $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
+  $op = $txt.IndexOf('================= OPERATOR STEP ==================')
+  if ($op -lt 0) { throw 'the operator banner is gone' }
+  $end = $txt.IndexOf('==================================================', $op + 60)
+  if ($end -lt 0) { throw 'the operator step has no closing banner' }
+  $blk = $txt.Substring($op, $end - $op)
+  # Evoni, sixth-window authorization, operator verification step 6 and the
+  # absent-control protocol. Bounded by the block's own banner, never a fixed
+  # character count: that defect cost OP5 a run (draft section 16.8).
+  foreach ($m in @('SCREENSHOT', 'DIALOGUE lane', 'NO token, password, signed URL',
+                   'IF THE PLACEMENT CONTROL IS ABSENT', 'place nothing',
+                   'ABSENT, or present but DISABLED', 'can the tile be dragged',
+                   'read-only or permission warning', 'is it ADMIN',
+                   'let the restoration run')) {
+    if ($blk -cnotmatch [regex]::Escape($m)) { throw "the operator step no longer says: $m" }
+  }
+  # the screenshot is asked for BEFORE the placement instruction is acted on,
+  # and the whole addition is print-only: no prompt, no gate, no outward call
+  if ($blk.IndexOf('SCREENSHOT') -gt $blk.IndexOf('If the tile, the placement control')) {
+    throw 'the screenshot is asked for after the stop-and-report paragraph'
+  }
+  foreach ($bad in @('Read-Host', 'AskYN', 'TryApi', 'Ssm ', 'Api ')) {
+    if ($blk -cmatch [regex]::Escape($bad)) { throw "the operator step does more than print: $bad" }
+  }
+  return $true }
+
 Case 'OP5 the browser prerequisites are stated before anything is measured, and the redirect destination is captured' {
   $txt = ([IO.File]::ReadAllText($V10)) -replace "`r`n", "`n"
   $pre = $txt.IndexOf('============== BROWSER PREREQUISITES ==============')

@@ -2044,6 +2044,26 @@ Step 'failsafe armed'
   Write-Host '     Scene, not PIP), then play the timeline across it and LISTEN.'
   Write-Host "        expected speech: `"$EXPECT_WORDS`""
   Write-Host ''
+  Write-Host '  BEFORE you place anything: take a SCREENSHOT showing all three' -ForegroundColor Cyan
+  Write-Host '  together -- the "Approved take" tile, its placement control,' -ForegroundColor Cyan
+  Write-Host '  and the DIALOGUE lane. (Evoni, sixth-window authorization,' -ForegroundColor Cyan
+  Write-Host '  2026-12-08, operator verification step 6.) The fifth window''s' -ForegroundColor Cyan
+  Write-Host '  screenshot corroborated edit_revision and the blocking count' -ForegroundColor Cyan
+  Write-Host '  from the browser side, which no y/n answer can do.' -ForegroundColor Cyan
+  Write-Host '  It must show NO token, password, signed URL or unrelated' -ForegroundColor Cyan
+  Write-Host '  private data. Close other tabs and panels first if need be.' -ForegroundColor Cyan
+  Write-Host ''
+  Write-Host '  IF THE PLACEMENT CONTROL IS ABSENT: place nothing, and do not' -ForegroundColor Yellow
+  Write-Host '  try to work around it. Answer n at the gate below and record,' -ForegroundColor Yellow
+  Write-Host '  one line each:' -ForegroundColor Yellow
+  Write-Host '     - is the approved take visible?' -ForegroundColor Yellow
+  Write-Host '     - is the DIALOGUE lane visible?' -ForegroundColor Yellow
+  Write-Host '     - is the + button ABSENT, or present but DISABLED?' -ForegroundColor Yellow
+  Write-Host '     - can the tile be dragged?' -ForegroundColor Yellow
+  Write-Host '     - does the Editor show a read-only or permission warning?' -ForegroundColor Yellow
+  Write-Host '     - which account is signed in, and is it ADMIN?' -ForegroundColor Yellow
+  Write-Host '  Screenshot that too if you can. Then let the restoration run.' -ForegroundColor Yellow
+  Write-Host ''
   Write-Host '  If the tile, the placement control or the Dialogue lane is' -ForegroundColor Yellow
   Write-Host '  MISSING: answer n below and describe exactly what you saw. Do' -ForegroundColor Yellow
   Write-Host '  NOT place anything. The symptom is the evidence this window is' -ForegroundColor Yellow
