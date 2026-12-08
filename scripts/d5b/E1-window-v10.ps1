@@ -159,7 +159,26 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # file depends on this constant's value; flipping it is one deliberate edit,
 # visible in a diff.
 #
-# RE-ARMED 2026-12-08 for the RESUMED second attended E1 window.
+# DISARMED 2026-12-08 after the resumed second window closed. Per Evoni's
+# "Resume Second Attended E1 Window": disarm in a separate tracked commit
+# after closure. That authorization is now SPENT -- it covered one attended
+# run and explicitly was "not authorization for a third window".
+#
+# The window closed cleanly. BOTH gates opened and the corrected enablement
+# evidence worked exactly as designed (TWOGATE-RESULT=BOTH-OPEN-AWAITING-
+# TOKEN-TESTS, SCRIPT-RC=0). It then stopped because the pasted ADMIN access
+# token was REJECTED: both routes answered 401 AUTH_INVALID_TOKEN, which per
+# src/middleware/auth.js:635-648 means the Bearer header was well formed and
+# the verifier rejected the token as invalid or expired. Nothing about the
+# gates, the box or the procedure misbehaved. Restoration ran in full and
+# every assertion passed, including restart accounting at +2 against an
+# accounted 2..2, and the failsafe was cleared automatically.
+#
+# A retry needs a FRESH ADMIN token and nothing else in this file. Note that
+# this window left dev.env.pre-d5b-twogate and /root/d5b-e1-twogate-failsafe.sh
+# behind again, so the artefact collision WILL recur on any next attempt.
+#
+# The authorization the resumed window ran under, for the record:
 #
 # Evoni, "Resume Second Attended E1 Window" (2026-12-08): she accepts the
 # relocation evidence recorded at d5e225067 and authorizes RESUMING the
@@ -210,7 +229,7 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # restore both gates. It does NOT cover POST /versions, a second placement, E2,
 # voice generation, a deploy, or any second run. Re-authorization is required
 # for another window: set this back to $false once the window has closed.
-$AUTHORIZED_TO_RUN = $true
+$AUTHORIZED_TO_RUN = $false
 
 # Belt and braces: a leftover PENDING hash is also a hard stop, so a partially
 # updated copy of this file cannot run either.
