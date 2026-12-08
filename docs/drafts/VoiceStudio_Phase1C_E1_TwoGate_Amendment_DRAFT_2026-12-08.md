@@ -2494,3 +2494,37 @@ that one line was read. If the printed line is wanted for the record,
 
 **Still owed before any `.w4` run:** nothing offline. The script has not been run against the
 server, and is not authorized to be.
+
+### §21.6 The payload suite, re-run for the printed guard line
+
+Evoni ran `test-twogate-payloads.ps1` on 2026-12-08 against the same
+`E506400861…D038BDA0` revision: **`passed 80, failed 0`**, with `A5 if armed, the authorization is
+recorded next to the constant` passing and the banner printing
+
+```
+   AUTHORIZED_TO_RUN  : $false
+```
+
+So Priority 1 item 6 is now satisfied twice over: by the whole-file hash (§21.5) and by the
+printed line. The suite was untouched by the operator-instruction commit, and 80/0 is unchanged
+from the fourth window's own pre-run.
+
+**It also corroborates the `.w4` wrapper pin from a second direction.** Its extraction line reads
+
+```
+   UNCOND2_CMD  : 3984 chars   hash 7b0f5742888f1d1b22b691d6ff523a57892551a9de6d8658a801a7189bbc0e17
+```
+
+The **3984** is the measurement: real PowerShell, reading the shipped constant, counts the same
+3984 characters this session derived for `$REC_F4_SIZE`, and the fourth window's clear call listed
+the file on the box at 3984 bytes. Three independent routes to one number.
+
+The two hashes on that line and in `$REC_F4_SHA` are **different things, and must not be
+conflated**: `7b0f5742…0e17` is the hash of the `stageA-restore.sh` body that the wrapper decodes
+and verifies at fire time, carried as its own `EXP=` constant (which is why `D4 the wrapper EXP=
+equals the reviewed constant` passes). `05d4dc1d…2561c` is the hash of the wrapper file itself —
+the 3984 bytes. The `.w3` script's own comment records this distinction, and the `.w4` header now
+spells out the write path that makes it true.
+
+**Phase 1C remains NO-GO.** The objective is unchanged: one approved synthetic dialogue take placed
+in the existing Episode Editor, with audible playback and verified restoration.
