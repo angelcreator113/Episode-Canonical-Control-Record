@@ -276,8 +276,16 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # Return this constant to $false in a separate tracked commit immediately
 # after closure. Phase 1C remains NO-GO.
 # ===========================================================================
-# AUTHORIZED, armed: Evoni, "E1 Attended Test Authorization", 2026-12-08.
-$AUTHORIZED_TO_RUN = $true
+# AUTHORIZED (SPENT). Evoni, "E1 Attended Test Authorization", 2026-12-08.
+# The window ran and closed on 2026-12-08: the early precheck CONFIRMED the
+# credential before anything was written, both gates opened, A1-A3 passed, and
+# the operator answered 'n' at the placement step, so no dialogue was placed
+# and playback was NOT tested. Restoration ran in full with every assertion
+# passing (restarts +2 against an accounted 2..2) and the failsafe cleared
+# itself. Draft amendment section 14 holds the measurements and the eleven SSM
+# command ids. This authorization is spent; "No further E1 attempt is
+# authorized by this instruction."
+$AUTHORIZED_TO_RUN = $false
 
 # Belt and braces: a leftover PENDING hash is also a hard stop, so a partially
 # updated copy of this file cannot run either.
