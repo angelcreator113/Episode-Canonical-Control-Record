@@ -1938,3 +1938,23 @@ after each. Windows SHA-256 (CRLF): `7316AB8B751B2D3B85F724328EF01D62E231FDF5D84
 
 **Not run.** No SSM call was made. The PowerShell 5.1 parse is the laptop's to produce; this
 session has no PowerShell and claims none. Phase 1C remains NO-GO.
+
+### §17.3 `.w3` parse evidence, and what remains before it may run
+
+At `15c9647f4`, Windows PowerShell 5.1: `PARSE: OK` on `scripts\d5b\RELOCATE-w3-v1.ps1`. With the
+88 offline checks and the six caught mutations in §17.2, the preparation Evoni authorized is
+complete: names, line endings, hashes, permissions, negative controls and failure behaviour are
+all validated, and the script parses in the shell that will run it.
+
+**It has not been run, and running it is a separate decision.** When it is authorized, the order
+is: `Get-FileHash` against
+`7316AB8B751B2D3B85F724328EF01D62E231FDF5D8419CCD7855D5B449DF7A04` (CRLF), then the script, which
+makes three SSM calls — read-only, the two renames, read-only — and prints `MOVE-RESULT=` and a
+closing verdict. Two things to check in its output rather than assume: that the `.w1` AND `.w2`
+pairs each read `preserved unchanged : True`, and that the failsafe source hashed to
+`05d4dc1d…2561c` before the move. If the third window's wrapper differs from that value, the
+`$UNCOND2_CMD` constant changed and the pin must be re-derived before the relocation proceeds.
+
+A relocation is a precondition for any future attended window, not a step of one: it frees the two
+names the next window's preflight would otherwise refuse to overwrite. It arms nothing and enables
+nothing. `AUTHORIZED_TO_RUN` stays `$false` and Phase 1C remains NO-GO.
