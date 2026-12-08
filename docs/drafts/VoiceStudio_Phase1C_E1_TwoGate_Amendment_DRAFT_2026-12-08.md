@@ -1576,3 +1576,194 @@ stated, the defect (if any) is unlocated, and no fix, and no further window,
 should be designed on a guess.
 
 Phase 1C remains **NO-GO**.
+
+---
+
+# §15 "Missing Voice UI" — read-only audit of the existing Editor
+
+Requested by Evoni, **"Prime Studios — Missing Voice UI Investigation"**
+(2026-12-08): she could not see a Voice tab in the Episode Editor during the
+§14 window. Read-only trace of the React components, routes, feature gates and
+data flow. No application code changed, no gate enabled, no E1 retry,
+`$AUTHORIZED_TO_RUN` still `$false`.
+
+**The three files that matter are byte-identical at the deployed pin
+`5cb75678` and at HEAD** (`frontend/src/pages/EpisodeEditor.jsx`,
+`frontend/src/lib/editTimeline.js`,
+`frontend/src/components/Episodes/EpisodeEditTab.jsx`), so what is read below
+is what was served.
+
+## §15.1 There is no Voice tab in the Editor, and there never was — by design
+
+`AssetBrowser.jsx:36-44` declares the Editor catalogue's tabs, exactly seven:
+
+```js
+const TABS = [
+  { key: 'assets', label: 'Assets' },
+  { key: 'work', label: 'Existing work' },
+  { key: 'scenes', label: 'Scenes' },
+  { key: 'audio', label: 'Audio' },
+  { key: 'graphics', label: 'Graphics' },
+  { key: 'text', label: 'Text' },
+  { key: 'transitions', label: 'Transitions' },
+];
+```
+
+"Voice" is a pill on the **episode page**, not the Editor:
+`utils/episodeTabs.js:46` — `{ key: 'voice', label: 'Voice', group: 'Make',
+gate: 'voiceStudio' }` — which renders `<VoiceStudio episodeId embedded />` at
+`EpisodeDetail.jsx:1454`. Voice Studio is where takes are recorded and
+approved; the Editor is where an approved take is placed. Two places, two
+names.
+
+## §15.2 Where the Editor renders an approved take
+
+Both from `episodeEditApi.takes` → `GET /api/v1/voice-studio/:ep/playable`
+(`lib/episodeEditApi.js:119-125`), merged with the `/edit` payload's
+`voiceTakes` for URL resolution (`EpisodeEditor.jsx:135-158`):
+
+1. **Assets tab** (`AssetBrowser.jsx:196-205`) — the default tab
+   (`useState('assets')`, `:121`) with the default **All** chip
+   (`useState('all')`): an audio tile, name `Beat {beat} · line {index + 1}`,
+   meta **"Approved take"**, a duration badge, an `AudioLines` icon.
+2. **Audio tab** (`:235-253`) — under the heading **"Dialogue: approved
+   takes"**, as a list row.
+
+Both lists are `takeList`, filtered only by Beat Focus
+(`focusBeat == null || t.beat_number === focusBeat`, `:134`). Beat Focus is
+`useState(null)` and is not persisted, so it was off.
+
+## §15.3 Yes, the UI hides voice controls when a gate is off — inconsistently
+
+| gate | what the UI does | where |
+|---|---|---|
+| `EPISODE_EDIT` off | the whole Editor shows **"The episode edit is switched off"**, naming `EPISODE_EDIT` | `EpisodeEditor.jsx:649-660` |
+| `VOICE_STUDIO` off | `takes()` maps the 404 to `{ available: false }`; the **Audio tab** says "Voice Studio is switched off here, so there are no approved takes to show" | `episodeEditApi.js:122`, `AssetBrowser.jsx:238` |
+| `VOICE_STUDIO` off | the **Assets tab** says **nothing at all** and shows the chip `Audio (0)` | `AssetBrowser.jsx:182-206` |
+| `VOICE_STUDIO` off | the episode page's **Voice pill is removed entirely** by `gatedTab` | `episodeTabs.js:111-114`, `EpisodeDetail.jsx:1330` |
+
+## §15.4 Why the take was not visible — the verified mechanism
+
+Two once-only reads, **neither of which re-probes when a gate flips
+mid-session**:
+
+**(a) The gate answer is cached for the life of the browser tab.**
+`lib/voiceStudioApi.js:32-40`:
+
+```js
+export function voiceStudioMode() {
+  modeOnce ||= api.get('/api/v1/voice-studio/status').then(
+    (r) => (r?.data?.data?.on === true ? 'on' : 'off'),
+    (err) => { if (err?.response?.status === 404) return 'off';
+               console.error(...); modeOnce = null; return 'unknown'; });
+  return modeOnce;
+}
+```
+
+`modeOnce` is a module-level promise, documented at `:25` as *"asked once per
+page load"*. A definite `'off'` is cached **permanently** for that tab — only
+the failure path (`'unknown'`) clears it. `EpisodeDetail.jsx:139-144` asks
+once, in an effect keyed on `[admin]`, and `voiceStudio` then stays `false`.
+`gatedTab` therefore strips the Voice pill.
+
+`VOICE_STUDIO` is off except inside a window. The window's own measurements
+place the flip at **17:40 UTC**. Any tab that had loaded the app before then —
+and the operator step's own wording invites exactly that, "sign in as ADMIN in
+that browser if prompted" — had `'off'` cached and **could not show the Voice
+pill without a full page reload**. That is precisely the symptom reported.
+
+**(b) The Editor's own reads also fire once, on mount.** `useRead(...)` at
+`EpisodeEditor.jsx:121-126`. An Editor opened before enablement gets
+`edit.error` → the "switched off" page, and `takes` → `available: false`. It
+does not re-read when the gate opens.
+
+So the browser was answering from **before** the gates were enabled. What was
+missing was a reload *after* enablement — and the operator step never said to
+reload an app that was already open. **That gap is mine, not the
+application's.**
+
+## §15.5 What was found: one defect, one state limitation, one labelling gap
+
+1. **Verified defect — a failed take read is silent on the default tab.**
+   `AssetBrowser.jsx:239` renders `takes.error` **only inside the Audio tab**.
+   The Assets tab renders `rawClips.error` (`:191`) but never `takes.error`, so
+   a `/playable` read that failed for any reason other than 404 leaves the
+   default tab showing the chip **`Audio (0)`** and no message. The UI asserts
+   *zero takes* where the truth is *unknown* — the §10.3 pattern, in the UI.
+   No test covers it (`takes.error` appears in exactly two places in
+   `frontend/src`, neither a test).
+2. **Verified state limitation — the permanent `'off'` cache** of §15.4(a).
+   Correct for a flag that never changes while a page is open; wrong for an
+   attended window whose whole purpose is to flip it. It is deliberate and
+   documented, so it is a limitation rather than a bug, but it is the thing
+   that hid the pill.
+3. **Labelling and navigation.** Nothing in the Editor is called "Voice". The
+   take is a tile under **Assets**, filed under the **Audio** chip and the
+   **Audio** tab, labelled "Approved take". The Editor's own empty state links
+   to `?tab=voice` (`:240`), so it knows the word and never uses it as a label.
+   A person told to find a voice take will look for "Voice".
+
+**Not a defect — permissions.** `canEdit = Boolean(edit.data) && admin` with
+`admin = isAdmin(user)` (`EpisodeEditor.jsx:216-220`), and `isAdmin` tests
+Cognito groups (`utils/authGroups.js:19-25`), matching `authorize()` in
+`src/middleware/auth.js`. Worth knowing for a retry: `Placeable` with
+`editable` false still **renders the tile** but with no drag and no `+` button
+(`AssetBrowser.jsx:98-111`). A non-ADMIN browser session therefore looks like
+"I can see it but cannot place it", which is a different symptom from the one
+reported.
+
+## §15.6 Voice Studio and the Editor use the same data, correctly
+
+Both read `GET /api/v1/voice-studio/:ep/playable` — `voiceStudioApi.playable`
+(`voiceStudioApi.js:50`) and `episodeEditApi.takes` (`episodeEditApi.js:119`)
+— and key on `approval_id`. The Editor additionally re-checks the take against
+the `/edit` payload before writing (`EpisodeEditor.jsx:383-386`):
+
+```js
+const take = edit.data.edit.voiceTakes?.[asset.id];
+if (!take || !take.playable) {
+  editor.say({ kind: 'error', text: `${asset.label}: this take is not the current approved one any more. …` });
+  return;
+}
+```
+
+and the `fromEdit` merge (`:139-150`) adds a take with no URL only for the one
+recognised reason, `BUCKET_NOT_CONFIGURED`, with eligibility left to the
+server. No duplication, no second source of truth, no divergent key.
+
+## §15.7 Answers
+
+- **Exact UI location**: `/episodes/addd05f8-0b80-43a9-a242-d6bcd9522154/editor`
+  → **left media panel** → **Assets** tab (already selected) → **All** chip
+  (already selected) → the audio tile **"Beat 1 · line 1"** with the meta
+  **"Approved take"**. The same take is also under the **Audio** tab, below
+  **"Dialogue: approved takes"**. There is nothing to find under a "Voice" tab
+  in the Editor, and nothing is missing because there isn't one.
+- **What should have been visible during the test**: the filter chips reading
+  `Audio (1)`; one audio tile with a duration badge and an `AudioLines` icon;
+  the tile draggable with a `+` button titled "Place Beat 1 · line 1 at the
+  playhead"; a **Dialogue** lane in the timeline to drop it on. On the episode
+  page, a **Voice** pill under **Make** — but only in a tab loaded *after*
+  17:40 UTC.
+- **Working as designed, or a defect?** The missing Voice tab in the Editor is
+  **as designed**. What stopped the test was the §15.4 caching and
+  mount-once reads, compounded by an operator step that did not say to reload.
+  Separately there is **one verified defect** (§15.5 item 1) which did not
+  cause this but would hide a take silently in future.
+- **Smallest recommended correction** — in order of size, none of it
+  application code:
+  1. **Procedure, zero code**: the operator step should open the Editor *after*
+     enablement, in a **hard-reloaded or fresh tab**, and should name the exact
+     tile ("Assets tab → All → the tile reading *Beat 1 · line 1 / Approved
+     take*") rather than "the Dialogue tile". That alone would have unblocked
+     §14. It is a change to `scripts/d5b/E1-window-v10.ps1`'s printed text, not
+     to the application, and it is **not made here**.
+  2. **Smallest code change, if one is wanted later**: one line in
+     `AssetBrowser.jsx`'s Assets tab mirroring `:239`, so a failed `takes` read
+     is reported there instead of reading as `Audio (0)`, with a test. That is
+     application code and is **not made here**.
+
+Nothing about the gate design, the data flow or the two pages' division of
+labour needs changing, and no second Voice tab should be created.
+
+Phase 1C remains **NO-GO**.
