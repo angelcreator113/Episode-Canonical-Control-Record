@@ -1,0 +1,821 @@
+# ============================================================================
+# E1-window-v3.ps1  --  Episode Editor dialogue placement, one window
+# Windows PowerShell 5.1.  Authorized by Evoni, E1 Final Decision 2026-12-08.
+#
+# WHAT THIS DOES
+#   Read-only preflight (P1-P11, F1-F3, S1-S5) -> writes ONE wrapper file on
+#   the box -> side-effect-free timer probe -> arms a 60-minute restoration
+#   failsafe -> enables VOICE_STUDIO using the REVIEWED Stage B payload ->
+#   API reads -> PAUSES for the operator to place ONE dialogue line in the
+#   Episode Editor by hand and confirm audible playback -> asserts the
+#   revision moved by exactly 1 -> restores unconditionally in finally{}.
+#
+# WHAT IT NEVER DOES
+#   No Save Draft, no POST /versions, no E2, no second write of any kind, no
+#   fixture creation, no cleanup, no delete (not even soft), no deploy, no
+#   worker start, no IAM or S3 policy change, no application code change.
+#
+# PAYLOADS ARE NOT DUPLICATED
+#   The enable / restore / unconditional-restore payloads are EXTRACTED from
+#   the reviewed StageB-v10.ps1 and their embedded SHA-256 constants are
+#   checked against the three values audited on 2026-12-08. If any differs,
+#   this script stops before touching anything.
+#
+# SECRETS
+#   The ADMIN access token is read with -AsSecureString, held in memory only,
+#   and never printed. Scrub() strips signatures, credentials and bearer
+#   tokens from everything this script writes to the console. Database
+#   credentials are read on the box from dev.env by the reviewed psql idiom
+#   and are never transmitted or printed. No AWS secret is read or shown.
+# ============================================================================
+[CmdletBinding()] param(
+  # Path to the reviewed StageB-v10.ps1 (the payload source). Required.
+  [Parameter(Mandatory = $true)][string]$StageBScript,
+  [string]$ApiBase    = "https://dev.primepisodes.com/api/v1",
+  [string]$SiteBase   = "https://dev.primepisodes.com",
+  [string]$InstanceId = "i-016395bb5f7a51a0b",
+  [string]$Region     = "us-east-1",
+  [int]   $FuseMinutes = 60
+)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference    = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+# --- the existing synthetic fixture (window 5 amendment, sec 1 and sec 8) ---------
+$EPISODE_ID     = 'addd05f8-0b80-43a9-a242-d6bcd9522154'
+$APPROVAL_ID    = 'cee9ba74-e998-4df9-b3d8-7a017f469660'
+$ASSOCIATION_ID = 'ff1f1e3b-7868-4010-8fd1-719af0b4655e'
+$SOURCE_ID      = '2f7450bb-b051-4fd0-95c8-c130b9facf15'
+$SOURCE_SHA256  = '72ec9529b2ed67375cf341610a7bf0215b1ddcee0aceeedb7920a2122573ebf9'
+$BEAT           = 1
+$LINE_INDEX     = 0
+$EXPECT_WORDS   = 'Testing media delivery.'
+
+# --- the three payload hashes audited on 2026-12-08 -------------------------
+$HASH_ENABLE  = '612bfbd40f0a57619ed5ba7f78c3030d61e036f6d3f4a484770e6201ae60c50f'
+$HASH_RESTORE = '27be405bb2958ef49ea8347f00fdc9e7039565b666a35d39111f628d5d726ce4'
+$HASH_UNCOND  = '144407e5b0710282aae72d2f2a698a96fc75f47375abc33c577c234ba3a7b365'
+
+$FAILSAFE_PATH = '/root/d5b-e1-failsafe.sh'
+$UNIT_FAILSAFE = 'd5b-e1-failsafe'
+$UNIT_PROBE_ID = 'd5b-e1-probe-id'
+$UNIT_PROBE_SH = 'd5b-e1-probe-sha'
+
+$script:LastOk      = 'nothing yet'
+$script:FlagOn      = $false     # set true only once the gate is confirmed open
+$script:WroteFile   = $false
+$script:TimerArmed  = $false
+$script:RevBefore   = $null
+$script:RevAfter    = $null
+$script:ItemId      = $null
+$script:Observed    = New-Object System.Collections.ArrayList
+$script:AT          = $null
+
+function Head($m) { Write-Host "`n== $m" -ForegroundColor Cyan }
+function Note($m) { Write-Host $m }
+function Step($n) { $script:LastOk = $n; Write-Host "  ok: $n" -ForegroundColor DarkGray }
+function Rec($m)  { [void]$script:Observed.Add($m); Write-Host "  REC: $m" -ForegroundColor DarkCyan }
+function Scrub($s) {
+  $t = [string]$s
+  $t = [regex]::Replace($t, '(X-Amz-Signature=)[0-9a-fA-F]+', '${1}REDACTED')
+  $t = [regex]::Replace($t, '(X-Amz-Credential=)[^&\s"]+',   '${1}REDACTED')
+  $t = [regex]::Replace($t, '(Bearer\s+)[A-Za-z0-9\._\-]{20,}', '${1}REDACTED')
+  $t = [regex]::Replace($t, '(?i)(PGPASSWORD=)\S+',          '${1}REDACTED')
+  return $t
+}
+function Die($m) { throw "STOP after '$($script:LastOk)': $(Scrub $m)" }
+function NeedUuid($v, $what) {
+  if ($v -isnot [string] -or $v -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { Die "$what is not a uuid" }
+  return $v
+}
+function NeedInt($v, $what) {
+  if ($null -eq $v) { Die "$what is missing" }
+  $i = 0; if (-not [int]::TryParse([string]$v, [ref]$i)) { Die "$what is not an integer" }
+  return $i
+}
+# @($null) is an array of ONE null in PowerShell, and $null | ForEach-Object
+# runs the body once. Either would report "1" for an absent list and make an
+# empty result look populated. Arr() is the only way these lists are read.
+function Arr($v) { if ($null -eq $v) { return @() } return @($v) }
+
+# This window is authorized for exactly ONE write, and that write is the
+# operator's click in the Editor -- never this script's. Both HTTP helpers
+# therefore refuse any method but GET. The interlock is what makes "no
+# uncontrolled additional API writes" a property of the code and not a promise.
+function OnlyGet($method) {
+  if ([string]$method -ne 'get') { Die "BLOCKED: this script may only issue GET; '$method' was attempted" }
+}
+
+# pm2 inventory, parsed from PM2INV|name|status|restarts.
+function ParsePm2($text) {
+  $h = @{}
+  foreach ($line in ($text -split "`n")) {
+    $m = [regex]::Match($line, '^\s*PM2INV\|([^|]+)\|([^|]+)\|(\d+)\s*$')
+    if ($m.Success) { $h[$m.Groups[1].Value] = @{ Status = $m.Groups[2].Value; Restarts = [int]$m.Groups[3].Value } }
+  }
+  return $h
+}
+function Grab1($text, $pattern) {
+  $m = [regex]::Match($text, $pattern)
+  if ($m.Success) { return $m.Groups[1].Value }
+  return $null
+}
+
+# --- HTTP (token in an in-memory header; never printed) ---------------------
+function Api($method, $path) {
+  OnlyGet $method
+  $req = @{ Method = $method; Uri = "$ApiBase$path"; Headers = $script:H; UseBasicParsing = $true; TimeoutSec = 60 }
+  try { return Invoke-RestMethod @req }
+  catch {
+    $sc = '?'; $code = '?'; $msg = ''; $txt = ''
+    if ($_.Exception.Response) { try { $sc = [int]$_.Exception.Response.StatusCode } catch {} }
+    if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $txt = [string]$_.ErrorDetails.Message }
+    if (-not [string]::IsNullOrWhiteSpace($txt)) {
+      try {
+        $j = $txt | ConvertFrom-Json
+        if ($j.code) { $code = [string]$j.code } else { $code = '(none in body)' }
+        if ($j.error) { $msg = [string]$j.error }
+      } catch { $code = '(body not json)' }
+    } else { $code = '(no body recovered)' }
+    if ($msg) { Note "   server said: $(Scrub $msg)" }
+    Die "$method $path -> HTTP $sc code=$code"
+  }
+}
+function TryApi($method, $path) {
+  OnlyGet $method
+  $req = @{ Method = $method; Uri = "$ApiBase$path"; Headers = $script:H; UseBasicParsing = $true; TimeoutSec = 60 }
+  try { $r = Invoke-RestMethod @req; return @{ Status = 200; Code = '(2xx)'; Body = $r } }
+  catch {
+    $sc = 0; $code = '(no body recovered)'; $txt = ''
+    if ($_.Exception.Response) { try { $sc = [int]$_.Exception.Response.StatusCode } catch {} }
+    if ($_.ErrorDetails -and $_.ErrorDetails.Message) { $txt = [string]$_.ErrorDetails.Message }
+    if (-not [string]::IsNullOrWhiteSpace($txt)) {
+      try { $j = $txt | ConvertFrom-Json; if ($j.code) { $code = [string]$j.code } else { $code = '(none in body)' } }
+      catch { $code = '(body not json)' }
+    }
+    return @{ Status = $sc; Code = $code; Body = $null }
+  }
+}
+
+# --- SSM: aws CLI only, explicit region, carries no token ------------------
+function Ssm($label, $cmdText) {
+  Head "SSM: $label"
+  # .gitattributes carries `* text=auto`, so on Windows this very file is
+  # checked out with CRLF and every here-string in it then holds \r\n. SSM
+  # AWS-RunShellScript writes the payload to a file and runs it with bash,
+  # where a trailing \r makes `set -u` into `set -u\r` and `fi` into `fi\r`:
+  # "command not found", then a syntax error, in the middle of a window. The
+  # payloads extracted from StageB-v10.ps1 are single-line and unaffected, but
+  # everything goes through this one door, so it is normalised here once.
+  $cmdText = ([string]$cmdText) -replace "`r", ''
+  if ($cmdText.Contains([char]13)) { Die 'refusing to send a payload containing a carriage return' }
+  $tmp = Join-Path $env:TEMP ("e1-" + [guid]::NewGuid().ToString('N') + ".json")
+  try {
+    @{ commands = @($cmdText) } | ConvertTo-Json -Compress | Set-Content -Path $tmp -Encoding ascii
+    $id = [string](aws ssm send-command --region $Region --instance-ids $InstanceId `
+            --document-name AWS-RunShellScript --parameters "file://$tmp" `
+            --query "Command.CommandId" --output text)
+    if ([string]::IsNullOrWhiteSpace($id) -or $id -eq 'None') { return @{ Status = 'SendFailed'; Code = -1; Out = ''; Err = 'send-command returned nothing' } }
+    Note "   CommandId: $id"
+    $status = 'Pending'; $n = 0
+    while (($status -eq 'Pending' -or $status -eq 'InProgress') -and $n -lt 60) {
+      Start-Sleep -Seconds 6; $n++
+      $status = (aws ssm get-command-invocation --region $Region --command-id $id --instance-id $InstanceId --query "Status" --output text)
+    }
+    $rc  = (aws ssm get-command-invocation --region $Region --command-id $id --instance-id $InstanceId --query "ResponseCode" --output text)
+    $out = (aws ssm get-command-invocation --region $Region --command-id $id --instance-id $InstanceId --query "StandardOutputContent" --output text)
+    $err = (aws ssm get-command-invocation --region $Region --command-id $id --instance-id $InstanceId --query "StandardErrorContent" --output text)
+    Note "   Status=$status ResponseCode=$rc"
+    if ($out) { Write-Host (Scrub $out) }
+    if ($err -and $err -ne 'None' -and $err.Trim()) { Write-Host "   stderr: $(Scrub $err)" -ForegroundColor Yellow }
+    $code = -1; [void][int]::TryParse([string]$rc, [ref]$code)
+    return @{ Status = $status; Code = $code; Out = [string]$out; Err = [string]$err }
+  }
+  finally { Remove-Item $tmp -ErrorAction SilentlyContinue }
+}
+
+# ============================================================================
+# PHASE 0 -- identity, region, SSM reachability  (preflight 1, 3, 4)
+# ============================================================================
+Head 'PHASE 0  identity, region, SSM reachability'
+$selfRaw = Get-Content -LiteralPath $PSCommandPath -Raw
+if ($selfRaw.Contains([char]13)) { $eol = 'CRLF (normalised to LF for every SSM payload)' } else { $eol = 'LF' }
+Note "   this script's line endings: $eol"
+Rec  "script line endings: $eol"
+$who = (aws sts get-caller-identity --region $Region --query "[Account,Arn]" --output text)
+if ([string]::IsNullOrWhiteSpace($who)) { Die 'aws sts get-caller-identity returned nothing' }
+Note "   caller: $who"
+Rec   "caller: $who"
+Rec   "region: $Region"
+$ping = (aws ssm describe-instance-information --region $Region --filters "Key=InstanceIds,Values=$InstanceId" --query "InstanceInformationList[].[InstanceId,PingStatus,AgentVersion]" --output text)
+Note "   ssm: $ping"
+if ($ping -notmatch 'Online') { Die "SSM does not report the instance Online: $ping" }
+Rec   "ssm: $ping"
+Step 'identity, region and SSM confirmed'
+
+# ============================================================================
+# PHASE 1 -- extract and verify the reviewed payloads  (preflight 5)
+# ============================================================================
+Head 'PHASE 1  payloads extracted from the reviewed StageB-v10.ps1'
+if (-not (Test-Path -LiteralPath $StageBScript)) { Die "StageB script not found: $StageBScript" }
+$sb = Get-Content -LiteralPath $StageBScript -Raw
+function GrabCmd($name, $text) {
+  $m = [regex]::Match($text, "(?m)^\`$$name\s*=\s*'(?<v>.*)'\s*$")
+  if (-not $m.Success) { Die "could not extract `$$name from $StageBScript" }
+  $v = $m.Groups['v'].Value
+  # A PowerShell single-quoted literal escapes an inner quote by doubling it.
+  # None of the three reviewed payloads contains one, and if that ever changes
+  # a naive extraction would write a doubled quote into the wrapper file and
+  # produce a broken restore script. Refuse rather than guess.
+  if ($v.Contains("'")) { Die "`$$name contains a quote; extraction is not safe. STOP." }
+  return $v
+}
+$ENABLE_CMD = GrabCmd 'ENABLE_CMD'  $sb
+$RESTORE_CMD = GrabCmd 'RESTORE_CMD' $sb
+$UNCOND_CMD = GrabCmd 'UNCOND_CMD'  $sb
+if ($ENABLE_CMD  -notmatch [regex]::Escape("EXP=$HASH_ENABLE"))  { Die 'ENABLE_CMD does not carry the audited sha256' }
+if ($RESTORE_CMD -notmatch [regex]::Escape("EXP=$HASH_RESTORE")) { Die 'RESTORE_CMD does not carry the audited sha256' }
+if ($UNCOND_CMD  -notmatch [regex]::Escape("EXP=$HASH_UNCOND"))  { Die 'UNCOND_CMD does not carry the audited sha256' }
+Note "   enable  payload sha256 $HASH_ENABLE  OK"
+Note "   restore payload sha256 $HASH_RESTORE  OK"
+Note "   uncond  payload sha256 $HASH_UNCOND  OK"
+Rec  'payload hashes: all three match the 2026-12-08 audit'
+Step 'payloads verified'
+
+# ============================================================================
+# PHASE 2 -- read-only box state  (P1-P4, P10 baseline, F1-F3, systemd)
+# ============================================================================
+$READS = @'
+set -u
+U=ubuntu; H=/home/$U; C=$H/.config/episode-dev; A=$H/episode-metadata
+E=$C/dev.env; AE=$C/app.env
+PROBE=00000000-0000-4000-8000-000000000000
+as() { sudo -u "$U" -H bash -lc "$1"; }
+code() { curl -s -m 15 -o /tmp/e1.body -w '%{http_code}' "$1"; }
+errcode() { python3 -c 'import json
+try: print(json.load(open("/tmp/e1.body")).get("code") or "-")
+except Exception: print("-")'; }
+
+echo "== P1 service health"
+echo "   /health: $(code http://127.0.0.1:3002/health) $(python3 -c 'import json;d=json.load(open("/tmp/e1.body"));print(d.get("status"),d.get("database"))' 2>/dev/null)"
+echo "   bound: $(ss -ltn | awk '$4 ~ /:3002$/{print $4}' | sort -u | tr '\n' ' ')"
+
+echo "== P3 pm2 process inventory (RECORDED to be preserved, not to be changed)"
+as 'pm2 jlist' | python3 -c 'import json,sys
+for a in json.load(sys.stdin): print("PM2INV|%s|%s|%s" % (a["name"], a["pm2_env"]["status"], a["pm2_env"]["restart_time"]))'
+VW=$(as 'pm2 jlist' | python3 -c 'import json,sys
+print(sum(1 for a in json.load(sys.stdin) if a["name"]=="episode-voice-worker" and a["pm2_env"]["status"]=="online"))')
+echo "VOICEWORKER-ONLINE|$VW"
+WD=$(as "pm2 logs episode-worker --nostream --lines 200 --raw 2>/dev/null" | grep -c 'Generation worker is disabled')
+echo "WORKER-SAYS-DISABLED|$WD"
+
+echo "== P2 environment baseline"
+echo "   dev.env VOICE_STUDIO lines: $(grep -c '^VOICE_STUDIO=' "$E")"
+echo "   dev.env VOICE_FROM_FOOTAGE lines: $(grep -c '^VOICE_FROM_FOOTAGE=' "$E")"
+echo "   dev.env GENERATION_WORKER_ENABLED lines: $(grep -c '^GENERATION_WORKER_ENABLED=' "$E")"
+echo "DEVENV-STAT|$(stat -c '%U:%G %a' "$E")"
+echo "DEVENV-LINES|$(wc -l < "$E")"
+echo "DEVENV-FP|$(grep -v '^VOICE_STUDIO=' "$E" | sha256sum | cut -d' ' -f1)"
+
+echo "== F3 app.env VOICE_STUDIO absence"
+echo "   app.env VOICE_STUDIO lines: $(grep -c '^VOICE_STUDIO=' "$AE")"
+
+echo "== F2 .env symlink target"
+echo "   readlink: $(readlink -f "$A/.env")"
+
+echo "== F1 pm2 boot service"
+echo "   pm2-ubuntu.service: $(systemctl is-enabled pm2-ubuntu.service 2>&1 | head -1)"
+echo "   pm2-root.service:   $(systemctl is-enabled pm2-root.service 2>&1 | head -1)"
+
+echo "== systemd availability (for the failsafe)"
+echo "   pid1: $(ps -p 1 -o comm= 2>/dev/null)"
+echo "   systemctl: $(systemctl --version 2>/dev/null | head -1)"
+echo "   systemd-run: $(command -v systemd-run || echo MISSING)"
+
+echo "== 0.2 installed revision"
+echo "   HEAD: $(as "git -C '$A' rev-parse HEAD")"
+
+echo "== P4 gate before (no token; the gate precedes auth)"
+GS=$(code "http://127.0.0.1:3002/api/v1/voice-studio/$PROBE/studio"); GC=$(errcode)
+echo "   /studio no token: $GS $GC"
+echo "   401 guard: $(code http://127.0.0.1:3002/api/v1/shows)"
+if test "$GS" = 404 -a "$GC" = VOICE_STUDIO_OFF; then echo GATE=DISABLED-CONFIRMED; else echo GATE=NOT-DISABLED-INVESTIGATE; fi
+rm -f /tmp/e1.body
+echo READS-DONE
+'@
+$r = Ssm 'P1-P4, F1-F3, systemd, installed revision (read only)' $READS
+if ($r.Code -ne 0 -or $r.Out -notmatch 'READS-DONE') { Die 'the read-only preflight did not complete' }
+if ($r.Out -notmatch 'GATE=DISABLED-CONFIRMED')      { Die 'P4: the gate is not confirmed disabled before the window' }
+if ($r.Out -notmatch 'dev\.env VOICE_STUDIO lines: 0'){ Die 'P2: dev.env already carries a VOICE_STUDIO line' }
+if ($r.Out -notmatch 'app\.env VOICE_STUDIO lines: 0'){ Die 'F3: app.env carries VOICE_STUDIO; it would survive deploys' }
+if ($r.Out -notmatch 'systemd-run: /')                { Die 'systemd-run is missing: the failsafe cannot be armed, so E1 does not proceed' }
+if ($r.Out -notmatch 'readlink: /home/ubuntu/\.config/episode-dev/dev\.env') { Die 'F2: .env does not resolve to dev.env; this plan assumes it does. STOP and revise.' }
+if ($r.Out -notmatch 'HEAD: 5cb756789dad23383dd8001dc4ec8132340bd0b2') { Die 'installed revision moved; restore2.sh is pinned to 5cb75678 and would abort' }
+if ($r.Out -notmatch 'GENERATION_WORKER_ENABLED lines: 0') { Die 'P2: dev.env sets GENERATION_WORKER_ENABLED; worker isolation is not at baseline' }
+if ($r.Out -notmatch 'VOICE_FROM_FOOTAGE lines: 0')        { Die 'P2: dev.env sets VOICE_FROM_FOOTAGE; footage jobs would arm with the gate on' }
+
+# --- the process inventory is RECORDED so it can be PRESERVED --------------
+# episode-worker is the general-purpose worker. Window 5 found it online and
+# healthy and it must stay exactly as it is: this script never stops, starts,
+# restarts or asserts the absence of it. What must stay absent or offline is
+# episode-voice-worker, and what must stay off are the two flags.
+$script:PmBefore = ParsePm2 $r.Out
+if ($script:PmBefore.Count -lt 1)                  { Die 'P3: the pm2 inventory could not be read' }
+if (-not $script:PmBefore.ContainsKey('episode-api')) { Die 'P3: episode-api is not in the inventory' }
+if ($script:PmBefore['episode-api'].Status -ne 'online') { Die "P3: episode-api is $($script:PmBefore['episode-api'].Status), expected online" }
+$vwOnline = Grab1 $r.Out '(?m)^\s*VOICEWORKER-ONLINE\|(\d+)\s*$'
+if ($null -eq $vwOnline) { Die 'P3: the voice-worker check did not report' }
+if ([int]$vwOnline -ne 0) { Die 'P3: episode-voice-worker is online; voice generation must remain disabled' }
+$wd = Grab1 $r.Out '(?m)^\s*WORKER-SAYS-DISABLED\|(\d+)\s*$'
+if ($null -eq $wd -or [int]$wd -lt 1) { Die 'P3: the worker log does not say "Generation worker is disabled"' }
+
+$script:DevEnvStat  = Grab1 $r.Out '(?m)^\s*DEVENV-STAT\|(.+?)\s*$'
+$script:DevEnvLines = Grab1 $r.Out '(?m)^\s*DEVENV-LINES\|(\d+)\s*$'
+$script:DevEnvFp    = Grab1 $r.Out '(?m)^\s*DEVENV-FP\|([0-9a-f]{64})\s*$'
+if (-not $script:DevEnvStat -or -not $script:DevEnvLines -or -not $script:DevEnvFp) { Die 'P2: the dev.env fingerprint could not be read' }
+
+Note ''
+Note '   recorded process inventory (to be preserved):'
+foreach ($k in ($script:PmBefore.Keys | Sort-Object)) {
+  Note "     $k  status=$($script:PmBefore[$k].Status)  restarts=$($script:PmBefore[$k].Restarts)"
+}
+Note "   dev.env  owner/mode=$($script:DevEnvStat)  lines=$($script:DevEnvLines)"
+Note "   dev.env  fingerprint (VOICE_STUDIO lines excluded) = $($script:DevEnvFp)"
+Rec "P3 inventory recorded: $([string]::Join(', ', ($script:PmBefore.Keys | Sort-Object | ForEach-Object { "$_=$($script:PmBefore[$_].Status)/$($script:PmBefore[$_].Restarts)" })))"
+Rec "P3 episode-voice-worker online=0; episode-worker log says disabled ($wd hits)"
+Rec "P2 dev.env owner/mode=$($script:DevEnvStat) lines=$($script:DevEnvLines) fp=$($script:DevEnvFp)"
+Rec 'P1-P4, F1-F3 passed; gate disabled, voice worker absent/offline, both flags off, HEAD pinned, .env symlink confirmed'
+Step 'read-only box state confirmed and inventory recorded'
+
+# ============================================================================
+# PHASE 3 -- read-only SQL (S1-S5), reusing the reviewed fixtures.sh idiom
+# ============================================================================
+$SQL = @'
+set -u
+C=/home/ubuntu/.config/episode-dev
+if ! test -r "$C/dev.env"; then echo "S0 UNREADABLE: dev.env -- cannot check the rows"; exit 10; fi
+set -a; . "$C/dev.env"; set +a
+HH=${DB_HOST:-}; NN=${DB_NAME:-}; UU=${DB_USER:-}; PT=${DB_PORT:-5432}
+if test -z "$HH" -o -z "$NN" -o -z "$UU"; then echo "S0 UNREADABLE: DB_HOST/DB_NAME/DB_USER unset"; exit 10; fi
+q() { PGPASSWORD="${DB_PASSWORD:-}" PGCONNECT_TIMEOUT=10 psql -X -Atq -h "$HH" -p "$PT" -U "$UU" -d "$NN" -c "$1" 2>&1; }
+PING=$(q 'SELECT 1')
+if test "x$PING" != "x1"; then echo "S0 UNREADABLE: psql did not answer -- NOT the same as the rows being absent"; exit 10; fi
+EP=__EPISODE__
+
+echo "S1 current approvals for beat 1 line 0:"
+q "SELECT id FROM line_voice_approvals WHERE episode_id='$EP' AND beat_number=1 AND line_index=0 AND superseded_at IS NULL" | sed 's/^/   /'
+echo "S1 count: $(q "SELECT count(*) FROM line_voice_approvals WHERE episode_id='$EP' AND beat_number=1 AND line_index=0 AND superseded_at IS NULL")"
+
+echo "S2 associations on this episode: $(q "SELECT count(*) FROM line_voice_associations WHERE episode_id='$EP'")"
+echo "S2 target association present: $(q "SELECT count(*) FROM line_voice_associations WHERE id='__ASSOC__'")"
+
+echo "S3 source asset:"
+q "SELECT id||' '||coalesce(sha256,'(null)')||' '||coalesce(duration_ms::text,'(null)') FROM voice_source_assets WHERE id='__SOURCE__'" | sed 's/^/   /'
+
+echo "S4 existing dialogue placements for beat 1 line 0: $(q "SELECT count(*) FROM timeline_items WHERE episode_id='$EP' AND kind='dialogue_placement' AND line_beat=1 AND line_index=0 AND deleted_at IS NULL")"
+echo "S4 all live dialogue placements on this episode: $(q "SELECT count(*) FROM timeline_items WHERE episode_id='$EP' AND kind='dialogue_placement' AND deleted_at IS NULL")"
+
+echo "S5 edit_revision: $(q "SELECT coalesce(max(edit_revision)::text,'(no row)') FROM episode_edit_state WHERE episode_id='$EP'")"
+
+echo "RESIDUE candidates: $(q "SELECT count(*) FROM line_voice_candidates WHERE episode_id='$EP'")"
+echo "RESIDUE revisions:  $(q "SELECT count(*) FROM line_voice_candidate_revisions r JOIN line_voice_candidates c ON c.id=r.candidate_id WHERE c.episode_id='$EP'")"
+echo "RESIDUE versions:   $(q "SELECT count(*) FROM edit_versions WHERE episode_id='$EP' AND deleted_at IS NULL")"
+echo SQL-DONE
+'@
+$SQL = $SQL.Replace('__EPISODE__', "'$EPISODE_ID'").Replace('__ASSOC__', $ASSOCIATION_ID).Replace('__SOURCE__', $SOURCE_ID)
+$r = Ssm 'S1-S5 fixture state (read only)' $SQL
+if ($r.Code -ne 0 -or $r.Out -notmatch 'SQL-DONE') { Die 'the SQL preflight did not complete' }
+if ($r.Out -notmatch 'S1 count: 1')                { Die 'S1: expected exactly one current approval for beat 1 line 0' }
+if ($r.Out -notmatch [regex]::Escape($APPROVAL_ID)){ Die "S1: approval $APPROVAL_ID is not the current one" }
+if ($r.Out -notmatch [regex]::Escape($SOURCE_SHA256)) { Die 'S3: the source asset sha256 does not match the window 5 record' }
+if ($r.Out -notmatch 'S4 existing dialogue placements for beat 1 line 0: 0') { Die 'S4: a dialogue placement already exists for that line; POST /dialogue would return LINE_ALREADY_PLACED' }
+Rec 'S1-S5 passed; one current approval, source sha256 matches, no existing placement'
+Step 'fixture state confirmed'
+
+# ============================================================================
+# EVERYTHING BELOW RESTORES IN finally{}
+# The try opens HERE, before the first write of any kind, so that a failure
+# between writing the wrapper, arming the timer and the window itself still
+# reaches restoration and still reports. The finally block handles the case
+# where the gate was never enabled: it runs no payload, but it still VERIFIES
+# the gate, and it still refuses to clear the timer unless all four
+# assertions pass.
+# ============================================================================
+try {
+# ============================================================================
+# PHASE 4 -- write the failsafe wrapper (ONE file) + parse check
+# ============================================================================
+Head "PHASE 4  write $FAILSAFE_PATH (the only file this window creates)"
+$b64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($UNCOND_CMD))
+$WRITE = "set -u`n" +
+  "printf %s $b64 | base64 -d > $FAILSAFE_PATH`n" +
+  "chown root:root $FAILSAFE_PATH; chmod 700 $FAILSAFE_PATH`n" +
+  "echo `"   wrapper: `$(stat -c '%U:%G %a' $FAILSAFE_PATH)`"`n" +
+  "echo `"   wrapper sha256: `$(sha256sum $FAILSAFE_PATH | cut -d' ' -f1)`"`n" +
+  "echo `"   carries audited payload hash: `$(grep -c $HASH_UNCOND $FAILSAFE_PATH)`"`n" +
+  "echo `"   running as: `$(whoami)`"`n" +
+  "bash -n $FAILSAFE_PATH && echo PARSE-OK`n" +
+  "echo WRITE-DONE`n"
+$r = Ssm 'write the failsafe wrapper, verify permissions and parse' $WRITE
+if ($r.Code -ne 0 -or $r.Out -notmatch 'WRITE-DONE') { Die 'the failsafe wrapper was not written' }
+if ($r.Out -notmatch 'PARSE-OK')                     { Die 'the failsafe wrapper does not parse; do NOT arm it' }
+if ($r.Out -notmatch 'root:root 700')                { Die 'the failsafe wrapper has unexpected ownership or mode' }
+if ($r.Out -notmatch 'carries audited payload hash: 1') { Die 'the wrapper does not carry the audited payload hash' }
+$script:WroteFile = $true
+Rec "wrapper written: $FAILSAFE_PATH root:root 700, parses, carries $HASH_UNCOND"
+Step 'failsafe wrapper in place'
+
+# ============================================================================
+# PHASE 5 -- side-effect-free timer probe  (preflight 6, 7)
+# ============================================================================
+Head 'PHASE 5  timer probe (touches nothing; proves systemd fires with no client)'
+$PROBE_ARM = "set -u`n" +
+  "systemd-run --unit=$UNIT_PROBE_ID --on-active=90sec --collect /usr/bin/whoami`n" +
+  "systemd-run --unit=$UNIT_PROBE_SH --on-active=90sec --collect /usr/bin/sha256sum $FAILSAFE_PATH`n" +
+  "systemctl list-timers --all $UNIT_PROBE_ID.timer $UNIT_PROBE_SH.timer --no-pager`n" +
+  "echo PROBE-ARMED`n"
+$r = Ssm 'arm two transient probe units at +90s' $PROBE_ARM
+if ($r.Code -ne 0 -or $r.Out -notmatch 'PROBE-ARMED') { Die 'the probe units could not be armed' }
+Note '   waiting 120s with NO session attached to the box ...'
+Start-Sleep -Seconds 120
+$PROBE_READ = "set -u`n" +
+  "journalctl -u $UNIT_PROBE_ID --no-pager -n 20 | tail -5`n" +
+  "journalctl -u $UNIT_PROBE_SH --no-pager -n 20 | tail -5`n" +
+  "echo PROBE-READ-DONE`n"
+$r = Ssm 'read the probe journal (a fresh connection; nothing was attached when they fired)' $PROBE_READ
+if ($r.Code -ne 0 -or $r.Out -notmatch 'PROBE-READ-DONE') { Die 'the probe journal could not be read' }
+if ($r.Out -notmatch 'root')               { Die 'probe: the timer did not report running as root' }
+if ($r.Out -notmatch $HASH_UNCOND)         { Die 'probe: the timer did not report the audited wrapper hash' }
+Rec 'timer probe fired with no client attached; ran as root; wrapper hash correct'
+Step 'systemd timer mechanism verified'
+
+# ============================================================================
+# PHASE 6 -- arm the 60-minute failsafe BEFORE the gate is enabled
+# ============================================================================
+Head "PHASE 6  arm the ${FuseMinutes}-minute restoration failsafe"
+$ARM = "set -u`n" +
+  "systemd-run --unit=$UNIT_FAILSAFE --on-active=${FuseMinutes}min --collect /bin/bash $FAILSAFE_PATH`n" +
+  "systemctl list-timers --all $UNIT_FAILSAFE.timer --no-pager`n" +
+  "systemctl is-active $UNIT_FAILSAFE.timer`n" +
+  "echo ARMED`n"
+$r = Ssm "arm $UNIT_FAILSAFE at +${FuseMinutes}min" $ARM
+if ($r.Code -ne 0 -or $r.Out -notmatch 'ARMED')        { Die 'the failsafe could not be armed' }
+if ($r.Out -notmatch "$UNIT_FAILSAFE\.timer")          { Die 'the failsafe timer is not listed' }
+if ($r.Out -notmatch '(?m)^active$')                   { Die 'the failsafe timer is not active' }
+# The probe units (d5b-e1-probe-id / d5b-e1-probe-sha) are DISTINCT units from
+# the failsafe (d5b-e1-failsafe), they are armed and collected BEFORE the
+# failsafe is armed, and nothing in this script ever stops a unit by glob --
+# the only stop is the literal `d5b-e1-failsafe.timer` at the very end, after
+# every assertion has passed. Assert that separation rather than assume it.
+if ($r.Out -match 'd5b-e1-probe') { Die 'a probe unit is still armed; it must not coexist with the failsafe' }
+$script:TimerArmed = $true
+$armedAt = Get-Date
+$expiry  = $armedAt.AddMinutes($FuseMinutes)
+Rec "failsafe armed $($armedAt.ToString('u')); expires $($expiry.ToString('u'))"
+Write-Host "`n  *** FAILSAFE ARMED. It expires at $($expiry.ToString('HH:mm:ss')) local." -ForegroundColor Yellow
+Write-Host "  *** If it fires mid-window the gate closes and E1 STOPS. Do not race it." -ForegroundColor Yellow
+Step 'failsafe armed'
+
+# ============================================================================
+# ADMIN token (in memory only, never printed)
+# ============================================================================
+Head 'ADMIN access token'
+Note '   Paste the ADMIN access token. It is not echoed, not logged, not stored.'
+$sec = Read-Host 'ADMIN access token (not echoed)' -AsSecureString
+$bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+try { $script:AT = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+if ([string]::IsNullOrWhiteSpace($script:AT) -or $script:AT.Length -lt 200) { Die 'that does not look like an access token' }
+$script:H = @{ Authorization = "Bearer $($script:AT)" }
+Note "   token held in memory only; length $($script:AT.Length)"
+Step 'token in memory'
+
+# ============================================================================
+# THE WINDOW -- everything below restores in finally{}
+# ============================================================================
+  # --- PHASE 7: enable the gate with the reviewed payload -------------------
+  $r = Ssm 'enable VOICE_STUDIO (stageA.sh, reviewed payload)' $ENABLE_CMD
+  if ($r.Code -ne 0)                                        { Die "stageA.sh returned $($r.Code)" }
+  if ($r.Out -notmatch 'STAGEA-RESULT=OPEN-AWAITING-TOKEN-TESTS') { Die 'stageA.sh did not report the gate open' }
+  if ($r.Out -notmatch 'worker log says disabled: [1-9]')   { Die 'A7: the generation worker is not reported disabled' }
+  $script:FlagOn = $true
+  Rec 'gate enabled by the reviewed payload; worker still disabled'
+  Step 'VOICE_STUDIO=on'
+
+  # --- P10 positive control: the same ADMIN request that must 404 later ----
+  $g = TryApi 'get' "/voice-studio/$EPISODE_ID/playable"
+  if ($g.Status -ne 200) { Die "P10: /playable as ADMIN returned $($g.Status) code=$($g.Code); expected 200" }
+  Rec 'P10 positive control: GET /playable as ADMIN = 200'
+  Step 'gate open to an authenticated ADMIN'
+
+  # --- A1: the take is present and signed ---------------------------------
+  Head 'A1  GET /voice-studio/:ep/playable'
+  $pl = $g.Body
+  $takes = Arr $pl.takes
+  if ($takes.Count -ne 1) { Die "A1: expected exactly 1 playable take, got $($takes.Count)" }
+  $t = $takes[0]
+  [void](NeedUuid $t.approval_id 'approval_id')
+  if ([string]$t.approval_id -ne $APPROVAL_ID) { Die "A1: playable approval is $($t.approval_id), expected $APPROVAL_ID" }
+  if ([string]$t.source_asset_id -ne $SOURCE_ID) { Die "A1: source_asset_id is $($t.source_asset_id), expected $SOURCE_ID" }
+  if ([string]$t.sha256 -ne $SOURCE_SHA256)      { Die 'A1: take sha256 does not match the window 5 record' }
+  if ([string]::IsNullOrWhiteSpace([string]$t.audio_url)) { Die 'A1: the take carries no audio_url' }
+  if ([string]$t.audio_url -notmatch 'X-Amz-Expires=900')  { Die 'A1: audio_url does not carry the documented 900s lifetime' }
+  $held = Arr $pl.held
+  Note "   approval_id   : $($t.approval_id)"
+  Note "   source/sha256 : $($t.source_asset_id) / $($t.sha256)"
+  Note "   beat/line     : $($t.beat_number) / $($t.line_index)"
+  Note "   audio_url     : (signed, X-Amz-Expires=900, not printed)"
+  Note "   held          : $($held.Count)"
+  Rec "A1 PASS approval=$($t.approval_id) source=$($t.source_asset_id) sha256 matches, signed 900s, held=$($held.Count)"
+  Step 'A1 the approved take is present and signed'
+
+  # --- A2: initial revision and timeline inventory -------------------------
+  Head 'A2  GET /episodes/:ep/edit  (initial revision + inventory)'
+  $ed = Api 'get' "/episodes/$EPISODE_ID/edit"
+  $script:RevBefore = [string]$ed.edit.edit_revision
+  if ([string]::IsNullOrWhiteSpace($script:RevBefore)) { $script:RevBefore = [string]$ed.edit_revision }
+  [void](NeedInt $script:RevBefore 'initial edit_revision')
+  $items = Arr $ed.edit.items
+  $dialogueNow = @($items | Where-Object { $_.kind -eq 'dialogue_placement' })
+  Note "   initial edit_revision : $($script:RevBefore)"
+  Note "   timeline items        : $($items.Count)"
+  Note "   dialogue placements   : $($dialogueNow.Count)"
+  foreach ($i in $items) { Note "     item $($i.id) kind=$($i.kind)" }
+  if ($dialogueNow.Count -ne 0) { Die "A2: $($dialogueNow.Count) dialogue placement(s) already present" }
+  Rec "A2 initial edit_revision=$($script:RevBefore); timeline items=$($items.Count); dialogue placements=0"
+  Step 'A2 initial state recorded'
+
+  # --- A3: findings before placement ---------------------------------------
+  Head 'A3  GET /episodes/:ep/edit/findings  (before placement)'
+  $fi = Api 'get' "/episodes/$EPISODE_ID/edit/findings"
+  $fList = Arr $fi.findings
+  $codes = @($fList | ForEach-Object { [string]$_.code })
+  foreach ($f in $fList) { Note "   finding: $($f.code) severity=$($f.severity) beat=$($f.beat) line_index=$($f.line_index)" }
+  $unplaced = @($fList | Where-Object { $_.code -eq 'dialogue_unplaced' -and [int]$_.beat -eq $BEAT -and [int]$_.line_index -eq $LINE_INDEX })
+  if ($unplaced.Count -lt 1)            { Die 'A3: the expected dialogue_unplaced finding is absent' }
+  if ($codes -contains 'dialogue_take_not_current') { Die 'A3: unexpected dialogue_take_not_current finding' }
+  Rec "A3 PASS dialogue_unplaced present for beat $BEAT line $LINE_INDEX; no dialogue_take_not_current"
+  Rec  "A3 all findings before placement: $([string]::Join(', ', $codes))"
+  Note '   (other findings on this synthetic episode are expected and are NOT asserted on)'
+  Step 'A3 expected findings confirmed'
+
+  # ======================================================================
+  # OPERATOR STEP -- the single POST /dialogue, by hand, in the Editor
+  # ======================================================================
+  Write-Host ''
+  Write-Host '================= OPERATOR STEP ==================' -ForegroundColor Green
+  Write-Host "  1. Open:  $SiteBase/episodes/$EPISODE_ID/editor" -ForegroundColor Green
+  Write-Host '     (sign in as ADMIN in that browser if prompted)'
+  Write-Host '  2. In the left panel find the Dialogue tile:'
+  Write-Host "        `"Beat $BEAT . line $($LINE_INDEX + 1)`"  -  meta `"Approved take`""
+  Write-Host '  3. Place it ONCE on the DIALOGUE lane: drag it there, or select'
+  Write-Host '     the beat and use the + button on that tile. This is the'
+  Write-Host '     single authorized POST /dialogue.'
+  Write-Host '  4. Confirm it appears in the Dialogue lane (not Scene, not PIP).'
+  Write-Host '  5. Play the timeline across the placement and LISTEN.'
+  Write-Host "        expected speech: `"$EXPECT_WORDS`""
+  Write-Host ''
+  Write-Host '  DO NOT press "Save Draft" - that is POST /versions and is NOT' -ForegroundColor Yellow
+  Write-Host '  authorized. Do not place anything else, move or delete anything.' -ForegroundColor Yellow
+  Write-Host "  Failsafe expires at $($expiry.ToString('HH:mm:ss')) local. Stop by" -ForegroundColor Yellow
+  Write-Host "  $($expiry.AddMinutes(-10).ToString('HH:mm:ss')) rather than race it." -ForegroundColor Yellow
+  Write-Host '==================================================' -ForegroundColor Green
+  Write-Host ''
+  $placed = Read-Host 'Was the line placed in the Dialogue lane? (y/n)'
+  if ($placed -ne 'y') { Die "operator answered '$placed' to the placement step; nothing further is attempted" }
+  $lane = Read-Host 'Did it land in the DIALOGUE lane specifically? (y/n)'
+  if ($lane -ne 'y')   { Die "operator answered '$lane' to the dialogue-lane question" }
+  $heard = Read-Host "Was `"$EXPECT_WORDS`" audible at the placement? (y/n)"
+  if ($heard -ne 'y')  { Die "operator answered '$heard' to the audible-playback question" }
+  Rec 'operator: placed in the Dialogue lane = y; audible at the placement = y'
+  Step 'operator confirmed placement and audible playback'
+
+  # --- A5/A6: assert the one write and its effects --------------------------
+  Head 'A6  GET /episodes/:ep/edit  (after placement)'
+  $ed2 = Api 'get' "/episodes/$EPISODE_ID/edit"
+  $script:RevAfter = [string]$ed2.edit.edit_revision
+  if ([string]::IsNullOrWhiteSpace($script:RevAfter)) { $script:RevAfter = [string]$ed2.edit_revision }
+  [void](NeedInt $script:RevAfter 'final edit_revision')
+  $items2 = Arr $ed2.edit.items
+  $dia = @($items2 | Where-Object { $_.kind -eq 'dialogue_placement' })
+  if ($dia.Count -ne 1) { Die "A6: expected exactly 1 dialogue placement, found $($dia.Count) -- an unauthorized additional write" }
+  $script:ItemId = [string]$dia[0].id
+  [void](NeedUuid $script:ItemId 'placement item_id')
+  if ([string]$dia[0].voice_approval_id -ne $APPROVAL_ID)      { Die 'A6: the placement names another approval' }
+  if ([string]$dia[0].voice_association_id -ne $ASSOCIATION_ID){ Die 'A6: the placement names another association' }
+  if ([int]$dia[0].line_beat -ne $BEAT -or [int]$dia[0].line_index -ne $LINE_INDEX) { Die 'A6: the placement is on another line' }
+  $delta = ([int]$script:RevAfter) - ([int]$script:RevBefore)
+  Note "   item_id              : $($script:ItemId)"
+  Note "   anchor               : $($dia[0].anchor_kind) beat=$($dia[0].anchor_beat) offset_ms=$($dia[0].offset_ms)"
+  Note "   edit_revision before : $($script:RevBefore)"
+  Note "   edit_revision after  : $($script:RevAfter)   delta=$delta"
+  Note "   timeline items       : $($items2.Count) (was $($items.Count))"
+  if ($delta -ne 1) { Die "A6: edit_revision moved by $delta, expected exactly 1 -- an unauthorized additional write" }
+  Rec "A6 PASS item_id=$($script:ItemId) revision $($script:RevBefore) -> $($script:RevAfter) delta=1"
+  Step 'A6 exactly one write, revision +1'
+
+  # --- A5: findings after placement ----------------------------------------
+  Head 'A5  GET /episodes/:ep/edit/findings  (after placement)'
+  $fi2 = Api 'get' "/episodes/$EPISODE_ID/edit/findings"
+  $fList2 = Arr $fi2.findings
+  $codes2 = @($fList2 | ForEach-Object { [string]$_.code })
+  foreach ($f in $fList2) { Note "   finding: $($f.code) severity=$($f.severity) beat=$($f.beat) line_index=$($f.line_index)" }
+  $still = @($fList2 | Where-Object { $_.code -eq 'dialogue_unplaced' -and [int]$_.beat -eq $BEAT -and [int]$_.line_index -eq $LINE_INDEX })
+  if ($still.Count -ne 0) { Die 'A5: dialogue_unplaced is still present after placement' }
+  if ($codes2 -contains 'dialogue_take_not_current') { Die 'A5: dialogue_take_not_current appeared after placement' }
+  Rec "A5 PASS dialogue_unplaced cleared; no dialogue_take_not_current"
+  Rec "A5 all findings after placement: $([string]::Join(', ', $codes2))"
+  Step 'A5 the expected finding cleared'
+
+  # --- A7: nothing consumed the approval ------------------------------------
+  Head 'A7  GET /voice-studio/:ep/playable  (after placement)'
+  $g2 = TryApi 'get' "/voice-studio/$EPISODE_ID/playable"
+  if ($g2.Status -ne 200) { Die "A7: /playable returned $($g2.Status)" }
+  $takes2 = Arr $g2.Body.takes
+  Note "   playable takes: $($takes2.Count)"
+  if ($takes2.Count -ne 1) { Die "A7: expected the approval still playable, got $($takes2.Count)" }
+  Rec 'A7 PASS the approval is still current and playable after placement'
+  Step 'A7 approval unchanged'
+
+  Write-Host "`n  E1 OBSERVATIONS COMPLETE." -ForegroundColor Green
+}
+finally {
+  # ==========================================================================
+  # RESTORATION -- runs on EVERY exit: pass, stop condition, abort, throw
+  # ==========================================================================
+  Write-Host ''
+  Write-Host '################ RESTORATION (unconditional) ################' -ForegroundColor Magenta
+  $disabled = $false; $healthy = $false
+
+  if ($script:FlagOn) {
+    $r1 = Ssm 'restore2.sh (fail-closed, pre-state asserted)' $RESTORE_CMD
+    if ($r1.Code -eq 0 -and $r1.Out -match 'RESTORE-RESULT=DISABLED-CONFIRMED') { $disabled = $true }
+    if (-not $disabled) {
+      Write-Host '   restore2.sh did not confirm; falling back to the unconditional rollback' -ForegroundColor Yellow
+      $r2 = Ssm 'stageA-restore.sh (unconditional fallback)' $UNCOND_CMD
+      if ($r2.Code -eq 0 -and $r2.Out -match 'RESTORE-RESULT=DISABLED-CONFIRMED') { $disabled = $true }
+    }
+  }
+  else {
+    Write-Host '   the gate was never enabled in this run: nothing to roll back.' -ForegroundColor DarkGray
+    Write-Host '   the gate state is still VERIFIED below rather than assumed.' -ForegroundColor DarkGray
+  }
+
+  # Independent verification, whether or not a payload ran.
+  $VERIFY = @'
+set -u
+U=ubuntu
+PROBE=00000000-0000-4000-8000-000000000000
+as() { sudo -u "$U" -H bash -lc "$1"; }
+code() { curl -s -m 15 -o /tmp/e1v.body -w '%{http_code}' "$1"; }
+errcode() { python3 -c 'import json
+try: print(json.load(open("/tmp/e1v.body")).get("code") or "-")
+except Exception: print("-")'; }
+E=/home/ubuntu/.config/episode-dev/dev.env
+echo "   dev.env VOICE_STUDIO lines: $(grep -c '^VOICE_STUDIO=' "$E")"
+echo "   dev.env VOICE_FROM_FOOTAGE lines: $(grep -c '^VOICE_FROM_FOOTAGE=' "$E")"
+echo "   dev.env GENERATION_WORKER_ENABLED lines: $(grep -c '^GENERATION_WORKER_ENABLED=' "$E")"
+echo "DEVENV-STAT|$(stat -c '%U:%G %a' "$E")"
+echo "DEVENV-LINES|$(wc -l < "$E")"
+echo "DEVENV-FP|$(grep -v '^VOICE_STUDIO=' "$E" | sha256sum | cut -d' ' -f1)"
+echo "   /health: $(code http://127.0.0.1:3002/health) $(python3 -c 'import json;d=json.load(open("/tmp/e1v.body"));print(d.get("status"),d.get("database"))' 2>/dev/null)"
+as 'pm2 jlist' | python3 -c 'import json,sys
+for a in json.load(sys.stdin): print("PM2INV|%s|%s|%s" % (a["name"], a["pm2_env"]["status"], a["pm2_env"]["restart_time"]))'
+VW=$(as 'pm2 jlist' | python3 -c 'import json,sys
+print(sum(1 for a in json.load(sys.stdin) if a["name"]=="episode-voice-worker" and a["pm2_env"]["status"]=="online"))')
+echo "VOICEWORKER-ONLINE|$VW"
+WD=$(as "pm2 logs episode-worker --nostream --lines 200 --raw 2>/dev/null" | grep -c 'Generation worker is disabled')
+echo "WORKER-SAYS-DISABLED|$WD"
+GS=$(code "http://127.0.0.1:3002/api/v1/voice-studio/$PROBE/studio"); GC=$(errcode)
+echo "   /studio no token: $GS $GC"
+if test "$GS" = 404 -a "$GC" = VOICE_STUDIO_OFF; then echo VERIFY-GATE=DISABLED-CONFIRMED; else echo VERIFY-GATE=NOT-CONFIRMED-INVESTIGATE; fi
+echo "   failsafe timer still listed: $(systemctl list-timers --all --no-pager | grep -c d5b-e1-failsafe)"
+echo "   probe units still listed:    $(systemctl list-timers --all --no-pager | grep -c d5b-e1-probe)"
+rm -f /tmp/e1v.body
+echo VERIFY-DONE
+'@
+  $v = Ssm 'verify: gate disabled, inventory preserved, flags off, API healthy' $VERIFY
+
+  # --- A1 the gate, unauthenticated: 404 AND the code -----------------------
+  $gateUnauth = ($v.Out -match 'VERIFY-GATE=DISABLED-CONFIRMED')
+
+  # --- A2 the gate, authenticated ADMIN, on the route E1 used: 404 AND code -
+  # Required whenever the gate was actually enabled. When it never was, there
+  # is no token and no enablement to undo, so it is not applicable.
+  $gateAdminTxt = 'NOT APPLICABLE (the gate was never enabled)'
+  $gateAdminOk  = (-not $script:FlagOn)
+  if ($script:H) {
+    $g3 = TryApi 'get' "/voice-studio/$EPISODE_ID/playable"
+    $gateAdminTxt = "HTTP $($g3.Status) code=$($g3.Code)"
+    $gateAdminOk  = ($g3.Status -eq 404 -and $g3.Code -eq 'VOICE_STUDIO_OFF')
+  }
+  elseif ($script:FlagOn) { $gateAdminTxt = 'NOT CHECKED but the gate WAS enabled -- treat as unverified'; $gateAdminOk = $false }
+
+  # --- A3 the two flags are off, and dev.env is otherwise byte-identical ----
+  $flagsOff = (($v.Out -match 'dev\.env VOICE_STUDIO lines: 0') -and
+               ($v.Out -match 'VOICE_FROM_FOOTAGE lines: 0') -and
+               ($v.Out -match 'GENERATION_WORKER_ENABLED lines: 0'))
+  $statAfter  = Grab1 $v.Out '(?m)^\s*DEVENV-STAT\|(.+?)\s*$'
+  $linesAfter = Grab1 $v.Out '(?m)^\s*DEVENV-LINES\|(\d+)\s*$'
+  $fpAfter    = Grab1 $v.Out '(?m)^\s*DEVENV-FP\|([0-9a-f]{64})\s*$'
+  $devEnvIntact = (($statAfter -eq $script:DevEnvStat) -and ($linesAfter -eq $script:DevEnvLines) -and ($fpAfter -eq $script:DevEnvFp))
+
+  # --- A4 episode-api healthy ----------------------------------------------
+  $healthy = ($v.Out -match '/health: 200')
+
+  # --- A5 the process inventory is PRESERVED, not emptied -------------------
+  # episode-worker is the general-purpose worker: window 5 found it online and
+  # it must still be online, with its restart count UNCHANGED, because nothing
+  # here may stop, start or restart it. Only episode-api may have restarted,
+  # and at most twice (stageA.sh once, the restore once).
+  $pmAfter = ParsePm2 $v.Out
+  $invNotes = New-Object System.Collections.ArrayList
+  $invPreserved = $true
+  if ($pmAfter.Count -lt 1) { $invPreserved = $false; [void]$invNotes.Add('the inventory could not be read') }
+  foreach ($k in ($script:PmBefore.Keys | Sort-Object)) {
+    if (-not $pmAfter.ContainsKey($k)) { $invPreserved = $false; [void]$invNotes.Add("$k DISAPPEARED"); continue }
+    $b = $script:PmBefore[$k]; $a = $pmAfter[$k]
+    if ($a.Status -ne $b.Status) { $invPreserved = $false; [void]$invNotes.Add("$k status $($b.Status) -> $($a.Status)") }
+    if ($k -eq 'episode-api') {
+      $d = $a.Restarts - $b.Restarts
+      if ($d -lt 0 -or $d -gt 2) { $invPreserved = $false; [void]$invNotes.Add("episode-api restarts moved by $d (expected 0..2)") }
+      else { [void]$invNotes.Add("episode-api restarts +$d (expected, from stageA and the restore)") }
+    }
+    elseif ($a.Restarts -ne $b.Restarts) {
+      $invPreserved = $false
+      [void]$invNotes.Add("$k restarts $($b.Restarts) -> $($a.Restarts): this window must not restart it")
+    }
+  }
+  foreach ($k in ($pmAfter.Keys | Sort-Object)) {
+    if (-not $script:PmBefore.ContainsKey($k)) { $invPreserved = $false; [void]$invNotes.Add("$k APPEARED: this window starts no process") }
+  }
+
+  # --- A6 the voice-generation worker is still absent or offline ------------
+  $vwAfter = Grab1 $v.Out '(?m)^\s*VOICEWORKER-ONLINE\|(\d+)\s*$'
+  $voiceWorkerOff = ($null -ne $vwAfter -and [int]$vwAfter -eq 0)
+  $wdAfter = Grab1 $v.Out '(?m)^\s*WORKER-SAYS-DISABLED\|(\d+)\s*$'
+  $genDisabled = ($null -ne $wdAfter -and [int]$wdAfter -ge 1)
+
+  $disabled = ($gateUnauth -and $gateAdminOk)
+
+  Write-Host ''
+  Write-Host '   --- restoration assertions ---'
+  Write-Host "   gate disabled, unauth /studio = 404 + VOICE_STUDIO_OFF : $gateUnauth"
+  Write-Host "   gate disabled, ADMIN /playable                         : $gateAdminTxt  -> $gateAdminOk"
+  Write-Host "   VOICE_STUDIO / VOICE_FROM_FOOTAGE / GENERATION_WORKER off: $flagsOff"
+  Write-Host "   dev.env unchanged apart from the flag line             : $devEnvIntact"
+  Write-Host "     owner/mode  $($script:DevEnvStat) -> $statAfter"
+  Write-Host "     line count  $($script:DevEnvLines) -> $linesAfter"
+  Write-Host "     fingerprint $($script:DevEnvFp)"
+  Write-Host "              -> $fpAfter"
+  Write-Host "   episode-api healthy                                   : $healthy"
+  Write-Host "   process inventory preserved                           : $invPreserved"
+  foreach ($n in $invNotes) { Write-Host "     $n" }
+  Write-Host "   episode-voice-worker absent or offline                 : $voiceWorkerOff"
+  Write-Host "   episode-worker still reports generation disabled       : $genDisabled"
+  if ($v.Out -match 'probe units still listed:\s*0') { Write-Host '   probe units collected, failsafe unaffected             : True' }
+
+  # --- clear the timer ONLY if every assertion above is confirmed ----------
+  if ($script:TimerArmed) {
+    if ($disabled -and $flagsOff -and $devEnvIntact -and $healthy -and $invPreserved -and $voiceWorkerOff -and $genDisabled) {
+      $CLEAR = "set -u`n" +
+        "systemctl stop $UNIT_FAILSAFE.timer 2>&1 | head -2 || true`n" +
+        "systemctl reset-failed $UNIT_FAILSAFE.timer $UNIT_FAILSAFE.service 2>&1 | head -2 || true`n" +
+        "echo `"   timers left: `$(systemctl list-timers --all --no-pager | grep -c d5b-e1 || true)`"`n" +
+        "echo `"   units left:  `$(systemctl list-units --all 'd5b-e1*' --no-pager | grep -c d5b-e1 || true)`"`n" +
+        "echo `"   retained file: `$(ls -l $FAILSAFE_PATH 2>&1 | head -1)`"`n" +
+        "echo CLEAR-DONE`n"
+      $c = Ssm 'clear the failsafe (all four assertions passed)' $CLEAR
+      if ($c.Out -match 'CLEAR-DONE') { Write-Host '   failsafe cleared.' -ForegroundColor Green }
+      else { Write-Host '   *** the failsafe may still be armed; check it by hand.' -ForegroundColor Red }
+    }
+    else {
+      Write-Host ''
+      Write-Host '   *** THE FAILSAFE IS LEFT ARMED ON PURPOSE.' -ForegroundColor Red
+      Write-Host '   *** One or more restoration assertions did not pass.' -ForegroundColor Red
+      Write-Host '   *** Treat the disabled gate as UNVERIFIED and this as an' -ForegroundColor Red
+      Write-Host '   *** UNRESOLVED INCIDENT until confirmed by hand.' -ForegroundColor Red
+    }
+  }
+
+  # --- final record --------------------------------------------------------
+  Write-Host ''
+  Write-Host '################ E1 FINAL REPORT ################' -ForegroundColor Magenta
+  Write-Host "   last step reached      : $($script:LastOk)"
+  Write-Host "   gate was enabled       : $($script:FlagOn)"
+  Write-Host "   initial edit_revision  : $($script:RevBefore)"
+  Write-Host "   final edit_revision    : $($script:RevAfter)"
+  Write-Host "   placement item_id      : $($script:ItemId)"
+  Write-Host "   placement retained     : yes (authorized; for a future E2)"
+  Write-Host "   soft-delete route      : DELETE $ApiBase/episodes/$EPISODE_ID/edit/dialogue/$($script:ItemId)"
+  Write-Host "   retained root file     : $FAILSAFE_PATH (root:root 700, not deleted)"
+  Write-Host "   fixture residue        : unchanged; no cleanup performed"
+  Write-Host "   POST /versions         : NOT PERFORMED (unauthorized)"
+  Write-Host "   E2                     : NOT PERFORMED (unauthorized)"
+  Write-Host ''
+  Write-Host '   observations:'
+  foreach ($o in $script:Observed) { Write-Host "     - $o" }
+  Write-Host ''
+  Write-Host '   Paste this whole console output back for the record.' -ForegroundColor Green
+  $script:AT = $null; $script:H = $null
+}
