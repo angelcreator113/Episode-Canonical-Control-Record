@@ -1314,12 +1314,94 @@ each of the four literal-assignment rules is proven to match **after**
 normalization and to **miss before** it, so the normalization is load-bearing
 and tested. 0 failures.
 
-## §13.7 Status
+## §13.7 Laptop verification of the revision at `343a8bf05`
 
-Prepared and verified offline only. Nothing was armed, enabled, written or
-deployed; no SSM call was made for Priority 1. The relocation needs one
-command on the laptop and three SSM calls, and its evidence is not yet in this
-document. `$AUTHORIZED_TO_RUN` remains `$false`. No Save Draft, E2, voice
-generation, fixture change, application-code change or deployment.
+| check | result |
+|---|---|
+| `E1-window-v10.ps1` SHA-256 (CRLF) | `F3CE956F79C379C975035DFE34E8DD7C97B30A0F3446212C7AD0314F2F5F4664` — as predicted |
+| `test-twogate-decisions.ps1` SHA-256 | `A4D9B385693257D29B9FC6773D42EBBE93A24A49D6BE41839F7B77C405C6D292` — as predicted |
+| `RELOCATE-w2-v1.ps1` SHA-256 | `3E8F5C53EB04BE802F69B168B69D4076DF4F59F8036F807F2A7443C457830446` — as predicted |
+| PowerShell 5.1 parse, both scripts | `PARSE: OK` |
+| `test-twogate-decisions.ps1` | **passed 89, failed 0** (71 existing + 18 AP) |
+| `test-twogate-payloads.ps1` | **passed 80, failed 0**; `AUTHORIZED_TO_RUN : $false` |
+
+All eleven GATE-DECISIONS functions extracted, the region still asserted pure,
+and `A1` still finds exactly one `$AUTHORIZED_TO_RUN` literal, set to `$false`.
+
+## §13.8 The `.w2` relocation — **performed and confirmed**, 2026-12-08 17:26-17:27 UTC
+
+Three SSM calls, two of them read-only:
+
+| step | command id |
+|---|---|
+| 2 — read-only inspection | `61566495-9c0d-4183-a9aa-4c6f9879d0f5` |
+| 3 — the two renames | `e2e88237-36b5-40e2-bb96-5e29821d6147` |
+| 4 — independent confirmation | `9d7e728f-96b4-4717-b34e-781f113823e6` |
+
+**All fourteen Step 2 conditions PASS**, the eleven carried over from `.w1`
+plus the three added here. Measured, not assumed:
+
+- Both gates disabled as served, unauthenticated: `GATE-VS|404|VOICE_STUDIO_OFF`,
+  `GATE-EE|404|EPISODE_EDIT_OFF`, `/health 200`, `AUTH-GUARD|401`.
+- `dev.env` at the established baseline: `f4840e3b…`, 19 lines,
+  `ubuntu:ubuntu|600`; all four flag counts 0; `app.env` `8083256607b4…`.
+- The two-gate backup byte-identical to `dev.env` **and** to the retained
+  Stage A backup — all three `f4840e3b…`, 643 bytes.
+- Both failsafe units `not-found` / `inactive` / `infinity`, listed 0,
+  `LastTrigger` empty, no probe unit.
+- Installed revision `5cb756789dad23383dd8001dc4ec8132340bd0b2`, unchanged.
+- `episode-api` restarts **33 before and 33 after** — the relocation restarted
+  nothing. (31 at the `.w1` relocation, +2 from the §12 window: the chain
+  accounts for every one.)
+
+**The derived wrapper hash was right.** §13.6 pinned the failsafe source at
+`05d4dc1d80c1ca5d2be5e1d5ba708efb4132657f2d4ba215cfd9c2f3f1d2561c`, 3984
+bytes, computed from the `UNCOND2_CMD` constant rather than remembered. The
+box measured `SRC-F2-SHA|05d4dc1d…` and `SRC-F2-META|root:root|700|3984`. That
+condition passed on a value no human typed from memory.
+
+**The three windows' wrappers are genuinely different files**, which is why
+preserving each matters rather than deleting any:
+
+| artefact | sha256 | size | owner/mode |
+|---|---|---|---|
+| Stage A `/root/d5b-e1-failsafe.sh` | *(not re-hashed; preserved)* | 2428 | `root:root 700` |
+| `.w1` (first two-gate window, revision 1) | `8ff73bda534a97345e1b0cb44c1c9639c450f1983b702516f9450a5cff640823` | 3448 | `root:root 700` |
+| `.w2` (second window, revision 2) | `05d4dc1d80c1ca5d2be5e1d5ba708efb4132657f2d4ba215cfd9c2f3f1d2561c` | 3984 | `root:root 700` |
+
+**The renames changed no byte.** `PRE-B` equals `POST-B` and `PRE-F` equals
+`POST-F` on sha256, owner, mode *and* size, and both mtimes are identical
+across the move (`2026-12-08 14:53:00.483193003 +0000` for the backup,
+`16:52:06.233216953 +0000` for the failsafe). `MOVE-RC|0|0`,
+`OLD-B-FREE|yes`, `OLD-F-FREE|yes`, `MOVE-RESULT=RELOCATED-CONFIRMED`.
+
+**`.w1` preserved, proven against this script's own earlier measurement** and
+not against any constant: backup `f4840e3b…` before and after, failsafe
+`8ff73bda…` before and after, metadata identical,
+`.w1 pair preserved unchanged : True`. Both Stage A artefacts still present
+and unchanged in metadata. `episode-worker` online with 1 restart,
+`episode-voice-worker` absent, `WORKER-SAYS-DISABLED|1`.
+
+Step 4 confirms both old names are free (`SRC-B-EXISTS|no`,
+`SRC-F2-EXISTS|no`, hashes `absent`) and both `.w2` names present, with
+`dev.env`, `app.env`, the gates, the timers, the workers and the revision all
+unchanged. Verdict: **RELOCATION CONFIRMED**.
+
+## §13.9 Status
+
+Priority 1 is prepared and verified **offline only** — nothing was armed,
+enabled, written or deployed for it, and no SSM call was made on its account.
+Priority 2 is **done**: the next window's two artefact names are free, with
+three generations of artefacts preserved side by side under no name, `.w1` and
+`.w2`. Priority 3 is this section.
+
+`$AUTHORIZED_TO_RUN` remains `$false`. No E1 execution, no Save Draft, no
+`POST /versions`, no E2, no voice generation, no fixture change, no
+application-code change, no deployment. This document stays in
+`docs/drafts/`.
+
+What a next attended window would need: **a fresh ADMIN access token and
+nothing else in any script** — and it would now be proved, or refused, before
+the window writes anything at all.
 
 Phase 1C remains **NO-GO**.
