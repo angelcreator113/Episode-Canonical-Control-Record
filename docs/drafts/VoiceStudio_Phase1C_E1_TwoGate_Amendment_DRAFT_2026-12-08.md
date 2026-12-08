@@ -1767,3 +1767,66 @@ Nothing about the gate design, the data flow or the two pages' division of
 labour needs changing, and no second Voice tab should be created.
 
 Phase 1C remains **NO-GO**.
+
+---
+
+## §16 The approved offline correction (Evoni, "Voice UI Audit Decision", 2026-12-08)
+
+Evoni accepted §15 at `526f0029f` and approved one offline, operator-facing correction. No Voice
+tab was created, no system duplicated, no application code touched, no gate enabled, no fixture
+changed, and no further E1 execution authorized. `AUTHORIZED_TO_RUN` stays `$false`.
+Committed at `1d67774d4`.
+
+### §16.1 The operator step now names the places the take actually renders
+
+The old step read "In the left panel find the Dialogue tile" and "Open: …/editor (sign in as ADMIN
+if prompted)". §15 established that neither sentence describes the Editor: there is no Voice tab,
+and the take renders as a tile in **Assets → All** ("Beat 1 · line 1" / meta "Approved take") and
+as a row in **Audio** under "Dialogue: approved takes". The step now carries Evoni's seven numbered
+instructions, including the one that cost the last window: open a **NEW** browser tab, because
+`voiceStudioApi.js` caches a definite `'off'` for the life of a tab and the Editor's reads fire
+once on mount, so a tab that was open before enablement keeps answering "off" however the operator
+navigates (§15.4).
+
+### §16.2 Three symptom gates before the placement question
+
+The last window ended with a bare `n` and no located cause (§14.10). Three `Read-Host` gates now
+precede the placement question — did the Editor load, is the tile visible, are the DIALOGUE lane
+**and** a placement control both present — and each records a free-text symptom through `Scrub()`
+and stops. Every answer but `y` still hard-stops, as before. Nothing else about the window's
+gating, recovery, payloads, hashes or thresholds changed.
+
+### §16.3 The report can no longer claim a placement it did not measure
+
+§14.7 recorded that the final report printed "placement retained : yes" beside an empty
+`item_id` and a soft-delete URL ending in nothing, in a window that placed nothing. Those four
+lines are now gated on `$placementProven = (Measured $script:ItemId) -and (Measured $script:RevAfter)`
+— the two values A6 validates with `NeedUuid`/`NeedInt` and sets only when exactly one placement
+was found. Otherwise each prints `NOT PERFORMED`, with its reason.
+
+### §16.4 Evidence
+
+`test-twogate-decisions.ps1` goes from 89 to **93** cases: OP1 (the instructions name the new tab
+and both real locations, and no Voice tab), OP2 (the three gates precede the placement question),
+OP3 (each gate compares against `'y'`, records the symptom, scrubs it and dies), OP4 (the report
+lines are gated on the two measured values, "retained : yes" exists exactly once, and the unproven
+branch prints four `NOT PERFORMED` lines). Each was mutation-checked offline against the shipped
+file: unconditional report lines, the Audio location dropped from the instructions, a symptom
+recorded unscrubbed, and the lane/control gate moved after the placement question are all caught.
+Windows SHA-256 (CRLF, what `Get-FileHash` shows) at `1d67774d4`:
+`E1-window-v10.ps1` = `2252F5F89E9F89E3C6C7E65955477193A01DB3E58E6835E4AC9100AE398AB54B`,
+`test-twogate-decisions.ps1` = `E692E2457428BD959C400C76671E50DBC40114E43FD8FAB432C8B885B7553F70`.
+The PowerShell 5.1 parse and the two test runs are the laptop's to produce; this session has no
+PowerShell and does not claim them.
+
+### §16.5 Separately recommended, not implemented
+
+A minimal proposal for showing `takes.error` in the Editor's default Assets view, instead of
+printing `Audio (0)` and "No media here yet" on a read that failed, is filed beside this draft as
+`docs/drafts/AssetBrowser_TakesError_AssetsView_Proposal_DRAFT_2026-12-08.md`. It is two lines in
+`AssetBrowser.jsx` and awaits Evoni's separate approval. Nothing of it is implemented.
+
+### §16.6 Still owed before any future window
+
+A `.w3` relocation: the last window again left `dev.env.pre-d5b-twogate` and
+`/root/d5b-e1-twogate-failsafe.sh` on the box.
