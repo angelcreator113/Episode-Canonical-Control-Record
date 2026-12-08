@@ -188,7 +188,14 @@ export default function AssetBrowser({
             </div>
             {loading && <p className="tle-empty">Loading the episode's media…</p>}
             {rawClips.error && <p className="tle-empty tle-error" role="alert">Raw clips could not be loaded: {rawClips.error}</p>}
-            {!loading && !shownAssets.length && !shownTakes.length && (
+            {/* A failed takes read is UNVERIFIED, not empty. The chip row can only
+                print Audio (0) from an empty takeList, so that count is not
+                evidence and must not stand alone, and the confirmed-empty wording
+                below must withdraw. Same rule as the Graphics tab (Evoni,
+                2026-11-30); said here because Assets is the tab the Editor opens
+                on (Evoni, AssetBrowser ruling 2026-12-08). */}
+            {takes.error && <p className="tle-empty tle-error" role="alert" data-testid="tle-takes-unverified">The approved takes could not be checked, so Audio ({counts.audio}) may be wrong and this list may be incomplete: {takes.error}</p>}
+            {!loading && !takes.error && !shownAssets.length && !shownTakes.length && (
               <p className="tle-empty">No media here yet. Upload footage in the episode's <Link to={`/episodes/${episodeId}?tab=files`}>Files</Link> tab and link scene sets on its Overview.</p>
             )}
             <ul className="tle-grid">
