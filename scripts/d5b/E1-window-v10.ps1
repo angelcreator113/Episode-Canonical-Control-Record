@@ -308,10 +308,20 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # preserved. Return this constant to $false in a separate tracked commit
 # immediately after closure. Phase 1C remains NO-GO until successful
 # placement, audible playback and restoration are independently verified.
-# AUTHORIZED, armed: Evoni, "Fourth Attended E1 Window Authorization",
-# 2026-12-08. (This one-line stamp sits inside A5's 1600-character inspected
-# range; the fuller note above it does not fit there.)
-$AUTHORIZED_TO_RUN = $true
+# SPENT, the fourth window: it ran and closed on 2026-12-08. The early
+# precheck CONFIRMED the credential before anything was written (both probe
+# GETs 200), the wrapper was written and proven by a timer firing with no
+# client attached, the failsafe armed at 19:33:38 UTC for 20:33:38 UTC, both
+# gates opened on one dev.env change and one episode-api restart (35 -> 36),
+# A1 found one playable take signed for 900s with zero held, A2 recorded
+# edit_revision 0 with zero placements and the take playable=True
+# state=current, and A3 found dialogue_unplaced for beat 1 line 0. The
+# operator then answered 'n' at the FIRST symptom gate: the Editor did not
+# load, symptom "sign-in page, redirected away from /editor". NOTHING was
+# placed and playback was NOT tested. Draft section 19 holds the
+# measurements. That authorization is spent; no further window is authorized
+# by it.
+$AUTHORIZED_TO_RUN = $false
 
 # Belt and braces: a leftover PENDING hash is also a hard stop, so a partially
 # updated copy of this file cannot run either.
