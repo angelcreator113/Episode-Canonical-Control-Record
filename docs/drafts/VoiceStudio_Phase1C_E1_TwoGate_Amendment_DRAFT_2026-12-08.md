@@ -1830,3 +1830,31 @@ printing `Audio (0)` and "No media here yet" on a read that failed, is filed bes
 
 A `.w3` relocation: the last window again left `dev.env.pre-d5b-twogate` and
 `/root/d5b-e1-twogate-failsafe.sh` on the box.
+
+### §16.7 Correction to §16.4 — two of the four new cases were broken, and the laptop found it
+
+§16.4 above predicted `passed 93, failed 0`. The laptop returned **`passed 91, failed 2`** at
+`50c48369f`. OP1 and OP4 passed; **OP2 and OP3 were defective tests**, not defects in the window
+script, which was untouched and whose Windows SHA-256 matched the prediction exactly
+(`2252F5F8…`), parsed (`PARSE: OK`), and whose payload suite was `80/80` with
+`AUTHORIZED_TO_RUN : $false`.
+
+The cause: both cases built their search strings as
+`@("$" + "loaded = Read-Host", "$" + "seen = Read-Host", …)`. **PowerShell binds `+` across a comma
+list**, so `"$"` was added to an *array* and stringified into one element —
+`$loaded = Read-Host $seen = Read-Host $ctrl = Read-Host` — which appears nowhere in the file. OP2
+threw on its first iteration; OP3's `IndexOf` returned `-1` and `Substring(-1, 700)` threw a .NET
+error. Fixed at `458d67fc4` with single-quoted literals, which interpolate nothing and need no
+concatenation, plus a named throw in place of each possible `-1` and one extra OP2 assertion that
+the placement question still names the Dialogue lane.
+
+**Why the offline mirror did not catch it.** The Python mirror of these four cases passed, and
+would pass again: Python has no such precedence rule. A mirror proves what an assertion *means*;
+it cannot prove that PowerShell parses it as written. That distinction has now cost two cases, and
+the lexer used in this session gained a rule for this exact shape. The standing conclusion of this
+programme holds and is reinforced: nothing is proven until it is run where it will run.
+
+Revision `458d67fc4`, Windows SHA-256 (CRLF): `test-twogate-decisions.ps1` =
+`067E533325B67A2EA15BB6455C1AD2E22B1D5B79E50EBDDCFB745BA240CE48A2`; `E1-window-v10.ps1` unchanged
+at `2252F5F89E9F89E3C6C7E65955477193A01DB3E58E6835E4AC9100AE398AB54B`. The `93/0` claim stands
+only once the laptop prints it.
