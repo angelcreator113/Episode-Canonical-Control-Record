@@ -2752,3 +2752,60 @@ gate runs the restoring `try{}`, so both gates were closed, verified and the fai
 that output has not reached this session, so window five's restoration is **inference, not
 evidence**, which is precisely what §19.1 exists to prevent. Either the console text from
 `== SSM: restore` onward, or the three SSM command ids, closes it.
+
+## §24 The `.w5` relocation, prepared offline
+
+`scripts/d5b/RELOCATE-w5-v1.ps1`, 806 lines, CRLF sha256
+`98C5881CB7F43276F68F824A79274DB1ED31200CE9D21F1F837E82BFA26F6212`. Prepared from the reviewed
+`.w4` procedure. **No SSM call was made and nothing on the server was touched.**
+
+Destinations moved from `.w4` to `.w5`; the `.w4` pair joins the retained set, making **four**
+retained `.wN` pairs plus Stage A — **fourteen paths**, still counted rather than compared by hand
+(pairwise would now be ninety-one comparisons). Eighteen conditions. The interlock refuses any
+`mv` naming any of the ten retained names.
+
+**The wrapper pin, re-derived again:** 3984 bytes, `05d4dc1d…2561c`, from the `$UNCOND2_CMD`
+constant, cited by name because the line keeps moving — 1125, 1169, 1246, now **1316**. The fifth
+window corroborated the value a fifth time from a new direction: its PHASE 5 probe timer fired with
+no client attached and logged that sha256 for the file itself.
+
+### §24.1 This run also closes an open gap
+
+The fifth window's closure never reached this session, so its restoration is inference (§23.7).
+`.w5`'s STEP 2 measures on the box exactly what that block would have shown: both gates 404 with
+their own codes, all four flag counts 0, `dev.env` at `f4840e3b…8612` with 19 lines and
+`ubuntu:ubuntu|600`, `app.env` at `8083256607…2dd33`, both failsafe units neither live nor pending,
+the retained artefacts, and the worker inventory.
+
+Two honest limits on that. It does **not** show the `episode-api` restart count the window itself
+would have reported, so **restart accounting for window five stays open** — the enable took it 37
+→ 38, and a clean restoration should read 39. The read does report `PM2INV`, so the number will be
+visible and can be reconciled then; it just is not the window's own accounting. And if the
+restoration did *not* happen, every one of those conditions fails, the script refuses without
+touching anything, and that refusal is the first real evidence of a problem rather than a surprise
+during a sixth window.
+
+### §24.2 Offline evidence
+
+`check_relocate_w5.py`: **171 checks, 0 failures** — both payloads parse under `bash -n`; the
+forbidden-substring, redirection, `rm`, `curl`, `systemctl`-read-only and whole-command `as()`
+rules; exactly two renames in the move payload and none in the read-only one; all ten retained
+names forbidden as rename targets; every `stop` guard present; all eight retained `.wN` reads
+emitted, grabbed before and after and compared to this run's own measurements; the pin derived;
+the restored-baseline condition; fourteen distinct path constants; and no code path referencing
+the script.
+
+**Mutations: 23 applied to the real script, 23 caught** — including the pin drifted one nibble, a
+destination retargeted at the `.w4` artefact, the `.w4` pair dropped from the fourteen-path set,
+the retained-set entry removed, the interlock forbid entry removed, the normalisation removed and
+the restored-baseline condition weakened to ignore the flags. Three mutations first came back
+`SKIP(ambiguous 0)` because the `.w4`→`.w5` translation had mangled their anchors; they were
+re-anchored by hand and re-run, recorded for the same reason as §21.3.
+
+LF and CRLF both exercised; `pslint` clean.
+
+**Not claimed:** `PARSE: OK`. No PowerShell runs in this session —
+`powershell -ExecutionPolicy Bypass -File scripts\d5b\ps-parse-check.ps1 scripts\d5b\RELOCATE-w5-v1.ps1`
+on the laptop is the only thing that proves PowerShell 5.1 parses it.
+
+`AUTHORIZED_TO_RUN = $false`, untouched. Phase 1C remains NO-GO.
