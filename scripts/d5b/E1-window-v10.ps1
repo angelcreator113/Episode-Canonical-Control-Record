@@ -321,7 +321,31 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # placed and playback was NOT tested. Draft section 19 holds the
 # measurements. That authorization is spent; no further window is authorized
 # by it.
-$AUTHORIZED_TO_RUN = $false
+#
+# AUTHORIZED, armed: Evoni, "Fifth Attended E1 Window Authorization",
+# 2026-12-08. ONE additional attended development-only window with the
+# existing corrected script. The operator has confirmed they can sign into
+# dev.primepisodes.com as ADMIN and stay signed in across two normal tabs, and
+# the .w4 relocation is run and verified (draft section 22), so both artefact
+# names are free. Prerequisites: this note, the executable SHA-256, PARSE: OK,
+# 94/94 decisions, 80/80 payloads, a fresh ADMIN token, the early ADMIN
+# precheck and every existing safety control; stop if any fails. After both
+# gates open: a NEW tab in that SAME profile, straight to the Editor, Assets
+# -> All, "Beat 1 line 1" / "Approved take", the DIALOGUE lane and placement
+# control visible, placed EXACTLY ONCE, then the timeline played and "Testing
+# media delivery." confirmed audible. The symptom gates record any failure
+# precisely; no improvising and no repeated placement. Then both gates
+# restored, with their disabled codes confirmed INCLUDING as ADMIN, dev.env at
+# the baseline, app.env unchanged, workers preserved, restarts explained and no
+# failsafe left armed. PROHIBITED: Save Draft / POST /versions, a second
+# placement, fixture replacement or deletion, E2, voice generation,
+# application-code changes, deployment, merge, and any further window without
+# separate authorization. All historical artefacts preserved; the amendment
+# stays in drafts. Return this constant to $false in a separate tracked commit
+# after closure. Phase 1C remains NO-GO pending measured placement, playback
+# and restoration.
+# AUTHORIZED, armed: Evoni, "Fifth Attended E1 Window Authorization", 2026-12-08.
+$AUTHORIZED_TO_RUN = $true
 
 # Belt and braces: a leftover PENDING hash is also a hard stop, so a partially
 # updated copy of this file cannot run either.
