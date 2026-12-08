@@ -919,3 +919,202 @@ gate enabled, no timer armed, no Save Draft, no E2, no generation, no deploy.
 This document stays in `docs/drafts/`.
 
 Phase 1C remains **NO-GO**.
+
+# §12. The resumed second attended window (MEASURED, 2026-12-08)
+
+Authorized by Evoni, "Resume Second Attended E1 Window" (2026-12-08), on her
+acceptance of the §11 relocation evidence. Re-armed at `c338d5443` (CRLF
+`371391AE…8AAB29BC`), after `PARSE: OK`, payload suite 80/0, decision suite
+71/0, `AUTHORIZED_TO_RUN : $true`. Disarmed after closure at `c88142e98`.
+
+Failsafe armed **16:55:00 UTC**, expiry **17:55:00 UTC**. Ten SSM calls:
+
+| # | role | CommandId | status |
+| --- | --- | --- | --- |
+| 1 | P1–P4, F1–F3, systemd, installed revision (read only) | `9e004933-242c-49d8-a4e2-f73c0836eacb` | Success |
+| 2 | S1–S5 fixture state (read only) | `e2d11c55-0a50-45f4-9493-9d35fdaeecd1` | Success |
+| 3 | write the failsafe wrapper | `e32ad02f-27c2-4937-bccc-61f591f9ba7f` | Success |
+| 4 | arm two transient probe units at +90s | `b1024db8-da01-4f1e-b7ae-8830b25ed4fa` | Success |
+| 5 | read the probe journal on a fresh connection | `ed8f2e26-e45d-4478-8302-ad8ef1ea9530` | Success |
+| 6 | arm `d5b-e1-twogate-failsafe` at +60 min | `fd913a97-3233-4a69-a5c8-dea9f2b7fd65` | Success |
+| 7 | **enable both gates** | `295f4e86-6c97-478d-9228-eda22319e5d4` | **Success, rc 0** |
+| 8 | `restore2.sh` (fail-closed, pre-state asserted) | `c662df46-a259-4b2f-b08e-8855aad9f12f` | **Success, rc 0** |
+| 9 | verify both gates disabled, inventory, flags, health | `634a76ed-8d80-4492-b47e-dc2c76d232d5` | Success |
+| 10 | clear the failsafe (every assertion passed) | `41a924f5-09d2-49a2-b0b4-42229e79b2f7` | Success |
+
+## §12.1 The collision is gone, and the preflight says so
+
+```
+BACKUP-RETAINED|yes   BACKUP-NEW|no
+FAILSAFE-RETAINED|yes FAILSAFE-NEW|no
+   retained E1 backup   : confirmed -- dev.env.pre-d5b-stageA preserved, dev.env.pre-d5b-twogate free
+   retained E1 failsafe : confirmed -- retained failsafe untouched
+```
+
+The whole preflight passed for the first time in the two-gate programme: P1–P4,
+F1–F3, S1–S5. The fixture is intact — one approval **IN FORCE**
+(`cee9ba74-e998-4df9-b3d8-7a017f469660`), candidate live, revision latest,
+association current, source sha256 matching, `script_seq` 2 vs 2, 0
+reconfirmations, `S4 existing dialogue placements for beat 1 line 0: 0`.
+
+## §12.2 **The revision-2 correction worked.** The enable payload passed its own acceptance block
+
+```
+TWOGATE-RESULT=BOTH-OPEN-AWAITING-TOKEN-TESTS
+SCRIPT-RC=0
+```
+
+This is what §8 could never produce. Raw, from the payload:
+
+```
+   voice-studio gate before: 404 VOICE_STUDIO_OFF
+   episode-edit gate before: 404 EPISODE_EDIT_OFF
+   dev.env VOICE_STUDIO: 1 line(s), value 'on'
+   dev.env EPISODE_EDIT: 1 line(s), value 'on'
+   dev.env lines: 21 now, 19 in the backup (expect +2)
+   pm2: episode-api online restarts 32          (was 31)
+   episode-api pid after: 372840 (was 370886)
+== A6 BOTH gates after, with no token, and the RUNNING process environment
+   /voice-studio/:ep/studio no token: 401 AUTH_REQUIRED
+   /episodes/:ep/edit no token:       401 AUTH_REQUIRED
+   running process VOICE_STUDIO='' EPISODE_EDIT='' (INFORMATIONAL: dotenv
+   sets these in memory at runtime, so /proc cannot show them)
+```
+
+Both gates transitioned, one dev.env write, one restart, `/proc` empty and
+correctly carrying no weight. The three marker-name fixes of §10.1 also proved
+out: v10 recognised `TWOGATE-RESULT=BOTH-OPEN-AWAITING-TOKEN-TESTS` and later
+`RESTORE2-RESULT=DISABLED-CONFIRMED`, both of which it would have missed before.
+
+## §12.3 What failed: the ADMIN access token was rejected
+
+```
+   voice-studio/:ep/playable : HTTP 401 code=AUTH_INVALID_TOKEN
+   episodes/:ep/edit         : HTTP 401 code=AUTH_INVALID_TOKEN
+   verdict : unconfirmed -- neither gate confirmed open, but the enable
+             command WAS sent: treat BOTH as possibly enabled and restore
+```
+
+`AUTH_INVALID_TOKEN` is not `AUTH_REQUIRED`. Per
+`src/middleware/auth.js:560-648`, `requireAuth` emits `AUTH_REQUIRED` when
+there is no Authorization header, `AUTH_INVALID_FORMAT` when the header is not
+`Bearer <token>`, `AUTH_SERVICE_UNAVAILABLE` (503) when Cognito or JWKS cannot
+be reached, and **`AUTH_INVALID_TOKEN` when the header was well formed and the
+verifier rejected the token** — "invalid or expired".
+
+So the request reached `requireAuth`, which is itself further proof the gates
+were open; the **credential** was not accepted. The token was 1155 characters,
+the same length as the one the §8 window used at 14:52 UTC, and this one was
+pasted at about 16:56 UTC — consistent with an access token reused past its
+lifetime, though its issue time was not measured and that remains inference,
+not evidence.
+
+Nothing about the gates, the box, the fixture or the procedure misbehaved. The
+window stopped exactly where it should: `EnableVerdict` returned
+**unconfirmed** rather than refused — an uncertain measurement must never read
+as "the gate was not enabled" — and the restoration ran on `FlagAttempted`.
+
+## §12.4 Restoration: complete, and every assertion passed
+
+`restore2.sh` ran properly this time rather than aborting, because the
+pre-state was genuinely a clean two-gate-open state:
+
+```
+   dev.env VOICE_STUDIO: 1 line(s), value 'on'   app.env: 0 line(s)
+   dev.env EPISODE_EDIT: 1 line(s), value 'on'   app.env: 0 line(s)
+   voice-studio gate now: 401 AUTH_REQUIRED
+   episode-edit gate now: 401 AUTH_REQUIRED
+== R2 remove BOTH flag lines in ONE edit
+   lines: 19 now, 19 in the two-gate backup
+   diff against the two-gate backup (NOTHING expected):
+     (end of diff)
+== R3 restart episode-api ONLY          pm2: episode-api online restarts 33
+== R4 verify BOTH gates restored
+AFTER-VS|404|VOICE_STUDIO_OFF
+AFTER-EE|404|EPISODE_EDIT_OFF
+RESTORE2-RESULT=DISABLED-CONFIRMED
+```
+
+Independent verification (call 9) and the assertion block:
+
+| assertion | result |
+| --- | --- |
+| restoration verdict | **confirmed** — both gates closed and dev.env byte-identical to the baseline |
+| unauth `/studio` = 404 + `VOICE_STUDIO_OFF` | True |
+| unauth `/edit` = 404 + `EPISODE_EDIT_OFF` | True |
+| AUTHORITATIVE: both routes as served, unauth **and ADMIN** | True |
+| dev.env unchanged apart from the flag lines | True — 19 → 19, `ubuntu:ubuntu|600`, `f4840e3b…` → `f4840e3b…` |
+| app.env | `8083256607…` before and after, UNCHANGED |
+| `episode-api` healthy | True |
+| **process inventory preserved** | **True — restarts +2, accounted for (window accounts for 2..2)** |
+| `episode-voice-worker` absent or offline | True |
+| `episode-worker` reports generation disabled | True |
+| retained backup and failsafe present | True |
+| probe units collected | True |
+
+**The corrected restart accounting's first live measurement.** It printed its
+own working: `enable payload: restarted episode-api (confirmed, 1)` and
+`restore2.sh: restarted episode-api (confirmed, 1)`. The old fixed `0..2`
+tolerance would also have passed 2, but by luck rather than by accounting;
+§8's chain of 3 is what it could not model.
+
+Because every assertion passed, the window **cleared its own failsafe** (call
+10) instead of leaving it armed: `CLEAR-STOP-RC|0`,
+`CLEAR-LOADSTATE|not-found`, timer and service `inactive`,
+`CLEAR-NEXT-MONO|infinity`, `CLEAR-ARMED-COUNT|0`. No separate closure step was
+needed, unlike §9. Note that the FINAL REPORT's
+`VERIFY-TIMER-TWOGATE-ACTIVE|active` line is the value measured at call 9,
+*before* the clear; call 10 is the final state.
+
+## §12.5 The failsafe mechanism, re-proven on the new wrapper
+
+The probe fired with no client attached and confirmed the wrapper's own
+sha256 — this time `05d4dc1d80c1ca5d2be5e1d5ba708efb4132657f2d4ba215cfd9c2f3f1d2561c`,
+which differs from §8.8's `8ff73bda…` because the wrapper carries the revised
+rollback payload hash `7b0f5742…`. The journal shows both the 14:51 entries
+from the first window and the 16:54 entries from this one, so the read was
+genuinely of the unit's own history.
+
+## §12.6 What did not happen
+
+- **No dialogue was placed.** `initial edit_revision` and `final edit_revision`
+  empty, `placement item_id` empty. The window stopped at
+  `enable payload applied`, before the operator step; the Editor was never
+  opened in a browser.
+- `POST /versions : NOT PERFORMED`. `E2 : NOT PERFORMED`.
+- **Playback remains NOT TESTED.** §6 stands.
+- No deploy, no migration, no database write, no fixture change, no deletion.
+
+## §12.7 Status, and the one thing a retry needs
+
+The procedure is now proven end to end **up to the token**: preflight, fixture,
+failsafe wrapper, timer probe, arming, both gates opening, enablement evidence
+accepted by the payload's own acceptance block, full restoration with every
+assertion passing, and automatic failsafe clearance. The only unproven step
+remaining is the one this window was for — the manual placement and audible
+playback — and it was blocked by a rejected credential, not by code.
+
+A retry needs **a fresh ADMIN access token and nothing else in any script**.
+
+Two things to settle before any next attempt:
+
+1. **The artefact collision will recur.** This window again left
+   `dev.env.pre-d5b-twogate` and `/root/d5b-e1-twogate-failsafe.sh` (3984
+   bytes) on the box, so the preflight will refuse again exactly as in §11.1.
+   `RELOCATE-w1-v1.ps1` hardcodes the `.w1` destinations, which are now
+   occupied, so a next relocation needs `.w2` destinations — a change to that
+   script's four path constants only, touching no payload or hash.
+2. **The token is checked too late.** It is pasted *after* the failsafe is
+   armed and used *after* both gates are enabled, so a bad credential costs an
+   arming, an enable and two restarts. Validating it against an already
+   existing authenticated route that is not behind either gate — the same
+   `/api/v1/shows` the preflight already probes for its 401 guard — before
+   PHASE 6 would have stopped this window before it touched anything. That is
+   a change to `E1-window-v10.ps1` and is **not** prepared: it needs Evoni's
+   authorization.
+
+`$AUTHORIZED_TO_RUN` is `$false` (`c88142e98`). The resumed authorization is
+spent and was explicitly not authorization for a third window. This document
+stays in `docs/drafts/`.
+
+Phase 1C remains **NO-GO**.
