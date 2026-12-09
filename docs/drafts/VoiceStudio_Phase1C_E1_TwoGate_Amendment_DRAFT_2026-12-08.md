@@ -5994,3 +5994,320 @@ deployment, no application-code change, no S3 policy change, no deletion. The
 §28 placement untouched. `REVISION|1` is the last measured value and must
 still be re-read inside the window rather than taken from this document.
 Phase 1C remains NO-GO pending audible playback and safe restoration.
+
+---
+
+## §42 — The relocation guard, the timer measurement, and the ten-step sequence
+
+Authorization: "Prime Studios — §41 Accepted, Final Safety Preparation",
+Evoni, 2026-12-09, accepting §41 at `8397d3294`. Three priorities, all
+offline. **Nothing reached the server this turn**: no SSM call, no probe, no
+write, no gate, no relocation, no PowerShell execution of any kind.
+
+### §42.1 Priority 1: the dated execution guard on `RELOCATE-w6-v1.ps1`
+
+§41.9 recorded the gap: unlike `E1-window-v10.ps1`
+(`$AUTHORIZED_TO_RUN = $false`) and `FIXTURE-steps123-v1.ps1`
+(`$FIXTURE_AUTHORIZED = $false`), the relocation script had **no arming
+constant**. Its only control was that nobody invoked it.
+
+Three constants, committed disarmed:
+
+```powershell
+$RELOCATION_AUTHORIZED = $false
+$RELOCATION_AUTH_DATE  = ''
+$RELOCATION_AUTH_NOTE  = ''
+```
+
+and one function, `AssertArmed`, called as the **first statement of `Ssm`** —
+before the interlock, before the payload is written to a temp file, before any
+`aws` invocation:
+
+```powershell
+function Ssm($label, $payload, $allowMove) {
+  AssertArmed $label
+  [void](Interlock $payload $allowMove)
+```
+
+It refuses unless **all three** hold:
+
+| Constant | Requirement | Why that form |
+|---|---|---|
+| `$RELOCATION_AUTHORIZED` | exactly `$true`, and of type `[bool]` | `-isnot [bool]` first, so the string `'true'` or the integer `1` refuses rather than arming by truthiness |
+| `$RELOCATION_AUTH_DATE` | `YYYY-MM-DD`, a real calendar date, today or yesterday | **this is what "dated" buys.** An arming expires on its own, so a script armed in one sitting cannot be run weeks later by someone who has forgotten it is armed. Yesterday is allowed so a sitting that crosses midnight is not refused |
+| `$RELOCATION_AUTH_NOTE` | non-empty, non-whitespace | an arming must name whose authorization it is; an unattributed arming is not permission |
+
+An unparseable, future or stale date refuses. **A malformed authorization is
+never read as permission** — the failure direction matters more than the
+check.
+
+**Why the guard sits inside `Ssm` and not at the top of the script.** Every
+`aws` invocation in the file is inside `Ssm` (lines 314-325 pre-edit, all four
+of them), so one guard there dominates all server reach. A guard at the top
+would be equivalent today and would silently stop being equivalent the first
+time someone added a quick `aws sts get-caller-identity` to a preflight. The
+test asserts the dominance rather than trusting it.
+
+**Consequence, stated plainly: a disarmed script cannot do the read-only
+STEP 2 either.** That is what her instruction asks for — "before the script
+can perform any server operation" — and it is what drives §42.4.
+
+Preserved untouched, and measured so rather than asserted: the `$READ` and
+`$MOVE` payloads (sha256 pinned in the test), the four rename paths, the two
+retained Stage A paths, `$MV_OK`'s two authorized renames, the recorded
+`dev.env` fingerprint and installed revision, the interlock's forbidden-token
+list, the read-only `systemctl` verb allowlist, STEP 4's independent
+confirmation, and all sixteen path assertions.
+
+One incidental correction: the `USAGE` line named
+`RELOCATE-w5-v1.ps1`, a copy-paste from the script it was derived from. An
+operator following it would have run the wrong window's relocation. Fixed to
+`RELOCATE-w6-v1.ps1`.
+
+### §42.2 Priority 1: the tests, and what they prove
+
+`scripts/d5b/test-relocate-guard.py`, new. **63 checks, 0 failures.** Three
+families, because no one of them is sufficient:
+
+**Reachability** — structural, over the real source. A re-implementation
+cannot prove where a guard is called from; only the file's shape can.
+
+```
+ok    AssertArmed is the FIRST statement of Ssm
+ok    the guard runs before the interlock
+ok    the guard runs before the temp-file write
+ok    the guard runs before the first aws invocation
+ok    the file has at least one aws invocation to reason about
+ok    every aws invocation is inside Ssm
+ok    no aws invocation hides in a payload here-string
+```
+
+The fifth line is there deliberately: if the file ever had no `aws`
+invocation, "every one is inside `Ssm`" would pass vacuously. That is the
+defect class this programme keeps finding, so it is designed out rather than
+watched for.
+
+**Decision** — the guard's logic re-implemented from literals **read out of
+the script's own source** (its date pattern and its maximum age are parsed
+from `AssertArmed`, not retyped), then exercised:
+
+```
+15 negative controls, every one refused:
+   disarmed with no date and no note        -> not armed
+   $false with a valid date and note added  -> not armed
+   the string 'true' instead of $true       -> not armed
+   the integer 1 instead of $true           -> not armed
+   armed, no date / a word / 09-12-2026 / 2026-12-9  -> date is not YYYY-MM-DD
+   armed, 2026-02-30                        -> date is not a real calendar date
+   armed, tomorrow / next year              -> date is in the future
+   armed, two days old / last month         -> authorization has expired
+   armed and dated today, note empty / whitespace -> no authorization is named
+2 positive controls, both permitted:
+   armed, dated today, authorization named
+   armed, dated yesterday (a sitting that crossed midnight)
+```
+
+plus the control that joins the re-implementation to reality: **the file as
+committed refuses**, fed the literals the file actually holds.
+
+**Preservation** — the two payload hashes
+(`READ 90854ce4…51a02`, `MOVE 34d137a5…eedff`), the six path literals,
+`$MV_OK`'s two renames, the baseline fingerprint, the installed revision,
+the read-only verb allowlist, the twelve forbidden `systemctl`/`systemd`
+spellings, STEP 4's derivation, the count of `Ssm` call sites (3), and ascii.
+
+Existing offline tests, re-run unchanged:
+
+```
+test-probe-interlock.py     FAILURES: 0
+test-fixture-guard.py       FAILURES: 0
+test-playback-mutations.py  CAUGHT: 12   MISSED: 0   of 12
+test-clear-payload.sh       passed 20, failed 0
+test-relocate-guard.py      CHECKS: 63   FAILURES: 0
+```
+
+**Owed to the laptop:** `PARSE: OK` from
+`ps-parse-check.ps1 -Path scripts\d5b\RELOCATE-w6-v1.ps1`. There is no
+PowerShell in this cloud container, so the parse is **NOT VERIFIED** here and
+must be measured before the file is trusted to run. The guard adds
+`[datetime]::TryParseExact` with a `[ref]`, a `-isnot [bool]` test and an `if`
+subexpression inside an interpolated string — all PS 5.1 constructs, none of
+them exotic, and none of them proven until that check runs.
+
+### §42.3 Priority 2: the reuse finding — the commands already exist, reviewed
+
+Her four required measurements are already in `RELOCATE-w6-v1.ps1`'s
+`$READ` payload, inside a `tq()` shell function applied to both units, and
+already behind an interlock that permits only read-only `systemctl` verbs.
+
+| Her requirement | The existing command | Line |
+|---|---|---|
+| timer not armed or pending | `systemctl show -p LoadState --value $1.timer` | 438 |
+| | `systemctl is-active $1.timer` | 439 |
+| | `systemctl list-timers --all --no-pager \| grep -c $1` | 444 |
+| service unit not active | `systemctl is-active $1.service` | 440 |
+| no next scheduled activation | `systemctl show -p NextElapseUSecMonotonic --value $1.timer` | 441 |
+| | `systemctl show -p NextElapseUSecRealtime --value $1.timer` | 442 |
+| (corroborating) | `systemctl show -p LastTriggerUSec --value $1.timer` | 443 |
+| no relevant probe timer pending | `systemctl list-timers --all --no-pager \| grep -c 'd5b-e1-probe'` | 521 |
+
+Both units are read: `d5b-e1-twogate-failsafe` and the retained
+`d5b-e1-failsafe`.
+
+The verdict logic is `TimerQuiet` (line 606), and it is already correct in the
+way that matters: it refuses to read `inactive` alone as quiet, because
+`inactive` is also what a unit that never existed reports, so `LoadState` and
+both `NextElapse` values are read too, and an **unreadable** value returns
+`NOT CONFIRMED` rather than passing. Its verdicts are asserted as
+preconditions at lines 651-652, before STEP 3 can run.
+
+The interlock that bounds all of this (line 202) is **separate from the
+probe's SQL/S3 interlock and nothing here loosens either**. It names the
+read-only verbs explicitly —
+`is-active|is-enabled|is-failed|list-timers|show|cat|status` (line 246) — and
+forbids `stop`, `start`, `restart`, `enable`, `disable`, `mask`, `unmask`,
+`daemon-reload`, `kill`, `reset-failed`, `set-` and `systemd-run` by name. It
+also resolves the verb correctly past options, after an earlier spelling read
+`-p` as the verb and would have refused this script's own valid payload.
+
+`CLOSE-twogate-timer-v1.ps1` holds the same measurements for the two-gate
+unit plus its journal and recorded `Result`, but it is **write-capable** (it
+clears a timer when its conditions hold), so it is not a candidate for a
+read-only measurement.
+
+### §42.4 Priority 2: a new wrapper is **avoidable**, and here is the surface anyway
+
+Her instruction permits a new wrapper only "if unavoidable". It is not, and
+the reasoning is short:
+
+The `.w6` relocation must happen **before** the seventh window regardless
+(§41.11, blocker 3). Its STEP 2 is read-only, performs exactly the eight
+measurements above, and **asserts the two timer verdicts as preconditions**
+before any rename. So when she arms the guard for the relocation, the required
+measurement arrives as part of that run, independently verified, on a separate
+SSM call from the rename, and with STEP 4 repeating the whole read afterwards.
+
+A standalone wrapper would therefore be a second script reaching the box for
+data the relocation produces minutes later. **My recommendation is not to
+build it.** The only thing it buys is *decoupling* — the measurement before
+she decides on the relocation rather than as part of it.
+
+If she wants that decoupling, the wrapper is `PROBE-timers-v1.ps1` and this is
+its exact surface, for her review. **It is not written.**
+
+- **Command surface, complete.** Transport: `aws sts get-caller-identity`,
+  `aws ssm describe-instance-information`, `aws ssm send-command`,
+  `aws ssm get-command-invocation` — the same four every script here uses, and
+  no other AWS verb. Payload: the eight `systemctl` reads above, copied
+  **verbatim** from lines 438-444 and 521, plus `date -u` and an end marker.
+  Nothing else. No `psql`, no `aws` inside the payload, no `pm2`, no `curl`,
+  no file read, no redirection, no `mv`, no `rm`.
+- **Interlock.** `RELOCATE-w6-v1.ps1`'s `Interlock`, lifted unchanged, minus
+  the `$allowMove` branch — a wrapper with no rename has no authorized `mv`,
+  so `$MV_OK` becomes the empty set and every `mv` refuses.
+- **Verdicts.** `TimerQuiet` lifted unchanged, and — unlike today — a `Cond`
+  over `PROBE-LISTED` as well (see §42.5).
+- **Tests.** The interlock's existing negative controls, plus: every payload
+  statement begins with a permitted read-only verb; the payload names no
+  write verb in any of the twelve forbidden spellings; `TimerQuiet` returns
+  `NOT CONFIRMED` for an unreadable value, `FAIL` for a pending
+  `NextElapse`, `FAIL` for an active service, and `PASS` only for the
+  measured quiet case — each as a control with a crafted transcript, so the
+  verdict function is exercised rather than transcribed.
+- **Restrictions.** Read-only; no arming constant needed because it cannot
+  write, but the same dated guard is cheap and would be included; one
+  execution per authorization; it would not be run this turn.
+
+### §42.5 Priority 2: one real gap — a measurement that gates nothing
+
+`PROBE-LISTED` (line 521) is **printed and never asserted.** No `Cond` reads
+it; the twenty-odd conditions at lines 639-714 cover the gates, the baseline,
+the artefacts, the sources, the destinations and both failsafe timers, but not
+the probe timers.
+
+So her fourth requirement — "no relevant probe timer pending" — is **measured
+but not gated** by the existing script. A human reading the output would see
+the number; nothing stops the run if it is non-zero.
+
+I have **not** added the assertion. Her Priority 1 says to preserve the
+existing verification behaviour, and adding a `Cond` changes it. It is one
+line of the same shape as its neighbours, and it is hers to ask for:
+
+```powershell
+Cond 'no d5b-e1-probe timer is listed' (Yn (Measured $probeListed) ($probeListed -ceq '0')) "listed: $probeListed"
+```
+
+### §42.6 Priority 3: the ten-step sequence, recorded
+
+Her sequence, each step tied to what measures it. This supersedes nothing in
+§41; it orders it.
+
+| # | Step | How it is satisfied |
+|---|---|---|
+| 1 | fresh ADMIN token immediately before the early precheck | the window's existing early credential precheck against `/admin/rate-limit-refusals` (`admin.js:53`, `requireAuth + authorize(['ADMIN'])`, synchronous, reads only in-memory refusals). **Minted at that moment**, not earlier: the sixth window died on 401 `AUTH_INVALID_TOKEN` with a well-formed Bearer |
+| 2 | browser independently authenticated as ADMIN | §20: the SPA session is a separate credential from the API token, and `/episodes/:id/editor` bounces when signed out. Verified in the browser before the window opens |
+| 3 | placement and its anchor confirmed | `GET …/edit`: one `dialogue_placement`, id `f56e0518-…`, `created_at 2026-12-08 23:06:53`, anchor `beat_start` beat 1 offset 0. **A different anchor stops the window** (§41.3): `mixPlan` trims to `[0, duration]`, so a later start would be cut off by a 3000 ms timeline |
+| 4 | `edit_revision` read immediately before the POST | the same `GET …/edit`, in the same sitting. Not carried from any document |
+| 5 | exactly one POST, existing angle, `duration_ms` 3000, revision in the **body** | §41.2. `base(req)` reads `req.body.edit_revision` (`episodeEditRoutes.js:95`); there is no `If-Match` header in this codebase |
+| 6 | read back the clip and the placement | `GET …/edit`: one `sceneClips` entry at beat 1 position 0, `source_in_ms`/`source_out_ms` null, `duration_ms` 3000; the placement still the only one, id and `created_at` unchanged; `edit_revision` 2 |
+| 7 | server mix includes the dialogue across 0–3000 ms | `GET …/mix`: `duration_ms` 3000, exactly one `mix.dialogue` event with `timeline_start_ms` 0 and `timeline_end_ms` 3000 |
+| 8 | open the Editor, audibly test "Testing media delivery." | the browser. **The blank picture is expected** (§38.2) and is not an audio failure: `sceneSource` checks only that the still URL is non-null (`:714`), and the dialogue audio comes from a separate presigned path. If the voice URL has expired, the existing reload behaviour re-signs it (`onFailed: reloadAll`, `EpisodeEditor.jsx:268`; 15-minute lifetime, `rawClipMedia.js:73`) — **no new take, no source change** |
+| 9 | restore both gates and verify environment, workers, restart accounting and timer clearance | the window's own restoration phase, unchanged (§41.8), plus the independent reads. **Restart accounting is readable**: see below |
+| 10 | disarm the execution script in a separate tracked commit | the established pattern — `E1-window-v10.ps1`'s own header records exactly this for the sixth window |
+
+**Restart accounting (step 9) is no longer a standing limitation.** The
+relocation script's `$READ` payload already emits
+`PM2INV|<name>|<status>|<restart_time>` (line 527) through the reviewed
+whole-command allowlist `^pm2 jlist$` (line 198) — the exact form of the §25
+baseline, `episode-api|online|39` and `episode-worker|online|1`, restart
+counts included. The probe's interlock refuses `pm2` by name and stays
+refusing it; a *different*, already-reviewed script reads it with a
+read-only verb. Nothing was loosened to reach this.
+
+Ambiguity and retry discipline for step 5 are unchanged from §41.5: one POST;
+on a timeout or an ambiguous response read server state and do not retry; if
+the clip already exists, do not insert another; preserve everything.
+
+### §42.7 Blockers, revised
+
+Resolved this turn:
+
+1. ~~Timer-state verification needs a new general-purpose tool.~~ **Resolved
+   by reuse.** The commands, the interlock and the verdict logic all exist,
+   reviewed, in `RELOCATE-w6-v1.ps1` STEP 2, and gate the relocation itself.
+2. ~~Restart counts are unreadable.~~ **Resolved by reuse** — `pm2 jlist`
+   through that script's reviewed allowlist (§42.6).
+3. ~~The relocation script has no arming constant.~~ **Closed** (§42.1).
+
+Open:
+
+1. **`PARSE: OK` is owed** for the edited `RELOCATE-w6-v1.ps1`. No PowerShell
+   in this container; NOT VERIFIED here.
+2. **`PROBE-LISTED` gates nothing** (§42.5). Her fourth requirement is
+   measured but not asserted. One line, hers to authorize.
+3. **The relocation has not run**, so the timer measurement has not been
+   taken. It arrives with the relocation, which needs the guard armed for
+   that date.
+4. **No seventh window is authorized**, and objectives 3–8 of §41 are
+   unreachable without one.
+5. **A fresh ADMIN token at window time**, and **an ADMIN browser session**,
+   are separate prerequisites and both are the operator's (§42.6, steps 1-2).
+6. **The blank picture is expected** and must be pre-declared.
+7. **`findings.ready` will be `false`** from `line_audio_unapproved` on the
+   script's other lines — correct behaviour, not a playback blocker.
+8. **Not measured, carried forward:** whether the audio decodes (a byte count
+   is not a decode); whether the five still-bearing sets on show `9bd0655f`
+   render; `ffprobe` on the box (PRE-1), which blocks the `angle_video` path
+   and nothing here.
+
+### §42.8 State at the close of §42
+
+`AUTHORIZED_TO_RUN = $false`. `FIXTURE_AUTHORIZED` disarmed.
+`RELOCATION_AUTHORIZED = $false` with no date and no note.
+`PROBE-preflight-v6.ps1` retired. No scene-clip write, no relocation, no
+seventh window, no gate enablement, no application-code change, no
+deployment, no Save Draft, no E2, no AI or voice generation. No artefact
+cleaned up or deleted — every `.w1`–`.w5` pair, both Stage A artefacts and
+all three preserved failsafe files stay exactly as they are. The §28
+placement untouched. Phase 1C remains NO-GO pending audible playback and safe
+restoration.

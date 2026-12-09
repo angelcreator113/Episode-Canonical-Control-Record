@@ -75,7 +75,7 @@
 #   all of those, and refuses any mv but the two exact authorized pairs.
 #
 # USAGE
-#   powershell -ExecutionPolicy Bypass -File scripts\d5b\RELOCATE-w5-v1.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts\d5b\RELOCATE-w6-v1.ps1
 # ============================================================================
 
 [CmdletBinding()] param(
@@ -84,6 +84,37 @@
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
+
+# ---------------------------------------------------------------------------
+# THE EXECUTION GUARD (Evoni, "section 41 Accepted, Final Safety Preparation",
+# 2026-12-09, Priority 1). Preparation and execution are separate
+# authorizations. Until this turn this script had NO arming constant, unlike
+# E1-window-v10.ps1 ($AUTHORIZED_TO_RUN) and FIXTURE-steps123-v1.ps1
+# ($FIXTURE_AUTHORIZED): its only control was that nobody invoked it. Run it
+# and it relocated. That gap is what this block closes; draft section 41.9
+# recorded it.
+#
+# DISARMED is the default and the committed state. Arming is THREE deliberate
+# edits, visible in a diff, and the date makes an arming expire on its own so
+# a script armed in one sitting cannot be run weeks later by someone who
+# forgot it was armed.
+#
+#   $RELOCATION_AUTHORIZED  must be exactly $true (not merely truthy)
+#   $RELOCATION_AUTH_DATE   'YYYY-MM-DD', a real date, today or yesterday
+#   $RELOCATION_AUTH_NOTE   whose authorization it is, in her words
+#
+# AssertArmed runs FIRST inside Ssm -- before the interlock, before any
+# payload is written to a temp file, before any aws invocation of any kind.
+# So a disarmed script cannot reach SSM at all: not to rename, and not even
+# to read. Every `aws` call in this file is inside Ssm; the test asserts that.
+#
+# Nothing else in this file depends on these three values. The payloads, the
+# path literals, the interlock, the sixteen-path assertions, the hashes and
+# the STEP 4 confirmation are untouched (their sha256 is pinned in the test).
+# ---------------------------------------------------------------------------
+$RELOCATION_AUTHORIZED = $false
+$RELOCATION_AUTH_DATE  = ''
+$RELOCATION_AUTH_NOTE  = ''
 
 # --- the established baseline, as filed by the window and the closure -------
 $REC_FP    = 'f4840e3b60bb419d8c1420c5ab010d0a11818138f4ab1e022e7cfd6e9db58612'
@@ -301,8 +332,41 @@ function Interlock($payload, $allowMove) {
   return $true
 }
 
+# --- the guard, checked before anything leaves this machine -----------------
+# Called first inside Ssm. Refuses unless all three constants are set, the
+# date is a real one in 'YYYY-MM-DD' form, and it is today or yesterday on
+# this machine. An unparseable, future or stale date refuses: a missing or
+# malformed authorization is never read as permission.
+function AssertArmed($label) {
+  if ($script:RELOCATION_AUTHORIZED -isnot [bool] -or $script:RELOCATION_AUTHORIZED -ne $true) {
+    Die "DISARMED: this script is not authorized to run. No server operation was attempted for '$label'. Arming is a deliberate edit of `$RELOCATION_AUTHORIZED, `$RELOCATION_AUTH_DATE and `$RELOCATION_AUTH_NOTE."
+  }
+  $d = ([string]$script:RELOCATION_AUTH_DATE).Trim()
+  if ($d -cnotmatch '^\d{4}-\d{2}-\d{2}$') {
+    Die "DISARMED: `$RELOCATION_AUTH_DATE is '$d', which is not a 'YYYY-MM-DD' date. No server operation was attempted for '$label'."
+  }
+  $parsed = [datetime]::MinValue
+  if (-not [datetime]::TryParseExact($d, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture,
+                                     [Globalization.DateTimeStyles]::None, [ref]$parsed)) {
+    Die "DISARMED: `$RELOCATION_AUTH_DATE '$d' is not a real calendar date. No server operation was attempted for '$label'."
+  }
+  $today = (Get-Date).Date
+  $age = ($today - $parsed.Date).Days
+  if ($age -lt 0) {
+    Die "DISARMED: `$RELOCATION_AUTH_DATE '$d' is in the future. No server operation was attempted for '$label'."
+  }
+  if ($age -gt 1) {
+    Die "DISARMED: the authorization dated '$d' is $age days old and has expired. Re-authorize for today rather than running a stale arming. No server operation was attempted for '$label'."
+  }
+  if ([string]::IsNullOrWhiteSpace([string]$script:RELOCATION_AUTH_NOTE)) {
+    Die "DISARMED: `$RELOCATION_AUTH_NOTE is empty, so no authorization is named. No server operation was attempted for '$label'."
+  }
+  Note "   armed: $($script:RELOCATION_AUTH_NOTE) (dated $d, $(if ($age -eq 0) { 'today' } else { 'yesterday' }))"
+}
+
 # --- SSM -------------------------------------------------------------------
 function Ssm($label, $payload, $allowMove) {
+  AssertArmed $label
   [void](Interlock $payload $allowMove)
   Head "SSM: $label"
   $tmp = [IO.Path]::GetTempFileName(); $pf = $null
