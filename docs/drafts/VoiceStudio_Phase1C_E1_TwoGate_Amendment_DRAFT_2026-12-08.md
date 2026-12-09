@@ -2963,6 +2963,11 @@ By the second screenshot `editable` was demonstrably true: Undo is enabled there
 
 ### §26.4 What is still unexplained
 
+> **CORRECTED 2026-12-09 by §28.** The reasoning in this section is wrong. The write WAS
+> the authorized dialogue placement: `DLG-LIVE|1`, created 23:06:53 by the ADMIN account.
+> The inference that a placement must drop blocking from 15 to 14 did not account for the
+> findings a placement CREATES on an edit with no scene clips. Read §28 before this.
+
 Between the two screenshots the header moved from `Draft` / `Edit revision 0` /
 `15 blocking · 0 warnings` to `Saved · 06:06 PM` / `Edit revision 1` /
 `15 blocking · 1 warning`, and Undo became enabled. **The window performed no write.** Its
@@ -2994,6 +2999,10 @@ would have restarted `episode-api` a third time, reading 42. It read 41, and the
 confirmed `CLEAR-ARMED-COUNT|0`.
 
 ### §26.6 The finding of this window
+
+> **CORRECTED 2026-12-09 by §28.** The instrumentation defects below are real and stand.
+> The conclusion that "the sixth window did not measure a product defect" is right for the
+> wrong reason: the window did not fail at all. It placed the take. Read §28.
 
 The sixth window did not measure a product defect. It measured **two more defects in the
 instrumentation**, of the same family as the `yy` gate that spent the fifth:
@@ -3135,3 +3144,98 @@ The three scripts are offline work. Nothing has been run against the server: the
 investigation, like every other measurement in this programme, runs from the Windows laptop.
 
 `AUTHORIZED_TO_RUN = $false`. **Phase 1C remains NO-GO.**
+
+## §28 The placement happened. The sixth window succeeded and reported itself as a failure.
+
+The Priority 1 investigation ran from the laptop on 2026-12-09 against the development
+episode, SELECT-only, and answered all five questions. The answer is not the one §26
+expected.
+
+### §28.1 What the rows say
+
+```
+STATE|1|1468d4c8-6081-703a-662d-0a5a0f1593da|2026-12-08 23:06:53|2026-12-08 23:06:53
+DLG-LIVE|1
+DLG-EVER|1
+DLGROW|f56e0518-9d86-40a1-8239-e3509dbe08fb|1468d4c8-...|2026-12-08 23:06:53|live|beat 1 line 0|approval cee9ba74-e998-4df9-b3d8-7a017f469660
+KIND|dialogue_placement|user|ever 1|live 1
+VERSIONS|0
+```
+
+**A dialogue placement exists.** One, live, never soft-deleted, `kind=dialogue_placement`,
+`origin=user`, beat 1 line 0, carrying approval `cee9ba74-...` — the exact approved take the
+fixture was built around. It was created at **23:06:53 UTC** by
+`1468d4c8-6081-703a-662d-0a5a0f1593da`, and `episode_edit_state.updated_by` carries the same
+id at the same second. Exactly two rows in the nine edit tables were touched in the read
+window: the state row and that placement. `edit_versions` is **0** — Save Draft was not
+pressed. Every other table is empty.
+
+That is the single authorized `POST /dialogue`, performed by the operator's ADMIN browser
+session, at the moment the header in her second screenshot changed to `Saved · 06:06 PM`
+(18:06 local = 23:06 UTC).
+
+### §28.2 Why §26.4 got it wrong
+
+§26.4 argued: "It was not the authorized placement: a placement clears `dialogue_unplaced`
+and would have taken blocking from 15 to 14. Blocking held at 15."
+
+The premise is right and the conclusion does not follow, because a placement on an edit with
+**no scene clips** creates findings of its own. From `src/utils/editTimeline.js`:
+
+| finding | severity | line | why it fires here |
+|---|---|---|---|
+| `dialogue_unplaced` | blocking | 567 | **clears** — the line is now placed |
+| `dialogue_beyond_edit` | blocking | 551 | `d.end` 3000ms > `timeline.duration` 0: the edit has no scene clips, so it has no length |
+| `dialogue_outside_beat` | warning | 555 | every beat is zero-length, so `d.end > beat.end` |
+
+14 × `scene_missing` + `dialogue_beyond_edit` = **15 blocking**; `dialogue_outside_beat` =
+**1 warning**. That is exactly the header the screenshot showed. The counts did not merely
+fail to disprove a placement — they are the *signature* of a successful one on this fixture.
+
+I read the counts, reasoned from them, and reported the result as unexplained. The rows were
+there to be read on the day. This is the same error the programme keeps punishing: a
+conclusion drawn from reading rather than from measuring.
+
+### §28.3 What this changes
+
+- **Step 5 of Phase 1C is DONE.** One approved synthetic take is placed on the Dialogue lane
+  of the existing Editor, by hand, by an ADMIN, through the authorized route. Measured.
+- **Exactly one placement exists, and a second is impossible.** The unique index
+  `timeline_items_dialogue_line` on `(episode_id, line_beat, line_index)
+  WHERE kind = 'dialogue_placement' AND deleted_at IS NULL` (migration
+  `20261028100000`) refuses a second live placement for that line at the database. The
+  "place exactly once" instruction is enforced by the schema, not only by the operator.
+- **Step 7 — audible playback — has still never been tested.** That is now the ONLY
+  outstanding step. It needs no placement, no write and no fixture change: open the Editor
+  with the gates on, press play, listen.
+- **The window's own final report is wrong** where it says
+  `placement retained: NOT PERFORMED (nothing was placed, so nothing is retained)`. It
+  derived that from the operator's `n`, which was an answer about a control's *appearance*,
+  not about whether a placement had occurred. A gate that asks what the operator can see
+  cannot report what the server did. The window should read `edit_revision` back after the
+  operator step whatever the gates answered, and a later preparation should make it do so.
+- **The placement is live and stays.** Cleanup is prohibited by the current authorization,
+  and it should not happen anyway: it is the evidence, and it makes the next window smaller.
+
+### §28.4 What is still UNKNOWN, and stays UNKNOWN
+
+Which browser interaction produced the write — a drag onto the lane, or the `+` at the
+playhead — is **not** established and is not inferred here. Both call the same route. There
+is no HTTP request log on this deployment (`NODE_ENV=production`, and `src/app.js` mounts its
+per-request logger only when it is not production) and no audit entry
+(`episodeEditRoutes.js` calls no audit logger; `ACT-WIN|0` confirms the table is empty for
+the whole window). The actor and the timestamp are known; the gesture is not.
+
+Nor is it known whether the operator saw the clip land in the lane. She was looking at the
+Audio tab list row when she answered.
+
+### §28.5 The operator-step correction is still right, and still needed
+
+Nothing in §27.2 is withdrawn. The `+` really is drawn at `opacity: 0` until hover, the
+Dialogue lane really is fifth of eleven below the fold, and `View only · not saved` really is
+not a permission warning. Those instructions are what stop the next operator reporting a
+working editor as broken — which is precisely what happened here, after the placement had
+already succeeded.
+
+`AUTHORIZED_TO_RUN = $false`. **Phase 1C remains NO-GO on one step only:**
+`"Testing media delivery."` has never been heard.
