@@ -6721,3 +6721,192 @@ change, no S3 policy change, no artefact deleted. Phase 1C remains NO-GO.
 Owed before execution: `PARSE: OK` and the SHA-256 against blob
 `4afcb12bbf68…` on the laptop. Owed immediately after closure: the disarming
 commit.
+
+---
+
+## §47 — The `.w6` relocation ran, and closed clean
+
+Authorization: "Prime Studios — .w6 Relocation Execution Authorization",
+Evoni, 2026-12-09. Executed once on the laptop, 2026-12-09, box time
+**14:01:08 → 14:01:29 UTC**, against the armed revision `735d61c20`
+(blob `4afcb12bbf68…`, CRLF `1F992E7B…A645`, `PARSE: OK`, harness 84/0 ARMED).
+
+The guard announced itself before each of the three calls:
+
+```
+armed: Evoni, .w6 Relocation Execution Authorization, 2026-12-09: ONE execution
+of the reviewed w6 relocation (dated 2026-12-09, today)
+```
+
+### §47.1 The three SSM command ids, preserved
+
+| Step | Command id | Status |
+|---|---|---|
+| STEP 2, read only | `386feb0a-ab6e-4970-a9bd-61737ca4a60a` | Success |
+| STEP 3, the two renames | `1bea50e0-1d11-4441-b62f-8cb20ec625d9` | Success |
+| STEP 4, read only | `502cd095-0674-46f7-badb-7a1f8c038e3a` | Success |
+
+### §47.2 STEP 2: twenty conditions, all PASS
+
+Her step 2 list, each against its measurement. Nothing was `NOT CONFIRMED`.
+
+| Precondition | Measured |
+|---|---|
+| both gates disabled | `GATE-VS\|404\|VOICE_STUDIO_OFF`, `GATE-EE\|404\|EPISODE_EDIT_OFF`, `/health` 200, `AUTH-GUARD\|401`; `FLAG-VS\|0` `FLAG-EE\|0` in `dev.env` and `FLAG-VS-APP\|0` `FLAG-EE-APP\|0` in `app.env` |
+| `dev.env` at the baseline | `DEVENV-FP\|f4840e3b…b58612`, `DEVENV-LINES\|19`, `DEVENV-STAT\|ubuntu:ubuntu\|600` |
+| `app.env` unchanged | `APPENV-SHA\|8083256607…2dd33` |
+| both sources present | `SRC-B-EXISTS\|yes` `ubuntu:ubuntu\|600\|643`, `SRC-F2-EXISTS\|yes` `root:root\|700\|3984` |
+| both `.w6` destinations absent | `DST-BW-EXISTS\|no`, `DST-F2W-EXISTS\|no` |
+| `.w1`–`.w5` and Stage A preserved | five pairs present and readable; Stage A backup `643` and failsafe `2428` |
+| worker inventory and restart count | `PM2INV\|episode-api\|online\|41`, `PM2INV\|episode-worker\|online\|1`, `VOICEWORKER-ONLINE\|0`, `WORKER-SAYS-DISABLED\|1` |
+| both failsafe timers inactive, nothing pending | both units `LoadState not-found`, `is-active inactive`, service `inactive`, `NextElapseUSecMonotonic infinity`, `listed 0` |
+| **no probe timer pending** | `PROBE-LISTED\|0` — `PASS no d5b-e1-probe timer is listed, listed: '0'` |
+| source hashes, metadata, wrapper pin | backup `f4840e3b…b58612`; failsafe `05d4dc1d…2561c` size 3984, matching the fifth-window wrapper pin exactly; `REVISION\|5cb756789dad…bd0b2` unchanged |
+
+**The new condition did its job on its first outing.** §42.5 found
+`PROBE-LISTED` printed and ungated; §44 made it a precondition; this run is
+the first in which it could have stopped anything. It measured `0` and passed.
+Had it been non-zero, missing or malformed the run would have exited 3 with no
+rename.
+
+**The timer evidence is stronger than "inactive".** Both units report
+`LoadState not-found` — they **do not exist on the box**, which is a different
+and stronger fact than a loaded unit sitting idle. `NextElapseUSecRealtime`
+and `LastTriggerUSec` came back empty, which is what a non-existent unit
+reports; `TimerQuiet` does not read an empty value as quiet, and the `PASS`
+rests on `not-found` plus `inactive` plus monotonic `infinity` plus `listed 0`.
+
+**This satisfies the requirement Evoni set in §41's Priority 3** — "independent
+verification of inactive failsafe timers before any subsequent E1 window" —
+and it satisfies it the way §42.3 predicted: by reusing already-reviewed
+read-only commands, on a separate read-only call, with the verdicts asserted
+as preconditions. §40's `UNIT-STATE|NOT-READ` is superseded by measurement.
+
+### §47.3 STEP 3: exactly two renames, nothing else
+
+```
+PRE-B|f4840e3b…b58612|ubuntu:ubuntu|600|643
+PRE-F|05d4dc1d…2561c|root:root|700|3984
+MOVE-RC|0|0
+POST-B-EXISTS|yes       POST-F-EXISTS|yes
+OLD-B-FREE|yes          OLD-F-FREE|yes
+POST-B|f4840e3b…b58612|ubuntu:ubuntu|600|643
+POST-F|05d4dc1d…2561c|root:root|700|3984
+MTIME-B|2026-12-08 21:24:54.975646448 +0000
+MTIME-F|2026-12-08 22:39:01.891780316 +0000
+MOVE-RESULT=RELOCATED-CONFIRMED
+```
+
+Two `mv`, both rc 0. Her step 3 list, item by item:
+
+| Required | Measured |
+|---|---|
+| exactly two successful renames | `MOVE-RC\|0\|0`, `MOVE-RESULT=RELOCATED-CONFIRMED` |
+| original filenames free | `OLD-B-FREE\|yes`, `OLD-F-FREE\|yes`, and independently in STEP 4: `SRC-B-EXISTS\|no`, `SRC-F2-EXISTS\|no`, `SRC-B-SHA\|absent` |
+| both `.w6` destinations present | `POST-*-EXISTS\|yes`, and independently `DST-BW-EXISTS\|yes`, `DST-F2W-EXISTS\|yes` |
+| sha256 preserved | backup `f4840e3b…b58612` → identical; failsafe `05d4dc1d…2561c` → identical |
+| owner, permissions, size preserved | `ubuntu:ubuntu\|600\|643` → identical; `root:root\|700\|3984` → identical |
+| **mtime preserved** | `2026-12-08 21:24:54.975646448 +0000` and `2026-12-08 22:39:01.891780316 +0000`, identical to `SRC-B-MTIME` and `SRC-F2-MTIME` **to the nanosecond** — a same-filesystem rename, not a copy |
+| historical artefacts unchanged | all five `.wN` pairs `preserved unchanged : True`, before and after sha identical; both Stage A artefacts present with unchanged owner, mode and size |
+| `dev.env` and `app.env` unchanged | `f4840e3b…b58612` / 19 / `ubuntu:ubuntu\|600` and `8083256607…2dd33`, identical in STEP 2 and STEP 4 |
+| both gates still disabled | `404\|VOICE_STUDIO_OFF`, `404\|EPISODE_EDIT_OFF`, all four flag lines `0`, after as before |
+| timers still inactive, nothing pending | both units `not-found` / `inactive` / `infinity` / `listed 0`, and `PROBE-LISTED\|0`, after as before |
+| worker inventory preserved | `episode-api online`, `episode-worker online 1`, `VOICEWORKER-ONLINE 0`, `WORKER-SAYS-DISABLED 1`, after as before |
+| no unexplained API restarts | `41` in STEP 2 and `41` in STEP 4, 21 seconds apart — **no restart during this run** — and 41 is the accounted figure: see §47.4 |
+
+Nothing was deleted. No `rm` of any artefact; the relocation is renames only,
+and the interlock permits exactly the two authorized `mv` pairs.
+
+### §47.4 A correction to my own citations: the restart baseline is 41, not 39
+
+I have repeatedly called `PM2INV|episode-api|online|39` "the recorded
+baseline" — in §40.3, §42.6 and §41's limitation notes. **That figure was
+already superseded in this register.** §25 measured 39; the sixth window then
+restarted `episode-api` twice, once to enable and once to restore, and this
+draft recorded the result at the time: *"API restarts | 39 → 41, `+2`,
+accounted: enable 1, restore 1"*, with the note that a third restart would
+have read 42 and it read 41.
+
+So the standing accounted figure was **41**, and today's reading is 41.
+There is no unexplained restart, and there never was a discrepancy — I was
+quoting a stale number. It changed no decision, because restart counts were
+`NOT VERIFIED` in every probe and nothing was concluded from them; but the
+number I quoted was wrong and the register already held the right one.
+
+**Restart counts are now VERIFIED by measurement:** `episode-api online 41`,
+`episode-worker online 1`, read twice through the reviewed `^pm2 jlist$`
+allowlist. The probe's SQL/S3 interlock still refuses `pm2` and was not
+loosened; a different, already-reviewed script read it.
+
+### §47.5 One cosmetic defect in the closure banner
+
+The success banner prints:
+
+> the .w1 to .w4 pairs and both Stage A artefacts untouched
+
+It should read `.w1 to .w5`. The script **checks** all five pairs — the
+condition is named `both .w5 artefacts from the fifth window are present and
+readable` and it passed, and the closure block printed `.w5 pair preserved
+unchanged : True`. Only the summary sentence undercounts. Text only, no effect
+on any assertion; **not corrected**, because this authorization covers the
+relocation and its closure, and the file is now disarmed and byte-identical to
+the revision that carries `PARSE: OK`.
+
+### §47.6 Closure: disarmed, and back to the parsed bytes
+
+`a11a320db` returns the three constants to their default — authorization
+changes only. The harness returns to its DISARMED family at 84 checks, 0
+failures.
+
+The disarmed file is **byte-identical to the file §45 verified**:
+
+| | |
+|---|---|
+| git blob | `3f8faaa4cd505b614b605fd9440da2a1c888ecf3` |
+| sha256, LF | `CDB77966253E566CECDC0C16C07B4CD077A456D250C6DC86775F704132FAB544` |
+| sha256, CRLF | `7DA3BAE83CEBBF3B5CBB3B630448C53BCCE9E036E3B387DBB3C12FBE46C702E2` |
+
+So the arm-and-disarm round trip returned the script exactly to its reviewed
+bytes, and §45's `PARSE: OK` applies to the current file again. **No new parse
+check is owed.** §46's armed-file evidence (blob `4afcb12bbf68…`, CRLF
+`1F992E7B…A645`) is retired with the spent authorization.
+
+### §47.7 What this closes, and what it does not
+
+Closed:
+
+- **§41.11 blocker 3** — both colliding artefact names are free. A seventh
+  window's preflight will no longer refuse on the collision.
+- **§41.11 blocker 1 / §42.7 open item 3** — the failsafe timers' unit state
+  is independently measured: both units `not-found`, nothing pending.
+- **§42.7 open item 2** — `PROBE-LISTED` now gates, and gated.
+- **The restart-count limitation**, carried since §25 — measured, 41.
+
+Not closed, and not touched:
+
+- **No seventh window is authorized.** `AUTHORIZED_TO_RUN = $false`, and this
+  script does not re-arm it; the banner says so.
+- A fresh ADMIN token at window time, and a separate ADMIN browser session.
+- The blank picture (§38.2) must be pre-declared.
+- `findings.ready` will be `false` from `line_audio_unapproved` — correct
+  behaviour, not a playback blocker.
+- Unmeasured: whether the audio decodes; the five still-bearing sets on show
+  `9bd0655f`; `ffprobe` on the box (PRE-1, `angle_video` only).
+
+**The timer measurement has a shelf life.** It says both units did not exist
+at 14:01:29 UTC on 2026-12-09. A seventh window arms a failsafe of its own, so
+this reading is evidence about the box **before** that window, which is exactly
+what her precondition asked for — but it is not a standing fact, and a later
+window needs its own reading rather than a citation of this one.
+
+### §47.8 State
+
+`RELOCATION_AUTHORIZED = $false`, no date, no note — spent and disarmed.
+`AUTHORIZED_TO_RUN = $false`. `FIXTURE_AUTHORIZED` disarmed.
+`PROBE-preflight-v6.ps1` retired. Both gates disabled, `dev.env` and
+`app.env` at their baselines, no timer live or pending, the installed revision
+still `5cb756789dad…bd0b2`. No gate enabled, no scene clip, no change to the
+§28 placement, no Save Draft, no E2, no voice or AI generation, no deployment,
+no application-code change, no S3 policy change, **no artefact deleted** —
+every `.w1`–`.w6` pair and both Stage A artefacts are on the box.
+Phase 1C remains NO-GO pending audible playback and safe restoration.
