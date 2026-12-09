@@ -5517,3 +5517,131 @@ placement untouched and verified so. `AUTHORIZED_TO_RUN = $false`.
 `FIXTURE_AUTHORIZED` disarmed. `.w6` prepared and unauthorized, and measured
 absent on disk. No seventh E1 window. Phase 1C remains NO-GO pending audible
 playback.
+
+---
+
+## §40 — v6 ran: every required item measured, and the one item v5 left open is closed
+
+Authorization: "Prime Studios — Final Preflight v6 Authorization", Evoni,
+2026-12-09. One read-only execution of `PROBE-preflight-v6.ps1`, conditional on
+four pre-execution gates.
+
+### §40.1 The four gates, measured before execution
+
+| Gate | Required | Measured |
+|---|---|---|
+| revision | `059eefb6d` | `059eefb6d`, fast-forward from `d5a244508` |
+| SHA-256 | `14D2E0B3…FBD1` (CRLF) | `14D2E0B3B2D9C3EE425E27853454AF5168F05DBBC5A33599D509438E3F4C1EB8` |
+| PS 5.1 parse | `PARSE: OK` | `PARSE: OK  scripts\d5b\PROBE-preflight-v6.ps1` |
+| interlock harness | `FAILURES: 0`, 10/10 refused, 33 SELECT-only | `FAILURES: 0`; 10 negative controls refused; "the real payload PASSES: 33 statements, every one a SELECT" |
+
+v3, v1 and v5 printed `SKIPPED, superseded` with their defects named; v4 and v2
+were checked in full and passed.
+
+### §40.2 Her required results, each against its measurement
+
+| Required | Verdict | Measurement |
+|---|---|---|
+| One live dialogue placement, original id and approval | VERIFIED | `DLG-LIVE\|1`, `DLG-ID\|f56e0518-9d86-40a1-8239-e3509dbe08fb`, `DLG-AT\|2026-12-08 23:06:53` — id and created_at both unchanged from §28 |
+| Approval current, 3000 ms | VERIFIED | `TAKE-ROWS\|1`, `TAKE-SUPERSEDED\|no`, `TAKE-LEN\|3000`, `TAKE-CTYPE\|audio/wav`, `KEYLEN\|128` |
+| `edit_revision = 1`, measured live | VERIFIED | `STATE-ROWS\|1`, `REVISION\|1` — read at execution time, not carried |
+| Zero edit versions | VERIFIED | `VER-ALL\|0`, `VER-LIVE\|0`, `VER-ANY\|0` (deployment-wide zero, so Save Draft has never run anywhere) |
+| Correct scene set and show association, by id | VERIFIED | `SET-ROWS\|1`, `SET-SHOW\|7ddd08ce-d21b-410b-af63-f00c63b4c991`, `SET-TYPE\|OTHER`, `SET-NAMED-TEST\|1` |
+| Exactly one episode link, no unrelated links | VERIFIED | `LINK-ROWS\|1`, `LINK-TO-EP\|1`, `LINK-OTHER\|0`, `SETS-LINKED-NOW\|1` |
+| Correct angle and stored still | VERIFIED | `ANG-ROWS\|1`, `ANG-IN-SET\|1`, `ANG-COUNT\|1`, `ANG-STATUS\|complete`, `ANG-HAS-STILL\|1`, `ANG-STILL-LEN\|181` |
+| Zero live scene clips | VERIFIED | `CLIPS-LIVE\|0`; beat 1 unlocked (`BEAT-ROWS\|0`, `BEAT1-LOCKED\|none`) |
+| Audio object accessible in S3 | VERIFIED | `HEAD\|EXISTS\|264678  audio/wav` |
+| Both gate flags absent | VERIFIED | `GATE\|dev.env\|VOICE_STUDIO\|0`, `GATE\|dev.env\|EPISODE_EDIT\|0`, both again in `app.env`, and `GATE-SOURCED\|…\|UNSET` for both |
+| No unexpected change to the fixture | VERIFIED | every id above matches §37 exactly; nothing new appeared |
+
+Buckets: `DEVENV\|AWS_S3_BUCKET\|SET` with the other three `UNSET`;
+`UPLOAD-BUCKET\|RESOLVED`, `ASSET-BUCKET\|RESOLVED`, `BUCKETS-SAME\|YES`.
+`PROC\|UNREADABLE` again — unchanged, and no longer load-bearing: §37 step 3's
+200 already proved the running process's upload bucket.
+
+**The item v5 left open is closed.** v5 reported
+`SET-SHOW|ERROR: function max(uuid) does not exist` — my defect, the cast
+outside the aggregate. v6 casts inside (`max(show_id::text)`) and returns
+`7ddd08ce-d21b-410b-af63-f00c63b4c991`, the target show. The association is now
+verified by id in the database, not inferred from §37's HTTP read-back.
+
+The three v5 defects are all fixed and confirmed by this run: C4 reports
+`YES  0 live scene clips (linked sets: 1 -- see C14)` instead of contradicting
+C14; C16 judges the four reserved failsafe paths against the recorded artefact
+baseline and reports `YES  the three preserved artefacts present, .w6 absent --
+no relocation ran`.
+
+### §40.3 Worker state and uptime — reported separately, and one over-claim withdrawn
+
+Measured, by `ps` alone:
+
+```
+NODE-PROCS|2
+NODE-UP|164632
+NODE-UP|50052
+NODE-UP-COUNT|0
+UNIT-STATE|NOT-READ
+```
+
+Two node processes exist (`pgrep -c node` → 2) and their elapsed run times are
+**45.7 hours** and **13.9 hours**.
+
+**`NODE-UP-COUNT|0` is wrong, and it is my defect.** `ps -eo comm= | grep -c
+'^node$'` anchors against a column `ps` pads, so the anchors never match; the
+`awk` form on the line above splits fields and matched twice, as did `pgrep`.
+Two independent measurements say 2 and the anchored count says 0, so the count
+is the thing that is broken, not the box. Nothing downstream depends on it
+except C17's wording.
+
+**C17's printed verdict over-claims and is withdrawn.** It read
+`YES  0 node processes, the youngest up 13.9 hours -- longer ago than the
+section 37 writes`. Two problems, both mine:
+
+1. "0 node processes" is the defective count above, printed inside a sentence
+   that then describes the age of processes it has just said do not exist.
+2. The clause "longer ago than the section 37 writes" is not a comparison the
+   script makes. The code is `if ($minUp -gt 7200)` — a fixed two-hour
+   threshold. The §37 write timestamps were never read back, so nothing in this
+   run establishes that the youngest process predates them.
+
+So: **the elapsed times are VERIFIED; "no restart since the §37 writes" is NOT
+VERIFIED.** What is honestly supported is narrower — two node processes are
+running, the youngest for 13.9 hours, and neither has restarted within the last
+13.9 hours.
+
+**Restart counts remain NOT VERIFIED, in every version.** The §25 baseline
+(`PM2INV|episode-api|online|39`, `PM2INV|episode-worker|online|1`) comes from the
+process-manager binary this interlock refuses by name, and that was not loosened.
+Elapsed time is a weaker claim and is not the same claim.
+
+**No inactive-timer claim is made in either direction.** `UNIT-STATE|NOT-READ`.
+File presence or absence at the four reserved names is evidence about what was
+written to disk; it is not a reading of a unit's state. A unit reading needs a
+separately reviewed command.
+
+### §40.4 Limits carried forward, unchanged
+
+- `/proc` environ records the exec-time environment only; read `DEVENV` and
+  `PROC` together.
+- `head-object` proves the object is there now. It does not prove the browser
+  can fetch the signed URL, nor that the audio decodes. The 3.0004 s byte-rate
+  corroboration in §35.2 stands and is still not a decode.
+- The still is served as a plain public S3 URL, not a presigned one, and an
+  unauthenticated fetch returns 403 (§38.2, her Priority 2 — recorded, not
+  fixed). Audibility is unaffected: `sceneSource` checks only that the URL is
+  non-null and `beatTimeline` reads `duration_ms` off the clip row.
+- Whether the five existing still-bearing sets on show `9bd0655f` render is
+  still unmeasured.
+
+### §40.5 State at the close of §40
+
+Nothing was written, enabled, restarted or deployed. No scene clip. The §28
+placement untouched and verified so. `AUTHORIZED_TO_RUN = $false`;
+`FIXTURE_AUTHORIZED` disarmed; `.w6` prepared, unauthorized and measured absent;
+no seventh E1 window. `REVISION|1` is the value a step 4 would send and must
+still be re-read in the same sitting as that write rather than taken from this
+document. Phase 1C remains NO-GO pending audible playback.
+
+Per her instruction, the probe is not extended or rewritten again: it executed
+safely and no material prerequisite she listed remains unverified. The two
+defects in §40.3 are recorded here rather than patched into a v7.
