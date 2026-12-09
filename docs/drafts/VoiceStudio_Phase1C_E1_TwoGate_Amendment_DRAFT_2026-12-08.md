@@ -7080,3 +7080,71 @@ E2, no voice or AI generation, no deployment, no application-code change, no
 S3 policy change, nothing deleted. Both `.w6`-freed artefact names
 (`dev.env.pre-d5b-twogate`, `/root/d5b-e1-twogate-failsafe.sh`) are free as of
 §47. Phase 1C remains **NO-GO** pending audible playback and safe restoration.
+
+### 48.9 The four pre-execution gates, measured on the laptop (2026-12-09)
+
+Her "Before execution" items 3 and 4. Raw output, not a summary of it.
+
+**Gate 1, the armed file is in the tree.** `git pull` to `4d007ab8e`, then a
+second `git pull` **aborted** on `scripts/d5b/parse-check.ps1`: a checker of
+the same name already existed in the working tree. `4d36adb90` therefore never
+landed on the laptop, and the file was removed from the branch again at
+`b0310890c`. Writing it was redundant — the operator's own checker is the tool
+that produced `PARSE: OK` for `RELOCATE-w6-v1.ps1`, and it does more. Nothing
+about `E1-window-v11.ps1` is affected: it is byte-identical to the armed
+revision `a70ce2a66` at `4d36adb90` and at `b0310890c` (`git diff --quiet`).
+
+**Gate 2, the exact executable SHA-256.**
+
+```
+147FAC63ED0DABF35D42F86E53F24EF20E4813B5B9EFAE59BF5E2DAAD23AFCF8
+```
+
+matching §48.7's recorded CRLF value exactly.
+
+**Gate 3, PowerShell 5.1 parsing**, using the operator's own checker:
+
+```
+file   : C:\Users\12483\Projects\Episode-Canonical-Control-Record-1\scripts\d5b\E1-window-v11.ps1
+sha256 : 147fac63ed0dabf35d42f86e53f24ef20e4813b5b9efae59bf5e2daad23afcf8
+host   : PowerShell 5.1.26100.10248
+tokens : 15917
+errors : 0
+PARSE: OK
+PS7-ONLY SYNTAX: none found
+PS6+ PARAM SCAN: done
+```
+
+The hash on the parse line is the armed file's, so the thing that parsed is
+the thing that will run — the two measurements are not independent claims
+about two possibly different files. `PS7-ONLY SYNTAX: none found` closes the
+one hazard this container could not test for: the three nested
+double-quote interpolations v11 originally carried were rewritten as plain
+statements (§48.6), and v11 adds no `$(if …)` subexpression of its own.
+
+**Gate 4, the offline suite against the armed file:**
+
+```
+  -- the committed state is ARMED
+  PASS  ARMED: the flag is exactly $true
+  PASS  ARMED: the date is a real YYYY-MM-DD, today or yesterday
+  PASS  ARMED: the note names a dated authorization
+  PASS  ARMED: the date in the note matches $AUTH_DATE
+CHECKS: 191
+FAILURES: 0
+```
+
+191 armed, 191 disarmed, as designed: the count did not change, so there is
+nothing to explain. All three families passed in full, including the family 3
+byte comparisons (`SSM payload 0 / 2 / 3 byte-identical to v10`, `the
+restoration block is byte-identical to v10 apart from its summary hunk`) and
+the 51 negative controls in family 2.
+
+Her items 5, 6 and 7 are not separate commands: PHASE 1 of the run re-reads
+both failsafe units, the probe timers, the worker inventory, the deployed
+revision, `dev.env` and `app.env` and halts on any mismatch; the script
+prompts for the fresh ADMIN token and the early precheck proves it before
+anything is written; the browser sign-in is the operator's to confirm.
+
+Nothing has been executed. No gate enabled, no scene clip, the §28 placement
+untouched. Phase 1C remains **NO-GO**.
