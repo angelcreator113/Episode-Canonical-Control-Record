@@ -6311,3 +6311,64 @@ cleaned up or deleted — every `.w1`–`.w5` pair, both Stage A artefacts and
 all three preserved failsafe files stay exactly as they are. The §28
 placement untouched. Phase 1C remains NO-GO pending audible playback and safe
 restoration.
+
+---
+
+## §43 — `PARSE: OK` measured; and a line of mine that was pasted at a prompt
+
+### §43.1 The guarded relocation script parses under PowerShell 5.1
+
+§42.7 blocker 1 is **closed by measurement**, on the laptop, 2026-12-09:
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\d5b\ps-parse-check.ps1 -Path scripts\d5b\RELOCATE-w6-v1.ps1
+PARSE: OK      scripts\d5b\RELOCATE-w6-v1.ps1
+
+PARSE: OK (every file above parsed with zero errors)
+```
+
+Pinned to the exact file that parsed, at revision `935eb577d`:
+
+| | |
+|---|---|
+| git blob | `757467713046ca03d84d351737ab34cc0b8fe917` |
+| sha256, LF | `0C5B92FC236484A9F0FDE4D1F06345D70EF886E07E510478A4B578778E16BEB2` |
+| sha256, CRLF | `10F0D68F92F7B72E27C78559D562C6CF3CE80A1C62EB42A8BF03F1E4C882A597` |
+| lines | 903 |
+
+So the three PS 5.1 constructs the guard introduced — `[datetime]::TryParseExact`
+with a `[ref]`, the `-isnot [bool]` test, and an `if` subexpression inside an
+interpolated string — all parse. **Any edit to this file retires that
+evidence**, including the one-line change §42.5 proposes.
+
+### §43.2 A line of mine was pasted at a prompt, and nothing happened
+
+The `Cond` line in §42.5 was presented in a shell-style fence, which read as
+something to run. It is not: it is **source to paste into the script**, where
+`Cond`, `Yn`, `Measured` and `$probeListed` are all defined. Run at a
+PowerShell prompt it resolves none of them:
+
+```
+Measured : The term 'Measured' is not recognized as the name of a cmdlet, function,
+script file, or operable program.
+```
+
+That is a command-not-found at the prompt. No SSM call, no AWS call, no file
+written, no server reach, nothing changed — the failure happened before any
+argument was evaluated. My presentation was the defect; the record notes it
+so the transcript is not later read as an attempted write.
+
+Correctly placed, the proposed assertion would sit beside its neighbours at
+lines 639-714, with `$probeListed` read where the other `Grab1` captures are,
+as `Grab1 $r.Out 'PROBE-LISTED\|(\d+)'`. **It is still not authorized and not
+applied**: §42.5 recorded that adding it changes the verification behaviour
+Evoni asked to preserve, and applying it would also retire §43.1's parse
+evidence.
+
+### §43.3 State
+
+Unchanged from §42.8. `RELOCATION_AUTHORIZED = $false`, no date, no note.
+`AUTHORIZED_TO_RUN = $false`. `FIXTURE_AUTHORIZED` disarmed.
+`PROBE-preflight-v6.ps1` retired. No relocation, no seventh window, no gate,
+no scene-clip write, no deletion of any artefact. Phase 1C remains NO-GO
+pending audible playback and safe restoration.
