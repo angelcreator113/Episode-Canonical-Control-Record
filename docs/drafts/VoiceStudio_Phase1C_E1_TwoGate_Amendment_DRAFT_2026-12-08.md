@@ -4628,3 +4628,188 @@ read-only command.
 Nothing was created, linked, uploaded, deleted or deployed. `.w6` remains
 prepared and unauthorized. No seventh E1 window was run.
 `AUTHORIZED_TO_RUN = $false`. Phase 1C remains NO-GO pending audible playback.
+
+## §35 The pre-flight ran. Nine conditions, nine passes, and the take's file is really there.
+
+Evoni, "Prime Studios -- Phase 1C S3 and Fixture Preflight Authorization",
+2026-12-09: one execution of the existing `PROBE-preflight-v4.ps1` against the
+development environment, read-only, with six required evidence items and an
+explicit instruction not to proceed to fixture creation on a clean pass.
+
+Run on the laptop at `67ba95bdf`, `PARSE: OK`, caller
+`arn:aws:iam::637423256673:user/evoni-admin`, instance `i-016395bb5f7a51a0b`
+`Online`, `Status=Success ResponseCode=0`, end marker `PREFLIGHT-DONE` reached.
+One SSM command, `CommandId 41f2df2e-9cf7-42d4-a00f-b3a768799ffb`. Raw output:
+
+```
+R1 ---- the revision step 4 must send, read at execution time
+STATE-ROWS|1
+REVISION|1
+R2 ---- the section 28 placement is live and unchanged
+DLG-LIVE|1
+DLG-ID|f56e0518-9d86-40a1-8239-e3509dbe08fb
+DLG-AT|2026-12-08 23:06:53
+R3 ---- the approved take: still current, and the object it names
+TAKE-ROWS|1
+TAKE-SUPERSEDED|no
+TAKE-LEN|3000
+TAKE-CTYPE|audio/wav
+KEYLEN|128
+R4 ---- the fixture's starting state, re-measured today
+CLIPS-LIVE|0
+SETS-LINKED|0
+BEAT-ROWS|0
+BEAT1-LOCKED|none
+EP-SHOW|7ddd08ce-d21b-410b-af63-f00c63b4c991|(null)
+R5 ---- the S3 bucket settings: the still upload and the take's URL read DIFFERENT chains
+DEVENV|AWS_S3_BUCKET|SET
+DEVENV|S3_PRIMARY_BUCKET|UNSET
+DEVENV|S3_ASSET_BUCKET|UNSET
+DEVENV|S3_BUCKET_NAME|UNSET
+UPLOAD-BUCKET|RESOLVED
+ASSET-BUCKET|RESOLVED
+BUCKETS-SAME|YES
+PROC|UNREADABLE|the episode-api pid or its environ could not be read
+R6 ---- does the take's object actually exist? The Editor never checks this
+HEAD|EXISTS|264678      audio/wav
+PREFLIGHT-DONE
+```
+
+```
+   C1 the revision step 4 must send        FOUND  edit_revision = 1 (send exactly this, as a body field)
+   C2 the section 28 placement, intact     YES  one live placement, id and created_at both unchanged
+   C3 the approved take, still current     YES  not superseded; 3000 ms, which fills the 3000 ms interval
+   C4 starting state matches section 30    YES  no live scene clip, no linked scene set
+   C5 beat 1 is not locked short           YES  no episode_beat_production row at all, so no locked length and modeOf defaults to required
+   C6 the still upload has a bucket        YES  the upload chain resolves, so PutObject has a target
+   C7 the take URL has a bucket            YES  the asset chain resolves, so takeSigner can presign
+   C8 both paths use the same bucket       YES  the still and the audio live in one bucket
+   C9 the take audio object exists in S3   YES  head-object found it; audible playback is possible
+```
+
+### §35.1 Her six evidence items, answered against the measurement
+
+**1. Bucket variables configured; do the two paths resolve to the same bucket?**
+`AWS_S3_BUCKET` is **SET**; `S3_PRIMARY_BUCKET`, `S3_ASSET_BUCKET` and
+`S3_BUCKET_NAME` are all **UNSET**. Both chains resolve, and
+`BUCKETS-SAME|YES`. No bucket name was printed, as required.
+
+This is better than a coincidence, and it is worth saying why. Exactly one of
+the four names is set, and that one name -- `AWS_S3_BUCKET` -- appears in
+**both** chains:
+
+```
+upload  S3_PRIMARY_BUCKET || AWS_S3_BUCKET || S3_BUCKET_NAME   -> second term
+audio   AWS_S3_BUCKET || S3_PRIMARY_BUCKET || S3_ASSET_BUCKET  -> first term
+```
+
+So the inverted precedence that §34.1(1) warned about **cannot bite on this
+configuration**, whichever order the chains are read in. The divergence risk
+needs two of the names set to different buckets; here only one is set at all.
+The hazard was real and is not present.
+
+**2. Does the approved audio object exist and is it accessible?** Yes.
+`head-object` returned `264678  audio/wav`: the object is present in the
+resolved bucket, the call was permitted, and its content type matches the
+`voice_source_assets` row's `audio/wav`.
+
+**3. The three-way distinction.** **`OBJECT_PRESENT`.**
+Not `OBJECT_ABSENT`, not `ACCESS_REFUSED_OR_UNKNOWN`. The distinction does not
+have to be inferred from an error string, because there was no error: the call
+succeeded and returned the object's length and type, which only a successful
+`HeadObject` does.
+
+**4. Placement live, approval current, `edit_revision` is 1.** All three.
+`DLG-LIVE|1` with `DLG-ID` and `DLG-AT` both matching the §28 record exactly
+(`f56e0518-9d86-40a1-8239-e3509dbe08fb`, `2026-12-08 23:06:53`);
+`TAKE-SUPERSEDED|no` with `TAKE-LEN|3000`; and **`REVISION|1`**, which is the
+value her plan requires and the value step 4 must send as a body field.
+
+**5. The target show's scene-set and angle prerequisites, nothing created.**
+`SETS-LINKED|0` -- no scene set is linked to the episode, so every angle in the
+database still fails `ANGLE_NOT_LINKED`. `CLIPS-LIVE|0` and `BEAT-ROWS|0`
+confirm the §30 starting state. `EP-SHOW` re-confirms show
+`7ddd08ce-d21b-410b-af63-f00c63b4c991` with `evaluation_status` null, so
+`saveEpisodeLocations`' accepted-episode refusal is not in play. That the show
+has **zero** scene sets of its own was measured by `PROBE-playable-episode-v3`
+(`OWN-SETS|0`) and was not re-read here.
+
+**6. No environment flags, workers or failsafe timers changed.** None were.
+This remains an attestation about the payload's content rather than a
+before-and-after reading of the flags, and it is backed offline: no write verb,
+no `pm2`, no `systemctl`, no redirect into a file, no assignment to the window
+guard, and ten negative controls each refused by
+`scripts/d5b/test-probe-interlock.py`. The script's own closing line, printed
+above, is `This script wrote nothing. No row, no object, no gate, no file.`
+
+### §35.2 The object's byte count independently corroborates the take's length
+
+`TAKE-LEN|3000` is a database measurement: `out_ms - in_ms` across
+`line_voice_approvals` and `line_voice_candidate_revisions`. `264678` bytes is a
+fact about the stored object, read from S3 by a different mechanism entirely.
+They agree:
+
+```
+264678 - 44 (WAV header)  = 264634 payload bytes
+264634 / 88200 bytes/sec  = 3.0004 seconds
+exactly 3000 ms would be    264644 bytes  ->  34 bytes of difference
+```
+
+88,200 bytes per second is 44.1 kHz, 16-bit, mono. The 34-byte excess is the
+size of a small extra chunk, which a WAV writer routinely adds. Two caveats kept
+honest: other format combinations give the same byte rate (22.05 kHz 16-bit
+stereo, for one), so this corroborates the **duration** and does not determine
+the format; and a byte count is not a decode.
+
+But as a cross-check it is worth having. The database says the take is 3000 ms.
+The object in the bucket is 3.0004 seconds of audio at a standard rate. Nothing
+about this take is a stub, a placeholder or a zero-length file -- which is
+exactly the failure mode §34.1(2) was written to catch, and it is now ruled out
+by measurement rather than by assumption.
+
+### §35.3 What `PROC|UNREADABLE` costs, and why it does not change the verdict
+
+The `pgrep`/`/proc` corroboration did not come back: the episode-api pid was not
+found or its `environ` was not readable. The self-match hazard flagged before
+execution (the payload contains the literal string `episode-api`) did not
+materialise -- it read nothing at all rather than reading the wrong thing, which
+is the safer of the two failures.
+
+No verdict depends on it. C6, C7, C8 and C9 are all computed from the values
+sourced out of `dev.env`, and `grep -c "^PROC"` over the script's verdict
+section finds nothing: `PROC` feeds no condition. This is the position E1-v10
+took of the same technique -- `/proc` "CORROBORATES and never" decides.
+
+**What is genuinely left unconfirmed by it**, stated plainly: `dev.env` holds
+`AWS_S3_BUCKET`, but the *running* API process was not read, so if that process
+was exec'd before the variable was added to `dev.env` it would not have it, and
+`takeSigner` would still return null with `BUCKET_NOT_CONFIGURED`.
+
+That gap is already closed by the shape of the plan, without a window and
+without a new probe. **Step 3 is itself the measurement.** The upload route
+resolves `S3_BUCKET` at module load **inside the running process**
+(`sceneSetRoutes.js:104`), so if the live API lacks the variable, step 3's
+`PutObject` fails and says so -- at a reversible, no-window, no-AI step, before
+anything is spent. The sequence as written already tests the one condition the
+pre-flight could not confirm, at the cheapest point in the order. No reordering
+is needed.
+
+### §35.4 Position
+
+Every prerequisite the four-write fixture depends on is now measured, and all
+nine pass. The two conditions §34.1 raised -- the inverted bucket chains and the
+possibly-missing audio object -- are both resolved favourably, the first
+structurally (only one name is set, and it is in both chains) and the second by
+a successful `HeadObject` whose byte count independently corroborates the take's
+3000 ms.
+
+What remains unproven is narrow and unchanged from §34: that a browser fetches
+the signed URL and the audio decodes. Neither is measurable without the clip and
+the gate, and neither is in doubt for a 3.0-second `audio/wav` object that is
+demonstrably present.
+
+Per her instruction, **nothing follows automatically from this pass.** Fixture
+creation is not begun. No set, angle, still or clip exists that did not exist
+before; no flag, worker or timer was touched; no gate was opened.
+`AUTHORIZED_TO_RUN = $false`. `.w6` remains prepared and unauthorized. No
+seventh E1 window was run. Phase 1C remains NO-GO pending audible playback.
