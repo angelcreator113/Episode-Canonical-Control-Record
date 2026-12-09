@@ -3263,3 +3263,206 @@ already succeeded.
 
 `AUTHORIZED_TO_RUN = $false`. **Phase 1C remains NO-GO on one step only:**
 `"Testing media delivery."` has never been heard.
+
+## §29 The playback feasibility audit: the placement cannot be heard, and the reason is not the gate
+
+Read-only source audit, requested 2026-12-09. No server was contacted, no database was
+read, no file outside `docs/drafts/` was changed, and the live placement
+(`f56e0518-9d86-40a1-8239-e3509dbe08fb`) was not touched. `AUTHORIZED_TO_RUN = $false`.
+
+### §29.1 What was audited, and against what
+
+Every file in the playback path was first confirmed **byte-identical to the deployed pin**
+`5cb756789dad23383dd8001dc4ec8132340bd0b2`, so the finding is about what is running on the
+box, not about the branch:
+
+```
+$ PIN=5cb756789dad23383dd8001dc4ec8132340bd0b2
+$ for f in frontend/src/lib/previewPlan.js frontend/src/lib/editTimeline.js \
+           frontend/src/lib/editorModel.js frontend/src/pages/EpisodeEditor.jsx \
+           frontend/src/components/EpisodeEditor/usePreviewPlayback.js \
+           frontend/src/components/EpisodeEditor/EditorPreview.jsx; do
+    if git diff --quiet $PIN -- "$f"; then echo "SAME-AS-PIN  $f"; else echo "DIFFERS      $f"; fi
+  done
+SAME-AS-PIN  frontend/src/lib/previewPlan.js
+SAME-AS-PIN  frontend/src/lib/editTimeline.js
+SAME-AS-PIN  frontend/src/lib/editorModel.js
+SAME-AS-PIN  frontend/src/pages/EpisodeEditor.jsx
+SAME-AS-PIN  frontend/src/components/EpisodeEditor/usePreviewPlayback.js
+SAME-AS-PIN  frontend/src/components/EpisodeEditor/EditorPreview.jsx
+```
+
+### §29.2 The four questions
+
+| Question | Answer |
+| --- | --- |
+| 1. Start playback using the existing Play control? | **No** |
+| 2. Advance the playhead through the dialogue interval? | **No** |
+| 3. Load the approved audio source? | **No** — the URL is never requested |
+| 4. Produce audible output without a scene clip? | **No** |
+
+All four fail for one root cause, through three independent blockers. The presence of the
+dialogue placement does **not** guarantee playback, and on this fixture it guarantees the
+opposite.
+
+### §29.3 The root cause: the edit's duration comes only from scene clips
+
+`beatTimeline(edit)` (`frontend/src/lib/editTimeline.js:85-107`) builds the clock by walking
+the fourteen beats and accumulating `t` from `edit.sceneClips` alone. Dialogue placements,
+audio items and Prime segments contribute nothing to it:
+
+```js
+function beatTimeline(edit) {
+  const byBeat = new Map(BEATS.map((b) => [b, []]));
+  for (const c of edit.sceneClips || []) if (byBeat.has(c.beat_number)) byBeat.get(c.beat_number).push(c);
+  let t = 0;
+  ...
+  return { beats, duration: t };
+}
+```
+
+The synthetic episode has **no scene clips**, so `duration` is **0**, every beat has
+`start === end === 0`, and that zero is carried to the player unchanged:
+`editorModel.js:166` returns `duration: timeline.duration`, and `EpisodeEditor.jsx:263-264`
+passes `duration: model?.duration || 0` into `usePreviewPlayback`.
+
+This is independently corroborated by the sixth window's own A3 reading. The blocking
+finding `dialogue_beyond_edit` fires only when `d.end > timeline.duration`
+(`editTimeline.js:548-549`). It fired. A 3000 ms placement is beyond an edit whose duration
+is 0.
+
+### §29.4 Blocker 1 (binding): the mix drops the placement before any player sees it
+
+This is the blocker that matters, and it is upstream of the transport.
+
+`mixPlan` (`editTimeline.js:348-402`) passes every event through `cut` → `trim` with
+`end = timeline.duration`:
+
+```js
+const end = timeline.duration;
+const trim = (ev, from, to) => {
+  if (ev.timeline_start_ms >= to || ev.timeline_end_ms <= from) return null;
+  ...
+```
+
+With `end = 0`, `to = 0` and the placement's `timeline_start_ms = 0`, the first condition
+`0 >= 0` is **true**, so `trim` returns `null` and the event is not pushed to `dialogue`.
+`mix.dialogue` is empty. There is no `timeline_start_ms` for which this does not happen:
+every event starts at or after 0, and `to` is 0.
+
+The consequence runs the whole length of the chain:
+
+- `soundsAt` (`EpisodeEditor.jsx:254`) is `mixAt(mix, t, media, { mutedLanes })`, which maps
+  over `mix.commentary ∪ mix.dialogue ∪ mix.audio` (`previewPlan.js:168-186`). With all
+  three empty it returns `[]`.
+- `applySounds` (`usePreviewPlayback.js:92-111`) iterates that list. An empty list means
+  `elementFor(s)` is never called.
+- `elementFor` is the **only** place an `<audio>` element is created and the only place
+  `el.src` is assigned (`usePreviewPlayback.js:57-89`). `EditorPreview.jsx` contains no
+  audio element and no reference to audio at all — a grep for `audio|Audio|elementFor`
+  returns nothing. Every sound on this page flows through that one Map.
+
+So the approved take's signed URL is **never requested**. That answers question 3 as a
+matter of fact, not of volume or of muting: `eventSource`'s dialogue branch
+(`previewPlan.js:146-161`) is never reached, and neither of its two "why there is no file"
+messages is reached either. The audio path is not failing — it is not entered.
+
+Worth separating, because it would otherwise look like the suspect: the signed URL itself is
+**not** gate-dependent. `loadEdit` signs every take's `s3_key` on every read with no feature
+check (`src/services/episodeEditService.js:519-556`). If the mix carried the event, the URL
+would be there.
+
+### §29.5 Blocker 2: the Play control returns before it starts anything
+
+```js
+const play = useCallback(() => {
+  if (!(latest.current.duration > 0)) return;
+  ...
+}, [startAt]);
+```
+
+`usePreviewPlayback.js:149-150`. With `duration === 0` the guard is taken and `play()` is a
+no-op: no clock, no `startAt`, no `applySounds`. The space bar and the Play button both go
+through `toggle` (line 169) to this same function. Question 1 is answered here.
+
+### §29.6 Blocker 3: the clock would end on its first frame
+
+Even if the transport were entered by another path, `tick`
+(`usePreviewPlayback.js:118-135`) reads:
+
+```js
+const end = latest.current.duration;
+if (t >= end) { c.playing = false; setPlaying(false); setPlayhead(end); applySounds(end, false); c.frame = null; return; }
+```
+
+With `end === 0`, the first evaluated frame has `t = 0 >= 0` and the loop stops immediately,
+setting the playhead back to 0. The playhead cannot traverse `[0, 3000)`. Question 2.
+
+**One path does bypass the guard, and still produces silence.** `faster` (the `L` key,
+`usePreviewPlayback.js:171-176`) calls `startAt` directly with no duration check. Pressing
+`L` would set `c.playing = true` and call `applySounds(0, true)` — but with `soundsAt`
+returning `[]` that call does nothing, and the next frame ends the clock by §29.6. This is
+recorded so that it is not mistaken for a route to audible output: it is not one. It would
+produce a brief flicker of the Playing state and no sound.
+
+### §29.7 No operator procedure is prepared, and why
+
+Her instruction was conditional: *"If playback is supported, prepare a minimal
+playback-only operator procedure."* It is not supported. Preparing the procedure would have
+produced a seventh attended window that spends two gates and a restoration to demonstrate a
+no-op — the same class of error as the sixth window, which asked an operator to confirm
+something the code draws invisibly. Nothing is prepared.
+
+The gate is **not** the blocker, and this must not be misread. `GET /episodes/:ep/edit` is
+behind `EPISODE_EDIT` (`episodeEditRoutes.js:57`), so a window is still required to open the
+Editor at all — but opening it would now provably yield silence. A window is necessary and
+not sufficient. Spending one before the data is fixed cannot succeed.
+
+### §29.8 The smallest permitted next step
+
+Nothing below is being done. Each needs Evoni's separate yes.
+
+**Recommended first, because it spends no window and touches no server, fixture or
+application code:** an offline proof in the existing frontend Vitest suites
+(`previewPlan.test.js`, `usePreviewPlayback.test.js` already exist and already build these
+shapes directly) establishing both halves — that with zero scene clips the mix drops the
+placement and `play()` no-ops, and that with one scene clip the placement survives `cut`,
+`play()` starts, the playhead crosses `[0, 3000)`, and `elementFor` requests the take's URL.
+This is new *test* code, not application code, and it is why it is listed as needing her yes
+rather than being done here. It converts the recommendation below from an argument into a
+measurement before any window is risked.
+
+**Then, the minimum data change:** add **one** scene clip to beat 1 of the synthetic episode
+with `duration_ms >= 3000`. That single row sets `timeline.duration` to that value, which
+clears all three blockers at once: `trim` keeps the event, the `play()` guard passes, `tick`
+has somewhere to run, and the blocking finding `dialogue_beyond_edit` clears with it.
+
+Two properties of that change are worth stating, because they keep it small:
+
+- **No media upload is needed.** `duration_ms` is a column on the scene-clip row itself;
+  `beatTimeline` reads it without resolving the source. If `source_id` names nothing,
+  `framePlan` (`previewPlan.js:60-80`) yields `url: null, name: 'Missing angle'` and does not
+  throw. The monitor would show no picture; the dialogue would still be heard. Audible
+  playback does not require a visible scene.
+- **Playback is not gated on findings.** `usePreviewPlayback` receives only
+  `duration, playhead, setPlayhead, soundsAt, masterVolume, onFailed`. The remaining
+  `scene_missing` findings on the other thirteen beats block Save Draft and the render; they
+  do not block the transport.
+
+It is reversible by soft-deleting that one clip, and it is a **fixture change**, which she
+has not authorized.
+
+**Only then** a playback-only seventh window, prepared against measured behaviour rather
+than against an assumption.
+
+**Not recommended:** changing `beatTimeline` to derive duration from dialogue placements as
+well. It is an application-code change to the function every beat time, coverage finding,
+anchor resolution and render timing is computed from, in service of one test. The fixture is
+the smaller target.
+
+### §29.9 Position
+
+Phase 1C remains **NO-GO**. Step 5 (placement) is done and measured (§28). Step 6 (audible
+playback) is now known to be **impossible on the fixture as it stands**, for a reason in the
+data rather than in the Editor, the gate, the approval or the signed URL. `.w6` remains
+prepared and unauthorized. `AUTHORIZED_TO_RUN = $false`.
