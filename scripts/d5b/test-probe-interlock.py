@@ -261,6 +261,21 @@ SUPERSEDED = {
         " C4 inherited from v4 that contradicted its own C14, and a C16 built"
         " on the false premise that the E1 window had never run. All three are"
         " fixed in PROBE-preflight-v6.ps1, which also adds R11",
+    "PROBE-preflight-v6.ps1":
+        "RETIRED 2026-12-09 at Evoni's instruction, recorded in draft"
+        " section 41.10. It ran once and every required item came back"
+        " measured, including the set/show association v5 could not read."
+        " Two of its own lines are unreliable and are retired with it:"
+        " NODE-UP-COUNT read 0 because an anchored grep runs against a"
+        " padded ps column, while awk and pgrep both measured 2; and C17"
+        " printed that count inside a sentence claiming a comparison"
+        " against the section 37 write timestamps that the code never"
+        " makes (it tests a fixed 7200s threshold). The C17 verdict is"
+        " WITHDRAWN. What stands is the measurement: two node processes,"
+        " the youngest up 13.9 hours. Restart COUNTS stay NOT VERIFIED in"
+        " every version -- that baseline needs a binary this interlock"
+        " refuses, and it was not loosened. Not superseded by a v7: she"
+        " instructed that the probe not be extended again",
     "PROBE-sceneasset-v1.ps1":
         "run 2026-12-09, recorded in draft section 31; its two defects (the"
         " generation_status enum coalesced with a string, and the no-row case"
@@ -273,7 +288,7 @@ def check(path):
     name = os.path.basename(path)
     if name in SUPERSEDED:
         print(f"\n########## {name} ##########")
-        print(f"  SKIPPED, superseded: {SUPERSEDED[name]}")
+        print(f"  SKIPPED, retired or superseded: {SUPERSEDED[name]}")
         return 0
     T = open(path, encoding="utf-8").read()
     local = []

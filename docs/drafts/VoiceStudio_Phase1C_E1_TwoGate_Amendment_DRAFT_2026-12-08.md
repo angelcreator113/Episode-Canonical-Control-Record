@@ -5645,3 +5645,352 @@ document. Phase 1C remains NO-GO pending audible playback.
 Per her instruction, the probe is not extended or rewritten again: it executed
 safely and no material prerequisite she listed remains unverified. The two
 defects in §40.3 are recorded here rather than patched into a v7.
+
+---
+
+## §41 — The final E1 procedure, prepared offline
+
+Authorization: "Prime Studios — Phase 1C Final Playback Preparation", Evoni,
+2026-12-09, accepting §40 at `7c2851230`. Priority 1 asks for the procedure
+prepared offline; Priority 2 for failure safety; Priority 3 for the `.w6`
+relocation kept and not executed. Nothing was run this turn: no probe, no
+write, no gate, no relocation.
+
+Every source line cited below was re-verified byte-identical to the deployed
+pin `5cb756789dad23383dd8001dc4ec8132340bd0b2` this turn:
+`episodeEditRoutes.js`, `episodeEditService.js`, `editTimeline.js`, `app.js`,
+`sceneSetRoutes.js`, `auth.js`, `admin.js`, and on the frontend side
+`previewPlan.js`, `EpisodeEditor.jsx`.
+
+### §41.1 The shape of the thing: her eight objectives are not eight steps
+
+Objectives 3–8 all sit **behind `EPISODE_EDIT=on`**. The router 404s every
+route under `/api/v1/episodes/:episodeId/edit` unless the gate is on
+(`episodeEditRoutes.js:58-63`), and the editor's playable-takes read needs
+`VOICE_STUDIO` as well. So the final procedure is **one attended two-gate
+window** — a seventh — with the scene-clip POST and the playback in its
+operator pause, exactly where the sixth window put the dialogue POST.
+
+That is why her own Restrictions ("No seventh E1 window", "No gate
+enablement") and her objectives 3–8 are not in conflict: this section is the
+procedure for a window she has not yet authorized.
+
+Order, and nothing out of it:
+
+| # | Step | Where |
+|---|---|---|
+| A | `.w6` relocation (frees two colliding artefact names) | separate script, already written, **not executed** |
+| B | independent verification that both failsafe timers are inactive | **a new reviewed script is needed — see §41.8** |
+| C | window opens: both gates on, one `dev.env` write, one `episode-api` restart, failsafe armed | `E1-window-v11` (v10 with a different operator pause) |
+| D | objective 1: placement unchanged | measured in the window's pre-pause reads |
+| E | objective 2: read `edit_revision` through the server | `GET …/edit` |
+| F | objective 3: the one POST | operator pause |
+| G | objectives 4, 5: verify clip and placement through the server | `GET …/edit`, `GET …/findings` |
+| H | objectives 6, 7: duration non-zero, dialogue in the mix, audible | `GET …/mix`, then the browser |
+| I | objective 8: both gates restored, independently verified | window's restoration phase |
+
+### §41.2 Objective 3: the one write, unchanged from §38.3
+
+```
+POST /api/v1/episodes/addd05f8-0b80-43a9-a242-d6bcd9522154/edit/scene-clips
+{ "beat_number": 1,
+  "source_kind": "angle_still",
+  "source_id": "5c4a661f-5aea-4c72-8c7a-0d0c5f21cb0d",
+  "duration_ms": 3000,
+  "edit_revision": "<the value step E reads back>" }
+```
+
+`requireAuth` + `authorize(['ADMIN'])` (`episodeEditRoutes.js:56`, `:122`).
+No `aiRateLimiter` on this route.
+
+**The concurrency value goes in the body, as she says.** `base(req)` reads
+`req.body.edit_revision` (`episodeEditRoutes.js:95`); `revisionOf`
+(`episodeEditService.js:184-189`) refuses an absent value with 409
+`EDIT_REVISION_REQUIRED` and a non-numeric one with 400 `BAD_REVISION`;
+`withEdit` (`:211-232`) compares it against `episode_edit_state` under
+`FOR UPDATE` and answers 409 `EDIT_CHANGED` with `current_revision` on a
+mismatch. **There is no `If-Match` header anywhere in this codebase.** The
+§34.5 table at draft line 4117 still says `If-Match: 1`; that row is
+superseded and must not be executed from.
+
+Field discipline, each against the code:
+
+- `source_id` is the **angle**, not the set. `sceneSource` (`:705-721`) looks
+  the angle up, refuses a deleted angle or set with 404, refuses an unlinked
+  set with 409 `ANGLE_NOT_LINKED`, and refuses a still-less angle with 409
+  `NO_STILL`.
+- `source_kind: 'angle_still'` returns `source_duration_ms: null`, so
+  `duration_ms` must be sent explicitly (`:759`) — which is why 3000 can be
+  set exactly rather than inherited from a source range.
+- **`source_in_ms` and `source_out_ms` must be absent.** `sceneRange`
+  (`:733-735`) answers 400 `BAD_RANGE` if either is present on a still.
+- `position` and `index` omitted: `position` then defaults to
+  `COALESCE(max(position)+1, 0)` within beat 1, which is **0**, and with
+  `CLIPS-LIVE|0` measured there is nothing to collide with. (`POSITION_TAKEN`
+  is the 409 if it ever did.)
+- On success the route returns `{ scene_clip_id, source_duration_ms: null,
+  edit_revision: "2" }` — `withEdit` advances the revision by exactly one and
+  returns the new value.
+
+### §41.3 Objectives 1 and 2: the gates before the write, with expected values
+
+Read through the server inside the window, immediately before the POST — not
+carried from this document.
+
+| Gate | Read | Must be |
+|---|---|---|
+| placement unchanged | `GET …/edit` | exactly one `dialogue_placement`, id `f56e0518-9d86-40a1-8239-e3509dbe08fb`, `created_at 2026-12-08 23:06:53` |
+| its anchor | the same read | `beat_start`, beat 1, `offset_ms` 0 (§31.1, `DLG-ANCHOR|beat_start|beat 1|offset 0`) |
+| the take | the same read | approval `cee9ba74-…`, `in 0`, `out 3000`, `source_duration_ms 3000`, not superseded |
+| no clip yet | the same read | `sceneClips` empty |
+| the revision | the same read | whatever it says. **Send that.** |
+| the angle | `GET …/sources` or the set read | angle `5c4a661f-…`, still present, set linked to this episode |
+
+**The anchor is a prerequisite, not a detail.** `mixPlan` trims every event to
+`[0, timeline.duration]` (`editTimeline.js:351-356`, `:363`). With the anchor
+at `beat_start` beat 1 offset 0 the dialogue resolves to t=0
+(`resolveAnchor`, `:112-115`) and a 3000 ms clip on beat 1 covers it exactly,
+end to end. **If the anchor or the offset is anything else, stop.** A dialogue
+event starting after 0 would be partly or wholly trimmed away by a 3000 ms
+timeline, and "Testing media delivery." would be cut off or silent — a failure
+that would look like a playback defect and would in fact be a planning error.
+Do not improvise a longer clip to cover it; report and stop.
+
+### §41.4 Objective 2 restated: why reading the revision is not a formality
+
+§35, §39 and §40 each measured `REVISION|1`, and §37's three writes went to
+`scene_sets`, `scene_angles` and `scene_set_episodes`, none of which passes
+through `withEdit`. So 1 is what I expect. It is still read again, because a
+stale remembered value produces a 409 on a route that has never been
+exercised here, and a 409 at that moment is indistinguishable at a glance
+from the route itself refusing.
+
+### §41.5 Priority 2: failure safety
+
+**The POST is issued once.** Not twice, under any outcome.
+
+**The revision is itself the duplicate guard, and this is worth stating
+precisely.** If the first POST landed, the revision is 2; a second POST
+carrying 1 answers 409 `EDIT_CHANGED` and writes nothing. So a blind retry
+cannot create a second clip *with the same body*. That is a property of the
+code, not a reason to retry — a retry re-sent after re-reading the revision
+**would** create a second clip, and nothing in the route prevents two clips
+in beat 1 at different positions.
+
+**On a timeout or an ambiguous response: read, do not act.** The state is
+unambiguous from two numbers:
+
+| `edit_revision` | live clips in beat 1 | Reading | Action |
+|---|---|---|---|
+| 1 | 0 | the write never landed | stop and report; a re-issue is a **new** authorization |
+| 2 | 1 | the write landed; the response was lost in transit | proceed to §41.6 verification |
+| 2 | 0 | revision moved without a clip | **stop.** Nothing in this procedure does that. Report. |
+| 1 | ≥1 | a clip without a revision advance | **stop.** Same. |
+| ≥3 | any | something else wrote to this edit | **stop.** Report. |
+
+`withEdit` wraps the insert and the revision bump in one transaction
+(`:220-231`), so rows 3 and 4 should be unreachable; they are listed because
+"should be unreachable" is a prediction, and the point of a table is to
+measure rather than predict.
+
+**If the clip exists but playback fails:** the clip is preserved. No delete,
+no `PATCH`, no second clip, no second placement, no database repair. What is
+reported is the symptom as the app gives it — see §41.7 for the three
+symptoms worth distinguishing.
+
+**Nothing is deleted at any point.** No S3 object, no row, no artefact. The
+test set, angle, still and audio object all stay.
+
+### §41.6 Objectives 4 and 5: verification through the server
+
+`GET …/edit` — the clip row and the placement in one read:
+
+- `sceneClips` has exactly **one** entry: `beat_number` 1, `position` 0,
+  `source_kind` `angle_still`, `source_id` the §37 angle, `duration_ms` 3000,
+  `source_in_ms` and `source_out_ms` **null**, `source_duration_ms` null.
+- the `dialogue_placement` item is **still** id `f56e0518-…` with
+  `created_at 2026-12-08 23:06:53`, and is still the only one.
+- `edit_revision` is 2.
+
+`GET …/findings` — `reviewReadiness` (`episodeEditService.js:1425-1484`):
+
+- **no `scene_source_missing`** for the new clip. The check requires the angle
+  live, its set linked, and `still_image_url` non-null (`:1442-1447`) — all
+  three measured in §40. Note it checks the URL is *non-null*, not that it
+  fetches; see §41.7.
+- `line_audio_unapproved` **is expected** for every other spoken non-Prime
+  line in the synthetic script (`:1466-1472`), so `ready` will be `false`.
+  That is correct behaviour and **not a playback blocker**: nothing in the
+  preview path consults `ready`.
+
+### §41.7 Objectives 6 and 7: non-zero duration, the dialogue in the mix, and audible
+
+`GET …/mix` is the server's own answer to objectives 6 and the mix half of 7:
+
+- `mix.duration_ms` = **3000**. It was 0 before, because `beatTimeline`
+  (`editTimeline.js:87-108`) sums clip lengths and there were none.
+- `mix.dialogue` has **exactly one event**: `timeline_start_ms` 0,
+  `timeline_end_ms` 3000, with `approval_id` `cee9ba74-…` and the take's
+  `s3_key`. Before the clip it was empty, because `cut()` trims every event
+  to `[0, duration]` and a zero-length timeline trims all of them away.
+- `mix.commentary` and `mix.audio` stay empty.
+
+Then the browser. **Why a server read is not enough for objective 7:** the
+sound is a real `<audio>` element fetching a presigned URL, and only pressing
+play proves it decodes and is heard.
+
+Three things the operator should know before pressing play, so a known defect
+is not misread as a failure:
+
+1. **The picture will very probably be blank.** §38.2: the upload route stores
+   a raw unsigned public S3 URL (`sceneSetRoutes.js:1951`), an unauthenticated
+   fetch returns 403 (measured in §37), and `framePlan` uses the URL directly
+   with no presign (`previewPlan.js:73`). **Audibility is unaffected** —
+   `sceneSource` checks only that the URL is non-null (`:714`), `beatTimeline`
+   reads `duration_ms` off the clip row, and the dialogue audio comes from a
+   separate presigned path. A blank frame with audible speech is **a pass** for
+   objective 7. Her Priority 2 of 2026-12-09 recorded this and barred fixing it
+   in Phase 1C; nothing here fixes it.
+2. **The play control is a no-op at duration 0** (`usePreviewPlayback.js:150`,
+   `if (!(latest.current.duration > 0)) return;`). If play does nothing at
+   all, the clip is not on the edit — check `GET …/mix` again rather than
+   pressing harder.
+3. **Signed URLs live 15 minutes** (`rawClipMedia.js:73`,
+   `SIGNED_URL_SECONDS = 15 * 60`). A long pause between the edit read and
+   pressing play can expire the URL; the symptom is that one sound marked
+   `failed`, and `onFailed` re-reads the edit (`EpisodeEditor.jsx:268`), which
+   re-signs. Self-healing, but it will look like a failure for a moment.
+
+The three playback symptoms worth distinguishing, if it does fail:
+
+| Symptom | Where it comes from | Means |
+|---|---|---|
+| the sound listed with `missing: "Audio playback is unavailable: the server's media bucket is not configured."` | `previewPlan.js` `DIALOGUE_BUCKET_NOT_CONFIGURED` | the running process has no bucket — contradicts §40's `BUCKETS-SAME\|YES` |
+| the sound listed with `missing: "The approved take's file is missing"` | the same function, the other branch | no `audio_url` was signed — a read failed, or the take is not playable |
+| the sound present with a URL but marked `failed` | `usePreviewPlayback` per-key failure | the fetch or decode failed: expired URL, 403, or a file that is not decodable audio |
+
+The third is the one §35.2's byte-rate arithmetic (3.0004 s at 44.1 kHz /
+16-bit / mono) addresses but does not close: a byte count is not a decode.
+
+**Browser sign-in is its own credential.** §20: the SPA's session is unrelated
+to the API Bearer token, and `/episodes/:id/editor` bounces when the browser
+is signed out. The operator must be signed into the SPA **as ADMIN in the
+browser** before the window opens — not only holding a working API token.
+
+### §41.8 Objective 8, and the verification she requires before any window
+
+Restoration is the window script's own final phase, unchanged from v10: both
+gates cleared from `dev.env`, one restart, the backup and the failsafe
+accounted, restart accounting asserted against an accounted range, and the
+failsafe cleared automatically on success. v10's own unconditional rollback
+(`$HASH_UNCOND2 = '7b0f5742…'`) clears **both** gates and asserts nothing
+about the pre-state, so it also covers a partial enablement — the one-gate
+rollback (`144407e5…`) is deliberately not used, because it would leave
+`EPISODE_EDIT` set while reporting a confirmed disable.
+
+Independent verification of restoration, after the script says so: both gates
+absent from `dev.env` **and** `app.env`, and absent from the running process's
+environment — the two reads §40 already performs (`GATE|…|0` ×4 and
+`GATE-SOURCED|…|UNSET`).
+
+**Her Priority 3 requirement is not yet satisfiable, and this is the first
+material blocker.** She requires "independent verification of inactive
+failsafe timers before any subsequent E1 window". §40 could not give it:
+`UNIT-STATE|NOT-READ`, because the read-only interlock refuses the
+service-control binaries by name and that was not loosened. File presence at
+the four reserved paths is evidence about what was written to disk; it is not
+a reading of a unit's state, and §39's C16 made exactly that conflation in
+reverse.
+
+What would satisfy it is a **separate, separately reviewed, read-only
+service-query script** — not an extension of `PROBE-preflight-v6.ps1`, which
+she has told me not to extend and which is now retired (§41.10). Its
+interlock would have to differ from the probe's in exactly one respect:
+permit `systemctl show` and `systemctl list-timers` while refusing
+`start|stop|enable|disable|restart|mask|unmask|daemon-reload` and `pm2`, and
+assert that every invocation is one of the two permitted read verbs. It would
+read `LoadState`, `ActiveState`, `UnitFileState` and `NextElapseUSecRealtime`
+for `d5b-e1-failsafe`, `d5b-e1-twogate-failsafe`, `d5b-e1-probe-id` and
+`d5b-e1-probe-sha`. **I have not written it.** It is named here for her review
+first, because she asked for blockers returned rather than tooling built past
+the point she stopped at.
+
+### §41.9 Priority 3: the `.w6` relocation, kept and not executed
+
+`scripts/d5b/RELOCATE-w6-v1.ps1` is unchanged. It renames two colliding
+artefact names and deletes nothing:
+
+```
+/home/ubuntu/.config/episode-dev/dev.env.pre-d5b-twogate  ->  …twogate.w6
+/root/d5b-e1-twogate-failsafe.sh                          ->  ….sh.w6
+```
+
+Its STEP 2 asserts the sources exist and both `.w6` destinations do not, and
+its guard refuses any `mv` but those two exact pairs (`:271`, `:277`, `:298`).
+§40 measured `/root/d5b-e1-twogate-failsafe.sh` **PRESENT** and
+`…sh.w6` **ABSENT**, which is the failsafe half of that precondition; the
+`dev.env` backup half is **not** something §40 measured, and the script
+measures it itself in STEP 2.
+
+**One gap worth her attention, stated rather than glossed.** Unlike
+`E1-window-v10.ps1` (`$AUTHORIZED_TO_RUN = $false`, line 395) and
+`FIXTURE-steps123-v1.ps1` (`$FIXTURE_AUTHORIZED = $false`, line 92), the
+relocation script has **no arming constant**. Its only control is that nobody
+invokes it: run it and it relocates. Her instruction is to keep the
+established procedure and its existing safety controls, so I have changed
+nothing. If she wants the same disarm-by-default property the other two
+write-capable scripts have, that is one constant and one guard clause, and it
+is hers to ask for.
+
+### §41.10 The two v6 defects recorded, and the unreliable verdicts retired
+
+Per her instruction. `PROBE-preflight-v6.ps1` is **retired**: it is now in the
+harness's superseded table with both defects named, so the sweep skips it and
+nobody re-runs it or reads its two bad lines as evidence.
+
+| Retired | Why | Standing |
+|---|---|---|
+| `NODE-UP-COUNT` | `grep -c '^node$'` anchors against a column `ps` pads, so it read 0 while `awk` and `pgrep` both measured 2 | retired. The process count stands at **2**, on the two measurements that agree |
+| C17 "no restart since the fixture writes" | printed "0 node processes" from the defective count, and its clause about the §37 writes describes a comparison the code never makes (`if ($minUp -gt 7200)`, a fixed threshold; the write timestamps were never read) | **verdict withdrawn.** What stands is the measurement: two node processes, the youngest up 13.9 hours, neither restarted within that window |
+
+Restart **counts** remain NOT VERIFIED in every version: the §25 baseline comes
+from the process-manager binary the read-only interlock refuses, and that was
+not loosened. Elapsed time is the weaker claim and is not the same claim.
+
+### §41.11 Material blockers, in the order they bite
+
+1. **No independent reading of the failsafe timers' unit state.** §41.8. Her
+   own precondition for any next window. Needs a new reviewed script; named,
+   not written.
+2. **No seventh E1 window is authorized**, and objectives 3–8 cannot be
+   reached without one: `EPISODE_EDIT` gates every route involved
+   (`episodeEditRoutes.js:58-63`).
+3. **The `.w6` relocation has not run**, and the sixth window left both of its
+   own artefact names occupied, so a seventh window's preflight would refuse
+   on the collision.
+4. **A fresh ADMIN Bearer token is required at window time.** The sixth window
+   reached `BOTH-OPEN-AWAITING-TOKEN-TESTS` and then stopped on 401
+   `AUTH_INVALID_TOKEN`: a well-formed Bearer the verifier rejected. §37's
+   fixture run used a working token of length 1155. A token minted early and
+   used late is the single most likely way to spend a window for nothing.
+5. **An ADMIN browser session is required, separately from the token.** §20.
+   Objective 7 is a browser act.
+6. **The blank picture is expected** (§38.2) and must be pre-declared, or a
+   successful audible playback will read as a failure.
+7. **`ready` will be `false`** from `line_audio_unapproved` on the script's
+   other lines. Correct behaviour; not a playback blocker (§41.6).
+8. **Not measured, carried forward:** whether the five existing still-bearing
+   sets on show `9bd0655f` render; whether the audio decodes (a byte count is
+   not a decode); `ffprobe` on the box (PRE-1), which blocks the
+   `angle_video` path and nothing here.
+
+### §41.12 State at the close of §41
+
+Nothing run. `AUTHORIZED_TO_RUN = $false`; `FIXTURE_AUTHORIZED` disarmed;
+`PROBE-preflight-v6.ps1` retired; `.w6` prepared, authorized earlier, **not
+executed**, with the arming gap in §41.9 named. No gate enabled, no restart,
+no seventh window, no Save Draft, no E2, no AI or voice generation, no
+deployment, no application-code change, no S3 policy change, no deletion. The
+§28 placement untouched. `REVISION|1` is the last measured value and must
+still be re-read inside the window rather than taken from this document.
+Phase 1C remains NO-GO pending audible playback and safe restoration.
