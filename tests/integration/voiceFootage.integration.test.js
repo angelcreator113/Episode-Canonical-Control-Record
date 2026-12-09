@@ -91,6 +91,9 @@ const BUCKET = 'voice-v2-local-test';
     if (episodes.length) {
       const e = { e: episodes };
       await run('DELETE FROM voice_footage_jobs WHERE episode_id IN (:e)', e);
+      // Takes made from a source hold it (ON DELETE RESTRICT), so they go first.
+      await run('DELETE FROM line_voice_candidate_revisions WHERE candidate_id IN (SELECT id FROM line_voice_candidates WHERE episode_id IN (:e))', e);
+      await run('DELETE FROM line_voice_candidates WHERE episode_id IN (:e)', e);
       await run('DELETE FROM voice_source_assets WHERE episode_id IN (:e)', e);
       await run('DELETE FROM episode_raw_clips WHERE episode_id IN (:e)', e);
       await run('DELETE FROM episodes WHERE id IN (:e)', e);
@@ -302,6 +305,192 @@ const BUCKET = 'voice-v2-local-test';
       const done = await worker.runOnce({ sequelize, workerId: 'w-real', run: (job) => extract.runExtract(job, { sequelize }) });
       errors.mockRestore();
       expect(done).toMatchObject({ status: 'failed', error_code: 'ORIGINAL_MISSING', retryable: false });
+    });
+  });
+
+  // ── The extraction-to-take bridge (Evoni, 2026-12-09) ──
+  // The status response hands Voice Studio a source id only when the stored
+  // source really is that clip's extracted sound. These build the
+  // inconsistent rows the database DOES allow (a job pointing at another
+  // episode's source, at an uploaded source, at a soft-deleted one); the rows
+  // voice_source_extracted forbids are covered by the unit tests instead, and
+  // no constraint is relaxed here.
+  describe('the status response offers a verified source only', () => {
+    const makeSource = async (ep, over = {}) => {
+      const id = uuid();
+      const fields = {
+        id,
+        episode_id: ep,
+        source_kind: 'extracted',
+        s3_key: `episodes/${ep}/voice/sources/${sha(Buffer.from(id))}.flac`,
+        sha256: sha(Buffer.from(id)),
+        content_type: 'audio/flac',
+        file_size_bytes: 2048,
+        duration_ms: 600000,
+        source_raw_clip_id: null,
+        source_in_ms: 0,
+        source_out_ms: 600000,
+        ...over,
+      };
+      await run(`INSERT INTO voice_source_assets
+        (id, episode_id, source_kind, s3_key, sha256, content_type, file_size_bytes, duration_ms,
+         source_raw_clip_id, source_in_ms, source_out_ms, created_at, updated_at)
+        VALUES (:id, :episode_id, :source_kind, :s3_key, :sha256, :content_type, :file_size_bytes, :duration_ms,
+         :source_raw_clip_id, :source_in_ms, :source_out_ms, NOW(), NOW())`, fields);
+      return fields;
+    };
+    const succeedWith = (clipId, sourceId) => run(
+      `UPDATE voice_footage_jobs SET status = 'succeeded', output_source_id = :sourceId, finished_at = NOW(), updated_at = NOW() WHERE raw_clip_id = :clipId`,
+      { clipId, sourceId });
+    const setMarks = (clipId, marks) => run(
+      `UPDATE episode_raw_clips SET beat_marks = CAST(:marks AS jsonb), updated_at = NOW() WHERE id = :clipId`,
+      { clipId, marks: marks === null ? null : JSON.stringify(marks) });
+    const statusOf = (ep, token = adminToken) => request(app)
+      .get(`/api/v1/voice-footage/${ep}/status`).set('Authorization', `Bearer ${token}`);
+
+    test("a clip's own extracted source is offered, with its kind and duration", async () => {
+      const ep = await makeEpisode();
+      const clip = await makeClip(ep);
+      await jobs.onClipUploaded(sequelize, clip);
+      const src = await makeSource(ep, { source_raw_clip_id: clip.id });
+      await succeedWith(clip.id, src.id);
+      const res = await statusOf(ep);
+      expect(res.status).toBe(200);
+      expect(res.body.data[clip.id]).toMatchObject({
+        status: 'succeeded', source_id: src.id, source_kind: 'extracted', provenance: 'extracted', source_duration_ms: 600000,
+      });
+    });
+
+    test("another episode's source is never offered, and that episode's status does not list this clip", async () => {
+      const mine = await makeEpisode();
+      const other = await makeEpisode();
+      const clip = await makeClip(mine);
+      const otherClip = await makeClip(other);
+      await jobs.onClipUploaded(sequelize, clip);
+      // A job of `mine` pointed at a source belonging to `other`.
+      const foreign = await makeSource(other, { source_raw_clip_id: otherClip.id });
+      await succeedWith(clip.id, foreign.id);
+      expect((await statusOf(mine)).body.data[clip.id]).toMatchObject({ source_id: null, provenance: 'unverified' });
+      // And the other episode's own status says nothing about this clip.
+      expect((await statusOf(other)).body.data[clip.id]).toBeUndefined();
+    });
+
+    test("a source of another clip in the same episode is not this clip's audio", async () => {
+      const ep = await makeEpisode();
+      const clip = await makeClip(ep);
+      const sibling = await makeClip(ep);
+      await jobs.onClipUploaded(sequelize, clip);
+      const src = await makeSource(ep, { source_raw_clip_id: sibling.id });
+      await succeedWith(clip.id, src.id);
+      expect((await statusOf(ep)).body.data[clip.id]).toMatchObject({ source_id: null, provenance: 'unverified' });
+    });
+
+    test('an uploaded source is refused and reported as what it is (the same-file case)', async () => {
+      const ep = await makeEpisode();
+      const clip = await makeClip(ep);
+      await jobs.onClipUploaded(sequelize, clip);
+      const uploaded = await makeSource(ep, {
+        source_kind: 'uploaded', source_raw_clip_id: null, source_in_ms: null, source_out_ms: null,
+      });
+      await succeedWith(clip.id, uploaded.id);
+      expect((await statusOf(ep)).body.data[clip.id]).toMatchObject({
+        source_id: null, provenance: 'unverified', source_kind: 'uploaded',
+      });
+    });
+
+    test('a source that is no longer available is refused', async () => {
+      const ep = await makeEpisode();
+      const clip = await makeClip(ep);
+      await jobs.onClipUploaded(sequelize, clip);
+      const src = await makeSource(ep, { source_raw_clip_id: clip.id });
+      await succeedWith(clip.id, src.id);
+      await run('UPDATE voice_source_assets SET deleted_at = NOW() WHERE id = :id', { id: src.id });
+      expect((await statusOf(ep)).body.data[clip.id]).toMatchObject({ source_id: null, provenance: 'unverified' });
+    });
+
+    test('a job that has not finished offers nothing at all', async () => {
+      const ep = await makeEpisode();
+      const clip = await makeClip(ep);
+      await jobs.onClipUploaded(sequelize, clip);
+      expect((await statusOf(ep)).body.data[clip.id]).toMatchObject({
+        status: 'queued', source_id: null, provenance: null,
+      });
+    });
+
+    test("the clip's own beat markers are passed through, and malformed ones are not", async () => {
+      const ep = await makeEpisode();
+      const clip = await makeClip(ep);
+      await jobs.onClipUploaded(sequelize, clip);
+      const src = await makeSource(ep, { source_raw_clip_id: clip.id });
+      await succeedWith(clip.id, src.id);
+      await setMarks(clip.id, [{ beat: 1, t: 0 }, { beat: 2, t: 12.5 }]);
+      const marked = (await statusOf(ep)).body.data[clip.id];
+      expect(marked.marks_supported).toBe(true);
+      expect(marked.beat_marks).toEqual([{ beat: 1, t: 0 }, { beat: 2, t: 12.5 }]);
+      // Not a list: reported as no markers rather than passed on.
+      await setMarks(clip.id, { beat: 1 });
+      expect((await statusOf(ep)).body.data[clip.id].beat_marks).toBeNull();
+      // No markers recorded at all.
+      await setMarks(clip.id, null);
+      expect((await statusOf(ep)).body.data[clip.id].beat_marks).toBeNull();
+    });
+
+    test('non-ADMIN, unauthenticated and either gate off are refused before any source is named', async () => {
+      const ep = await makeEpisode();
+      const clip = await makeClip(ep);
+      await jobs.onClipUploaded(sequelize, clip);
+      const src = await makeSource(ep, { source_raw_clip_id: clip.id });
+      await succeedWith(clip.id, src.id);
+      expect((await statusOf(ep, userToken)).status).toBe(403);
+      expect((await request(app).get(`/api/v1/voice-footage/${ep}/status`)).status).toBe(401);
+      process.env.VOICE_FROM_FOOTAGE = '';
+      const offA = await statusOf(ep);
+      expect(offA.status).toBe(404);
+      expect(offA.body.code).toBe('VOICE_FROM_FOOTAGE_OFF');
+      expect(JSON.stringify(offA.body)).not.toContain(src.id);
+      process.env.VOICE_FROM_FOOTAGE = 'on';
+      process.env.VOICE_STUDIO = '';
+      const offB = await statusOf(ep);
+      expect(offB.status).toBe(404);
+      expect(JSON.stringify(offB.body)).not.toContain(src.id);
+      process.env.VOICE_STUDIO = 'on';
+    });
+
+    test('a take is made from an existing source without uploading anything again', async () => {
+      const ep = await makeEpisode();
+      const clip = await makeClip(ep);
+      await jobs.onClipUploaded(sequelize, clip);
+      const src = await makeSource(ep, { source_raw_clip_id: clip.id });
+      await succeedWith(clip.id, src.id);
+      const before = await rows('SELECT id FROM voice_source_assets WHERE episode_id = :ep', { ep });
+      const made = await request(app).post(`/api/v1/voice-studio/${ep}/candidates`)
+        .set('Authorization', `Bearer ${adminToken}`).send({ source_asset_id: src.id });
+      expect(made.status).toBe(201);
+      expect(made.body.data.candidate.source_asset_id).toBe(src.id);
+      // The take names the source that was already there: no second source row.
+      expect(await rows('SELECT id FROM voice_source_assets WHERE episode_id = :ep', { ep })).toHaveLength(before.length);
+      // And it starts from the whole source, for the operator to narrow.
+      expect(made.body.data.revision).toMatchObject({ in_ms: 0, out_ms: 600000 });
+    });
+
+    test("a source id from another episode cannot become this episode's take", async () => {
+      const mine = await makeEpisode();
+      const other = await makeEpisode();
+      const otherClip = await makeClip(other);
+      const foreign = await makeSource(other, { source_raw_clip_id: otherClip.id });
+      const refused = await request(app).post(`/api/v1/voice-studio/${mine}/candidates`)
+        .set('Authorization', `Bearer ${adminToken}`).send({ source_asset_id: foreign.id });
+      expect(refused.status).toBe(404);
+    });
+
+    test('creating a take is admin only', async () => {
+      const ep = await makeEpisode();
+      const clip = await makeClip(ep);
+      const src = await makeSource(ep, { source_raw_clip_id: clip.id });
+      expect((await request(app).post(`/api/v1/voice-studio/${ep}/candidates`)
+        .set('Authorization', `Bearer ${userToken}`).send({ source_asset_id: src.id })).status).toBe(403);
+      expect((await request(app).post(`/api/v1/voice-studio/${ep}/candidates`)
+        .send({ source_asset_id: src.id })).status).toBe(401);
     });
   });
 });

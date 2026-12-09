@@ -246,18 +246,91 @@ async function fail(sequelize, jobId, workerId, err) {
   });
 }
 
+/** A whole number, or null for anything else (an absent or malformed column value). */
+const intOrNull = (v) => {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isInteger(n) ? n : null;
+};
+
+/**
+ * Whether a succeeded job's output source really is this clip's extracted
+ * audio, judged from the joined source row alone (Evoni, 2026-12-09).
+ * Fail-closed: the source id is offered ONLY when every part holds, so a row
+ * that is inconsistent — for any reason, including rows written before
+ * createExtractedSource stopped reusing a same-file upload — is reported as
+ * 'unverified' and is never passed off as extracted audio.
+ *
+ *   1. the source is of kind 'extracted';
+ *   2. its source_raw_clip_id IS this job's clip;
+ *   3. it belongs to this job's episode;
+ *   4. it is live (not soft-deleted, and the row is actually there);
+ *   5. its range is present and ordered (0 <= in < out).
+ *
+ * Resolves { source_id, source_kind, provenance, source_duration_ms }:
+ * provenance is 'extracted' (usable), 'unverified' (there, not usable) or
+ * null (the job has produced nothing yet). source_kind is reported whatever
+ * the verdict, so the page can say what the source actually is.
+ */
+function sourceProvenance(job) {
+  if (job.status !== 'succeeded' || !job.output_source_id) {
+    return { source_id: null, source_kind: null, provenance: null, source_duration_ms: null };
+  }
+  const kind = job.src_kind || null;
+  const inMs = intOrNull(job.src_in_ms);
+  const outMs = intOrNull(job.src_out_ms);
+  const verified = kind === 'extracted'
+    && job.src_raw_clip_id != null && String(job.src_raw_clip_id) === String(job.raw_clip_id)
+    && job.src_episode_id != null && String(job.src_episode_id) === String(job.episode_id)
+    && job.src_deleted_at == null
+    && inMs != null && outMs != null && inMs >= 0 && inMs < outMs;
+  if (!verified) return { source_id: null, source_kind: kind, provenance: 'unverified', source_duration_ms: null };
+  return {
+    source_id: job.output_source_id,
+    source_kind: kind,
+    provenance: 'extracted',
+    source_duration_ms: intOrNull(job.src_duration_ms),
+  };
+}
+
 /**
  * The Files page's voice line for each clip of the episode (admin): the
  * latest job per clip as { [clipId]: { status, attempt, error, retrying,
  * finished_at } }.
+ *
+ * It also carries what a take needs (Evoni, 2026-12-09), so Voice Studio can
+ * make a take from a clip's prepared audio without a second endpoint:
+ * source_id / source_kind / provenance (sourceProvenance, fail-closed) and
+ * the clip's own beat markers, passed through exactly as they are stored —
+ * nothing here estimates or interpolates a time. Still one episode: the job
+ * rows are filtered by episode_id, and a source is only offered when it
+ * belongs to that same episode.
+ *
+ * beat_marks and end_beat_number are read the way rawClipsService reads them
+ * (through to_jsonb, so a database where 20261023235900 / 20261028120000 have
+ * not run answers "not supported" instead of failing): marks_supported says
+ * whether the column is there at all, which is not the same as a clip having
+ * no markers.
  */
 async function statusForEpisode(sequelize, episodeId) {
   const latest = await rows(sequelize,
-    `SELECT DISTINCT ON (raw_clip_id) ${JOB_COLUMNS} FROM voice_footage_jobs
-      WHERE episode_id = :episodeId AND kind = :kind AND deleted_at IS NULL
-      ORDER BY raw_clip_id, created_at DESC`, { episodeId, kind: KIND_EXTRACT });
+    `SELECT DISTINCT ON (j.raw_clip_id) j.*,
+        s.source_kind AS src_kind, s.source_raw_clip_id AS src_raw_clip_id, s.episode_id AS src_episode_id,
+        s.source_in_ms AS src_in_ms, s.source_out_ms AS src_out_ms, s.duration_ms AS src_duration_ms,
+        s.deleted_at AS src_deleted_at,
+        c.beat_number AS clip_beat_number, c.label AS clip_label,
+        to_jsonb(c) -> 'beat_marks' AS beat_marks,
+        (to_jsonb(c) -> 'beat_marks') IS NOT NULL AS has_beat_marks,
+        to_jsonb(c) -> 'end_beat_number' AS end_beat_number,
+        (to_jsonb(c) -> 'end_beat_number') IS NOT NULL AS has_end_beat
+      FROM voice_footage_jobs j
+      LEFT JOIN voice_source_assets s ON s.id = j.output_source_id
+      LEFT JOIN episode_raw_clips c ON c.id = j.raw_clip_id
+      WHERE j.episode_id = :episodeId AND j.kind = :kind AND j.deleted_at IS NULL
+      ORDER BY j.raw_clip_id, j.created_at DESC`, { episodeId, kind: KIND_EXTRACT });
   const out = {};
   for (const j of latest) {
+    const marks = j.has_beat_marks && Array.isArray(j.beat_marks) ? j.beat_marks : null;
     out[j.raw_clip_id] = {
       status: j.status,
       attempt: j.attempt,
@@ -265,6 +338,12 @@ async function statusForEpisode(sequelize, episodeId) {
       waiting_for_retry: j.status === 'queued' && j.trigger === 'retry',
       needs_action: j.status === 'failed',
       updated_at: j.updated_at,
+      ...sourceProvenance(j),
+      clip_label: j.clip_label || null,
+      beat_number: intOrNull(j.clip_beat_number),
+      end_beat_number: j.has_end_beat ? intOrNull(j.end_beat_number) : null,
+      beat_marks: marks,
+      marks_supported: Boolean(j.has_beat_marks),
     };
   }
   return out;
@@ -284,4 +363,8 @@ module.exports = {
   KIND_EXTRACT, HEARTBEAT_MS, STALE_MS, MAX_ATTEMPTS, RETRY_DELAYS_MS, ELIGIBLE_PERFORMERS,
   FootageJobError, enabled, footageExtractionEnabledFor, extractKey,
   enqueueExtract, onClipUploaded, prepare, claimNext, recoverStale, heartbeat, succeed, fail, statusForEpisode, workerName,
+  // Exported for the unit tests: the database's own constraints make several
+  // inconsistent source rows impossible to insert, so the fail-closed rule is
+  // proven against this function directly rather than against a fixture.
+  sourceProvenance,
 };

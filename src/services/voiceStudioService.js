@@ -379,8 +379,24 @@ async function createExtractedSource(sequelize, { episodeId, rawClipId, localPat
   const sha = await media().sha256File(localPath);
   const { size } = await fs.promises.stat(localPath);
   const key = `episodes/${episodeId}/voice/sources/${sha}${ext}`;
-  const sameFile = await one(sequelize, 'SELECT * FROM voice_source_assets WHERE s3_key = :key', { key });
-  if (sameFile) return { source: sameFile, existed: true };
+  // The same bytes already stored for this episode. Only an 'extracted' row
+  // of THIS clip may be reused (Evoni, 2026-12-09): the key is the content
+  // address, so a byte-identical take an admin had uploaded would otherwise
+  // be handed back as this clip's extracted audio — a source with no
+  // raw-clip lineage, which the render's dialogue_not_placed_on_source check
+  // silently skips. Anything else that holds the key is left alone, and the
+  // row below is written. The key is UNIQUE, so a row of another kind holding
+  // it is refused in plain words here rather than as a raw constraint error.
+  const sameKey = await one(sequelize, 'SELECT * FROM voice_source_assets WHERE s3_key = :key', { key });
+  const reusable = sameKey
+    && sameKey.source_kind === 'extracted'
+    && String(sameKey.source_raw_clip_id || '') === String(rawClipId)
+    && sameKey.deleted_at == null;
+  if (reusable) return { source: sameKey, existed: true };
+  if (sameKey) {
+    fail(409, 'SOURCE_KEY_TAKEN',
+      "This clip's sound is already stored for this episode as another kind of voice source, so it was not prepared again. Nothing was changed.");
+  }
 
   await media().upload(localPath, key, contentType);
   try {

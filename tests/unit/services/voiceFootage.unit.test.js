@@ -119,3 +119,91 @@ describe('the worker loop (job service stubbed)', () => {
     await running;
   });
 });
+
+/**
+ * The fail-closed provenance rule (Evoni, 2026-12-09). The status response
+ * offers a clip's prepared audio to Voice Studio only when the stored source
+ * really is that clip's extracted sound. Several of the inconsistent rows
+ * below cannot be inserted at all -- voice_source_assets' own
+ * voice_source_extracted constraint forbids them -- so the rule is proven
+ * against the function directly rather than against a fixture. No constraint
+ * is relaxed to make a test possible.
+ */
+describe('sourceProvenance: a source is offered only when it verifies', () => {
+  const CLIP = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const EPISODE = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const SOURCE = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const good = (over = {}) => ({
+    status: 'succeeded', raw_clip_id: CLIP, episode_id: EPISODE, output_source_id: SOURCE,
+    src_kind: 'extracted', src_raw_clip_id: CLIP, src_episode_id: EPISODE,
+    src_in_ms: 0, src_out_ms: 600000, src_duration_ms: 600000, src_deleted_at: null,
+    ...over,
+  });
+
+  test('a sound row is offered, with its kind and duration', () => {
+    expect(jobs.sourceProvenance(good())).toEqual({
+      source_id: SOURCE, source_kind: 'extracted', provenance: 'extracted', source_duration_ms: 600000,
+    });
+  });
+
+  test('a job that has produced nothing yet offers nothing, and is not "unverified"', () => {
+    for (const j of [
+      good({ status: 'queued', output_source_id: null }),
+      good({ status: 'running', output_source_id: null }),
+      good({ status: 'failed', output_source_id: null }),
+      good({ status: 'succeeded', output_source_id: null }),
+    ]) {
+      expect(jobs.sourceProvenance(j)).toEqual({
+        source_id: null, source_kind: null, provenance: null, source_duration_ms: null,
+      });
+    }
+  });
+
+  test('a source of another kind is refused, and its real kind is reported', () => {
+    // The same-file case: a byte-identical upload must never pass as this
+    // clip's extracted audio, because an uploaded source carries no lineage
+    // and the render's placement check skips a take without one.
+    const out = jobs.sourceProvenance(good({ src_kind: 'uploaded', src_raw_clip_id: null, src_in_ms: null, src_out_ms: null }));
+    expect(out).toMatchObject({ source_id: null, provenance: 'unverified', source_kind: 'uploaded' });
+    expect(jobs.sourceProvenance(good({ src_kind: 'recorded', src_raw_clip_id: null, src_in_ms: null, src_out_ms: null })))
+      .toMatchObject({ source_id: null, provenance: 'unverified', source_kind: 'recorded' });
+    expect(jobs.sourceProvenance(good({ src_kind: 'legacy', src_raw_clip_id: null, src_in_ms: null, src_out_ms: null })))
+      .toMatchObject({ source_id: null, provenance: 'unverified', source_kind: 'legacy' });
+  });
+
+  test("a source of a different clip, or a different episode, is refused", () => {
+    const other = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    expect(jobs.sourceProvenance(good({ src_raw_clip_id: other })))
+      .toMatchObject({ source_id: null, provenance: 'unverified' });
+    expect(jobs.sourceProvenance(good({ src_episode_id: other })))
+      .toMatchObject({ source_id: null, provenance: 'unverified' });
+  });
+
+  test('absent lineage is refused', () => {
+    expect(jobs.sourceProvenance(good({ src_raw_clip_id: null })))
+      .toMatchObject({ source_id: null, provenance: 'unverified' });
+  });
+
+  test('a malformed or inverted range is refused', () => {
+    for (const range of [
+      { src_in_ms: null, src_out_ms: 600000 },
+      { src_in_ms: 0, src_out_ms: null },
+      { src_in_ms: 600000, src_out_ms: 0 },
+      { src_in_ms: 500, src_out_ms: 500 },
+      { src_in_ms: -1, src_out_ms: 600000 },
+      { src_in_ms: 'nought', src_out_ms: 600000 },
+      { src_in_ms: 1.5, src_out_ms: 600000 },
+    ]) {
+      expect(jobs.sourceProvenance(good(range))).toMatchObject({ source_id: null, provenance: 'unverified' });
+    }
+  });
+
+  test('an unavailable source -- soft-deleted, or no row at all -- is refused', () => {
+    expect(jobs.sourceProvenance(good({ src_deleted_at: new Date().toISOString() })))
+      .toMatchObject({ source_id: null, provenance: 'unverified' });
+    // The left join found nothing: every source column is null.
+    expect(jobs.sourceProvenance(good({
+      src_kind: null, src_raw_clip_id: null, src_episode_id: null, src_in_ms: null, src_out_ms: null, src_duration_ms: null,
+    }))).toEqual({ source_id: null, source_kind: null, provenance: 'unverified', source_duration_ms: null });
+  });
+});

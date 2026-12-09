@@ -8,10 +8,11 @@
  * is uploaded twice and a recording is never lost on this page.
  */
 import { useRef, useState } from 'react';
-import { Mic, Square, Upload, Play, Pause, Check, RotateCcw, Trash2, SlidersHorizontal } from 'lucide-react';
+import { Mic, Square, Upload, Play, Pause, Check, RotateCcw, Trash2, SlidersHorizontal, FileAudio } from 'lucide-react';
 import useVoiceRecorder from '../../hooks/useVoiceRecorder';
 import { voiceStudioApi, explainError } from '../../lib/voiceStudioApi';
 import useTakeSave from '../../hooks/useTakeSave';
+import { takeableSource, suggestedTrim } from '../../lib/voiceFootageApi';
 import { STATE_INFO, takeRange, formatMs } from '../../lib/voiceStudioView';
 
 const ACCEPT = '.m4a,.mp3,.wav,.webm,.ogg,.oga,.opus,.aac,.mp4,audio/*';
@@ -49,9 +50,15 @@ function StateCard({ line, onRevoke, canEdit, busy }) {
   );
 }
 
-function TrimForm({ take, approved, onSave, onCancel, busy }) {
+function TrimForm({ take, approved, onSave, onCancel, busy, suggest = null }) {
+  // A suggestion from the clip's own beat markers is offered only while the
+  // take is still the whole source, so it never quietly displaces a trim the
+  // operator has already made. It fills the fields in; it saves nothing by
+  // itself -- "Save as a new version" is still their press.
+  const untrimmed = (take.in_ms || 0) === 0 && (take.out_ms || 0) === (take.source_duration_ms || 0);
+  const start = suggest && untrimmed ? suggest : { in_ms: take.in_ms || 0, out_ms: take.out_ms || 0 };
   const [v, setV] = useState({
-    in_s: ((take.in_ms || 0) / 1000).toFixed(2), out_s: ((take.out_ms || 0) / 1000).toFixed(2),
+    in_s: ((start.in_ms || 0) / 1000).toFixed(2), out_s: ((start.out_ms || 0) / 1000).toFixed(2),
     gain_db: String(Number(take.gain_db) || 0), fade_in_ms: String(take.fade_in_ms || 0), fade_out_ms: String(take.fade_out_ms || 0),
     normalise: Boolean(take.normalise),
   });
@@ -71,6 +78,11 @@ function TrimForm({ take, approved, onSave, onCancel, busy }) {
       <label>Fade in (ms)<input type="number" step="10" min="0" max="2000" value={v.fade_in_ms} onChange={set('fade_in_ms')} /></label>
       <label>Fade out (ms)<input type="number" step="10" min="0" max="2000" value={v.fade_out_ms} onChange={set('fade_out_ms')} /></label>
       <label className="vs-check"><input type="checkbox" checked={v.normalise} onChange={set('normalise')} /> Normalise</label>
+      {suggest && untrimmed && (
+        <p className="vs-faint" data-testid="vs-trim-suggested">
+          Suggested from this clip&apos;s beat markers (beat {suggest.beat}). Check it by ear and change it as you like; nothing is saved until you press Save.
+        </p>
+      )}
       {approved && <p className="vs-warn">This take is approved. Saving a new trim or level makes that approval outdated until you approve the new version.</p>}
       <div className="vs-row">
         <button type="submit" className="vs-btn vs-btn--gold" disabled={busy}>Save as a new version</button>
@@ -81,7 +93,7 @@ function TrimForm({ take, approved, onSave, onCancel, busy }) {
   );
 }
 
-function TakeRow({ take, n, line, approvable, canEdit, audition, onApprove, onRevise, onRemove, busy }) {
+function TakeRow({ take, n, line, approvable, canEdit, audition, onApprove, onRevise, onRemove, busy, suggest = null }) {
   const [editing, setEditing] = useState(false);
   const [removing, setRemoving] = useState(false);
   const a = line.approval;
@@ -123,12 +135,12 @@ function TakeRow({ take, n, line, approvable, canEdit, audition, onApprove, onRe
           )}
         </div>
       )}
-      {editing && <TrimForm take={take} approved={isApprovedTake} busy={busy} onCancel={() => setEditing(false)} onSave={async (settings) => { if (await onRevise(take, settings)) setEditing(false); }} />}
+      {editing && <TrimForm take={take} approved={isApprovedTake} busy={busy} suggest={suggest} onCancel={() => setEditing(false)} onSave={async (settings) => { if (await onRevise(take, settings)) setEditing(false); }} />}
     </li>
   );
 }
 
-export default function LineDetail({ episodeId, line, beat, scriptRevision, canEdit, audition, onChanged, onMessage }) {
+export default function LineDetail({ episodeId, line, beat, scriptRevision, canEdit, audition, onChanged, onMessage, footage = null }) {
   const rec = useVoiceRecorder();
   const fileRef = useRef(null);
   const [requesting, setBusy] = useState(false);
@@ -138,6 +150,20 @@ export default function LineDetail({ episodeId, line, beat, scriptRevision, canE
   const busy = requesting || takes.busy;
   const approvable = line.spoken && beat.usable;
   const lineForRows = { ...line, scriptRevision };
+  // Clips of this episode whose prepared audio the server has verified as
+  // their own extracted sound. An unverified one is deliberately absent.
+  const prepared = Object.entries(footage || {})
+    .filter(([, job]) => takeableSource(job))
+    .map(([clipId, job]) => ({ clipId, job }));
+  const [chosenClip, setChosenClip] = useState('');
+  // The trim a take could start from, when it came from one of those clips
+  // and that clip's markers actually place this line's beat.
+  const suggestFor = (take) => {
+    if (take.source_kind !== 'extracted' || !take.source_id) return null;
+    const match = prepared.find((p) => String(p.job.source_id) === String(take.source_id));
+    const hint = match ? suggestedTrim(match.job, line.beat_number) : null;
+    return hint ? { ...hint, beat: line.beat_number } : null;
+  };
 
   const run = async (fn, fallback) => {
     setBusy(true);
@@ -230,6 +256,31 @@ export default function LineDetail({ episodeId, line, beat, scriptRevision, canE
               <input ref={fileRef} type="file" accept={ACCEPT} hidden onChange={onFile} data-testid="vs-file" />
             </>
           )}
+          {rec.status !== 'recording' && rec.status !== 'review' && prepared.length > 0 && (
+            <span className="vs-row" data-testid="vs-prepared">
+              <label className="vs-faint" htmlFor="vs-prepared-clip">Prepared from footage</label>
+              <select id="vs-prepared-clip" value={chosenClip} disabled={busy}
+                onChange={(e) => setChosenClip(e.target.value)} data-testid="vs-prepared-clip">
+                <option value="">Choose a clip…</option>
+                {prepared.map(({ clipId, job }) => (
+                  <option key={clipId} value={clipId}>
+                    {job.clip_label || 'Clip'}{job.beat_number ? ` · beat ${job.beat_number}` : ''}
+                  </option>
+                ))}
+              </select>
+              <button type="button" className="vs-btn" disabled={busy || !chosenClip} data-testid="vs-use-prepared"
+                onClick={() => {
+                  const match = prepared.find((p) => p.clipId === chosenClip);
+                  if (!match) return;
+                  // No kind: nothing is uploaded on this path (useTakeSave skips the
+                  // upload when a sourceId is given), and only the worker may
+                  // ever create an 'extracted' source.
+                  saveTake({ sourceId: match.job.source_id, contextHash: line.context_hash });
+                }}>
+                <FileAudio size={14} /> Use this audio
+              </button>
+            </span>
+          )}
           {rec.error && <p className="vs-warn" role="alert">{rec.error}</p>}
           {pending && !busy && (
             <span className="vs-row">
@@ -252,7 +303,7 @@ export default function LineDetail({ episodeId, line, beat, scriptRevision, canE
             <ul className="vs-takes">
               {line.takes.map((t, i) => (
                 <TakeRow key={t.id} take={t} n={i + 1} line={lineForRows} approvable={approvable} canEdit={canEdit} audition={audition}
-                  busy={busy} onApprove={approve} onRevise={revise} onRemove={remove} />
+                  busy={busy} onApprove={approve} onRevise={revise} onRemove={remove} suggest={suggestFor(t)} />
               ))}
             </ul>
           ) : <p className="vs-note">No takes yet.{canEdit && approvable ? ' Record one or upload a file.' : ''}</p>}
