@@ -284,3 +284,133 @@ describe('a whole-clip extracted take is not approved by accident', () => {
     expect(screen.queryByTestId('vs-whole-source')).toBeNull();
   });
 });
+
+// The attestation is bound to the revision it was made about (Evoni,
+// 2026-12-09): a statement about an earlier revision must not stand for a
+// later one. Confirmed bypass before the fix: tick, trim, trim back to the
+// whole source, and Approve was live with the old tick still set.
+describe('the whole-source attestation is valid only for the revision it names', () => {
+  const EX = {
+    id: 't-ex', label: null, source_kind: 'extracted', source_duration_ms: 600000,
+    gain_db: 0, fade_in_ms: 0, fade_out_ms: 0, normalise: false, association_id: 'as-t-ex',
+    beat_number: 2, line_index: 0, audio_url: 'https://bucket/t-ex.flac',
+    binding: { status: 'bound', line_index: 0 },
+  };
+  const at = (revision, inMs, outMs, over = {}) => ({
+    ...EX, revision_id: revision, revision_no: 1, in_ms: inMs, out_ms: outMs, ...over,
+  });
+
+  // The server: a saved trim becomes the take's next revision, so the page
+  // reloads into a take with a new revision_id.
+  const serveTrims = (seed) => {
+    let take = seed;
+    view = { ...baseView(), takes: [take] };
+    let n = 1;
+    vi.mocked(api.get).mockImplementation(async (url) => {
+      if (url === `${BASE}/studio`) return { data: { data: { ...baseView(), takes: [take] } } };
+      if (url === FOOTAGE) return { data: { data: footage } };
+      throw Object.assign(new Error('HTTP 404'), { response: { status: 404, data: { success: false } } });
+    });
+    vi.mocked(api.post).mockImplementation(async (url, body) => {
+      if (/\/revisions$/.test(url)) {
+        n += 1;
+        take = { ...take, revision_id: `rev-${n}`, revision_no: n, in_ms: body.in_ms, out_ms: body.out_ms };
+        return { data: { data: { revision: { id: take.revision_id } } } };
+      }
+      if (url === `${BASE}/candidates`) return { data: { data: { candidate: { id: 'c-new' }, revision: { id: 'r-new' } } } };
+      return { data: { data: {} } };
+    });
+  };
+
+  const saveTrim = async (inS, outS) => {
+    fireEvent.click(screen.getByRole('button', { name: /Trim and level/ }));
+    const form = await screen.findByTestId('vs-trim');
+    const [inp, outp] = form.querySelectorAll('input[type="number"]');
+    fireEvent.change(inp, { target: { value: String(inS) } });
+    fireEvent.change(outp, { target: { value: String(outS) } });
+    fireEvent.submit(form);
+  };
+
+  test('a whole-source take needs a current attestation, and one lets it be approved', async () => {
+    serveTrims(at('rev-1', 0, 600000));
+    renderAt('?beat=2&line=0');
+    await screen.findByTestId('vs-detail');
+    expect(screen.getByTestId('vs-approve').disabled).toBe(true);
+
+    fireEvent.click(screen.getByTestId('vs-whole-source-ack'));
+    expect(screen.getByTestId('vs-approve').disabled).toBe(false);
+    fireEvent.click(screen.getByTestId('vs-approve'));
+    await waitFor(() => expect(posted('/candidates/t-ex/approve')).toHaveLength(1));
+    // Approved for the revision that was attested, not another.
+    expect(posted('/candidates/t-ex/approve')[0][1]).toMatchObject({ candidate_revision_id: 'rev-1' });
+  });
+
+  test('saving a trim invalidates the attestation that came before it', async () => {
+    serveTrims(at('rev-1', 0, 600000));
+    renderAt('?beat=2&line=0');
+    await screen.findByTestId('vs-detail');
+    fireEvent.click(screen.getByTestId('vs-whole-source-ack'));
+    expect(screen.getByTestId('vs-approve').disabled).toBe(false);
+
+    await saveTrim(12.5, 40);
+    // The take is a range now, so the notice goes -- and the statement with it.
+    await waitFor(() => expect(screen.queryByTestId('vs-whole-source')).toBeNull());
+  });
+
+  test('returning to the full source requires a fresh attestation (the bypass)', async () => {
+    serveTrims(at('rev-1', 0, 600000));
+    renderAt('?beat=2&line=0');
+    await screen.findByTestId('vs-detail');
+    fireEvent.click(screen.getByTestId('vs-whole-source-ack'));
+
+    await saveTrim(12.5, 40);
+    await waitFor(() => expect(screen.queryByTestId('vs-whole-source')).toBeNull());
+    await saveTrim(0, 600);
+
+    const notice = await screen.findByTestId('vs-whole-source');
+    expect(notice).toBeTruthy();
+    // The old statement was about rev-1; this is a later revision.
+    expect(screen.getByTestId('vs-whole-source-ack').checked).toBe(false);
+    expect(screen.getByTestId('vs-approve').disabled).toBe(true);
+    fireEvent.click(screen.getByTestId('vs-approve'));
+    expect(posted('/candidates/t-ex/approve')).toHaveLength(0);
+  });
+
+  test('a fresh attestation on the reverted revision does release Approve', async () => {
+    serveTrims(at('rev-1', 0, 600000));
+    renderAt('?beat=2&line=0');
+    await screen.findByTestId('vs-detail');
+    fireEvent.click(screen.getByTestId('vs-whole-source-ack'));
+    await saveTrim(12.5, 40);
+    await waitFor(() => expect(screen.queryByTestId('vs-whole-source')).toBeNull());
+    await saveTrim(0, 600);
+    await screen.findByTestId('vs-whole-source');
+
+    fireEvent.click(screen.getByTestId('vs-whole-source-ack'));
+    expect(screen.getByTestId('vs-approve').disabled).toBe(false);
+    fireEvent.click(screen.getByTestId('vs-approve'));
+    await waitFor(() => expect(posted('/candidates/t-ex/approve')).toHaveLength(1));
+    expect(posted('/candidates/t-ex/approve')[0][1]).toMatchObject({ candidate_revision_id: 'rev-3' });
+  });
+
+  test('a take with no revision id cannot be attested into an approval', async () => {
+    serveTrims(at(null, 0, 600000));
+    renderAt('?beat=2&line=0');
+    await screen.findByTestId('vs-detail');
+    fireEvent.click(await screen.findByTestId('vs-whole-source-ack'));
+    // Nothing to bind the statement to, so it does not count.
+    expect(screen.getByTestId('vs-whole-source-ack').checked).toBe(false);
+    expect(screen.getByTestId('vs-approve').disabled).toBe(true);
+  });
+
+  test('uploaded and recorded takes are unaffected by any of this', async () => {
+    for (const kind of ['uploaded', 'recorded']) {
+      serveTrims(at('rev-1', 0, 600000, { source_kind: kind }));
+      const { unmount } = renderAt('?beat=2&line=0');
+      await screen.findByTestId('vs-detail');
+      expect(screen.queryByTestId('vs-whole-source')).toBeNull();
+      expect(screen.getByTestId('vs-approve').disabled).toBe(false);
+      unmount();
+    }
+  });
+});

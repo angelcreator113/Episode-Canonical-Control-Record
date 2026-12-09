@@ -96,7 +96,13 @@ function TrimForm({ take, approved, onSave, onCancel, busy, suggest = null }) {
 function TakeRow({ take, n, line, approvable, canEdit, audition, onApprove, onRevise, onRemove, busy, suggest = null }) {
   const [editing, setEditing] = useState(false);
   const [removing, setRemoving] = useState(false);
-  const [reviewed, setReviewed] = useState(false);
+  // What was attested, not whether something was: the revision id she said it
+  // about (Evoni, 2026-12-09). Held this way rather than as a boolean cleared
+  // by an effect, because the attestation is then bound to its revision by
+  // construction — there is no render in which a statement made about an
+  // earlier revision is still standing for this one, and no ordering to get
+  // right. null means nothing is attested for this take.
+  const [attested, setAttested] = useState(null);
   const a = line.approval;
   const isApprovedTake = a && a.candidate_id === take.id;
   const isCurrent = isApprovedTake && a.state === 'current' && a.candidate_revision_id === take.revision_id;
@@ -110,10 +116,22 @@ function TakeRow({ take, n, line, approvable, canEdit, audition, onApprove, onRe
   // form below, which ends the whole-source state by itself and needs no
   // statement. Only 'extracted' takes: an uploaded or recorded take was made
   // for the line, so nothing changes for those.
+  //
+  // What this is NOT (Evoni, 2026-12-09): an ATTESTATION, not proof. Nothing
+  // here observes playback, and saving a trim establishes no more about what
+  // was heard than the checkbox does. It does not enforce listening, does not
+  // check that the range holds only this line's words, and says nothing about
+  // audio/video synchronisation. Its one guarantee is mechanical: a take that
+  // is still the whole prepared clip cannot be approved on a single click.
+  // Do not read it as anything more, and do not add playback tracking here.
   const wholeSource = take.source_kind === 'extracted'
     && Number(take.source_duration_ms) > 0
     && (take.in_ms || 0) === 0
     && (take.out_ms || 0) === Number(take.source_duration_ms);
+  // Only a statement made about THIS revision counts. Saving a trim makes a
+  // new revision, so the old statement stops counting by itself — including
+  // when the trim goes back to the whole source, which needs a fresh one.
+  const attestedNow = attested != null && take.revision_id != null && attested === take.revision_id;
   const kind = { recorded: 'recorded', uploaded: 'uploaded', legacy: 'old clip', extracted: 'from a take' }[take.source_kind] || take.source_kind;
   return (
     <li className={`vs-take${isApprovedTake ? ' vs-take--approved' : ''}`} data-testid={`vs-take-${take.id}`}>
@@ -137,7 +155,8 @@ function TakeRow({ take, n, line, approvable, canEdit, audition, onApprove, onRe
           <br />
           Play it, then set In and Out under <em>Trim and level</em> so only this line&apos;s words are inside the range. Saving a trim clears this notice.
           <label className="vs-check">
-            <input type="checkbox" checked={reviewed} disabled={busy} onChange={(e) => setReviewed(e.target.checked)} data-testid="vs-whole-source-ack" />
+            <input type="checkbox" checked={attestedNow} disabled={busy}
+              onChange={(e) => setAttested(e.target.checked ? take.revision_id : null)} data-testid="vs-whole-source-ack" />
             {' '}I listened to this range and it is this line&apos;s words only.
           </label>
         </div>
@@ -145,7 +164,7 @@ function TakeRow({ take, n, line, approvable, canEdit, audition, onApprove, onRe
       {canEdit && (
         <div className="vs-row">
           {approvable && !isCurrent && (
-            <button type="button" className="vs-btn vs-btn--gold" disabled={busy || !take.revision_id || (wholeSource && !reviewed)} onClick={() => onApprove(take)} data-testid="vs-approve">
+            <button type="button" className="vs-btn vs-btn--gold" disabled={busy || !take.revision_id || (wholeSource && !attestedNow)} onClick={() => onApprove(take)} data-testid="vs-approve">
               {isApprovedTake ? 'Approve this version' : a ? 'Approve instead' : 'Approve'}
             </button>
           )}
