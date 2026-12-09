@@ -7148,3 +7148,89 @@ anything is written; the browser sign-in is the operator's to confirm.
 
 Nothing has been executed. No gate enabled, no scene clip, the §28 placement
 untouched. Phase 1C remains **NO-GO**.
+
+### 48.10 The seventh window, attempt 1: stopped at the credential precheck (2026-12-09)
+
+The window ran and **stopped before anything was written**. The early ADMIN
+credential precheck (added under "E1 Token Precheck and Artifact
+Preservation", 2026-12-08, and the control the fourth window's sign-in failure
+bought) refused the pasted token:
+
+```
+   GET /shows                      -> 401 AUTH_INVALID_TOKEN
+       requireAuth ONLY: acceptance by the verifier, NOT ADMIN membership
+   GET /admin/rate-limit-refusals -> 401 AUTH_INVALID_TOKEN
+       requireAuth + authorize(['ADMIN']): the authorization decision
+  CREDENTIAL PRECHECK REFUSED
+```
+
+**Both** probes returned `401 AUTH_INVALID_TOKEN`, which is the verifier
+rejecting the token, not `authorize(['ADMIN'])` refusing it: a valid non-ADMIN
+token gives 200 on `/shows` and 403 on `/admin/rate-limit-refusals`. So the
+verdict is on the credential alone. Token length 1155, held in memory only,
+never echoed, never logged, and gone when the process ended. The stop is
+*before* the `try`/`finally`, so no restoration was owed and none ran.
+
+**Not performed:** no wrapper file, no timer armed, no `dev.env` change, no
+API restart, no gate opened, no scene clip, no change to the §28 placement.
+
+#### What this attempt nevertheless measured
+
+The whole read-only preflight ran first, and it is evidence:
+
+| measurement | value |
+|---|---|
+| installed revision on the box | `5cb756789dad23383dd8001dc4ec8132340bd0b2` — the pin every §48 source citation was checked against |
+| `episode-api` | `online`, restarts **41** — the §47 figure, unchanged; no unexplained restart |
+| `episode-worker` | `online`, restarts 1; voice worker online 0, log says disabled |
+| `dev.env` | 19 lines, `ubuntu:ubuntu|600`, fingerprint `f4840e3b…58612` — the baseline |
+| `app.env` | both gate flags absent |
+| both gates, before | `404 VOICE_STUDIO_OFF`, `404 EPISODE_EDIT_OFF`, 401 guard 401 |
+| `.w6`-freed names | `BACKUP-NEW|no`, `FAILSAFE-NEW|no`; both retained artefacts present — her "before execution" item 4, confirmed on the box |
+| three payload hashes | `093bbd27…5054`, `53e8760c…6ac4`, `7b0f5742…c0e17` all VERIFIED, all differing from the three originals |
+
+**And v11's inverted preflight passed on its first outing**, which is the part
+that had never been exercised against the real fixture:
+
+```
+S4 existing dialogue placements for beat 1 line 0: 1
+S4 all live dialogue placements on this episode: 1
+S4 the live placement id: f56e0518-9d86-40a1-8239-e3509dbe08fb
+S4 the live placement anchor: beat_start|1|0
+S4 live scene clips on this episode: 0
+S4 live scene clips on beat 1: 0
+S5 edit_revision: 1
+```
+
+One further measurement closes the one assumption §48.2 flagged. S3 reports
+the source asset's duration:
+
+```
+S3 source asset:
+   2f7450bb-b051-4fd0-95c8-c130b9facf15 72ec9529…ebf9 3000
+```
+
+**3000 ms exactly.** So the dialogue event ends at 3000 and the authorized
+clip is 3000 long, and `dialogue_beyond_edit` clears on `d.end > duration`
+being `3000 > 3000` = false. That had been taken from §38.2's recorded
+`to_ms`; it is now measured from the asset row as well. A6's belt-and-braces
+check (`to_ms -gt $CLIP_MS` stops the window *before* the write) therefore has
+nothing to fire on, which is the outcome it was written for.
+
+#### The remedy
+
+A current ADMIN **access** token, minted immediately before the paste. The
+browser keeps it in `localStorage.authToken` and renews it with
+`POST /api/v1/auth/refresh` using `localStorage.refreshToken`
+(`frontend/src/utils/authSession.js:36-65`, `src/routes/auth.js:202-226`; both
+verified unchanged against the pin). The response contract is exactly
+`{ accessToken, expiresIn, tokenType }` — never an id token, and the refresh
+token does not rotate, so one refresh costs nothing.
+
+Minting it in the signed-in dev tab's own console removes two failure classes
+at once: it cannot be stale, and it cannot be a token from another origin or
+another user pool, which would present as this same `AUTH_INVALID_TOKEN`.
+
+The arming is still valid (`$AUTH_DATE` `2026-12-09`), the armed hash is
+unchanged, and everything this attempt did was read-only, so the window is
+simply re-run. Phase 1C remains **NO-GO**.
