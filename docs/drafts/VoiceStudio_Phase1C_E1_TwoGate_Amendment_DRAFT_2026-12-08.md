@@ -6372,3 +6372,155 @@ Unchanged from §42.8. `RELOCATION_AUTHORIZED = $false`, no date, no note.
 `PROBE-preflight-v6.ps1` retired. No relocation, no seventh window, no gate,
 no scene-clip write, no deletion of any artefact. Phase 1C remains NO-GO
 pending audible playback and safe restoration.
+
+---
+
+## §44 — `PROBE-LISTED` made an enforced precondition
+
+Authorization: "Prime Studios — §43 Accepted, Final .w6 Safety Correction",
+Evoni, 2026-12-09, accepting §43 at `d45366489`. One focused offline
+correction. **No SSM execution, no relocation, no gate, no scene-clip POST,
+no seventh window, no application-code change, no deployment.**
+
+### §44.1 The correction: 18 lines, two of them load-bearing
+
+§42.5 found the defect: the existing read-only timer response emits
+`PROBE-LISTED` at the end of the STEP 2 payload, and **no condition read it**,
+so a pending probe timer would not have stopped the rename. The measurement
+was advisory.
+
+Two additions, using the script's existing `Grab1`, `Measured`, `Yn` and
+`Cond` helpers and the existing read-only response:
+
+```powershell
+$probeListed = Grab1 $r.Out 'PROBE-LISTED\|([^\r\n]*)'
+```
+
+```powershell
+Cond 'no d5b-e1-probe timer is listed' `
+       (Yn ((Measured $probeListed) -and (([string]$probeListed).Trim() -cmatch '^\d+$')) `
+           (([string]$probeListed).Trim() -ceq '0')) `
+       "listed: '$probeListed'"
+```
+
+**Why the capture takes the whole field.** The obvious spelling,
+`PROBE-LISTED\|(\d+)`, would have matched the leading digit of `0junk` and
+passed it as zero — a malformed value read as the safe one, which is the
+failure direction that matters. Captured whole, a non-numeric value is
+malformed, and malformed fails closed.
+
+**Why validity is `Yn`'s first argument.** A missing or non-numeric value is
+`NOT CONFIRMED`, not `FAIL`. The run stops either way — the existing gate
+treats every verdict but `PASS` the same — but the verdict then says whether
+the measurement was absent or whether a timer was genuinely listed. That
+distinction is the one §39's C16 and §40's C17 were corrected for.
+
+**Why this is enforcement and not advice.** The condition is registered
+before the existing gate, which is unchanged:
+
+```powershell
+$bad = @($cond | Where-Object { $_.V -cne 'PASS' })
+if ($bad.Count -gt 0) { ... exit 3 }
+```
+
+`exit 3` precedes the construction of the `$MOVE` payload, so neither artefact
+can be renamed unless the probe-timer count was read and read as zero.
+
+Nothing else changed: the `$READ` and `$MOVE` payloads are byte-identical
+(hashes below), as are the four rename paths, the two retained Stage A paths,
+`$MV_OK`, the recorded `dev.env` fingerprint and installed revision, the
+metadata and hash checks, `TimerQuiet` and both its conditions, the sixteen
+path assertions, STEP 4's independent confirmation and the recovery
+behaviour.
+
+### §44.2 Verification, her six items
+
+**1. PowerShell 5.1 parsing — owed to the laptop.** No PowerShell in this
+container. The command is handed over; the result is **NOT VERIFIED** until it
+is pasted.
+
+**2. The existing relocation offline checks, re-run:**
+
+```
+test-relocate-guard.py      CHECKS: 84   FAILURES: 0
+test-probe-interlock.py     FAILURES: 0
+test-fixture-guard.py       FAILURES: 0
+test-playback-mutations.py  CAUGHT: 12   MISSED: 0   of 12
+test-clear-payload.sh       passed 20, failed 0
+```
+
+**3. `PROBE-LISTED` = 0, nonzero, missing and malformed.** Eleven controls,
+fed to the pattern read out of the script's own source, through a faithful
+re-implementation of `Grab1` + `Yn`:
+
+```
+PASS           zero: no probe timer listed
+FAIL           nonzero: one probe timer listed            (no rename)
+FAIL           nonzero: two probe timers listed           (no rename)
+NOT CONFIRMED  missing: the line is absent entirely       (no rename)
+NOT CONFIRMED  missing: the field is empty                (no rename)
+NOT CONFIRMED  missing: the field is whitespace           (no rename)
+NOT CONFIRMED  malformed: a word                          (no rename)
+NOT CONFIRMED  malformed: an error message                (no rename)
+NOT CONFIRMED  malformed: a digit with trailing junk      (no rename)
+NOT CONFIRMED  malformed: negative                        (no rename)
+FAIL           malformed: a leading-zero count            (no rename)
+ok    only the measured-zero case permits the rename
+```
+
+The last line is the assertion that matters: of eleven inputs, exactly one
+permits the rename. Plus nine structure checks — the capture is whole-field
+and not `(\d+)`, the payload still emits the value, the condition tests both
+numeric and zero, validity is `Yn`'s first argument, the condition is
+registered before the gate, and the gate still precedes `$MOVE`.
+
+**4. The disarmed script cannot reach SSM.** The reachability and decision
+families re-ran unchanged on the corrected file:
+
+```
+ok    $RELOCATION_AUTHORIZED is committed as $false
+ok    AssertArmed is the FIRST statement of Ssm
+ok    the guard runs before the interlock
+ok    the guard runs before the temp-file write
+ok    the guard runs before the first aws invocation
+ok    every aws invocation is inside Ssm
+ok    the file AS COMMITTED refuses
+15 negative controls refused, 2 positive controls permitted
+```
+
+**5. The new file hash and revision:**
+
+| | |
+|---|---|
+| git blob | `3f8faaa4cd505b614b605fd9440da2a1c888ecf3` |
+| sha256, LF | `CDB77966253E566CECDC0C16C07B4CD077A456D250C6DC86775F704132FAB544` |
+| sha256, CRLF | `7DA3BAE83CEBBF3B5CBB3B630448C53BCCE9E036E3B387DBB3C12FBE46C702E2` |
+| lines | 921 (was 903) |
+| `$READ` payload | `90854ce4f2e6e1edcacace84490be59168efb6f3e9eb5379b055f23426651a02` — unchanged |
+| `$MOVE` payload | `34d137a59ec6d4d70144a1e8af675fa374db920ff1bf3a9bf0ad1694230eedff` — unchanged |
+
+**6. The earlier evidence is retired.** §43.1's `PARSE: OK` and its hashes
+(blob `757467713046…`, LF `0C5B92FC…BEB2`, CRLF `10F0D68F…A597`, 903 lines)
+describe a file that no longer exists in the tree. **They are retired and must
+not be cited for the current file.** §43.1 predicted exactly this; the parse
+must be measured again against blob `3f8faaa4cd50…`.
+
+### §44.3 Her presentation instruction, recorded
+
+"Do not put script-internal PowerShell expressions into user-facing shell
+command blocks." Noted and in force. §42.5 presented a `Cond` line in a
+shell-style fence; it was pasted at a prompt and failed with
+command-not-found (§43.2). From here, script-internal expressions appear only
+as `powershell`-labelled source, never as a command to run, and only real
+commands go in a runnable block.
+
+### §44.4 State
+
+`RELOCATION_AUTHORIZED = $false`, no date, no note.
+`AUTHORIZED_TO_RUN = $false`. `FIXTURE_AUTHORIZED` disarmed.
+`PROBE-preflight-v6.ps1` retired. No relocation executed, no seventh window,
+no gate enablement, no scene-clip write, no Save Draft, no E2, no voice or AI
+generation, no deployment, no artefact deleted. The §28 placement untouched.
+Phase 1C remains NO-GO.
+
+**One open item from this turn:** the parse check on the corrected file.

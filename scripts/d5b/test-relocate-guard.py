@@ -321,6 +321,100 @@ check("the file still refuses to re-arm the E1 window",
       "the closing statement about the E1 window is gone")
 check("ascii only", all(ord(c) < 128 for c in RAW), "a non-ascii character is present")
 
+# ---------------------------------------------------------------------------
+# PROBE-LISTED as an enforced precondition.
+#
+# Evoni, "section 43 Accepted, Final .w6 Safety Correction" (2026-12-09):
+# numeric and equal to zero before either artefact can be renamed; missing,
+# malformed or nonzero must fail closed.
+#
+# Two halves again, because neither alone is enough. The structure half shows
+# the condition exists, is read from the existing response and sits ahead of
+# the gate that stops the run. The decision half feeds the real pattern real
+# transcripts, including the one that motivated capturing the whole field.
+# ---------------------------------------------------------------------------
+print("  -- PROBE-LISTED is enforced, not merely reported")
+
+m = re.search(r"\$probeListed = Grab1 \$r\.Out '([^']+)'", CODE)
+PROBE_RE = m.group(1) if m else None
+check("the probe-timer count is captured from the STEP 2 response",
+      PROBE_RE is not None, "no $probeListed = Grab1 ... assignment found")
+check("the capture takes the WHOLE field, not a leading run of digits",
+      PROBE_RE == r"PROBE-LISTED\|([^\r\n]*)",
+      "the pattern is %r -- with '(\\d+)' the value '0junk' would pass as zero"
+      % (PROBE_RE,))
+check("the existing read-only timer response still emits PROBE-LISTED",
+      "PROBE-LISTED|" in (herestring("READ") or ""),
+      "the payload no longer emits it, so the condition would never be measured")
+
+COND = None
+mc = re.search(r"(?s)Cond 'no d5b-e1-probe timer is listed'.*?\n(?=Cond |\n)", CODE)
+if mc:
+    COND = mc.group(0)
+check("a Cond reads it", COND is not None, "no such Cond in the file")
+if COND:
+    check("the condition requires the value to be numeric",
+          "-cmatch '^\\d+$'" in COND, "no numeric test in the condition")
+    check("the condition requires the value to be zero",
+          "-ceq '0'" in COND, "no zero test in the condition")
+    check("validity is the FIRST argument of Yn, so a bad value is NOT CONFIRMED",
+          COND.index("Measured $probeListed") < COND.index("-ceq '0'"),
+          "the zero test is evaluated as the validity argument")
+
+# The gate: every condition is checked, and anything but PASS exits before the
+# rename payload is built. Without this the condition would be advisory.
+check("any non-PASS condition exits before STEP 3",
+      "$bad = @($cond | Where-Object { $_.V -cne 'PASS' })" in CODE
+      and "exit 3" in CODE
+      and CODE.index("exit 3") < CODE.index("$MOVE = @'"),
+      "the gate no longer precedes the rename payload")
+check("the probe condition is registered before that gate",
+      COND is not None and CODE.index(COND) < CODE.index("exit 3"),
+      "the condition is added after the gate has already run")
+
+
+def probe_verdict(transcript):
+    """TimerQuiet's siblings: Grab1 then Yn, re-implemented from the real
+    pattern. Returns 'PASS', 'FAIL' or 'NOT CONFIRMED' exactly as the script
+    would, and only 'PASS' permits the rename."""
+    mm = re.search(PROBE_RE.replace(r"\|", r"\|"), transcript)
+    v = mm.group(1) if mm else None
+    measured = v is not None and str(v).strip() != ""
+    valid = measured and re.match(r"^\d+$", str(v).strip()) is not None
+    if not valid:
+        return "NOT CONFIRMED"
+    return "PASS" if str(v).strip() == "0" else "FAIL"
+
+
+OTHER = "DEVENV-FP|" + "f" * 64 + "\nREVISION|" + "a" * 40 + "\n"
+
+CASES = [
+    ("zero: no probe timer listed", OTHER + "PROBE-LISTED|0\n", "PASS"),
+    ("nonzero: one probe timer listed", OTHER + "PROBE-LISTED|1\n", "FAIL"),
+    ("nonzero: two probe timers listed", OTHER + "PROBE-LISTED|2\n", "FAIL"),
+    ("missing: the line is absent entirely", OTHER, "NOT CONFIRMED"),
+    ("missing: the field is empty", OTHER + "PROBE-LISTED|\n", "NOT CONFIRMED"),
+    ("missing: the field is whitespace", OTHER + "PROBE-LISTED|   \n", "NOT CONFIRMED"),
+    ("malformed: a word", OTHER + "PROBE-LISTED|abc\n", "NOT CONFIRMED"),
+    ("malformed: an error message", OTHER + "PROBE-LISTED|ERROR: unit not loaded\n", "NOT CONFIRMED"),
+    ("malformed: a digit with trailing junk ('0junk')", OTHER + "PROBE-LISTED|0junk\n", "NOT CONFIRMED"),
+    ("malformed: negative", OTHER + "PROBE-LISTED|-1\n", "NOT CONFIRMED"),
+    ("malformed: a leading-zero count", OTHER + "PROBE-LISTED|01\n", "FAIL"),
+]
+
+for name, transcript, want in CASES:
+    got = probe_verdict(transcript)
+    renames = got == "PASS"
+    if got == want:
+        print("     %-14s %s%s" % (got, name, "" if renames else "   (no rename)"))
+        oks.append("probe verdict: %s" % name)
+    else:
+        bad("probe verdict: %s" % name, "expected %s, got %s" % (want, got))
+
+check("only the measured-zero case permits the rename",
+      sum(1 for _, tr, _ in CASES if probe_verdict(tr) == "PASS") == 1,
+      "more than one case would have permitted it")
+
 print("\nCHECKS: %d" % len(oks))
 print("FAILURES: %d" % len(fails))
 for f in fails:

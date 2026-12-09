@@ -568,6 +568,17 @@ $bMeta  = Grab1 $r.Out 'SRC-B-META\|([^\r\n]+)'
 $fMeta  = Grab1 $r.Out 'SRC-F2-META\|([^\r\n]+)'
 $fSha   = Grab1 $r.Out 'SRC-F2-SHA\|([0-9a-f]{64}|absent)'
 $rev    = Grab1 $r.Out 'REVISION\|([0-9a-f]{40})'
+# The probe timers, captured so they can GATE the rename and not merely be
+# reported (Evoni, "section 43 Accepted, Final .w6 Safety Correction",
+# 2026-12-09). Draft section 42.5 found PROBE-LISTED printed by the existing
+# read-only timer response at the end of the STEP 2 payload with no condition
+# reading it, so a pending probe timer would not have stopped the run.
+#
+# The WHOLE field is captured, not a leading run of digits: with '(\d+)' the
+# value '0junk' would have matched '0' and passed as zero. Captured whole, it
+# is malformed, and malformed fails closed. Missing, malformed and nonzero all
+# reach the same place -- any verdict but PASS exits 3 before STEP 3.
+$probeListed = Grab1 $r.Out 'PROBE-LISTED\|([^\r\n]*)'
 $w1B    = Grab1 $r.Out 'W1-B-EXISTS\|(\w+)';   $w1F = Grab1 $r.Out 'W1-F-EXISTS\|(\w+)'
 $w1BSha = Grab1 $r.Out 'W1-B-SHA\|([0-9a-f]{64}|absent)'
 $w1FSha = Grab1 $r.Out 'W1-F-SHA\|([0-9a-f]{64}|absent)'
@@ -651,6 +662,13 @@ $tq = TimerQuiet 'TWOGATE' $r.Out
 $rq = TimerQuiet 'RETAINED' $r.Out
 Cond 'two-gate timer inactive, nothing pending' $tq ''
 Cond 'retained one-gate timer inactive, nothing pending' $rq ''
+# Numeric AND zero. The first argument of Yn is the measurement's validity, so
+# a non-numeric or absent value is NOT CONFIRMED rather than FAIL: the run
+# stops either way, and the verdict says which it was.
+Cond 'no d5b-e1-probe timer is listed' `
+       (Yn ((Measured $probeListed) -and (([string]$probeListed).Trim() -cmatch '^\d+$')) `
+           (([string]$probeListed).Trim() -ceq '0')) `
+       "listed: '$probeListed'"
 Cond 'both retained Stage A artefacts preserved' (Yn ((Measured $retB) -and (Measured $retF)) (($retB -ceq 'yes') -and ($retF -ceq 'yes'))) `
        "backup $retB, failsafe $retF"
 Cond 'both rename sources exist' (Yn ((Measured $srcB) -and (Measured $srcF)) (($srcB -ceq 'yes') -and ($srcF -ceq 'yes'))) `
