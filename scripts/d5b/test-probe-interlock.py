@@ -137,6 +137,10 @@ BAD_VERBS = {
 # register. They are immutable history and are not corrected in place: their
 # defects are written up instead, and the successor script carries the fix.
 SUPERSEDED = {
+    "PROBE-playable-episode-v3.ps1":
+        "run 2026-12-09, recorded in draft section 33; it measured ANY-CLIPS=0"
+        " (no live scene clip anywhere in the deployment), EP-BOTH=0,"
+        " EP-CLIPS-ONLY=0 and OWN-SETS=0, closing options A, B and C",
     "PROBE-sceneasset-v1.ps1":
         "run 2026-12-09, recorded in draft section 31; its two defects (the"
         " generation_status enum coalesced with a string, and the no-row case"

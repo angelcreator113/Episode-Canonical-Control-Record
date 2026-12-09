@@ -4052,3 +4052,124 @@ nothing to ask.
 
 Nothing was placed, linked, uploaded or deployed. `.w6` remains prepared and unauthorized.
 `AUTHORIZED_TO_RUN = $false`.
+
+## §33 No scene clip exists anywhere. One path remains, and it is cheaper than §32.4 said.
+
+`PROBE-playable-episode-v3.ps1`, run by Evoni on the laptop, 2026-12-09.
+`Status=Success ResponseCode=0`, `PROBE3-DONE` reached. Nothing was written. The §28
+placement is confirmed live, `created_at` still `2026-12-08 23:06:53`.
+
+### §33.1 The measurement
+
+```
+ANY-CLIPS|0              EP-BOTH|0            OWN-SHOW|7ddd08ce-...
+ANY-PLACE|1              EP-CLIPS-ONLY|0      OWN-SETS|0        NULL-SHOW-SETS|0
+```
+
+**No episode in this database holds a single live scene clip.** Not one, anywhere. And there
+is exactly **one** live dialogue placement in the whole deployment: ours.
+
+Options A, B and C of §32.4 are therefore all closed at once:
+
+- **A** (an episode holding both) — `EP-BOTH = 0`. No episode can be played without a write.
+- **B** (an episode with a clock, needing one placement) — `EP-CLIPS-ONLY = 0`. There is no
+  clock anywhere to borrow.
+- **C** (a still on a set already in scope) — closed harder than expected. `OWN-SETS = 0`:
+  show `7ddd08ce` has **no scene sets at all**, so this is not "a set needs a still" but
+  "there is no set". `NULL-SHOW-SETS = 0` closes the show-less fallback too.
+
+A second fact falls out of `ANY-CLIPS = 0` and is worth recording in its own right:
+**`placeSceneClip` has never run against real data on this deployment.** The scene lane of
+the Timeline Editor has never been used here. Whatever window places the first clip will be
+exercising that route for the first time in production, and that is a risk of its own, named
+in §33.4.
+
+### §33.2 A correction: §32.4 overstated what option D costs
+
+§32.4 listed D as "create a set, an angle and a still — the scene generation pipeline, with
+its AI image cost. Largest." **That is wrong for the path that matters**, and the error was
+mine: I read the generation routes and not the upload route beside them.
+
+`POST /scene-sets/:id/angles/:angleId/upload` (`sceneSetRoutes.js:1921`) is
+`requireAuth + authorize(['ADMIN'])` and — unlike every `generate-*`, `regenerate`,
+`analyze` and `auto-refine` route in that file — carries **no `aiRateLimiter`**. It takes a
+multipart image, does one S3 `PutObject`, and sets:
+
+```js
+await angle.update({ still_image_url: imageUrl, generation_status: 'complete' });
+```
+
+So a still can be **uploaded**, not generated. There is no AI call, no model, no token spend
+and nothing for `aiCostTracker` to gate. The picture is irrelevant to an audio test: what
+`sceneSource` checks is that `still_image_url` is not null, and what `beatTimeline` reads is
+`duration_ms` off the clip row. Any small image satisfies both.
+
+### §33.3 The one remaining path, concretely
+
+Not authorized, not taken, and each step would need its own yes. Written out so the cost is
+visible rather than estimated.
+
+| | Route | Body / effect |
+| --- | --- | --- |
+| 1 | `POST /api/v1/scene-sets` | `{ name, scene_type, show_id: '7ddd08ce-...', episode_ids: ['addd05f8-...'] }`. `name` and `scene_type` are required; `scene_type` is one of `HOME_BASE`, `CLOSET`, `EVENT_LOCATION`, `TRANSITION`, `OTHER` (`sceneSetRoutes.js:162`). `episode_ids` is ADMIN-only (403 `AUTH_GROUP_REQUIRED` otherwise) and **links the set to the episode in the same call**, so the separate `PUT /locations` of §31.6 is not needed. |
+| 2 | `POST /api/v1/scene-sets/:id/angles` | `{ angle_name, angle_label }`, both required. ADMIN. No AI. |
+| 3 | `POST /api/v1/scene-sets/:id/angles/:angleId/upload` | one small image, multipart. ADMIN. One S3 `PutObject`; sets `still_image_url` and `generation_status: 'complete'`. **No AI.** |
+| 4 | `POST /api/v1/episodes/addd05f8-.../edit/scene-clips` | `{ beat_number: 1, source_kind: 'angle_still', source_id: <the angle>, duration_ms: 3000 }`, `If-Match: 1`. **Inside a window** — this is the only step behind `EPISODE_EDIT`. |
+| 5 | — | Play, confirm audible, restore both gates per §25 and §26.5. |
+
+Steps 1–3 need **no window**: they are on the scene-sets router, not behind `EPISODE_EDIT`.
+Only step 4 does.
+
+**Rollback**, all through authorized ADMIN routes:
+
+```
+DELETE /api/v1/episodes/addd05f8-.../edit/scene-clips/<clip id>   (soft delete, §30.8)
+DELETE /api/v1/scene-sets/:id/episodes/addd05f8-...               (sceneSetRoutes.js:2930)
+DELETE /api/v1/scene-sets/:id/angles/:angleId                     (sceneSetRoutes.js:1902)
+DELETE /api/v1/scene-sets/:id                                     (sceneSetRoutes.js:1027)
+```
+
+One thing does **not** roll back: the uploaded S3 object. Deleting an S3 object is gated
+under F-Tools-5 §4 and would need its own named yes; a single orphaned dev image is the
+cheapest possible residue and is better left than argued about. It should be recorded, not
+quietly ignored.
+
+### §33.4 Risks, stated before the proposal is weighed
+
+| Risk | Assessment |
+| --- | --- |
+| **the scene-clip route has never run here** | `ANY-CLIPS = 0`. Step 4 would be its first real use on this deployment. The window must expect a route failure as a normal outcome, not as evidence that playback is impossible — that is precisely the mistake the sixth window made (§28). |
+| four new production rows | A set, an angle, a link and a clip, on an episode and a show whose purpose is synthetic. All four reversible. |
+| one S3 object | Not reversible without a gated action. |
+| the approved take | Untouched throughout. Nothing in steps 1–4 writes `timeline_items`, and the unique index is not involved (§30.7). |
+| the edit revision | 1 → 2 on step 4, and 2 → 3 on its rollback. Revisions do not go backwards; that is expected. |
+| the gates | Step 4 needs a seventh window, with every restoration risk of §25 and §26.5 unchanged. |
+
+### §33.5 The alternative worth naming
+
+The §30 suite already proves the playback chain against the shipped modules — the mix keeps
+the event, the transport starts, the playhead crosses the interval, the approved URL reaches
+an audio element at the right level and time — with twelve mutations all caught. What it does
+not prove is that a human **heard** it in a browser.
+
+That last step could also be taken against a local instance rather than the deployed box: the
+laptop runs the repo, and a seeded local edit would let the audio be heard in a real browser
+with **zero** production writes and no window. It is a weaker claim about *this deployment*,
+which is what the register exists to validate, so it is not offered as a substitute. It is
+offered as the cheaper way to separate two questions that have been fused since §29: whether
+the audio chain works at all, and whether this box's data lets it run.
+
+### §33.6 Position
+
+Phase 1C remains **NO-GO**, and the reason is now fully measured rather than inferred:
+
+- The code supports playback (§30: 36 tests, 12 caught mutations, all against the deployed
+  pin).
+- The data does not, anywhere in the deployment (§31, §32, §33.1).
+- Every reuse path is closed (A, B, C measured as zero; E and F refused on principle).
+- The one remaining path is four writes and a window, with **no AI cost** — a correction to
+  §32.4 — and one unrecoverable S3 object.
+
+Nothing was placed, linked, uploaded or deployed. `.w6` remains prepared and unauthorized.
+`AUTHORIZED_TO_RUN = $false`. The next move is Evoni's: authorize the four writes, take the
+local route of §33.5, or stop here with the offline proof on record.
