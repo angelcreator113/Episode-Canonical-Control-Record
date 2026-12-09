@@ -3145,6 +3145,30 @@ investigation, like every other measurement in this programme, runs from the Win
 
 `AUTHORIZED_TO_RUN = $false`. **Phase 1C remains NO-GO.**
 
+### §27.5 Laptop verification of all three preparations (2026-12-09)
+
+| check | result |
+|---|---|
+| `test-twogate-decisions.ps1` | **98 passed, 0 failed**, including `OP1b` rewritten and `OP1c` |
+| `test-twogate-payloads.ps1` | **80 passed, 0 failed**, `AUTHORIZED_TO_RUN : $false` |
+| `ps-parse-check.ps1` on all four scripts | `PARSE: OK` for `INVESTIGATE-rev1-v1.ps1`, `RELOCATE-w6-v1.ps1`, `E1-window-v10.ps1`, `test-twogate-decisions.ps1` |
+| `INVESTIGATE-rev1-v1.ps1` | ran read-only against the box; see §28 |
+
+**A usability trap worth recording.** `ps-parse-check.ps1` declares `param([string[]]$Path)`,
+but PowerShell's `-File` does not parse its arguments as expressions: a positional list binds
+only its first element, and a comma-separated list arrives as ONE string. Both failure modes
+were hit, two runs apart. Neither passed vacuously — the first refused the extra positional
+argument and the second reported `MISSING <the whole string>` and exited non-zero, which is
+the behaviour §24 relied on when a file was absent. Several files at once need `-Command`:
+
+```
+powershell -ExecutionPolicy Bypass -Command "& scripts\d5b\ps-parse-check.ps1 -Path a.ps1,b.ps1"
+```
+
+`RELOCATE-w6-v1.ps1` has now parsed; before that run it was the one script in this batch that
+had never been through the real PowerShell parser, only the offline linter, which is not the
+same thing.
+
 ## §28 The placement happened. The sixth window succeeded and reported itself as a failure.
 
 The Priority 1 investigation ran from the laptop on 2026-12-09 against the development
