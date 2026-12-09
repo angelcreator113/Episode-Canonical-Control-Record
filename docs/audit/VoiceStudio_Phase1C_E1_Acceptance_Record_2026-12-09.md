@@ -296,7 +296,21 @@ Evoni's acceptance is scoped, in her words: **"E1 status: GO — VALIDATED. Broa
 
 # §10. Provenance
 
-The measurements promoted here are recorded in full, with complete console transcripts, in the working draft **`docs/drafts/VoiceStudio_Phase1C_E1_TwoGate_Amendment_DRAFT_2026-12-08.md`**, which is **retained** and not deleted, per Evoni's instruction to keep the draft and historical evidence available.
+The measurements promoted here are recorded in full, with complete console transcripts, in the working draft **`docs/drafts/VoiceStudio_Phase1C_E1_TwoGate_Amendment_DRAFT_2026-12-08.md`**. The draft is **retained and not deleted**, per Evoni's instruction to keep the draft and historical evidence available.
+
+**It is retained on the development branch and is NOT merged into `main`.** Keeping it there rather than promoting it wholesale is deliberate: the register takes the promoted record, not the working transcript. The consequence is stated plainly so no later reader is misled — **that path does not resolve on `main`**, and the draft cannot be opened from a checkout of the merged register. It is reachable only at these pinned coordinates:
+
+| Coordinate | Value |
+| --- | --- |
+| repository path | `docs/drafts/VoiceStudio_Phase1C_E1_TwoGate_Amendment_DRAFT_2026-12-08.md` |
+| branch | `claude/exciting-sagan-r17gjr` |
+| commit that last wrote the draft | **`cf4973019aa6430ad410b28a5362ae4ee2b3e59c`** — verified to contain the file at that path |
+| branch tip when this record was promoted | `149627d254aa7e3a85e67a17a1ba2f18146a0e93` — also verified to contain it |
+| the draft's content, pinned | 7364 lines, 416738 bytes, sha256 `511de405a1e15aa3a9958ec8cc7a4d967fb7bb7c7502cfd4265a1663f9f45063` |
+
+The content hash is given as well as the commit because a commit's reachability depends on its branch surviving, while the hash identifies the bytes whatever becomes of the branch. Both were verified by reading the blob out of `cf4973019` directly, not inferred from the working tree.
+
+**The sixth-window records and the `.w6` relocation remain unpromoted into this canonical audit register.** They exist only in that draft, at those coordinates. §10c states that gap and what is not being done about it here; this paragraph does not soften it. **Those missing historical promotions do not invalidate the seventh-window E1 acceptance recorded above**, because every claim here that depends on the sixth window's one product — the dialogue placement `f56e0518-…` — is independently measured in this window at `S4` (the database row), `A2` (the API read) and `A6` (field-by-field re-assertion against literals). Nothing in this record is evidenced by the draft alone.
 
 | Draft section | Content | Commit |
 | --- | --- | --- |
