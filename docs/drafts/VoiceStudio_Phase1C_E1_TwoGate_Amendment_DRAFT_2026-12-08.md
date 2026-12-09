@@ -3466,3 +3466,281 @@ Phase 1C remains **NO-GO**. Step 5 (placement) is done and measured (§28). Step
 playback) is now known to be **impossible on the fixture as it stands**, for a reason in the
 data rather than in the Editor, the gate, the approval or the signed URL. `.w6` remains
 prepared and unauthorized. `AUTHORIZED_TO_RUN = $false`.
+
+## §30 The offline playback proof, and what one scene clip would actually cost
+
+Authorized 2026-12-09, "Phase 1C Playback Blocker Decision": Priority 1 offline Vitest
+tests, Priority 2 a read-only fixture feasibility audit. No application behaviour, database
+fixture, production file or deployment was changed. The live placement
+(`f56e0518-9d86-40a1-8239-e3509dbe08fb`) was not touched. `AUTHORIZED_TO_RUN = $false`.
+
+### §30.1 The tests, and the one claim that was wrong
+
+`frontend/src/components/EpisodeEditor/previewPlayback.zeroDuration.test.js`, 36 tests, all
+passing. Every module under test is the shipped one — `editTimeline`, `editorModel`,
+`previewPlan`, `usePreviewPlayback` — each confirmed byte-identical to the deployed pin in
+§29.1. Nothing is stubbed but the clock, the frame scheduler and the audio elements, which
+`usePreviewPlayback` already takes as injected dependencies (`usePreviewPlayback.js:38-41`).
+The data is synthetic and in memory.
+
+```
+$ cd frontend && npx vitest run src/components/EpisodeEditor/previewPlayback.zeroDuration.test.js
+ ✓ src/components/EpisodeEditor/previewPlayback.zeroDuration.test.js  (36 tests) 59ms
+ Test Files  1 passed (1)
+      Tests  36 passed (36)
+```
+
+The seven authorized proofs, each measured:
+
+| | Proof | Result |
+| --- | --- | --- |
+| P1 | zero scene clips produce timeline duration 0 | all 14 beats `start === end === 0`; `buildTimeline` carries the same 0 |
+| P2 | the placement is removed from the mix at duration 0 | `mix.dialogue` is `[]`, and so are `commentary` and `audio` |
+| P3 | normal Play does not start at duration 0 | no clock, no frame queued, no playhead movement, **no audio element ever created** |
+| P4 | a 3000 ms scene clip creates a usable interval | duration 3000, beat 1 `[0, 3000)`, the clip resolving to real media |
+| P5 | the placement survives the trim when covered | one event, `0..3000`, source `0..3000`, approval and association intact |
+| P6 | the playhead advances through the interval | 1000, 2000, 2500 in whole frames, stopping exactly at 3000 |
+| P7 | the audio path receives the approved URL | one element, the approved URL, `preload: 'auto'`, played at 0 dB × 0.5 preview volume, following the clock and paused after |
+
+**One prediction in this section was wrong and is left as measured.** I wrote the findings
+test expecting 15 blocking / 1 warning to become **13** blocking / 0 warnings. It is **14**.
+Giving beat 1 a length creates a Prime coverage requirement that a zero-length beat never
+had: `coverageFindings` skips any beat where `beat.end <= beat.start`
+(`editTimeline.js:452`), so `prime_footage_missing` could not fire before and does now. One
+blocking finding is **traded, not removed**. The first half of that same assertion —
+15 blocking, 1 warning, 14 `scene_missing` on the scene-less edit — reproduces §28's measured
+header exactly, which is what establishes that this synthetic edit is the real one's shape.
+
+Two traps were found by writing the tests rather than by reasoning about them:
+
+- **A locked beat length defeats the clip.** `beatTimeline` ends a locked beat at its stored
+  length "whatever its scene clips". A beat 1 locked at 1000 ms cuts a 3000 ms clip to 1000,
+  the placement stays truncated and `dialogue_beyond_edit` keeps blocking. The locked length
+  has to be read **before** anything is placed.
+- **`prime_footage_missing` is conditional.** It is raised only where `modeOf` is not
+  `gameplay_only`, and `modeOf` defaults to `required` (`editTimeline.js:72`). Which beat 1
+  is on the real episode is a database fact, not a source fact.
+
+### §30.2 The negative controls, and the mutation harness
+
+Seven proofs that all pass on the first run are worth nothing on their own. Every proof
+carries a control that would otherwise let it pass for the wrong reason:
+
+- **NC2, the important one.** P2 must show the placement is dropped by the **trim**, not
+  because the take is unusable. So `placedDialogue` is asserted first: `problem` null, no
+  `error`, `bad_range` false, span `0..3000`, length 3000 — a perfectly good placement — and
+  `mixPlan` drops it anyway.
+- NC3 / NC4: an unplayable take, and a take reassigned to another line, are dropped **even
+  when the interval covers them**, so NC2's drop is specifically the trim.
+- NC5: the same transport plays normally at duration 3000, so P3 is not a broken hook.
+- NC6: below the take's length the placement is truncated, not dropped, and still blocks.
+- NC7a: a muted lane still loads the file but never plays it — "an element exists" is not
+  "it is audible".
+- NC7b / NC7c: a take with no signed URL is listed with its own reason and loads nothing, and
+  the missing-bucket marker gives its own sentence. "No URL" is a different fact from "not
+  entered" (§29.4), and both are checked so P7 cannot be read as proving more than it does.
+
+The mutation harness patches one line of a shipped module, runs the suite, and restores from
+git in a `finally`. It runs a **positive control first** — the unmutated tree must pass, or
+every "caught" below would be meaningless, which is exactly how `mut_w6.py` certified itself
+earlier in this programme — and ends by asserting `git status --porcelain` is empty for all
+three modules.
+
+```
+=== POSITIVE CONTROL: unmutated tree must PASS ===
+      Tests  36 passed (36)
+positive control: PASS
+
+CAUGHT  M1  beatTimeline invents a duration when there is nothing to measure
+CAUGHT  M2  trim keeps an event that starts exactly at the end of a 0-length edit
+CAUGHT  M3  the Play guard admits duration 0
+CAUGHT  M4  the clock runs past the end instead of stopping on it
+CAUGHT  M5  a sound stays active for ever once it has started
+CAUGHT  M6  eventSource invents a URL for a take that has none
+CAUGHT  M7  applySounds builds an element for a sound with no file
+CAUGHT  M8  a muted lane is played anyway
+CAUGHT  M9  dialogue_beyond_edit stops firing for a placement past the end
+CAUGHT  M10 placedDialogue ignores an unplayable take
+CAUGHT  M11 a locked beat length stops cutting its clips
+CAUGHT  M12 modeOf treats every beat as gameplay_only, so Prime is never required
+
+after restoration, git status for the three modules: ''
+CAUGHT: 12   MISSED: 0   of 12
+```
+
+M2 is the binding blocker's mutation. Its failures land where they should, and they are real
+assertion failures, not collection errors:
+
+```
+ ❯ ... > P2 the mix drops the placement at duration 0 > mix.dialogue is empty, and so is the whole mix
+ ❯ ... > P2 ... > NC2 the take is playable and the span resolves: the drop is the trim, not the take
+ ❯ ... > P2 ... > no sound is listed at any time in the window, so nothing can play
+ ❯ ... > P3 ... > no audio element is ever created, so the approved URL is never requested
+ ❯ ... > P3 ... > L bypasses the guard and still produces no sound, and the clock ends at once
+ ❯ ... > P4 one scene clip creates the interval > a 0 ms clip leaves the placement dropped
+AssertionError: expected [ { kind: 'dialogue', …(15) } ] to deeply equal []
+      Tests  6 failed | 26 passed (32)
+```
+
+The harness also refused a mutation of its own rather than reporting a false catch: M9's
+first anchor (`if (d.end > timeline.duration) {`) does not exist — the real line is
+`if (d.start < 0 || d.end > timeline.duration) {` — and the patcher stopped with
+`ANCHOR NOT UNIQUE: 0 occurrences` instead of silently passing.
+
+Neighbouring suites and the build are unaffected: `previewPlan`, `editTimeline`,
+`editorModel`, `usePreviewPlayback` and `previewPlanOverlays` give 49 passed (5 files), and
+`npx vite build` succeeds. ESLint is **not run** on `frontend/`: there is no
+`eslint.config.js` there and ESLint 9 refuses the legacy format. That is pre-existing and
+unrelated to this change.
+
+### §30.3 Playback with one scene clip is feasible
+
+Yes, subject to two database facts named in §30.5. All four §29 questions reverse: Play
+starts, the playhead crosses `[0, 3000)`, the approved take's signed URL reaches an audio
+element, and it plays at its level — with **no scene picture required**, because
+`beatTimeline` reads `duration_ms` off the clip row and never resolves the source.
+
+### §30.4 The minimum fixture change, measured from the route
+
+The one authorized path is `POST /api/v1/episodes/:id/edit/scene-clips`
+(`episodeEditRoutes.js:122`), `requireAuth + authorize(['ADMIN'])`, behind the `EPISODE_EDIT`
+gate (`episodeEditRoutes.js:57`), `If-Match` the current edit revision. It calls
+`placeSceneClip` → `sceneSource` (`episodeEditService.js:705-730, 749-782`).
+
+For `source_kind: 'angle_still'` the route requires **all** of:
+
+| Precondition | Failure |
+| --- | --- |
+| the angle exists, `deleted_at` null | 404 `NOT_FOUND` |
+| its scene set's `deleted_at` null | 404 `NOT_FOUND` |
+| a **live** `scene_set_episodes` row links that set to **this** episode | 409 `ANGLE_NOT_LINKED` |
+| the angle's `still_image_url` is not null | 409 `NO_STILL` |
+
+and the minimum body is exactly:
+
+```
+{ beat_number: 1, source_kind: 'angle_still', source_id: <scene_angles.id>, duration_ms: <take length> }
+```
+
+`duration_ms` is **required** for a still: there is no source range to derive it from
+(`episodeEditService.js:757`). `source_in_ms` and `source_out_ms` are **refused** for a still
+(400 `BAD_RANGE`, `sceneRange` line 734). `position` and `index` are optional; omitted, the
+clip goes last in the beat.
+
+`angle_still` is the smallest of the three kinds by some distance. `angle_video` needs
+`probeAngleVideo`, which needs ffprobe on the box — **PRE-1 is still open**. `raw_clip`
+needs a Lala or guest take on this episode with a measured length.
+
+### §30.5 What only the database can answer, and the probe that asks it
+
+`scripts/d5b/PROBE-sceneasset-v1.ps1` (502 lines, SELECT-only, one SSM payload, 26
+statements, every one a `SELECT`). It is **prepared, not run**: this session has no working
+AWS credentials.
+
+It answers: whether any scene set is linked to this episode; which angles pass all four
+preconditions; the `angle_video` and `raw_clip` alternatives; **beat 1's locked length and
+`prime_mode`** (the two traps of §30.1); the take's own length, measured as `placedDialogue`
+measures it rather than assumed to be 3000; the live column list of `episode_scene_clips`;
+the current edit revision a placement would send as `If-Match`; and that the §28 placement is
+still the one live row, with its `created_at` unchanged.
+
+It reuses the §27 interlock verbatim — every `q` invocation counted, each required to be
+double-quoted, each statement required to start with `SELECT` or `WITH`, the shell judged
+separately with the SQL blanked out. `check_probe.py` re-implements that interlock in Python
+and runs the script's real payload through it, behind **ten negative controls that must each
+be refused**:
+
+```
+=== negative controls (each MUST be refused) ===
+  refused      a single-quoted q call the old counter could not see  ->  25 q-invocations but 24 double-quoted statements
+  refused      an INSERT inside a double-quoted statement  ->  statement 1 does not begin with SELECT or WITH
+  refused      a statement that does not start with SELECT or WITH  ->  TABLE episode_scene_clips
+  refused      a DELETE FROM  ->  statement 25 does not begin with SELECT or WITH
+  refused      a FOR UPDATE lock  ->  statement 25 matches forbidden SQL \bUPDATE\b
+  refused      a shell redirection that writes a file  ->  shell matches forbidden >\s*/
+  refused      a pm2 restart smuggled into the shell  ->  shell matches forbidden \bpm2\b
+  refused      psql -f instead of -c  ->  psql -f
+  refused      the psql form changed away from the reviewed one  ->  psql is not the reviewed -X -Atq form
+  refused      a carriage return in the payload  ->  carriage return
+
+=== the real payload ===
+  PASSES the interlock: 26 statements, every one a SELECT
+
+FAILURES: 0
+```
+
+Writing it caught a defect that would have failed on the laptop: the first draft read the
+take's trim `FROM voice_approvals`, a table that does not exist. The real source is
+`line_voice_approvals` joined to `line_voice_candidate_revisions`,
+`line_voice_candidates` and `voice_source_assets` — the query `voiceTakesFor` itself uses
+(`episodeEditService.js:472-479`). Every table the probe names was then checked against
+`src/migrations/`, and every column against the production code that reads it.
+
+### §30.6 What the insertion would and would not touch
+
+Measured, not assumed:
+
+- **The edit revision** advances by exactly one. `placeSceneClip` runs inside `withEdit`,
+  whose only other write stamps `edit_revision`, `updated_by` and `updated_at` on the one
+  `episode_edit_state` row (`episodeEditService.js:228-229`). Nothing else in the edit moves.
+- **Script revisions: unaffected.** `episode_scene_clips` and `sceneClips` appear in **no
+  service but `episodeEditService.js`**. A scene clip is not script content.
+- **Take eligibility: unaffected.** Approvals are pinned to the script revision, the script
+  seq and the line context hash (`voiceStudioService.js:629-634`). None of the three reads
+  the edit, so no scene clip can change a take's state.
+- **Approval validity: unaffected**, for the same reason.
+- **The existing placement: untouched.** `placeSceneClip` inserts into
+  `episode_scene_clips` and reads nothing from `timeline_items`. The unique index
+  (`timeline_items_dialogue_line`) is not involved, and no second placement is created or
+  needed.
+- **Findings:** `dialogue_beyond_edit` clears, one `scene_missing` clears,
+  `prime_footage_missing` appears unless beat 1 is `gameplay_only`. Net 15 blocking / 1
+  warning → **14 blocking / 0 warnings** (13 if `gameplay_only`). Findings do **not** gate
+  playback — P3, P6 and P7 above run with 14 of them outstanding — but they do gate Save
+  Draft and the render, neither of which is authorized.
+
+### §30.7 Risks to the approved take
+
+| Risk | Assessment |
+| --- | --- |
+| the placement row being modified or removed | None. Nothing in `placeSceneClip` writes `timeline_items`. |
+| the approval being superseded or invalidated | None. The edit is not an input to approval state. |
+| a second placement being created | Impossible. The unique index permits one live placement per `(episode, beat, line)`, and nothing here places dialogue. |
+| the take's audio URL changing | It is signed on every read and never stored (`episodeEditService.js:519-556`); a new signature is normal, not a change to the take. |
+| a wrong `If-Match` | Refused with 409 `EDIT_CHANGED` and **nothing is saved** (`withEdit` line 224-226). A stale revision is safe, not destructive. |
+| the clip landing in the wrong beat or position | Recoverable by the soft delete in §30.8. |
+
+The real exposure is not to the take. It is that **a seventh window is still required**: the
+Editor itself is behind `EPISODE_EDIT`, so the gates must be opened and restored again, and
+every restoration risk recorded in §25 and §26.5 applies unchanged.
+
+### §30.8 The rollback procedure, for review only
+
+Not authorized, not run. Recorded so the cost of the proposal is visible.
+
+```
+DELETE /api/v1/episodes/addd05f8-0b80-43a9-a242-d6bcd9522154/edit/scene-clips/<clip id>
+  requireAuth + authorize(['ADMIN']), If-Match the then-current edit revision
+```
+
+`removeRow` (`episodeEditService.js:1292-1303`) is a **soft delete**: it sets `deleted_at`
+and `updated_at` on that one row and nothing else. `liveRows` reads only
+`deleted_at IS NULL`, so the edit returns to duration 0 and the §29 state exactly. The row
+itself remains for the register. The revision advances again (2 → 3); a revision number
+never goes backwards and is not expected to.
+
+It touches no `timeline_items` row, so the placement survives the rollback as it survives the
+insertion. If the route cannot be reached, the equivalent is a single scoped
+soft-delete of that one clip id — which is a production write and would need its own named,
+targeted yes under F-Tools-5 §4, not this section.
+
+### §30.9 Position
+
+Phase 1C remains **NO-GO**. Playback is feasible with one scene clip, proved offline against
+the shipped code with 36 tests and 12 caught mutations. Nothing has been placed, linked,
+uploaded or deployed. `.w6` remains prepared and unauthorized. `AUTHORIZED_TO_RUN = $false`.
+
+Three things are needed before a seventh window could be proposed, in this order: the probe
+run on the laptop (it needs only a yes to run a read-only script); beat 1's locked length and
+`prime_mode` read from its output; and then one scene clip placed through the authorized
+route — a fixture change, which is Evoni's to authorize and no one else's.
