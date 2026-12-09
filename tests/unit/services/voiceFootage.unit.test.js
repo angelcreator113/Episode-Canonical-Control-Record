@@ -207,3 +207,38 @@ describe('sourceProvenance: a source is offered only when it verifies', () => {
     }))).toEqual({ source_id: null, source_kind: null, provenance: 'unverified', source_duration_ms: null });
   });
 });
+
+// Finding 3 (Evoni, 2026-12-09). createExtractedSource refuses, with 409
+// SOURCE_KEY_TAKEN, to hand back a voice source of another kind that already
+// holds this clip's content address. The key is the sha256 of the extracted
+// bytes, so the refusal is permanent: the worker must not retry it, and must
+// not tell her to press a button that re-reads and re-encodes the whole video
+// to be refused again.
+describe('classify: an impossible source-key conflict is permanent and says so', () => {
+  const conflict = () => {
+    const err = new Error("This clip's sound is already stored for this episode as another kind of voice source, so it was not prepared again. Nothing was changed.");
+    err.status = 409;
+    err.code = 'SOURCE_KEY_TAKEN';
+    return err;
+  };
+
+  test('it keeps its own code and is never retryable', () => {
+    const out = extract.classify(conflict());
+    expect(out.code).toBe('SOURCE_KEY_TAKEN');
+    expect(out.retryable).toBe(false);
+  });
+
+  test('it does not fall through to the generic "press Prepare Voice to try again"', () => {
+    const out = extract.classify(conflict());
+    expect(out.code).not.toBe('EXTRACT_FAILED');
+    expect(out.message).not.toMatch(/to try again/i);
+    expect(out.message).toMatch(/Prepare Voice will refuse it the same way/);
+    expect(out.message).toMatch(/Nothing was changed/);
+  });
+
+  test('an unrelated failure still classifies as it did before', () => {
+    expect(extract.classify(new Error('something else went wrong')).code).toBe('EXTRACT_FAILED');
+    const storage = Object.assign(new Error('Connection reset'), { code: 'ECONNRESET' });
+    expect(extract.classify(storage).retryable).toBe(true);
+  });
+});

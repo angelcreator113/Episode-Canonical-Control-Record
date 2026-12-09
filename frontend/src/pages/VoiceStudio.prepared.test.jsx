@@ -195,3 +195,92 @@ describe('the suggested trim', () => {
     expect(within(form).queryByTestId('vs-trim-suggested')).toBeNull();
   });
 });
+
+// Finding 1 (Evoni, 2026-12-09). A prepared source is the sound of a WHOLE
+// clip, which may hold several lines. An extracted take that is still the
+// whole source has not been narrowed to this line at all, so Approve waits
+// for her to say she checked the range -- or for a trim, which ends the
+// whole-source state by itself. Uploaded and recorded takes are untouched.
+describe('a whole-clip extracted take is not approved by accident', () => {
+  const extracted = (over = {}) => ({
+    id: 't-ex', label: null, source_kind: 'extracted', source_duration_ms: 600000,
+    revision_id: 'rev-t-ex', revision_no: 1, in_ms: 0, out_ms: 600000, gain_db: 0,
+    fade_in_ms: 0, fade_out_ms: 0, normalise: false, association_id: 'as-t-ex',
+    beat_number: 2, line_index: 0, audio_url: 'https://bucket/t-ex.flac',
+    binding: { status: 'bound', line_index: 0 }, ...over,
+  });
+  const withTake = (take) => { view = { ...baseView(), takes: [take] }; };
+
+  test('the whole-clip notice names the line and the range, and Approve is held back', async () => {
+    withTake(extracted());
+    renderAt('?beat=2&line=0');
+    await screen.findByTestId('vs-detail');
+
+    const notice = await screen.findByTestId('vs-whole-source');
+    // The length of the whole clip, and the line it would be approved for.
+    expect(notice.textContent).toMatch(/whole prepared clip/i);
+    expect(notice.textContent).toMatch(/10:00\.0/);
+    expect(notice.textContent).toMatch(/beat 2, line 1/);
+    expect(notice.textContent).toMatch(/Closet time\./);
+
+    expect(screen.getByTestId('vs-approve').disabled).toBe(true);
+    fireEvent.click(screen.getByTestId('vs-approve'));
+    expect(posted('/candidates/t-ex/approve')).toHaveLength(0);
+  });
+
+  test('saying the range was checked is what releases Approve, and nothing is approved until pressed', async () => {
+    withTake(extracted());
+    renderAt('?beat=2&line=0');
+    await screen.findByTestId('vs-detail');
+
+    fireEvent.click(await screen.findByTestId('vs-whole-source-ack'));
+    expect(screen.getByTestId('vs-approve').disabled).toBe(false);
+    // Ticking the box approves nothing by itself.
+    expect(posted('/candidates/t-ex/approve')).toHaveLength(0);
+
+    fireEvent.click(screen.getByTestId('vs-approve'));
+    await waitFor(() => expect(posted('/candidates/t-ex/approve')).toHaveLength(1));
+  });
+
+  test('un-ticking it holds Approve back again', async () => {
+    withTake(extracted());
+    renderAt('?beat=2&line=0');
+    await screen.findByTestId('vs-detail');
+    const ack = await screen.findByTestId('vs-whole-source-ack');
+    fireEvent.click(ack);
+    expect(screen.getByTestId('vs-approve').disabled).toBe(false);
+    fireEvent.click(ack);
+    expect(screen.getByTestId('vs-approve').disabled).toBe(true);
+  });
+
+  test('a trimmed extracted take needs no statement: the notice is gone and Approve is live', async () => {
+    withTake(extracted({ in_ms: 12500, out_ms: 40000 }));
+    renderAt('?beat=2&line=0');
+    await screen.findByTestId('vs-detail');
+    expect(screen.queryByTestId('vs-whole-source')).toBeNull();
+    expect(screen.getByTestId('vs-approve').disabled).toBe(false);
+  });
+
+  test('an uploaded take at its full length is untouched by this', async () => {
+    withTake(extracted({ id: 't-up', source_kind: 'uploaded', revision_id: 'rev-t-up', original_filename: 'lala.wav' }));
+    renderAt('?beat=2&line=0');
+    await screen.findByTestId('vs-detail');
+    expect(screen.queryByTestId('vs-whole-source')).toBeNull();
+    expect(screen.getByTestId('vs-approve').disabled).toBe(false);
+  });
+
+  test('a recorded take at its full length is untouched by this', async () => {
+    withTake(extracted({ id: 't-rec', source_kind: 'recorded', revision_id: 'rev-t-rec', source_duration_ms: 3000, out_ms: 3000 }));
+    renderAt('?beat=2&line=0');
+    await screen.findByTestId('vs-detail');
+    expect(screen.queryByTestId('vs-whole-source')).toBeNull();
+    expect(screen.getByTestId('vs-approve').disabled).toBe(false);
+  });
+
+  test('a take with no measured source length is not called a whole clip', async () => {
+    withTake(extracted({ source_duration_ms: 0, out_ms: 0 }));
+    renderAt('?beat=2&line=0');
+    await screen.findByTestId('vs-detail');
+    expect(screen.queryByTestId('vs-whole-source')).toBeNull();
+  });
+});

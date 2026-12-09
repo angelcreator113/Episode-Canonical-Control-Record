@@ -96,11 +96,24 @@ function TrimForm({ take, approved, onSave, onCancel, busy, suggest = null }) {
 function TakeRow({ take, n, line, approvable, canEdit, audition, onApprove, onRevise, onRemove, busy, suggest = null }) {
   const [editing, setEditing] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [reviewed, setReviewed] = useState(false);
   const a = line.approval;
   const isApprovedTake = a && a.candidate_id === take.id;
   const isCurrent = isApprovedTake && a.state === 'current' && a.candidate_revision_id === take.revision_id;
   const range = takeRange(take);
   const playing = audition.playingId === take.id;
+  // Prepared footage audio is the sound of a WHOLE clip, and a clip can hold
+  // more than one line (Evoni, 2026-12-09). While such a take is still the
+  // whole source, nothing about it has been narrowed to this line, so
+  // approving it would put every word in the clip on this one line. Approval
+  // waits for her to say she checked the range — or for a trim through the
+  // form below, which ends the whole-source state by itself and needs no
+  // statement. Only 'extracted' takes: an uploaded or recorded take was made
+  // for the line, so nothing changes for those.
+  const wholeSource = take.source_kind === 'extracted'
+    && Number(take.source_duration_ms) > 0
+    && (take.in_ms || 0) === 0
+    && (take.out_ms || 0) === Number(take.source_duration_ms);
   const kind = { recorded: 'recorded', uploaded: 'uploaded', legacy: 'old clip', extracted: 'from a take' }[take.source_kind] || take.source_kind;
   return (
     <li className={`vs-take${isApprovedTake ? ' vs-take--approved' : ''}`} data-testid={`vs-take-${take.id}`}>
@@ -116,10 +129,23 @@ function TakeRow({ take, n, line, approvable, canEdit, audition, onApprove, onRe
         {isCurrent && <span className="vs-badge vs-badge--ok"><Check size={12} /> Approved</span>}
         {isApprovedTake && !isCurrent && <span className="vs-badge vs-badge--warn">{(STATE_INFO[a.state] || {}).label || a.state}</span>}
       </div>
+      {canEdit && approvable && !isCurrent && wholeSource && (
+        <div className="vs-warn" data-testid="vs-whole-source">
+          <strong>This take is the whole prepared clip</strong> ({formatMs(take.source_duration_ms)}, start to end), not a line.
+          If the clip holds more than one line, approving it now would put all of them on this line:
+          {' '}<em>beat {line.beat_number}, line {line.line_index + 1} — &ldquo;{line.words}&rdquo;</em>.
+          <br />
+          Play it, then set In and Out under <em>Trim and level</em> so only this line&apos;s words are inside the range. Saving a trim clears this notice.
+          <label className="vs-check">
+            <input type="checkbox" checked={reviewed} disabled={busy} onChange={(e) => setReviewed(e.target.checked)} data-testid="vs-whole-source-ack" />
+            {' '}I listened to this range and it is this line&apos;s words only.
+          </label>
+        </div>
+      )}
       {canEdit && (
         <div className="vs-row">
           {approvable && !isCurrent && (
-            <button type="button" className="vs-btn vs-btn--gold" disabled={busy || !take.revision_id} onClick={() => onApprove(take)} data-testid="vs-approve">
+            <button type="button" className="vs-btn vs-btn--gold" disabled={busy || !take.revision_id || (wholeSource && !reviewed)} onClick={() => onApprove(take)} data-testid="vs-approve">
               {isApprovedTake ? 'Approve this version' : a ? 'Approve instead' : 'Approve'}
             </button>
           )}

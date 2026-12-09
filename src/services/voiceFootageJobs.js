@@ -308,9 +308,24 @@ function sourceProvenance(job) {
  *
  * beat_marks and end_beat_number are read the way rawClipsService reads them
  * (through to_jsonb, so a database where 20261023235900 / 20261028120000 have
- * not run answers "not supported" instead of failing): marks_supported says
- * whether the column is there at all, which is not the same as a clip having
- * no markers.
+ * not run answers "not supported" instead of failing).
+ *
+ * What marks_supported does and does not establish (Evoni, 2026-12-09).
+ * to_jsonb(row) carries a key for every column the row has, so a column that
+ * EXISTS but is NULL is JSON null — present, and distinguishable from a
+ * column that is not there, whose key is absent and whose `->` is SQL NULL.
+ * That is the whole of what the probe reads. It is NOT a column check: this
+ * query LEFT JOINs the clip, and when no clip row matches, to_jsonb(c) is
+ * itself SQL NULL, so the probe answers exactly as it would for a missing
+ * column while saying nothing about the schema. has_clip separates the two,
+ * and marks_supported is therefore THREE-valued:
+ *
+ *   true   the column is there for this clip (markers may still be null);
+ *   false  the clip is there and the column is not (migration not run);
+ *   null   no clip row joined, so the column was never examined.
+ *
+ * Nothing here queries information_schema, so a false is evidence from this
+ * clip's own row, not a verified statement about the table.
  */
 async function statusForEpisode(sequelize, episodeId) {
   const latest = await rows(sequelize,
@@ -319,6 +334,7 @@ async function statusForEpisode(sequelize, episodeId) {
         s.source_in_ms AS src_in_ms, s.source_out_ms AS src_out_ms, s.duration_ms AS src_duration_ms,
         s.deleted_at AS src_deleted_at,
         c.beat_number AS clip_beat_number, c.label AS clip_label,
+        c.id IS NOT NULL AS has_clip,
         to_jsonb(c) -> 'beat_marks' AS beat_marks,
         (to_jsonb(c) -> 'beat_marks') IS NOT NULL AS has_beat_marks,
         to_jsonb(c) -> 'end_beat_number' AS end_beat_number,
@@ -343,7 +359,9 @@ async function statusForEpisode(sequelize, episodeId) {
       beat_number: intOrNull(j.clip_beat_number),
       end_beat_number: j.has_end_beat ? intOrNull(j.end_beat_number) : null,
       beat_marks: marks,
-      marks_supported: Boolean(j.has_beat_marks),
+      // Three-valued on purpose: null is "not examined" (no clip row joined),
+      // never a claim that the column is missing.
+      marks_supported: j.has_clip ? Boolean(j.has_beat_marks) : null,
     };
   }
   return out;

@@ -435,6 +435,26 @@ const BUCKET = 'voice-v2-local-test';
       expect((await statusOf(ep)).body.data[clip.id].beat_marks).toBeNull();
     });
 
+    // Finding 2 (Evoni, 2026-12-09): marks_supported is about the COLUMN, and
+    // a column that is there but NULL for this clip is not the column being
+    // absent. On this database the migrations have run, so the only thing a
+    // test can hold the line on is that a null value never reads as "not
+    // supported" -- which is what would make the page claim the schema is old.
+    test('a clip whose beat_marks are null still reports the markers as supported', async () => {
+      const ep = await makeEpisode();
+      const clip = await makeClip(ep);
+      await jobs.onClipUploaded(sequelize, clip);
+      const src = await makeSource(ep, { source_raw_clip_id: clip.id });
+      await succeedWith(clip.id, src.id);
+      await setMarks(clip.id, null);
+      const row = (await statusOf(ep)).body.data[clip.id];
+      expect(row.beat_marks).toBeNull();
+      expect(row.marks_supported).toBe(true);
+      // Three-valued: null means "not examined", and is never sent for a clip
+      // that is actually there.
+      expect(row.marks_supported).not.toBeNull();
+    });
+
     test('non-ADMIN, unauthenticated and either gate off are refused before any source is named', async () => {
       const ep = await makeEpisode();
       const clip = await makeClip(ep);
