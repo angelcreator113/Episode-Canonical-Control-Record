@@ -4813,3 +4813,204 @@ creation is not begun. No set, angle, still or clip exists that did not exist
 before; no flag, worker or timer was touched; no gate was opened.
 `AUTHORIZED_TO_RUN = $false`. `.w6` remains prepared and unauthorized. No
 seventh E1 window was run. Phase 1C remains NO-GO pending audible playback.
+
+## §36 The three authorized writes, prepared as one script. Not yet run.
+
+Evoni, "Prime Studios -- Phase 1C Scene Fixture Authorization", 2026-12-09,
+accepting §35 at `7dcbc5c95`: "I authorize ONLY steps 1-3 of the existing
+section 34.5 fixture plan, using the existing development environment and
+existing ADMIN routes." Step 4 is excluded by name. `.w6` and the E1 window
+are excluded. `AUTHORIZED_TO_RUN` must remain false.
+
+`scripts/d5b/FIXTURE-steps123-v1.ps1`, 568 lines, is that sequence. It has
+**not** been run: these are HTTP writes needing her ADMIN token, which only
+exists on the laptop, and this session has neither PowerShell nor a token.
+
+### §36.1 The two guards are different things, and both are respected
+
+Her sentence "AUTHORIZED_TO_RUN must remain false" names the **E1 window**
+guard in `E1-window-v10.ps1`, which arms a gate enablement and an API restart.
+That file is untouched and still reads `$AUTHORIZED_TO_RUN = $false`; nothing
+in the new script assigns to it, and the guard harness asserts that over the
+script's *executable* lines.
+
+This script opens no gate, restarts nothing and places no clip, so it is not
+that window. Its own guard is `$FIXTURE_AUTHORIZED`, armed for one run under
+the authorization quoted above. Spelling that out rather than quietly reusing
+a name she had just told me to leave alone.
+
+### §36.2 The write interlock, and the proof that it refuses
+
+Three POST paths, nothing else:
+
+```
+^/scene-sets$
+^/scene-sets/<uuid>/angles$
+^/scene-sets/<uuid>/angles/<uuid>/upload$
+```
+
+Any other method is refused. Any path naming `/edit`, `scene-clips`,
+`dialogue`, `versions`, `locations` or `/episodes/` is refused by name. Both
+write functions call the guard before issuing anything, and the script
+**self-tests the guard at startup**: one positive control that must be
+permitted and nine negative controls that must each be refused, including
+step 4's own path. A single permitted negative control aborts the run before
+the token is even read.
+
+`scripts/d5b/test-fixture-guard.py` checks this offline. It **parses
+`$ALLOWED` and `$FORBIDDEN_WORDS` out of the `.ps1` source** rather than
+holding copies, so widening the allowlist in the script changes what the
+harness tests:
+
+```
+  -- parsed from the script: 3 allowed patterns, 6 forbidden words
+  -- negative controls (each MUST be refused)
+     ok    24 of 24 refused
+  -- positive controls (each MUST be permitted)
+     ok    3 of 3 permitted -- the guard is not simply refusing everything
+  -- structure
+     ok    (25 checks)
+
+FAILURES: 0
+```
+
+The positive controls are not decoration. A guard that refuses everything
+passes every negative control and is useless; those three assertions are what
+distinguish a working guard from a broken-shut one.
+
+**Six mutations of the script, all caught:**
+
+```
+M0 unmutated                                      -> exit 0
+M1 allowlist anchor removed                       -> exit 1
+M2 method check disabled                          -> exit 1
+M3 forbidden words gutted                         -> exit 1
+M4 uuid pattern loosened to .*                    -> exit 1
+M5 case-sensitivity dropped (-cne to -ne)         -> exit 1
+M6 a write call renamed, breaking the count       -> exit 1
+M7 restored                                       -> exit 0
+```
+
+**M2 and M3 were MISSED on the first run, and both misses were informative.**
+
+M2 -- disabling the method guard -- was invisible because the harness parses
+the allowlist out of the source but **transcribes** the method comparison, and
+a transcription cannot catch a change to the thing it transcribes. Fixed by
+asserting the guard's own line, case-sensitive operator included.
+
+M3 -- gutting the forbidden-word list -- changed no decision, because the
+three-pattern allowlist already refuses everything outside it. That is an
+**equivalent mutant, not a missed defect**: the word list is defence in depth
+and buys a named refusal instead of a generic one. Asserted structurally,
+which is the only way to assert something that changes no outcome. Worth
+recording as a distinction, because "the mutation was not caught" and "the
+mutation does nothing" are different findings and only one is a problem.
+
+### §36.3 Four defects found in my own work before it could be run
+
+1. **A malformed conditional in the guard itself**:
+   `if ([string]$path).Contains($w)` -- unbalanced parentheses, which would
+   have been a parse error in the one function whose job is refusing writes.
+   Corrected to `if (([string]$path).Contains($w))`.
+2. **No TLS pin.** Windows PowerShell 5.1 can still default to TLS 1.0, which
+   the API refuses. `E1-window-v10.ps1` sets `SecurityProtocol = Tls12` at its
+   line 108 for exactly this reason and I had omitted it; every request would
+   have failed at the handshake. Added, with the citation. One line covers
+   both `Invoke-RestMethod` and `System.Net.Http`.
+3. **A structure check that matched my own prose.** The no-assignment check
+   fired on the header sentence documenting that `E1-window-v10.ps1` still
+   reads `$AUTHORIZED_TO_RUN = $false`. The check was about executable code all
+   along, so it now reads the script with comment lines stripped. The same
+   confusion of prose for code once had a documentation sentence refused as an
+   unscoped `UPDATE`.
+4. **A check that matched a string literal.** The no-retry-loop check,
+   written as `/\b(for|while|do)\b.*retry/i`, fired on the operator guidance
+   text "do not retry blind and do not improvise" inside a `Write-Host`.
+   Narrowed to loop constructs, which is what a retry loop actually is, and
+   paired with the existing "exactly three writes are issued" assertion.
+
+Both (3) and (4) were corrections to the **checks' reach**, not relaxations of
+what they forbid, and the reasoning for each is recorded in a comment beside
+it rather than silently applied.
+
+### §36.4 Her pre-execution requirements, and where each is met
+
+| Requirement | Where |
+|---|---|
+| verify the exact target show and episode | PHASE 0b asserts both are UUIDs and prints them; and step 1's own `episodesError` (`sceneSetRoutes.js:204-209`) refuses live if the episode is absent or belongs to another show -- a route-level check that fails closed, not an assumption |
+| verify current authentication | PHASE 2b, the reviewed two-route precheck (`GET /shows` for acceptance, `GET /admin/rate-limit-refusals` for ADMIN), copied verbatim from `E1-window-v10.ps1:881-930`. Only `confirmed` continues; 401 is `refused`, anything else is `unconfirmed`, and both stop before any write |
+| absence of duplicate TEST scene resources | PHASE 3 lists the show's sets (`?scope=show&show_id=`) and stops if any name contains TEST. **An unreadable list is a stop, not "no duplicates"** |
+| the §34 validation requirements and image rules | the payloads are the §34.5 literals; the image is `image/png`, 72 bytes, one of the three permitted types and far inside the 10 MB limit |
+
+The image is an embedded base64 literal, written to a temp file at run time,
+with its **sha256 asserted before the upload**
+(`b4f60d0c2af23b9c5f74aca9c81cd536dea7378ec55783208e63dc904d2a6481`), so the
+bytes that go up are the reviewed bytes. An 8x8 solid grey PNG. Nothing is
+downloaded and no AI is called; the harness asserts both.
+
+### §36.5 Verification after each write
+
+| Write | Verified by |
+|---|---|
+| 1 | the response's `data.id` and `data.show_id`, then `GET /scene-sets/:id` -- which returns `episodes`, `angles` and `show` -- asserting **exactly one** linked episode, that it is the target, and that the new set has zero angles |
+| 2 | the response's `scene_set_id`, then the same read asserting exactly one angle, that it is the one just created, and that its still is still absent |
+| 3 | the response's `generation_status` and non-null still, then the same read again, then a **HEAD against the stored URL** to answer whether it is reachable through the existing media delivery path |
+
+On the HEAD: 200 is readable; **403 is reported as the bucket blocking public
+reads, with the explicit note that it does not affect audibility** --
+`sceneSource` only checks the URL is non-null and `beatTimeline` takes its
+length from the clip row; 404 is flagged as needing investigation before step 4
+is ever considered; a failed request is `UNKNOWN` rather than a verdict.
+
+### §36.6 Secret discipline
+
+Her instruction: do not expose bucket names, storage keys, signed URLs, tokens
+or credentials. **The still's URL contains the bucket name, so it is never
+printed.** `UrlShape()` is the only function that touches it and returns
+present/absent, the character count, whether it is HTTPS, and the file
+extension -- no substring of the URL itself. The harness asserts that no
+`Note` or `Write-Host` interpolates the URL except through `UrlShape`, and
+that `UrlShape` contains no `Substring`.
+
+The token is read with `-AsSecureString`, converted in memory, held in one
+header and cleared in `finally`; only its length is reported. `Scrub()` strips
+bearer tokens, `PGPASSWORD` and S3 signature and credential query parameters
+from everything written to the console.
+
+### §36.7 Partial failure
+
+The first failure stops the run. Whatever was created stays, and a **PARTIAL
+STATE block prints on both the success and the failure path** -- set id, angle
+id, and whether the image was uploaded, with the S3 object marked `RETAINED as
+evidence, no deletion authorized`. There is no retry, no duplicate, no
+deletion and no database access of any kind: the script speaks only HTTP to
+the existing routes. The harness asserts there is no `while`/`do` loop, no
+`psql`, no SSM, and no removal of any created resource.
+
+### §36.8 What the script cannot verify, stated rather than glossed
+
+The dialogue placement and the edit revision live behind `EPISODE_EDIT`, so no
+route available to this script can read them. Nothing in these three writes
+touches `timeline_items` -- they write `scene_sets`, `scene_angles` and
+`scene_set_episodes` only -- but **"cannot be touched by this code" is an
+argument, not a measurement.** The script says so in its own closing output.
+
+The measurement is `PROBE-preflight-v4.ps1` re-run afterwards: R1 confirms the
+revision is still 1, R2 confirms the placement is live with its id and
+`created_at` unchanged. That is read-only and already reviewed, and it needs
+its own authorization since the last one covered a single execution.
+
+### §36.9 Position
+
+Prepared, harnessed, mutation-tested, and not run. Steps 1-3 require no window
+and no AI. Step 4 is excluded by her authorization and refused by name in the
+script's own interlock.
+
+Not yet done, and required before the run: the laptop's parse check. This
+session has no PowerShell, so `scripts/d5b/ps-parse-check.ps1` must read
+`PARSE: OK` first -- the more so after finding an unbalanced-parenthesis
+defect in the guard function.
+
+`AUTHORIZED_TO_RUN = $false`. `.w6` prepared and unauthorized. No seventh E1
+window. Phase 1C remains NO-GO until the existing dialogue can be played
+audibly and the development environment safely restored.
