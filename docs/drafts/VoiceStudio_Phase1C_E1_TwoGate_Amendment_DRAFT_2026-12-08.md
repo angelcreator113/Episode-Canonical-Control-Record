@@ -7234,3 +7234,131 @@ another user pool, which would present as this same `AUTH_INVALID_TOKEN`.
 The arming is still valid (`$AUTH_DATE` `2026-12-09`), the armed hash is
 unchanged, and everything this attempt did was read-only, so the window is
 simply re-run. Phase 1C remains **NO-GO**.
+
+### 48.11 The seventh window: RAN AND PASSED. Audible playback confirmed (2026-12-09)
+
+Attempt 2, after a fresh sign-in (§48.12). The window completed every step and
+closed clean.
+
+> **`"Testing media delivery."` was AUDIBLE in the Episode Editor, on the first
+> play, with no reload.**
+
+That is the objective Phase 1C has been NO-GO on since the fourth window.
+
+#### The credential
+
+Attempt 1's token and the re-minted one were both refused with
+`401 AUTH_INVALID_TOKEN`, and the **browser itself** was refused the same way
+on the same route — so this was never the paste, the console or the script.
+The token was a well-formed RS256 **access** token, 1155 chars, untrimmed,
+`kid` present. The cause was the refresh-token lineage: a token minted through
+`POST /auth/refresh` from a `localStorage.refreshToken` of unknown vintage is
+refused, while a token minted through a fresh `/login` is accepted. **Signing
+out and signing in again fixed it**, and the precheck then confirmed ADMIN:
+
+```
+   GET /shows                      -> 200 (2xx)
+   GET /admin/rate-limit-refusals -> 200 (2xx)
+```
+
+Why that pair is the right test: `/shows` is `requireAuth` ALONE, so a 200
+proves only that the verifier accepted the token; `/admin/rate-limit-refusals`
+is `requireAuth + authorize(['ADMIN'])`, so its 200 is the authorization
+decision. Both 200 = accepted AND ADMIN, decided by the application's own
+middleware, before anything was written.
+
+#### The window
+
+| step | measured |
+|---|---|
+| failsafe wrapper | `/root/d5b-e1-twogate-failsafe.sh`, `root:root 700`, parses, sha256 `05d4dc1d…561c` |
+| timer probe | fired at `15:10:31 UTC` **with no client attached**, ran as `root`, and the timer *itself* printed the wrapper's sha256 — the mechanism proved, not assumed |
+| failsafe armed | `15:11:18 UTC`, expiring `16:11:18 UTC` |
+| enable | payload hash `093bbd27…5054` VERIFIED before execution; **one** `dev.env` change (19 → 21 lines, owner/mode untouched), **one** `episode-api` restart (41 → 42), `app.env` sha256 unchanged |
+| both gates | open, 200 to an authenticated ADMIN on both routes |
+| A1 | 1 playable take, **0 held**, signed `X-Amz-Expires=900` |
+| A2 | `edit_revision` **1**, 1 timeline item, **1** dialogue placement, **0** live scene clips |
+| A3 | blocking **15**, warning **1** |
+| **A4** | **ONE** POST, HTTP 200, `scene_clip_id` `8fd5401b-a118-4a5c-a4c1-05bb8e7e1012`, `edit_revision` 1 → 2, **writes used 1 of 1** |
+| A6 | 1 clip: beat 1, position **0**, `angle_still` of angle `5c4a661f…`, `duration_ms` 3000, **no source range**; the placement unchanged on all seven fields; delta **1**; verdict `confirmed` |
+| A5 | blocking **14**, warning **0** |
+| A8 | `duration_ms` **3000**; **exactly 1** dialogue event, timeline `0-3000ms`, source `0-3000ms` |
+| A7 | the approval still current and playable |
+| operator | Editor loaded; **playhead advanced**; **AUDIBLE on the first play**; picture blank (§38.2) |
+
+#### The findings, accounted for exactly
+
+| | before (A3) | after (A5) |
+|---|---|---|
+| `scene_missing` | 14 (every beat) | **13** (beat 1 cleared) |
+| `dialogue_beyond_edit` | 1, `from_ms` 0 `to_ms` 3000 **`edit_ms` 0** | **0** |
+| `prime_footage_missing` | 0 | **1**, beat 1 |
+| `dialogue_outside_beat` (warning) | 1 | **0** |
+| **blocking / warning** | **15 / 1** | **14 / 0** |
+
+`edit_ms 0` is §48.1 confirmed from the server: the edit genuinely had no
+length, which is why `mixPlan` trimmed the dialogue to nothing and why the
+Editor was silent.
+
+The one finding that was *not* predicted is `prime_footage_missing` on beat 1,
+and it has the same cause as the fix. `coverageFindings` skips any beat where
+`beat.end <= beat.start` (`src/utils/editTimeline.js:453`, verified unchanged
+against the pin). Beat 1 had **zero length**, so the Prime coverage check was
+dormant — the identical condition that was trimming the dialogue away. Giving
+beat 1 a 3000 ms span switched the sound on and this check on together. It
+names no artefact of this window; it says beat 1 is Prime-Required and no
+Prime segment covers `0–3000ms`, which is true of this synthetic fixture and
+always was. It is none of the codes A5 gates on, and A5 passed.
+
+#### Restoration, verified independently
+
+```
+RESTORE2-RESULT=DISABLED-CONFIRMED
+VERIFY-GATE=DISABLED-CONFIRMED      VERIFY-GATE-EE=DISABLED-CONFIRMED
+```
+
+| assertion | result |
+|---|---|
+| both gates closed, unauthenticated | `404 VOICE_STUDIO_OFF`, `404 EPISODE_EDIT_OFF` |
+| both gates closed **as ADMIN** | `404 VOICE_STUDIO_OFF`, `404 EPISODE_EDIT_OFF` |
+| `dev.env` | 19 lines, `ubuntu:ubuntu|600`, fingerprint `f4840e3b…58612` — identical to the baseline; `diff` against the backup empty |
+| `app.env` | sha256 `8083256607…2ed33` before **and** after: UNCHANGED |
+| restart accounting | 41 → **43**, +2, **both accounted**: enable 1, restore 1 |
+| worker inventory | `episode-worker` online/1 preserved; voice worker absent; generation still disabled |
+| failsafe | cleared: `LoadState not-found`, timer and service `inactive`, next-elapse `infinity`, **armed count 0** |
+| probe units | 0 remaining |
+| retained artefacts | `dev.env.pre-d5b-stageA` and `/root/d5b-e1-failsafe.sh` untouched; this window's wrapper retained, nothing deleted |
+
+#### Two cosmetic defects of mine, recorded and deliberately not patched
+
+Two display strings carry a stray trailing backslash, from the patch idiom I
+used to build v11:
+
+```
+   placement             : f56e0518-… anchor=beat_start beat=1 offset_ms=0\
+   POST /dialogue         : NOT PERFORMED (no additional dialogue placement is authorized)\
+```
+
+In a PowerShell double-quoted string `\` is literal and the following `"`
+closes the string, so both parsed and printed correctly apart from the stray
+character. They are output only: no assertion, payload, hash, path or verdict
+reads them, and neither changed any decision in this run. v11 is spent, so
+they are left as they are, on the precedent of the `.w1 to .w4` banner in
+`RELOCATE-w6-v1.ps1`: a cosmetic defect on a spent script is recorded, not
+edited.
+
+#### What exists now, and what does not
+
+**Preserved:** the approved dialogue placement `f56e0518-9d86-40a1-8239-e3509dbe08fb`
+(unchanged), the new scene clip `8fd5401b-a118-4a5c-a4c1-05bb8e7e1012`, every
+fixture artefact, both retained Stage A artefacts, this window's wrapper and
+backup. `edit_revision` is **2**.
+
+**Not performed:** no second clip, no additional dialogue placement, no media
+upload, no AI or voice generation, no Save Draft / `POST /versions`, no E2, no
+deployment or application-code change, no database repair, no cleanup, no
+deletion of anything, no S3 policy change. Writes issued: **1 of 1
+authorized**.
+
+The installed revision throughout was `5cb756789dad23383dd8001dc4ec8132340bd0b2`,
+the pin every source citation in §48 was checked against.
