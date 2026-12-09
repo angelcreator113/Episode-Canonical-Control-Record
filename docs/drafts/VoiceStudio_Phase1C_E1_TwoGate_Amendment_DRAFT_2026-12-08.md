@@ -4173,3 +4173,458 @@ Phase 1C remains **NO-GO**, and the reason is now fully measured rather than inf
 Nothing was placed, linked, uploaded or deployed. `.w6` remains prepared and unauthorized.
 `AUTHORIZED_TO_RUN = $false`. The next move is Evoni's: authorize the four writes, take the
 local route of §33.5, or stop here with the offline proof on record.
+
+## §34 The bounded execution plan for the four-write fixture. Prepared, not run.
+
+Evoni, "Prime Studios -- Phase 1C Minimal Scene Fixture Decision", 2026-12-09:
+option 1 accepted, the four-write design approved, and execution explicitly
+withheld -- "this message does not authorize executing the writes yet. Prepare
+the exact sequence for review." Nothing in this section has been run. No row
+was created, no set linked, no object uploaded, no gate opened.
+`AUTHORIZED_TO_RUN = $false`. Phase 1C remains NO-GO.
+
+She also set the standard this section has to meet: "Do not infer that a route
+is safe merely because source inspection shows it exists." §34.2 is the answer
+to that instruction, and it is the reason this plan does not begin with a write.
+
+Every claim below is against the deployed pin
+`5cb756789dad23383dd8001dc4ec8132340bd0b2`, confirmed with
+`git diff --quiet <pin> -- <file>` for `sceneSetRoutes.js`,
+`episodeEditService.js`, `episodeEditRoutes.js`, `generationClaimService.js`
+and `assetBucket.js`: all five are byte-identical to the box.
+
+### §34.1 Two prerequisites nobody has measured, and either one makes all four writes pointless
+
+Reading the upload path end to end turned up two conditions this programme has
+never measured. They are not refinements. If either fails, **all four writes can
+succeed and the playback is still silent** -- which is precisely the outcome the
+sixth window produced for a different reason, and precisely what her
+"do not infer" instruction is guarding against.
+
+**(1) An S3 bucket must be set on the server, and the two paths read different
+chains.** The still upload resolves its bucket as
+`S3_PRIMARY_BUCKET || AWS_S3_BUCKET || S3_BUCKET_NAME` (`sceneSetRoutes.js:104`).
+The take's signed URL resolves it as
+`AWS_S3_BUCKET || S3_PRIMARY_BUCKET || S3_ASSET_BUCKET` (`assetBucket.js:14`).
+The precedence is inverted between them. Consequences:
+
+- If no name is set, step 3 sends `PutObject` with `Bucket: undefined`, and
+  separately `takeSigner` (`episodeEditService.js:519-536`) returns
+  `{ audio_url: null, audio_unavailable: 'BUCKET_NOT_CONFIGURED' }`, which
+  `eventSource` (`previewPlan.js:146-161`) renders as "Audio playback is
+  unavailable: the server's media bucket is not configured." Silence.
+- If both of the first two names are set to **different** buckets, the still is
+  written to one and the audio is signed out of the other. Each step looks
+  healthy in isolation and the rollback target is not the bucket you would guess.
+
+**(2) The take's audio object must actually exist in S3, and nothing in the
+application checks.** `rawClipMedia.signedUrl` (line 82) presigns a
+`GetObjectCommand` and returns the URL; it never reads the object. The source
+says so itself, at `previewPlan.js:140-142`: "Neither sentence claims the stored
+object was checked -- nothing in this path reads S3." So a take row carrying an
+`s3_key` yields a perfectly well-formed signed URL for an object that may not be
+there. The `<audio>` element 404s, `applySounds` has no error path for that, and
+the Editor shows a playing playhead over silence with nothing wrong on screen.
+
+The approved take was produced in the historical Voice Studio work. Whether its
+object is still in the bucket -- or was ever written -- is unmeasured. This is
+the single most decisive unknown remaining in Phase 1C, and it is cheaper to
+measure than to discover after spending a window.
+
+### §34.2 `scripts/d5b/PROBE-preflight-v4.ps1` -- prepared, read-only, to run FIRST
+
+A plan whose prerequisites are unmeasured is not an executable plan. The
+pre-flight is therefore part of the sequence, not an optional extra, and it is
+read-only: 16 statements, every one a `SELECT`, plus exactly one
+`aws s3api head-object`. It creates, links, uploads and deletes nothing, and it
+contains no assignment to the window guard.
+
+What it measures:
+
+| | |
+|---|---|
+| R1 | `edit_revision` **as of execution time** -- the value step 4 must send |
+| R2 | the §28 placement still live, id **and** `created_at` both unchanged |
+| R3 | the take: not superseded, its length, its content type, and `KEYLEN` |
+| R4 | clips still 0, linked sets still 0, beat 1 not locked short, the show |
+| R5 | both bucket chains, from `dev.env` **and** from `/proc/<pid>/environ`, and whether they agree |
+| R6 | **`head-object` on the take's object** -- the check the application does not do |
+
+Four deliberate restraints:
+
+- **The take's `s3_key` is never printed.** It is held in a shell variable, and
+  only its length is reported, as `KEYLEN`. Consistent with the E1 windows,
+  which read no `s3_key` into the console either.
+- **No bucket name is printed.** Only whether each chain resolves, and whether
+  the two resolve to the same bucket. The interlock harness enforces this: a
+  check rejects any `echo` that interpolates either resolved bucket variable.
+- **A 403 is not an absence.** R6 reports `ABSENT-OR-REFUSED` and refuses to
+  choose between them; the box's instance role may simply not be allowed to HEAD
+  the object. The raw line is printed so the distinction is hers to make.
+- **`/proc` records the exec-time environment only.** A variable set by pm2
+  after exec, or a `dev.env` edit without a restart, appears in one line and not
+  the other. The script says so and prints both.
+
+Harness result, `python3 -I scripts/d5b/test-probe-interlock.py`:
+
+```
+########## PROBE-preflight-v4.ps1 ##########
+  -- negative controls (each MUST be refused)
+     refused      a single-quoted q call the old counter could not see
+     refused      a write verb inside a double-quoted statement
+     refused      a statement that does not start with SELECT or WITH
+     refused      a row-removing statement
+     refused      a row lock
+     refused      a shell redirection that writes a file
+     refused      a pm2 restart smuggled into the shell
+     refused      psql -f instead of -c
+     refused      the psql form changed away from the reviewed one
+     refused      a carriage return in the payload
+  -- the real payload PASSES: 16 statements, every one a SELECT
+  -- structure
+     ok    (8 COMMON checks)
+     ok    the revision is read at execution time, not carried from section 28
+     ok    the take's object existence is actually checked
+     ok    a refusal is distinguished from an absence
+     ok    both bucket chains are measured, not just one
+     ok    the take's s3_key is never echoed, only its length
+     ok    no bucket name is printed, only whether a chain resolves
+     ok    the exec-time limit of /proc environ is stated
+     ok    a public-read failure on the still is separated from audibility
+     ok    the placement's created_at is checked, not just its id
+     ok    a locked beat 1 shorter than the take is reported NO
+     ok    the script says it must be run BEFORE the writes are decided
+
+FAILURES: 0
+```
+
+**Three defects the harness caught in this script before Evoni could run it**,
+recorded because "it passed" is not evidence and because each was mine:
+
+1. A per-file check I wrote as `... is False or True` -- an expression that is
+   true for every input. A check that cannot fail, the exact defect class this
+   programme exists to catch, written by me into the harness that exists to
+   catch it. Replaced with a real assertion over the script's `echo` lines, and
+   the reason is recorded in a comment beside it rather than silently fixed.
+2. `grep -q "^$V="` in the payload. The interlock's statement pattern has no
+   lookbehind while its invocation pattern does, so the quiet-flag spelling
+   collided with the `q` helper's name and read as a 17th, uncounted SQL
+   statement. Replaced with `grep -c` and a comparison. **The interlock was
+   right and was not loosened.**
+3. The comment I then wrote to explain (2) quoted the offending spelling as an
+   example, and was itself refused -- the interlock reads the whole payload,
+   comments included. Correct behaviour; the comment was reworded instead.
+
+A fourth, smaller one: `2>/dev/null` on the `pgrep` call tripped the
+redirect-into-an-absolute-path rule. Removed; `pgrep` writes nothing to stderr
+when it finds no match.
+
+The script has **not** been parse-checked, because this session has no
+PowerShell. `scripts/d5b/ps-parse-check.ps1` on the laptop is the gate for that,
+and it must read `PARSE: OK` before the script is run.
+
+### §34.3 Her ten pre-write questions, answered
+
+**1. Exact show and episode identifiers.**
+
+| | |
+|---|---|
+| episode | `addd05f8-0b80-43a9-a242-d6bcd9522154` (number 1, `evaluation_status` null) |
+| show | `7ddd08ce-d21b-410b-af63-f00c63b4c991` |
+| approval (the take) | `cee9ba74-e998-4df9-b3d8-7a017f469660` (in 0, out 3000, source 3000, beat 1, line 0) |
+| placement (must survive) | `f56e0518-9d86-40a1-8239-e3509dbe08fb`, created `2026-12-08 23:06:53` |
+| instance / region | `i-016395bb5f7a51a0b` / `us-east-1` |
+
+The show id matters for step 1: `episodesError` (`sceneSetRoutes.js:204-209`)
+refuses with "An episode belongs to another show" unless the episode's
+`show_id` equals the set's resolved show. Passing `show_id` explicitly makes
+`resolveSetShowId` return it, so the two agree by construction.
+
+**2. Existing route validation requirements.**
+
+*Step 1, `POST /api/v1/scene-sets`* (`sceneSetRoutes.js:477-594`): `name` and
+`scene_type` are required (400 otherwise); `scene_type` must be one of
+`HOME_BASE, CLOSET, EVENT_LOCATION, TRANSITION, OTHER` (`:162`); `name` is 255
+characters at most and cannot be blank (`fieldsError`, `:178-198`); `show_id`
+must be an existing, not-deleted show; `episode_ids` must be a valid id list and
+every episode must belong to the resolved show. The set is created with
+`generation_status: 'pending'`, and each `episode_ids` entry is linked via
+`SceneSetEpisode.findOrCreate` in the same call (`:578-586`).
+
+*Step 2, `POST /api/v1/scene-sets/:id/angles`* (`:1742-1792`): `angle_name` and
+`angle_label` both required (400 otherwise); `angle_kind` optional and
+constrained to `ANGLE_KINDS` when given; the angle is created with
+`generation_status: 'pending'`.
+
+*Step 3, `POST /api/v1/scene-sets/:id/angles/:angleId/upload*`
+(`:1921-1960`): both path ids must be UUIDs; the angle must belong to that set
+(404 otherwise); `refuseWhileGenerating` answers 409 `ALREADY_GENERATING` only
+when `generation_status === 'generating'` **and** the claim is fresh
+(`generationClaimService.js:34-38`) -- a `pending` angle is not live, so a
+freshly created angle is not refused; at least one file must arrive on field
+`image` or `images` (400 "No image file provided"); the key is
+`scene-sets/<setId>/angles/<angleId>/still-<epoch>.<ext>`; on success
+`still_image_url` is set and `generation_status` becomes `'complete'`.
+**No `aiRateLimiter` on this route** -- unlike every `generate*`/`analyze` route
+in the file. No AI call, no model, no token spend.
+
+*Step 4, `POST /api/v1/episodes/:episodeId/edit/scene-clips*`
+(`episodeEditRoutes.js:122` to `episodeEditService.placeSceneClip`, `:749-782`):
+`beat_number` via `beatOf`; `sceneSource` (`:705-730`) requires the angle to
+exist, neither it nor its set soft-deleted, the set **linked to this episode**
+(409 `ANGLE_NOT_LINKED`) and `still_image_url` non-null (409 `NO_STILL`);
+`sceneRange` (`:732-741`) refuses any `source_in_ms`/`source_out_ms` on a still
+(400 `BAD_RANGE`); `duration_ms` is required for a still and must be at least 1;
+`position` defaults to `max(position)+1` within the beat, and a taken position is
+409 `POSITION_TAKEN`.
+
+The link `sceneSource` checks is `scene_set_episodes`, which is exactly the
+table `episode_ids` writes. **`PUT /episodes/:id/locations` is not needed and is
+not in this plan** -- and that is the structural difference from the event-role
+path refused in §32: `episode_locations` is untouched, so no production fact
+about the episode's Place is rewritten to buy a playback test.
+
+**3. Permitted image type and size.** `image/jpeg`, `image/png` or `image/webp`
+only -- anything else is rejected by the `fileFilter` with "Only JPEG, PNG, and
+WebP images are allowed". Maximum **10 MB** (`limits: { fileSize: 10 * 1024 * 1024 }`,
+`:108-115`). Storage is `memoryStorage`, so the file is held in the API
+process's memory before the single `PutObject`. Refusals come back as 400/413
+rather than 500 (`uploadOrRefuse`, `:118-124`). Field name `image` (max 1) or
+`images` (max 20); the route takes `uploaded[0]`.
+
+Recommendation: a **1x1 or 8x8 PNG of one to two kilobytes**. The picture is
+irrelevant to the test -- `sceneSource` only checks the URL is non-null, and
+`beatTimeline` takes its length from the clip row's `duration_ms`, never from
+the image. A tiny file minimises the one thing that does not roll back.
+
+**4. Authentication and ADMIN requirements.**
+
+| Step | Middleware | Note |
+|---|---|---|
+| 1 | `requireAuth` only | **but** `episode_ids` is ADMIN-gated: 403 `AUTH_GROUP_REQUIRED` with `fields: ['episode_ids']` if not ADMIN (`:500-509`). Refused whole and before anything is made. |
+| 2 | `requireAuth, authorize(['ADMIN'])` | |
+| 3 | `requireAuth, authorize(['ADMIN'])` | |
+| 4 | `requireAuth, authorize(['ADMIN'])` | **plus** `EPISODE_EDIT=on` (`episodeEditRoutes.js:57-62`), or every route answers 404 `EPISODE_EDIT_OFF`. |
+
+So **steps 1-3 need no window**; only step 4 does. The token is an ADMIN access
+token, read with `-AsSecureString` and held in memory only, as in the E1 windows
+-- never written to a file, never echoed, never committed.
+
+**5. Whether the existing approved take remains current.** As last measured
+(`PROBE-sceneasset-v2.ps1`, 2026-12-08): not superseded, `TAKE-LEN|3000`, beat 1,
+line 0. That is a measurement from yesterday, not a fact about today, so R3
+re-reads it at execution time. Two things could change it: a new approval for
+the same line supersedes this one (`voiceTakesFor` reads `superseded_at` and
+`summary()`'s `playable`), and the Editor itself refuses to place a take whose
+`playable` is false (`EpisodeEditor.jsx:383-386`). Neither has been touched by
+anything in §30-§33.
+
+**What is genuinely open is not its currency but its file** -- see §34.1(2) and
+R6. A current, unsuperseded, correctly-ranged approval whose S3 object is gone
+plays nothing, and reports nothing wrong.
+
+**6. Expected `edit_revision` and If-Match behaviour. A correction:**
+**there is no If-Match header in this codebase.** `grep -rn "If-Match\|if-match\|ifMatch" src/ frontend/src/` returns nothing. I used "If-Match" loosely in §33 and in `PROBE-sceneasset-v2.ps1`'s own comment; the mechanism is real but it is not an HTTP header, and anyone executing from that wording would have sent a header the server never reads and had the write refused for a missing revision instead.
+
+The real mechanism is a **body field**:
+
+- `base(req)` reads `req.body.edit_revision` (`episodeEditRoutes.js:95`).
+- `revisionOf` (`episodeEditService.js:184-189`) refuses absent/empty with 409
+  `EDIT_REVISION_REQUIRED` and a non-digit string with 400 `BAD_REVISION`.
+- `withEdit` (`:211-232`) opens a transaction, checks the episode, ensures the
+  `episode_edit_state` row, re-reads it `FOR UPDATE`, and compares. A mismatch
+  is 409 `EDIT_CHANGED` carrying `current_revision`.
+- On success the revision advances by exactly one and `updated_by`/`updated_at`
+  are stamped. The response carries the new `edit_revision`.
+
+Expected values: **1** as measured on 2026-12-08, re-read by R1, sent as
+`"edit_revision": "1"` in step 4's body, and **2** afterwards. Steps 1-3 write to
+`scene_sets`, `scene_angles` and `scene_set_episodes` and go nowhere near
+`withEdit`, so they do not move it. A guessed value is how a 409 happens; R1
+exists so it is not guessed.
+
+**7. How each successful write will be verified.**
+
+| Step | Expected | Read-back |
+|---|---|---|
+| 1 | 201, `data.id`, `data.show_id` = the show | one row in `scene_set_episodes` for (set, episode), `deleted_at` null |
+| 2 | 201, `data.id`, `data.scene_set_id` = the set, `generation_status` `pending` | the angle row, `still_image_url` null |
+| 3 | 200, `data.still_image_url` non-null, `generation_status` `complete` | the angle row again; and `head-object` on the new key, the same check R6 makes of the take |
+| 4 | 200, `data.scene_clip_id`, `data.edit_revision` = 2 | the clip row: `beat_number` 1, `source_kind` `angle_still`, `duration_ms` 3000, `source_in_ms`/`source_out_ms` null, `deleted_at` null |
+
+Then, and only then, the playback check itself: `GET .../edit` and confirm
+`duration` is 3000 rather than 0, and `GET .../mix` and confirm the dialogue
+event is present with a non-null URL. Those two reads settle the §29 blockers
+without touching anything.
+
+**8. How partial completion will be handled without deleting evidence.**
+Forward-only, and stop at the first result that is not explained -- the E1
+discipline. Specifically: **no cleanup during the attempt.** Whatever exists
+stays, with its id written down. A set with no angle, or an angle with no still,
+is harmless: it is unreferenced by any edit, invisible to the Editor, and costs
+nothing. Rollback, if wanted at all, is a separate decision made afterwards with
+the record in front of her, not a reflex in the middle of a failure. The
+artifacts of each step (the ids, the raw responses, the read-backs) are the
+evidence of where it stopped, and deleting them to tidy up would destroy exactly
+what makes the next attempt cheaper.
+
+**9. S3 object retention and cost.** One object, at
+`scene-sets/<setId>/angles/<angleId>/still-<epoch>.<ext>`, in whichever bucket
+the upload chain resolves (R5). At the recommended 1-2 KB: S3 Standard storage
+is about $0.023 per GB-month, so roughly **$0.00000005 per month** -- five
+hundred-millionths of a cent; one PUT request is about $0.000005. The cost is
+not the point.
+
+**Retention is the point: this object does not roll back.** Deleting an S3
+object is on CLAUDE.md's gated list, so it stays until Evoni separately
+authorizes a delete. The four scene-set delete routes soft-delete database rows
+and do not remove stored objects. So the honest statement is: the three database
+writes are reversible by authorized ADMIN deletes; **the uploaded object is
+permanent until a separate yes.** One orphaned development image, recorded
+rather than glossed.
+
+**10. Whether the scene clip will be visible to normal development users.** Two
+different answers, and the distinction is why her TEST labelling matters:
+
+- **The scene set and its angle: yes, to any signed-in account.**
+  `GET /api/v1/scene-sets` is `requireAuth` only (`:267`) -- not ADMIN. The set
+  carries `show_id` `7ddd08ce`, so it appears in that show's Scene Sets list for
+  any signed-in user, alongside real production sets.
+- **The scene clip: no.** It exists only inside the episode edit, and every
+  `/edit/*` route is ADMIN **and** behind `EPISODE_EDIT`. With the gate shut --
+  its normal state -- the clip is unreachable, including to ADMIN.
+
+So the only thing a normal development user can see is the set and the angle,
+which is precisely what the TEST name is for. Proposed:
+`name: "TEST -- Phase 1C playback fixture (do not use in production)"`,
+`scene_type: "OTHER"` (asserting nothing about the show's world), and
+`notes` recording the date, the authorization and that it exists only to give
+the timeline a non-zero duration.
+
+### §34.4 A material constraint her spec exposes: the Editor's UI cannot produce 3000 ms
+
+Her design requires `duration_ms = 3000`. **The Editor's own UI cannot do that
+in one write.** `EpisodeEditor.jsx:398`:
+
+```js
+if (asset.source_kind === 'angle_still') body.duration_ms = 5000;
+```
+
+A still placed by dragging it onto a beat is **hardcoded to 5000 ms**. There is
+no length prompt on that path. So:
+
+- **Placing through the UI** gives a 5000 ms clip, then needs a second write to
+  trim it (`updateSceneClip`, a `PATCH`, which takes the edit lock again and
+  advances the revision to 3). Two writes, revision 3, and a clip that was
+  briefly 5000.
+- **Placing through the route directly** with `duration_ms: 3000` gives exactly
+  what she specified in one write, revision 2.
+
+The plan therefore uses the route directly for step 4 -- which is the route she
+named. Recorded because it is a difference between her spec and what the
+shipped UI does, and she should know it is the reason step 4 is an HTTP call
+rather than a drag.
+
+Worth stating plainly: **a 5000 ms clip would also produce audible playback.**
+The dialogue occupies 0-3000, `mixPlan`'s trim window would be 0-5000, and the
+event survives it whole. It would simply not match her stated fixture, and would
+leave 2000 ms of silent tail. The 3000 ms version is the tighter fixture and the
+one specified; nothing about audibility turns on the difference.
+
+### §34.5 The exact sequence, for approval
+
+Pre-flight, read-only, no window:
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\d5b\ps-parse-check.ps1 scripts\d5b\PROBE-preflight-v4.ps1
+powershell -ExecutionPolicy Bypass -File scripts\d5b\PROBE-preflight-v4.ps1
+```
+
+**Decision point.** If R6 reports the take's object absent, or R5 reports no
+asset-bucket chain, **stop.** The four writes would spend an S3 object and a
+window proving something already known to be impossible, and the real finding
+would be the missing object. If C1-C9 all read YES, the writes are worth making.
+
+Steps 1-3, ADMIN, **no window required**:
+
+```
+POST /api/v1/scene-sets
+{ "name": "TEST -- Phase 1C playback fixture (do not use in production)",
+  "scene_type": "OTHER",
+  "show_id": "7ddd08ce-d21b-410b-af63-f00c63b4c991",
+  "episode_ids": ["addd05f8-0b80-43a9-a242-d6bcd9522154"],
+  "notes": "Phase 1C playback fixture, Evoni 2026-12-09. Exists only to give the timeline a non-zero duration. Not production content." }
+  -> 201, data.id = <SET>
+```
+
+```
+POST /api/v1/scene-sets/<SET>/angles
+{ "angle_name": "TEST still", "angle_label": "TEST still" }
+  -> 201, data.id = <ANGLE>, generation_status "pending"
+```
+
+```
+POST /api/v1/scene-sets/<SET>/angles/<ANGLE>/upload
+  multipart/form-data, field "image", a 1-2 KB PNG
+  -> 200, data.still_image_url non-null, generation_status "complete"
+```
+
+Step 4, ADMIN **and** `EPISODE_EDIT=on` -- the only step needing a window, and
+not authorized by her message:
+
+```
+POST /api/v1/episodes/addd05f8-0b80-43a9-a242-d6bcd9522154/edit/scene-clips
+{ "beat_number": 1,
+  "source_kind": "angle_still",
+  "source_id": "<ANGLE>",
+  "duration_ms": 3000,
+  "edit_revision": "<the value R1 measured>" }
+  -> 200, data.scene_clip_id, data.edit_revision = 2
+```
+
+Note what step 4 must **not** carry: no `source_in_ms`, no `source_out_ms`
+(400 `BAD_RANGE` on a still), and no `If-Match` header -- `edit_revision` is a
+body field (§34.3.6).
+
+That window needs to cover only step 4 and the two verification reads
+(`GET .../edit`, `GET .../mix`). It does not need Voice Studio, it places no
+dialogue, and it saves no version. It is a materially smaller window than the
+six that preceded it, and it is still a window, and still hers to authorize
+separately.
+
+### §34.6 Her success criteria, and how each is checked
+
+| Criterion | Check | Predicted |
+|---|---|---|
+| one scene clip covering 0-3000 ms | the clip row; `GET .../edit` `duration` | 3000, from `beatTimeline` |
+| one existing, unchanged approved dialogue placement | R2 before, the same read after: id and `created_at` identical | unchanged -- nothing in the sequence writes `timeline_items` |
+| a nonzero playable timeline | `GET .../edit` `duration` | 0 becomes 3000 |
+| the dialogue event included in the audio mix | `GET .../mix`; the event present with a non-null URL | included -- proven offline in §30 (P5, P7) |
+| no additional dialogue placements | count of live `dialogue_placement` rows | stays 1 |
+| no Save Draft, no new edit version | `POST /versions` is never called | `episode_edit_versions` unchanged |
+
+Findings move as the offline suite measured (§30.1): **15 blocking and 1 warning
+become 14 blocking and 0 warning.** One blocking finding is traded rather than
+removed -- giving beat 1 a length creates a `prime_footage_missing` requirement
+it could not have at zero length, because `coverageFindings` skips beats where
+`beat.end <= beat.start`. That prediction was wrong when I first wrote it (I
+predicted 13) and is recorded as measured.
+
+### §34.7 Position
+
+The plan is complete and bounded, and it is not ready to run, for one reason
+that is not about authorization: **two of its prerequisites are unmeasured, and
+either one would make all four writes pointless.** `PROBE-preflight-v4.ps1`
+measures both, read-only, in a single SSM call, with every negative control
+refused by the harness.
+
+My recommendation is to run the pre-flight and nothing else. If R6 finds the
+take's object, the four writes are worth the one permanent S3 object and a
+small, playback-only window. If it does not, the finding is that the approved
+take has no file -- and that is a more important fact about Phase 1C than
+anything the four writes would have shown, obtained for the price of one
+read-only command.
+
+Nothing was created, linked, uploaded, deleted or deployed. `.w6` remains
+prepared and unauthorized. No seventh E1 window was run.
+`AUTHORIZED_TO_RUN = $false`. Phase 1C remains NO-GO pending audible playback.

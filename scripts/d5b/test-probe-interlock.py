@@ -104,6 +104,37 @@ PER_FILE = {
         ("a locations save that would replace existing links says so",
          lambda T: "soft-deletes every link not resent" in T),
     ],
+    "PROBE-preflight-v4.ps1": [
+        ("the revision is read at execution time, not carried from section 28",
+         lambda T: "read at execution time" in T),
+        ("the take's object existence is actually checked",
+         lambda T: "HEAD|EXISTS" in T and "The Editor never checks this" in T),
+        ("a refusal is distinguished from an absence",
+         lambda T: "ABSENT-OR-REFUSED" in T and "A 403 is NOT an absence" in T),
+        ("both bucket chains are measured, not just one",
+         lambda T: "BUCKETS-SAME" in T and "DIFFERENT chains" in T
+                   and "S3_ASSET_BUCKET" in T and "S3_BUCKET_NAME" in T),
+        ("the take's s3_key is never echoed, only its length",
+         lambda T: "KEYLEN" in T and 'echo "KEY|' not in T and 'echo "$K"' not in T),
+        # Written first as `... is False or True`, which is True for every
+        # input: a check that cannot fail, the defect this programme hunts.
+        # Replaced with the real assertion: no echo may interpolate either
+        # resolved bucket variable, so no bucket NAME can reach the console.
+        ("no bucket name is printed, only whether a chain resolves",
+         lambda T: not [ln for ln in T.splitlines()
+                        if ln.lstrip().startswith("echo ")
+                        and ("$UPLOADB" in ln or "$ASSETB" in ln)]),
+        ("the exec-time limit of /proc environ is stated",
+         lambda T: "EXEC-TIME environment only" in T),
+        ("a public-read failure on the still is separated from audibility",
+         lambda T: "does NOT affect audibility" in T),
+        ("the placement's created_at is checked, not just its id",
+         lambda T: "$PLACEMENT_AT" in T and "Escape($PLACEMENT_AT)" in T),
+        ("a locked beat 1 shorter than the take is reported NO",
+         lambda T: "beat 1 is locked SHORTER than the take" in T),
+        ("the script says it must be run BEFORE the writes are decided",
+         lambda T: "ORDER OF USE: run this FIRST" in T),
+    ],
     "PROBE-playable-episode-v3.ps1": [
         ("the synthetic episode's placement is confirmed still live",
          lambda T: "the section 28 placement is still live" in T),
