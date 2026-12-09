@@ -6910,3 +6910,173 @@ still `5cb756789dad…bd0b2`. No gate enabled, no scene clip, no change to the
 no application-code change, no S3 policy change, **no artefact deleted** —
 every `.w1`–`.w6` pair and both Stage A artefacts are on the box.
 Phase 1C remains NO-GO pending audible playback and safe restoration.
+
+---
+
+## 48. The seventh E1 window: prepared and armed, offline (2026-12-09)
+
+Authorization: Evoni, **"Seventh E1 Playback Window Authorization"**,
+2026-12-09, accepting §47 at `20f40a9e8` and its disarm at `a11a320db`. ONE
+attended, development-only window: preserve the approved dialogue placement,
+insert exactly one 3000 ms scene clip, verify the mix, hear *"Testing media
+delivery."* in the Episode Editor, restore both gates and verify the
+environment.
+
+### 48.1 Why one scene clip is the whole fix
+
+The placement has existed since `2026-12-08 23:06:53` (§28) and is still
+silent. The reason is measured, not inferred, and it is one line of the
+deployed code:
+
+| where | what it does |
+|---|---|
+| `src/utils/editTimeline.js:351-363` | `mixPlan` trims **every** event to `[0, timeline.duration]` |
+| `src/utils/editTimeline.js:87-108` | `beatTimeline` takes a beat's length from the **sum of its clips' durations** |
+| `src/utils/editTimeline.js:550-551` | `dialogue_beyond_edit`, blocking, when `d.end > timeline.duration` |
+| `frontend/src/hooks/usePreviewPlayback.js:150` | `if (!(latest.current.duration > 0)) return;` — the play control is a no-op |
+
+The edit has no scene clip, so `timeline.duration` is **0**, so the dialogue
+event (0–3000 ms) is trimmed to nothing and `mix.dialogue` comes back
+**empty**. One 3000 ms clip on beat 1 gives beat 1 the span `[0, 3000)` and
+the edit a duration of 3000, and the event survives the trim exactly: `d.end
+3000 > 3000` is false. `dialogue_outside_beat` does not fire either, because
+the beat ends at 3000 too.
+
+All four files verified byte-identical to the deployed pin
+`5cb756789dad23383dd8001dc4ec8132340bd0b2` at the time of writing
+(`git diff --quiet 5cb7567… -- <file>`).
+
+### 48.2 The before/after pair this window turns on
+
+| finding | severity | before the write | after the write |
+|---|---|---|---|
+| `dialogue_beyond_edit` (ref = the placement, `edit_ms` 0) | blocking | **present** (A3 asserts it) | **gone** (A5 asserts it) |
+| `scene_missing` beat 1 | blocking | **present** (A3) | **gone** (A5) |
+| `scene_missing` beats 2–14 | blocking | 13 of them | 13 of them, expected, **not asserted on** |
+| `dialogue_outside_beat` | warning | n/a (the beat has no span) | 0 expected, recorded either way |
+| `scene_source_missing` | blocking | absent | **must stay absent** (A5) |
+
+A3 additionally refuses to proceed if the dialogue runs **past** 3000 ms
+(`to_ms -gt $CLIP_MS`), because then the finding would survive the write and
+A5 would stop the window *after* it. §38.2's recorded value is `to_ms` 3000,
+so the measurement is made where stopping is free.
+
+### 48.3 `E1-window-v11.ps1` — a surgical patch of the reviewed v10
+
+v11 is `E1-window-v10.ps1` copied and patched, so the whole reviewed E1 safety
+framework comes through unchanged. **Proved, not asserted:** three of the four
+SSM payloads are byte-identical to v10 (sha256 compared in the suite), the
+three two-gate payload hashes are the same literals, and the entire
+restoration `finally` block is byte-identical apart from its own summary hunk
+— the suite strips the same anchored hunk from both files and compares the
+remainder, so it holds neither text and any other drift shows up.
+
+| step | v10 | v11 |
+|---|---|---|
+| arming | `$AUTHORIZED_TO_RUN` alone | **dated guard**: flag exactly `$true`, `$AUTH_DATE` a real `YYYY-MM-DD` that is today or yesterday, `$AUTH_NOTE` non-empty. One `$script:ArmingFault` feeds the single existing stop condition |
+| S4 (SQL) | asserted **0** dialogue placements | asserted **exactly 1**, that it is `f56e0518…`, anchor `beat_start\|1\|0`, and **0** live scene clips on the episode and on beat 1 |
+| A2 (`/edit`) | asserted 0 placements | asserts the placement's id, approval, association, line, `anchor_kind`, `anchor_beat`, `offset_ms`, and 0 live scene clips |
+| A3 (findings) | expected `dialogue_unplaced` | expects `dialogue_beyond_edit` + `scene_missing` beat 1; **refuses** `dialogue_unplaced` |
+| the one write | an operator click in the Editor | **A4**, the script's own single POST |
+| A6 | one placement, revision +1 | the clip read back field by field, **plus** the placement re-asserted against the same literals A2 used, plus `SceneClipVerdict` |
+| A5 | `dialogue_unplaced` cleared | both blocking findings cleared, no `scene_source_missing` |
+| — | — | **A8, new**: `GET /edit/mix` → `duration_ms` 3000 and exactly one dialogue event `0`→`3000` |
+| operator | place the line, then listen | **listen only**, transport question asked first |
+| summary | printed a dialogue soft-delete route | **no deletion route at all**, for either artefact |
+
+### 48.4 The write, and why it cannot happen twice
+
+```
+POST /api/v1/episodes/addd05f8-0b80-43a9-a242-d6bcd9522154/edit/scene-clips
+{ "beat_number": 1, "source_kind": "angle_still",
+  "source_id": "5c4a661f-5aea-4c72-8c7a-0d0c5f21cb0d",
+  "duration_ms": 3000, "edit_revision": "<read immediately before>" }
+```
+
+`source_in_ms` / `source_out_ms` are **absent**: `sceneRange` refuses either
+for an `angle_still` with 400 `BAD_RANGE` (`episodeEditService.js:733-735`).
+`duration_ms` is **explicit** because `source_duration_ms` is null, so
+`int(body.duration_ms ?? undefined)` is the only length the row can get
+(`:756-757`). `position` is omitted, so it becomes
+`COALESCE(max(position)+1, 0)` = **0** (`:762-765`). `edit_revision` is in the
+**JSON body** — `base(req)` reads `req.body.edit_revision`
+(`episodeEditRoutes.js:95`), `revisionOf` accepts a decimal string
+(`episodeEditService.js:183-188`). **There is no `If-Match` header anywhere in
+this codebase**; the §34.5 table at draft line 4117 is superseded, and v11
+carries no such header (checked in the suite over the code with its own
+commentary stripped).
+
+`WriteCheck` runs before the request is built and before it is sent, and it
+**spends the one-shot budget itself, as its last act**. So an ambiguous answer
+— no HTTP status, or a 5xx — has already spent it: a second call dies instead
+of writing. On a non-2xx answer the script reads `GET /edit` and records
+whether the clip landed; it never retries. A recovered 4xx with a code is
+treated as a definite refusal, because every failure path in `placeSceneClip`
+is inside the transaction.
+
+### 48.5 Offline verification, in this container
+
+```
+python -I scripts/d5b/test-sceneclip-window.py   CHECKS: 191  FAILURES: 0
+python -I scripts/d5b/test-relocate-guard.py     CHECKS:  84  FAILURES: 0
+python -I scripts/d5b/test-probe-interlock.py    FAILURES: 0
+python -I scripts/d5b/test-fixture-guard.py      FAILURES: 0
+python -I scripts/d5b/test-playback-mutations.py CAUGHT: 12  MISSED: 0  of 12
+node scripts/validate-routes.js                  exit 0
+bash scripts/lint-silent-catches.sh              exit 0  (no new silent handlers)
+node scripts/check-root-junk.js                  exit 0
+bash scripts/audit-cost-exposure.sh              exit 0
+```
+
+`test-sceneclip-window.py` is new. Three families: **reachability**, checked
+structurally over the real source (all three `Invoke-RestMethod` sites
+accounted for and inside `Api`/`TryApi`/`ApiPostOnce`; `OnlyGet` first in
+both GET helpers; `WriteCheck` before the request hashtable *and* before the
+send; one call site; no `DELETE`/`PATCH`/`PUT`, no `/versions`, no
+`edit/dialogue`, no upload, no generation path); **decisions**, re-implemented
+in Python from the literals parsed out of the PowerShell and exercised over
+truth tables that include the failing cases (15 arming cases, 12 verdict
+cases, 8 A3 cases, 6 A5 cases, 10 A8 cases); **preservation**, the byte
+comparisons against v10 described in §48.3.
+
+The arming family runs **four checks either way** and prints which state it
+found, so the total is 191 armed and 191 disarmed. A change in the count
+would be a defect to explain, not a number to accept.
+
+### 48.6 What is NOT verified here, and is owed from the laptop
+
+**PowerShell 5.1 `PARSE: OK` and the executable SHA-256.** This container has
+no PowerShell; an attempt to download one was refused by the session's own
+guard, and PowerShell 7 would not be authoritative for 5.1 in any case. The
+new PowerShell was instead reviewed for 5.1 parse hazards by hand, and the
+three nested-double-quote interpolations it originally contained were
+rewritten as plain statements rather than relied on. v11 adds **no**
+`$(if …)` subexpression of its own; the two in the file are v10's, already
+proven to parse.
+
+A parse error is fail-closed: PowerShell parses the whole file before
+executing any of it, so an armed script that does not parse runs nothing.
+
+### 48.7 Commits and hashes
+
+| | |
+|---|---|
+| prepared, disarmed | `050729b4e` |
+| **armed** | `a70ce2a66` |
+| git blob (armed) | `a04207060ce98776a51aed77d50defd6816d1670` |
+| sha256, **LF** (as committed) | `2215815B5CBCBC3580027FEFAFEB67E3400EA4BCBEBE90E72C3C85283B119AA0` |
+| sha256, **CRLF** (as checked out on Windows) | `147FAC63ED0DABF35D42F86E53F24EF20E4813B5B9EFAE59BF5E2DAAD23AFCF8` |
+| lines | 3155 |
+| `$AUTH_DATE` | `2026-12-09` — **this arming expires after 2026-12-10** |
+
+`.gitattributes` carries `* text=auto`, so `Get-FileHash` on the laptop will
+report the **CRLF** value. Both are recorded, as §46 recorded both for
+`RELOCATE-w6-v1.ps1`.
+
+### 48.8 State at the time of writing
+
+No gate enabled. No scene clip. The §28 placement untouched. No Save Draft, no
+E2, no voice or AI generation, no deployment, no application-code change, no
+S3 policy change, nothing deleted. Both `.w6`-freed artefact names
+(`dev.env.pre-d5b-twogate`, `/root/d5b-e1-twogate-failsafe.sh`) are free as of
+§47. Phase 1C remains **NO-GO** pending audible playback and safe restoration.
