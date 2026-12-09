@@ -470,9 +470,16 @@ $UNIT_PROBE_SH = 'd5b-e1-probe-sha'
 # constant returns to $false in a separate tracked commit immediately after
 # closure. Phase 1C remains NO-GO until audible playback and restoration are
 # both verified.
-$AUTHORIZED_TO_RUN = $true
-$AUTH_DATE         = '2026-12-09'
-$AUTH_NOTE         = 'Evoni, "Seventh E1 Playback Window Authorization", 2026-12-09: ONE attended development-only window, one 3000ms scene clip on beat 1, audible playback, both gates restored.'
+# SPENT. The seventh window ran on 2026-12-09 and PASSED: one scene clip
+# 8fd5401b-a118-4a5c-a4c1-05bb8e7e1012 on beat 1, edit_revision 1 -> 2, the
+# approved placement unchanged, "Testing media delivery." audible in the
+# Episode Editor on the first play, and both gates restored and verified.
+# Draft amendment section 48.11 holds the measurements. That authorization is
+# spent; no further window is authorized by it, and re-running this file would
+# attempt a SECOND scene clip, which nothing authorizes.
+$AUTHORIZED_TO_RUN = $false
+$AUTH_DATE         = ''
+$AUTH_NOTE         = ''
 
 # The arming fault, if any: computed here so the one stop condition below
 # covers it, and so a malformed arming is never read as permission.
