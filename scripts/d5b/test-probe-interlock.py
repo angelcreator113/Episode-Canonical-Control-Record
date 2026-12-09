@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline check for scripts/d5b/PROBE-sceneasset-v1.ps1.
+"""Offline check for scripts/d5b/PROBE-sceneasset-v2.ps1.
 
 It re-implements the script's own READ-ONLY INTERLOCK in Python and runs the
 script's real payload through it, so a refusal is discovered here rather than
@@ -10,7 +10,7 @@ the negative controls run first and their failure is fatal.
 import os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PATH = os.path.join(HERE, "PROBE-sceneasset-v1.ps1")
+PATH = os.path.join(HERE, "PROBE-sceneasset-v2.ps1")
 T = open(PATH, encoding="utf-8").read()
 fails = []
 
@@ -146,6 +146,14 @@ checks = [
      T.count("'UNKNOWN'") >= 6),
     ("the unlinked-sets count is reported but not acted on",
      "Linking one is a write to scene_set_episodes and is NOT authorized" in T),
+    ("the enum is cast before coalesce (the v1 defect)",
+     "generation_status::text" in T and "coalesce(a.generation_status,'-')" not in T),
+    ("no beat_production row is read as a measured fact, not UNKNOWN",
+     "no beat_production row at all" in T and "modeOf defaults" in T),
+    ("the link route's four refusals are all read",
+     all(s in T for s in ("EPISODE_ACCEPTED", "assertUsable", "LOC-LIVE", "usable ")) ),
+    ("a locations save that would replace existing links says so",
+     "soft-deletes every link not resent" in T),
     ("ascii only",
      all(ord(c) < 128 for c in T)),
 ]

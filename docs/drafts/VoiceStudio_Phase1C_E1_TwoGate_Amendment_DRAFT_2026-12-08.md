@@ -3744,3 +3744,164 @@ Three things are needed before a seventh window could be proposed, in this order
 run on the laptop (it needs only a yes to run a read-only script); beat 1's locked length and
 `prime_mode` read from its output; and then one scene clip placed through the authorized
 route — a fixture change, which is Evoni's to authorize and no one else's.
+
+## §31 The probe ran. There is no asset to use, and the blocker has moved.
+
+`PROBE-sceneasset-v1.ps1`, run by Evoni on the laptop, 2026-12-09.
+`Status=Success ResponseCode=0`, `PROBE-DONE` reached, caller
+`arn:aws:iam::637423256673:user/evoni-admin`, SSM agent Online.
+Nothing was written.
+
+### §31.1 The placement is intact, and the take is exactly 3000 ms
+
+```
+STATE|1|1468d4c8-6081-703a-662d-0a5a0f1593da|2026-12-08 23:06:53
+DLG-LIVE|1
+DLGROW|f56e0518-9d86-40a1-8239-e3509dbe08fb|beat 1|line 0|approval cee9ba74-e998-4df9-b3d8-7a017f469660|2026-12-08 23:06:53|live
+DLG-ANCHOR|beat_start|beat 1|offset 0
+TAKE|in 0|out 3000|source 3000|beat 1|line 0|superseded no
+TAKE-LEN|3000
+```
+
+The §28 placement is live, with its `created_at` unchanged, and it is still the one live
+dialogue placement. The take's length is **3000 ms exactly**, measured as `placedDialogue`
+measures it (`least(out_ms, coalesce(source_duration_ms, out_ms)) - in_ms`) rather than
+assumed — the figure §29 and §30 used was right. The approval is not superseded. The one
+live index `timeline_items_dialogue_line` is still present.
+
+`CLIPS-LIVE|0`, `CLIPS-EVER|0`: §29's premise holds. The edit revision is **1**, so a
+placement would send `If-Match: 1` and the revision would become 2.
+
+### §31.2 The schema confirms §30.4's minimum fields, from the live database
+
+```
+COL|episode_id|uuid|null NO          COL|source_id|uuid|null NO
+COL|beat_number|smallint|null NO     COL|duration_ms|integer|null NO
+COL|position|integer|null NO         COL|source_in_ms|integer|null YES
+COL|source_kind|character varying|null NO
+```
+
+Six NOT NULL columns without a default, exactly the set §30.4 derived from the route, and
+`source_in_ms` / `source_out_ms` nullable as a still requires. `position` is NOT NULL but
+`placeSceneClip` computes it when the body omits it, so it is not a body field.
+
+### §31.3 The finding that changes the plan: nothing is linked
+
+```
+SETS-LINKED|0
+STILL-OK|0
+VIDEO-OK|0
+RAW-OK|0
+SETS-UNLINKED-WITH-STILLS|5
+```
+
+**No scene set is linked to this episode.** `scene_set_episodes` holds no live row for it,
+so every angle in the database fails `sceneSource`'s third precondition and
+`POST /edit/scene-clips` would answer **409 `ANGLE_NOT_LINKED`** for all of them. There are
+no `angle_video` candidates and no Lala or guest raw clips either. Five live sets elsewhere
+do have still images.
+
+So §30.4's proposal — one `angle_still` through the authorized route — **cannot be executed as
+written.** The blocker has moved one step upstream: not the derivation of the duration, which
+§30 settled, but the absence of any asset this episode is permitted to draw from.
+
+### §31.4 Beat 1 has no production row, which settles both traps
+
+```
+BEAT-ROWS|0
+BEAT1-LOCK|
+BEAT1-MODE|
+```
+
+v1 reported both as UNKNOWN. That was **weaker than the evidence allowed**, and it is
+corrected here. `editFrom` fills `beatDurations` and `beatModes` **only** from
+`episode_beat_production` rows (`episodeEditService.js:431-434`). With no rows:
+
+- `lockedLength` returns null for every beat, so **no locked length can cut the clip**. The
+  first trap of §30.1 does not apply: a 3000 ms clip would last 3000 ms.
+- `modeOf` returns its default `'required'` (`editTimeline.js:72`), so
+  **`prime_footage_missing` will appear**. The second trap does apply, and the arithmetic is
+  the one §30.1 measured: 15 blocking / 1 warning becomes **14 blocking / 0 warnings**.
+
+### §31.5 Two defects in v1, and v2
+
+Both were visible in v1's own output and neither changed an answer.
+
+**The enum could not be coalesced with a string.** Q6's detail statement died:
+
+```
+ERROR:  invalid input value for enum enum_scene_angles_generation_status: "-"
+LINE 1: ...)::text||'|status '||coalesce(a.generation_status,'-') FROM ...
+```
+
+`generation_status` is an enum; `coalesce(..., '-')` is invalid. `STILL-OK|0` came from a
+**separate** statement that succeeded, so the zero is real and not an artefact of the error.
+Had the count been non-zero, the rows naming the angles would have been lost. Fixed with an
+explicit `::text` cast.
+
+**The no-row case read as UNKNOWN** rather than as the measured fact of §31.4.
+
+`PROBE-sceneasset-v2.ps1` (605 lines, 31 statements, every one a `SELECT`) fixes both and
+asks the question v1 did not: **which set could be linked, and would the link route accept
+it.** `test-probe-interlock.py` now also checks the enum cast and the no-row branches, and
+those two checks were verified to fail when the v1 defect is reintroduced — a check that
+cannot fail proves nothing.
+
+### §31.6 The link route, and its four refusals
+
+The only authorized way to link a set is `PUT /api/v1/episodes/:episodeId/locations`
+(`episodes.js:1687`), `requireAuth + authorize(['ADMIN'])`. Two things about it matter:
+
+- **It is not behind the `EPISODE_EDIT` gate.** It sits on the episodes router, so linking
+  needs **no window**. Only the scene-clip placement and the playback afterwards do.
+- **It replaces the whole list.** `applyLocations` soft-deletes every link not resent
+  (`episodeLocationsService.js:191-194`) before inserting. With `LOC-LIVE = 0` nothing can be
+  lost here, but on any episode that already has locations every one of them must be resent
+  or it is dropped. That is why v2 reads and prints them.
+
+Its refusals, measured from the code:
+
+| Refusal | Condition |
+| --- | --- |
+| 409 `EPISODE_ACCEPTED` | `episodes.evaluation_status = 'accepted'` (line 291) |
+| `"<name>" belongs to another show` | a non-event set whose `show_id` differs from the episode's (`assertUsable`, line 99) |
+| 404 `SCENE_SET_NOT_FOUND` | the set is soft-deleted |
+| validation | `role` must be `event`, `home`, `closet` or `extra`; an `extra` needs a name of at most 80 characters |
+
+v2 reads the episode's `show_id` and `evaluation_status`, and for each unlinked set with
+stills whether `show_id` is null or matches — the `assertUsable` predicate itself — plus the
+still-bearing angles inside the acceptable ones, so a specific angle id can be named rather
+than guessed.
+
+### §31.7 The smallest permitted next step
+
+Run v2. It is read-only, needs no gate and no window, and it is the only thing standing
+between this finding and a concrete proposal:
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\d5b\PROBE-sceneasset-v2.ps1
+```
+
+If it reports a usable set, the chain to audible playback becomes **three** authorized steps,
+each needing its own yes and none of them taken here:
+
+1. `PUT /episodes/:id/locations` with one `extra` location naming that set. ADMIN, no gate,
+   no window. Rollback: the same PUT with `locations: []`, which soft-deletes the one link.
+2. `POST /episodes/:id/edit/scene-clips` with `{ beat_number: 1, source_kind: 'angle_still',
+   source_id: <angle>, duration_ms: 3000 }`, inside a window. Rollback: the soft delete of
+   §30.8.
+3. Playback, then the gate restoration of §25 and §26.5, unchanged.
+
+If it reports **no** usable set — all five belonging to another show — then every remaining
+route creates a scene asset rather than reusing one, and that is a larger decision than this
+authorization covers. It would be reported, not taken.
+
+The missing-source alternative of §30.7 is unchanged and still not recommended: the route
+refuses it, so it exists only as a direct INSERT outside every authorized path.
+
+### §31.8 Position
+
+Phase 1C remains **NO-GO**. Playback is feasible in code (§30) and currently impossible in
+data: there is no linked scene set, so there is no asset the Editor would accept. Nothing was
+placed, linked, uploaded or deployed. `.w6` remains prepared and unauthorized.
+`AUTHORIZED_TO_RUN = $false`.
