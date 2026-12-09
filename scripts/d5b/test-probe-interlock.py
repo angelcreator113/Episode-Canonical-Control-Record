@@ -62,6 +62,25 @@ def interlock(payload):
     return None
 
 
+# --- derived views of a script, for the structure checks ------------------
+# Four checks in this programme's history have failed on a script's own
+# HEADER PROSE rather than on its code: a sentence documenting
+# `$AUTHORIZED_TO_RUN = $false`, the operator text "do not retry blind", and
+# twice over a header that QUOTES the bad SQL it is announcing as fixed. A
+# check about SQL should read the SQL. These two views exist so that is the
+# default rather than a per-check repair.
+def payload_of(text):
+    """Just the heredoc the script sends to the box: no PowerShell, no header."""
+    if "$SQL = @'" not in text:
+        return ""
+    return text.split("$SQL = @'", 1)[1].split("\n'@", 1)[0]
+
+
+def flat(text):
+    """Whitespace collapsed, so a check still matches a line-wrapped comment."""
+    return re.sub(r"\s+", " ", text.replace("#", " "))
+
+
 # --- per-file structure checks, keyed by basename -------------------------
 COMMON = [
     ("the payload's end marker is required",
@@ -103,6 +122,44 @@ PER_FILE = {
          lambda T: all(s in T for s in ("EPISODE_ACCEPTED", "assertUsable", "LOC-LIVE", "usable "))),
         ("a locations save that would replace existing links says so",
          lambda T: "soft-deletes every link not resent" in T),
+    ],
+    "PROBE-preflight-v6.ps1": [
+        # Read the PAYLOAD, not the file: the header legitimately quotes the
+        # old broken SQL in order to document it, and did fail these twice.
+        ("the uuid aggregate defect is fixed, cast INSIDE max()",
+         lambda T: "max(show_id::text)" in payload_of(T)
+                   and "max(show_id)::text" not in payload_of(T)),
+        # First written as "no max(col)::text anywhere", which flagged
+        # max(edit_revision)::text and max(duration_ms)::text -- both VALID,
+        # both numeric, and both of which returned correct values in the v5
+        # run (REVISION|1, BEAT1-LOCKED|none). That was a style rule wearing a
+        # correctness rule's clothes, and obeying it would have meant editing
+        # two working statements. The real rule is narrow: max() has no
+        # overload for uuid or for an enum, so THOSE columns need the cast
+        # inside the aggregate.
+        ("max() is never applied to a uuid or enum column uncast",
+         lambda T: not re.search(
+             r"max\((show_id|episode_id|scene_set_id|voice_approval_id|id|"
+             r"generation_status|scene_type)\)::", payload_of(T))),
+        ("C4 no longer asserts the section 30 linked-set count",
+         lambda T: "C4 no live scene clip yet" in T
+                   and "starting state matches section 30" not in T),
+        ("the C4/C14 contradiction is named, not silently dropped",
+         lambda T: "while C14 called the same number correct" in T),
+        ("the failsafe expectation is per path, against the record",
+         lambda T: "$EXPECT_PRESENT" in T and "$EXPECT_ABSENT" in T
+                   and "E1-window-v10.ps1:143-150" in T),
+        ("the false premise behind v5's C16 is stated as false",
+         lambda T: "THAT PREMISE IS" in T and "FALSE" in T),
+        # flat(): the sentence is line-wrapped across two comment lines.
+        ("a file on disk is still not equated with an armed timer",
+         lambda T: "is NOT an armed timer" in flat(T) and "UNIT-STATE" in T),
+        ("restart COUNTS are labelled not verified, in any version",
+         lambda T: "NOT VERIFIED by this script, in any version" in T),
+        ("elapsed time is labelled the weaker claim it is",
+         lambda T: "weaker and is not the same claim" in T),
+        ("a young process does not read as a confirmed no-restart",
+         lambda T: "cannot be ruled out from elapsed time alone" in T),
     ],
     "PROBE-preflight-v5.ps1": [
         ("it says WHY it is not simply a rerun of v4",
@@ -198,6 +255,12 @@ SUPERSEDED = {
         "run 2026-12-09, recorded in draft section 33; it measured ANY-CLIPS=0"
         " (no live scene clip anywhere in the deployment), EP-BOTH=0,"
         " EP-CLIPS-ONLY=0 and OWN-SETS=0, closing options A, B and C",
+    "PROBE-preflight-v5.ps1":
+        "run 2026-12-09, recorded in draft section 39; it found NO discrepancy"
+        " on the box and three defects in itself -- a uuid passed to max(), a"
+        " C4 inherited from v4 that contradicted its own C14, and a C16 built"
+        " on the false premise that the E1 window had never run. All three are"
+        " fixed in PROBE-preflight-v6.ps1, which also adds R11",
     "PROBE-sceneasset-v1.ps1":
         "run 2026-12-09, recorded in draft section 31; its two defects (the"
         " generation_status enum coalesced with a string, and the no-row case"

@@ -5335,3 +5335,185 @@ PowerShell, so `ps-parse-check.ps1` must read `PARSE: OK` first.
 asserting it stays that way. `.w6` prepared and unauthorized. No seventh E1
 window. No scene clip. The §28 placement untouched. Phase 1C remains NO-GO
 pending audible playback.
+
+## §39 v5 ran. Nothing is wrong with the box. Three things were wrong with my script.
+
+Evoni, "section 38 v5 Read-Only Preflight Authorization", 2026-12-09: one
+read-only execution, conditional on laptop verification. Every Step 1 gate
+passed before the run:
+
+- `git pull --ff-only` to **`d5a244508`**;
+- SHA-256 **`3497F416…5278`**, the CRLF value of the two I filed, so the file
+  on disk is the reviewed source;
+- `PARSE: OK`;
+- the harness at **`FAILURES: 0`**, with v5's ten negative controls each
+  refused and `the real payload PASSES: 33 statements, every one a SELECT`.
+
+Then one SSM command, `beb12989-fd05-488e-948a-098855586f05`,
+`Status=Success ResponseCode=0`, `PREFLIGHT-DONE` reached.
+
+### §39.1 Her Step 2 list, as measured
+
+| Her item | Measured | |
+|---|---|---|
+| exactly one live placement, `f56e0518…` | `DLG-LIVE\|1`, `DLG-ID` and `DLG-AT 2026-12-08 23:06:53` both unchanged | **VERIFIED** |
+| approval remains current | `TAKE-SUPERSEDED\|no`, `TAKE-LEN\|3000`, `audio/wav` | **VERIFIED** |
+| actual persisted `edit_revision` | **`REVISION\|1`** | **VERIFIED** |
+| zero edit versions, no duplicate placements | `VER-ALL\|0`, `VER-LIVE\|0`, `VER-ANY\|0` (none anywhere in the deployment); one placement | **VERIFIED** |
+| set `ed303567…` on the intended show, linked only to the episode | `SET-ROWS\|1`, `SET-NAMED-TEST\|1`, `LINK-ROWS\|1`, `LINK-TO-EP\|1`, **`LINK-OTHER\|0`**; the **show** did not read back | link **VERIFIED**; show **NOT VERIFIED** (§39.2) |
+| angle `5c4a661f…` in that set, still retained | `ANG-ROWS\|1`, `ANG-IN-SET\|1`, `ANG-COUNT\|1`, `ANG-STATUS\|complete`, `ANG-HAS-STILL\|1`, `ANG-STILL-LEN\|181` | **VERIFIED** |
+| no live scene clip | `CLIPS-LIVE\|0` | **VERIFIED** |
+| audio object accessible | `HEAD\|EXISTS\|264678  audio/wav` | **VERIFIED** |
+| both gates disabled | `GATE\|dev.env\|VOICE_STUDIO\|0`, `…\|EPISODE_EDIT\|0`, same for `app.env`, and both `GATE-SOURCED` UNSET | **VERIFIED** |
+| worker inventory unchanged | `NODE-PROCS\|2` only | **NOT VERIFIED** (§39.3) |
+| reserved failsafe paths absent | three PRESENT, `.w6` ABSENT | **expected state** (§39.4) |
+
+`SETS-LINKED|1` and `SETS-LINKED-NOW|1`: the episode has exactly one linked
+scene set, the §37 fixture, and nothing else.
+
+**No discrepancy was found on the box.** Every number that describes the
+deployment is either what §35 and §37 predicted or what her authorization
+created. The three `NO` verdicts are all mine.
+
+### §39.2 Defect one: `max()` has no uuid overload, so C11 compared nothing
+
+```
+SET-SHOW|ERROR:  function max(uuid) does not exist
+LINE 1: SELECT coalesce(max(show_id)::text,'(none)') FROM scene_sets...
+```
+
+I wrote `coalesce(max(show_id)::text, …)`, putting the cast **outside** the
+aggregate. `DLG-ID` in the same payload has it **inside** — `max(id::text)` —
+and worked. So C11 compared an empty string against the expected show and
+reported `NO`.
+
+**The set's show is therefore NOT VERIFIED by this run.** §37 recorded write 1
+answering `show_id 7ddd08ce…` and `GET /scene-sets/:id` reading the same back,
+which is real prior evidence from a different mechanism — but it is not this
+run's measurement, and her instruction is explicit that unreadable evidence
+reports NOT VERIFIED. It does.
+
+Two mitigations worth noting: the statement **errored rather than returning a
+false value**, so nothing wrong was believed; and the error did not corrupt the
+parse of the following lines, which all read back cleanly.
+
+### §39.3 Defect two: C4 contradicted C14 about the same number
+
+```
+C4  starting state matches section 30   NO   clips=0 sets=1
+C14 the episode has exactly one linked set   YES   the fixture, and nothing else
+```
+
+C4 came across from v4 verbatim, where it asserted the §30 **starting** state:
+no clip **and** no linked set. §37 linked a set deliberately, under her
+authorization. So C4 reported `NO` for precisely the state she had asked for,
+while C14 — which I added to the same file — called the same number correct.
+Two checks in one script disagreeing about one integer, and I shipped both.
+
+The box is right and the check was stale. In v6, C4 is about the scene clip
+only, which is the part that must still be zero; the linked-set count is
+C14's job.
+
+### §39.4 Defect three: a false premise, in the one place I should have known better
+
+```
+C16 no restoration failsafe script exists   NO
+    /root/d5b-e1-failsafe.sh, /root/d5b-e1-twogate-failsafe.sh,
+    /root/d5b-e1-twogate-failsafe.sh.w1
+```
+
+I wrote C16 to expect all four names absent, on the stated premise that *"the
+E1 window has never run"*. **That premise is false, and this register says so
+in my own words.** Six windows ran. All three present files are expected:
+
+- `/root/d5b-e1-failsafe.sh` is the Stage A artefact, marked in
+  `E1-window-v10.ps1:143-150` as **"PRESERVED, NEVER WRITTEN"** — it is
+  supposed to be there and later windows refuse to touch it;
+- `/root/d5b-e1-twogate-failsafe.sh` is residue the second window is recorded
+  as leaving behind (`E1-window-v10.ps1:190`);
+- `.w1` is the first window's residue, preserved deliberately (`:202`).
+
+And `.w6` **ABSENT** is the reading that actually carries information: it is
+what "no relocation was run" looks like on disk, which is exactly right.
+
+**On the distinction she drew.** She told me not to equate absent failsafe
+scripts with independently verified inactive timers. My C16 made the same
+conflation in the opposite direction — it treated *present files* as a
+discrepancy, when a script on disk is not an armed timer either. §25 recorded
+both failsafe units independently as `LoadState|not-found`, `inactive`,
+next-elapse `infinity`, `listed|0`. What is missing today is a **fresh**
+reading of the units, not any reading ever; v6 still refuses to produce one
+with a forbidden binary and still says `UNIT-STATE|NOT-READ`.
+
+### §39.5 Worker inventory: NOT VERIFIED, and v6 narrows the gap honestly
+
+The recorded baseline (§25) is `PM2INV|episode-api|online|39` plus
+`PM2INV|episode-worker|online|1`. That shape comes from the process-manager
+binary, which the read-only interlock refuses by name and which was **not**
+loosened. v5 reported only `NODE-PROCS|2`, which is consistent with two node
+processes — api and worker — and says nothing about restarts.
+
+So **restart counts are NOT VERIFIED, and will stay so in any version of this
+script.** v6 adds R11, each node process's elapsed run time via `ps` alone: a
+process up longer than the §37 writes is direct evidence no restart followed
+them. A weaker claim than the counts, labelled as weaker, and C17 reports
+`UNKNOWN` rather than YES if the youngest process is too young to settle it.
+
+`PROC-LIST` was truncated by its own `head -n 6` before reaching node, so it
+shows postgres, kworker, sh, nginx and the probe's own `sort`. Not a defect,
+but not informative either.
+
+### §39.6 `PROBE-preflight-v6.ps1`: three fixes and one addition
+
+1. `max(show_id::text)`, the cast inside the aggregate. Also applied to
+   `scene_type` and `generation_status`, both enums, which `max()` cannot take
+   either.
+2. C4 narrowed to the scene clip.
+3. C16 rewritten against the **recorded** artefact baseline — three named
+   paths expected PRESENT, `.w6` expected ABSENT — with a per-path mismatch
+   report.
+4. R11 / C17, elapsed run time as restart evidence.
+
+Harness: 10 of 10 negative controls refused, `33 statements, every one a
+SELECT`, 8 COMMON and 10 new per-file checks, `FAILURES: 0`. v5 is marked
+SUPERSEDED in the sweep with its three defects named, so it is not corrected
+in place.
+
+**A fifth instance of one recurring defect class, and the harness now carries
+the fix.** Four checks in this programme have failed on a script's own header
+prose rather than its code: the sentence documenting
+`$AUTHORIZED_TO_RUN = $false`; the operator text "do not retry blind"; and
+twice over a v6 header that **quotes the broken SQL it announces as fixed**.
+Rather than repair each one again, `test-probe-interlock.py` now has
+`payload_of()` — the heredoc alone, no PowerShell, no header — and `flat()`,
+which collapses whitespace so a check still matches a line-wrapped comment.
+Checks about SQL now read the SQL by default.
+
+**And one check I had to narrow because it was wrong, not because it was
+inconvenient.** "No `max(col)::text` anywhere" flagged
+`max(edit_revision)::text` and `max(duration_ms)::text`. Both are **valid** —
+numeric columns — and both returned correct values in the v5 run (`REVISION|1`,
+`BEAT1-LOCKED|none`). That was a style rule wearing a correctness rule's
+clothes, and obeying it would have meant editing two working statements. The
+real rule is narrow: `max()` has no overload for uuid or enum, so those
+columns need the inner cast. The reasoning is recorded beside the check.
+
+### §39.7 Position
+
+Her Step 3 said not to proceed automatically on a clean pass, and it was not a
+clean pass. **The box is clean**; the script was not. Nothing follows from this
+turn.
+
+Carried forward: the set's show is NOT VERIFIED until v6 reads it; restart
+counts are unreadable by any version of this probe; the unit state wants a
+fresh, separately reviewed reading if she wants one.
+
+`REVISION|1` is the measured value step 4 would send — and it still must be
+re-read in the same sitting as any such write rather than taken from this
+document.
+
+Nothing was written, enabled, restarted or deployed. No scene clip. The §28
+placement untouched and verified so. `AUTHORIZED_TO_RUN = $false`.
+`FIXTURE_AUTHORIZED` disarmed. `.w6` prepared and unauthorized, and measured
+absent on disk. No seventh E1 window. Phase 1C remains NO-GO pending audible
+playback.
