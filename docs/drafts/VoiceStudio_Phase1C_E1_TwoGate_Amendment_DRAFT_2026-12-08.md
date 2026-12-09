@@ -5157,3 +5157,181 @@ immediately beforehand rather than assumed to still be 1.
 unauthorized. No seventh E1 window. No gate opened, no restart, no AI call, no
 deletion, no Save Draft. Phase 1C remains NO-GO until the existing dialogue can
 be played audibly and the development environment safely restored.
+
+## §38 The image-delivery defect, recorded; and the verification v4 could not give
+
+Evoni, "Phase 1C section 37 Acceptance and Next Preflight", 2026-12-09,
+accepting §37 at `30063ee7e`. Three priorities. Nothing has been run this turn:
+no probe, no write, no gate.
+
+### §38.1 Priority 1: v4 cannot answer three of her eight items
+
+She authorized "one read-only rerun of `PROBE-preflight-v4.ps1`" and then
+listed eight things to verify. **Three of them v4 cannot measure.** Not a
+judgement -- a grep of v4 returns zero hits for `edit_versions`, zero for
+`VOICE_STUDIO` and zero for `app.env`.
+
+| Her item | v4 | |
+|---|---|---|
+| 1 placement live and unchanged | R2 | full |
+| 2 approval still current | R3 | full |
+| 3 revision measured, not assumed | R1 | full |
+| 4 no additional placements **or edit versions** | R2 | **half**: counts placements, never reads the versions table |
+| 5 set and angle linked correctly | R4 | **partial**: counts linked sets; a count of 1 does not say which set, nor that the angle belongs to it |
+| 6 no scene clip inserted | R4 | full |
+| 7 audio object still accessible | R6 | full |
+| 8 both gates disabled, workers/timers as expected | -- | **none**: v4 reads four bucket variables and nothing else |
+
+Running v4 and reporting against her list would have meant answering three
+items from a script with no measurement behind them. So the script was
+extended rather than the report padded.
+
+**`scripts/d5b/PROBE-preflight-v5.ps1`** is v4 plus R7-R10, with R1-R6
+unchanged -- the rerun she authorized is contained in it whole, and nothing was
+dropped:
+
+- **R7** `edit_versions` for this episode, live and total, plus the
+  deployment-wide count. Her item 4's second half.
+- **R8** the §37 fixture **by id**: the set live on the target show and named
+  TEST; its links, asserting one to the episode and **zero to anything else**;
+  the angle live, in that set, the set's only angle, and carrying a stored
+  still. Her item 5, by identity rather than by count.
+- **R9** `VOICE_STUDIO` and `EPISODE_EDIT` from **both** `dev.env` and
+  `app.env`, plus the sourced values. An unreadable file reports UNREADABLE and
+  is explicitly **not** read as the flag being absent.
+- **R10** the four reserved failsafe script names, the node process count and
+  a process summary.
+
+Harness, `python3 -I scripts/d5b/test-probe-interlock.py`: 10 of 10 negative
+controls refused, the real payload passes with **33 statements, every one a
+SELECT**, 8 COMMON checks and 10 new per-file checks, `FAILURES: 0`.
+
+**One limit, stated in the script's own output rather than left to be
+discovered.** The read-only interlock refuses the service-control binaries by
+name. That is correct and was **not loosened to make item 8 easier**, so no
+transient restoration unit's state is read. What is read instead: that no
+failsafe script exists at any of the four names the E1 windows reserve, which
+is real evidence, because the E1 window has never run and so never wrote one.
+File absence at four reserved names is not the same as reading a unit's state,
+and `UNIT-STATE|NOT-READ` says so. A reading of the unit would need a
+separately reviewed command, not this script.
+
+**A correction carried in:** §34.6 named the versions table
+`episode_edit_versions`. It is **`edit_versions`**
+(`episodeEditService.js:1336`, `:1347`). v5 uses the right name; the wrong one
+would have produced an error rather than a false zero, but it would have been
+read as a failed probe rather than as my typo.
+
+### §38.2 Priority 2: the image-delivery defect, recorded and not fixed
+
+Her instruction: document the behaviour, do not fix it during Phase 1C, do not
+make the bucket public or relax its policy, do not replace or delete the image,
+and preserve it for a scoped application-code review after E1. Recorded here;
+nothing was changed.
+
+**The behaviour, as measured on 2026-12-09.**
+
+1. **The upload succeeds and the URL is stored.** `POST
+   /scene-sets/:id/angles/:angleId/upload` returned 200 with
+   `generation_status: 'complete'` and a `still_image_url` of 181 characters
+   (§37.2). The object is in the bucket: the same run proved the live API can
+   write to S3 (§37.3).
+2. **The stored URL is raw and unsigned.** `sceneSetRoutes.js:1951` builds
+   `https://<bucket>.s3.<region>.amazonaws.com/<key>` by string construction.
+   No presign, no expiry, no signature.
+3. **An unauthenticated read of it returns 403.** Measured by HEAD in §37.
+   The bucket does not serve public reads -- which is the correct posture for
+   a bucket holding production media, and is not the defect.
+4. **The Editor uses that URL directly.** The angle reaches the browser
+   through `GET /scene-sets` into `mediaIndex`
+   (`EpisodeEditor.jsx:136-159`), and `framePlan` reads it raw
+   (`previewPlan.js:73`:
+   `url: a ? (a.still_image_url || a.thumbnail_url || null) : null`).
+   Nothing between the database and the `<img>` presigns it.
+5. **The result is a blank preview with no corresponding finding.** This is
+   the part worth the record. `framePlan` reports `name: 'Missing angle'` only
+   when the source fails to **resolve**; here it resolves to a non-null string
+   that happens to be unfetchable, so no missing-source state is ever reached.
+   `coverageFindings` raises `scene_missing` from the **absence of a clip**,
+   not from an unreachable picture, so no blocking or warning finding appears
+   either. The Editor shows an empty frame and reports that everything is
+   fine.
+
+**Why it does not block the playback test**, each by reference and not by
+assumption:
+
+- `sceneSource` tests only that `still_image_url` is non-null
+  (`episodeEditService.js:714`), so the scene clip can still be placed.
+- `beatTimeline` takes the clip's length from `duration_ms` on the clip row.
+  The image is never measured.
+- the dialogue audio comes from `takeSigner` through `rawClipMedia.signedUrl`
+  -- a presigned GET on a different path, whose object §35 measured present at
+  264,678 bytes.
+
+So the fixture is sound for an **audio** test and will look broken on screen.
+That combination is exactly what a reviewer could misread, which is why it is
+written down before anyone looks at the Editor.
+
+**Scope, honestly bounded.** Any still stored by this route is stored as a
+public URL in a bucket that refuses public reads, so no such still is
+renderable without a presign or a public-read policy. Whether the five existing
+still-bearing sets on show `9bd0655f` render is **unmeasured** -- they may
+predate the current bucket policy, or have been written by a different path.
+That question belongs to the post-E1 review, not here.
+
+**Not done, deliberately:** no bucket policy touched, no presign added, no
+code changed, the image not replaced and not deleted. Carried forward as an
+open item for a scoped application-code review after E1.
+
+### §38.3 Priority 3: the scene-clip payload, and the revision that must be read
+
+The exact body, against `placeSceneClip` (`episodeEditService.js:749-782`):
+
+```
+POST /api/v1/episodes/addd05f8-0b80-43a9-a242-d6bcd9522154/edit/scene-clips
+{ "beat_number": 1,
+  "source_kind": "angle_still",
+  "source_id": "5c4a661f-5aea-4c72-8c7a-0d0c5f21cb0d",
+  "duration_ms": 3000,
+  "edit_revision": "<the value C1 reads back -- NOT a remembered 1>" }
+```
+
+Field by field:
+
+- `source_id` is the **angle** id from §37, not the set id. `sceneSource`
+  looks the angle up and checks its set's link to this episode.
+- `source_kind` `angle_still` makes `source_duration_ms` null and requires
+  `duration_ms` explicitly, which is why 3000 can be set exactly.
+- **no `source_in_ms`, no `source_out_ms`**: `sceneRange` refuses either on a
+  still with 400 `BAD_RANGE` (`:733`).
+- **no `If-Match` header.** There is none in this codebase (§34.6);
+  `edit_revision` is a body field read by `base(req)`
+  (`episodeEditRoutes.js:95`).
+- `position` omitted, so it defaults to `max(position)+1` within the beat,
+  which is 0 for the first clip.
+- `index` omitted.
+
+**On the revision: her instruction is right and it is not a formality.**
+§35 measured 1, and §37's three writes went to `scene_sets`, `scene_angles`
+and `scene_set_episodes`, none of which passes through `withEdit`, so 1 is
+what I expect. But `revisionOf` refuses an absent value with 409
+`EDIT_REVISION_REQUIRED` and `withEdit` refuses a stale one with 409
+`EDIT_CHANGED` under `FOR UPDATE` -- so a remembered value that has moved
+produces a refusal that looks like a route failure on a route that has never
+run here before (§37.6 item 4). The value goes in from C1 of the same sitting,
+not from this document.
+
+Both of step 4's former blockers are now gone: the angle's set is linked, so
+`ANGLE_NOT_LINKED` no longer applies, and `still_image_url` is non-null, so
+`NO_STILL` no longer applies. The 403 does not reach either check.
+
+### §38.4 Position
+
+Nothing was run, written, enabled or changed this turn. `v5` is prepared,
+harnessed and unrun; it has not been parse-checked, because this session has no
+PowerShell, so `ps-parse-check.ps1` must read `PARSE: OK` first.
+
+`AUTHORIZED_TO_RUN = $false`. `FIXTURE_AUTHORIZED` disarmed, with the harness
+asserting it stays that way. `.w6` prepared and unauthorized. No seventh E1
+window. No scene clip. The §28 placement untouched. Phase 1C remains NO-GO
+pending audible playback.

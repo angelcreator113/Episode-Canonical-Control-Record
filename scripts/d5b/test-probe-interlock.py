@@ -104,6 +104,32 @@ PER_FILE = {
         ("a locations save that would replace existing links says so",
          lambda T: "soft-deletes every link not resent" in T),
     ],
+    "PROBE-preflight-v5.ps1": [
+        ("it says WHY it is not simply a rerun of v4",
+         lambda T: "WHY THIS IS v5 AND NOT THAT RERUN" in T
+                   and all(s in T for s in ("item 4", "item 5", "item 8"))),
+        ("the versions table is read, under its REAL name",
+         lambda T: "FROM edit_versions" in T and "episode_edit_versions`" in T),
+        ("the fixture is checked by id, not by a count",
+         lambda T: "checked by id and not by count" in T
+                   and "$SetId" in T and "$AngleId" in T),
+        ("the set must be linked to the episode AND to nothing else",
+         lambda T: "LINK-OTHER" in T and "and to NOTHING else" in T),
+        ("both gates are read from BOTH env files",
+         lambda T: "VOICE_STUDIO EPISODE_EDIT" in T and "app.env" in T
+                   and "dev.env" in T),
+        ("an unreadable env file is not read as the flag being absent",
+         lambda T: "NOT the same as the flag being absent" in T),
+        ("all four reserved failsafe names are checked",
+         lambda T: T.count("/root/d5b-e1-") >= 4),
+        ("the unit-state limit is reported, not glossed",
+         lambda T: "UNIT-STATE" in T and "NOT a reading of a unit" in T),
+        ("the interlock is not loosened to read unit state",
+         lambda T: "not loosened for" in T
+                   and not re.search(r"(?<!refuses the )\bsystemctl\b", T)),
+        ("the still's 403 is named as out of scope, not fixed here",
+         lambda T: "deliberately" in T and "not fixed" in T),
+    ],
     "PROBE-preflight-v4.ps1": [
         ("the revision is read at execution time, not carried from section 28",
          lambda T: "read at execution time" in T),
