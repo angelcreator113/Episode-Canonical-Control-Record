@@ -112,9 +112,9 @@ $ProgressPreference    = 'SilentlyContinue'
 # path literals, the interlock, the sixteen-path assertions, the hashes and
 # the STEP 4 confirmation are untouched (their sha256 is pinned in the test).
 # ---------------------------------------------------------------------------
-$RELOCATION_AUTHORIZED = $false
-$RELOCATION_AUTH_DATE  = ''
-$RELOCATION_AUTH_NOTE  = ''
+$RELOCATION_AUTHORIZED = $true
+$RELOCATION_AUTH_DATE  = '2026-12-09'
+$RELOCATION_AUTH_NOTE  = 'Evoni, .w6 Relocation Execution Authorization, 2026-12-09: ONE execution of the reviewed w6 relocation'
 
 # --- the established baseline, as filed by the window and the closure -------
 $REC_FP    = 'f4840e3b60bb419d8c1420c5ab010d0a11818138f4ab1e022e7cfd6e9db58612'
