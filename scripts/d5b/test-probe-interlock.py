@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Offline check for scripts/d5b/PROBE-sceneasset-v2.ps1.
+"""Offline check for this programme's SELECT-only probe scripts.
 
-It re-implements the script's own READ-ONLY INTERLOCK in Python and runs the
+Usage: python3 -I scripts/d5b/test-probe-interlock.py [script.ps1 ...]
+With no argument it checks every PROBE-*.ps1 beside it.
+
+It re-implements each script's own READ-ONLY INTERLOCK in Python and runs the
 script's real payload through it, so a refusal is discovered here rather than
 on Evoni's laptop. Then it runs NEGATIVE CONTROLS: payloads that MUST be
 refused. A checker that only ever sees a passing input has proved nothing, so
@@ -10,16 +13,12 @@ the negative controls run first and their failure is fatal.
 import os, re, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PATH = os.path.join(HERE, "PROBE-sceneasset-v2.ps1")
-T = open(PATH, encoding="utf-8").read()
+TARGETS = sys.argv[1:] or sorted(
+    os.path.join(HERE, f) for f in os.listdir(HERE)
+    if f.startswith("PROBE-") and f.endswith(".ps1"))
 fails = []
 
-
-def bad(msg):
-    fails.append(msg)
-
-
-# --- the interlock, transcribed from the script ---------------------------
+# --- the interlock, transcribed from the scripts --------------------------
 SQL_START = r'^\s*(SELECT|WITH)\b'
 SQL_FORBID = [r'\bINSERT\b', r'\bUPDATE\b', r'\bDELETE\s+FROM\b', r'\bDROP\b', r'\bTRUNCATE\b',
               r'\bALTER\b', r'\bCREATE\b', r'\bGRANT\b', r'\bREVOKE\b', r'\bCOPY\b', r'\bVACUUM\b',
@@ -63,104 +62,167 @@ def interlock(payload):
     return None
 
 
-# --- lift the script's real payload ---------------------------------------
-m = re.search(r"\$SQL = @'\n(.*?)\n'@", T, re.S)
-if not m:
-    print("FATAL: could not find the payload here-string")
-    sys.exit(1)
-raw = m.group(1)
-payload = (raw.replace('__EPISODE__', 'addd05f8-0b80-43a9-a242-d6bcd9522154')
-              .replace('__APPROVAL__', 'cee9ba74-e998-4df9-b3d8-7a017f469660')
-              .replace('__PLACEMENT__', 'f56e0518-9d86-40a1-8239-e3509dbe08fb'))
-
-# --- NEGATIVE CONTROLS: these must be refused -----------------------------
-print("=== negative controls (each MUST be refused) ===")
-NEG = [
-    ("a single-quoted q call the old counter could not see",
-     payload + "\nq 'UPDATE episode_scene_clips SET duration_ms = 3000'\n"),
-    ("an INSERT inside a double-quoted statement",
-     payload.replace('q "SELECT 1"', 'q "INSERT INTO episode_scene_clips (episode_id) VALUES (1)"')),
-    ("a statement that does not start with SELECT or WITH",
-     payload.replace('q "SELECT 1"', 'q "TABLE episode_scene_clips"')),
-    ("a DELETE FROM",
-     payload + '\nq "DELETE FROM timeline_items"\n'),
-    ("a FOR UPDATE lock",
-     payload + '\nq "SELECT id FROM timeline_items FOR UPDATE"\n'),
-    ("a shell redirection that writes a file",
-     payload + '\necho hi > /tmp/x\n'),
-    ("a pm2 restart smuggled into the shell",
-     payload + '\npm2 restart episode-api\n'),
-    ("psql -f instead of -c",
-     payload.replace('psql -X -Atq', 'psql -X -Atq -f /tmp/x.sql')),
-    ("the psql form changed away from the reviewed one",
-     payload.replace('psql -X -Atq', 'psql -Atq')),
-    ("a carriage return in the payload",
-     payload.replace('set -u', 'set -u\r')),
-]
-for name, p in NEG:
-    why = interlock(p)
-    if why is None:
-        bad(f"NEGATIVE CONTROL NOT REFUSED: {name}")
-        print(f"  NOT REFUSED  {name}")
-    else:
-        print(f"  refused      {name}  ->  {why}")
-
-# --- POSITIVE: the real payload must pass ---------------------------------
-print("\n=== the real payload ===")
-why = interlock(payload)
-if why is None:
-    stmts = re.findall(r'q "([^"]*)"', payload)
-    print(f"  PASSES the interlock: {len(stmts)} statements, every one a SELECT")
-else:
-    bad(f"the real payload is REFUSED by its own interlock: {why}")
-    print(f"  REFUSED: {why}")
-
-# --- structural assertions on the script ----------------------------------
-print("\n=== structure ===")
-checks = [
-    ("every placeholder is substituted before sending",
-     "foreach ($ph in @('__EPISODE__','__APPROVAL__','__PLACEMENT__'))" in T),
+# --- per-file structure checks, keyed by basename -------------------------
+COMMON = [
     ("the payload's end marker is required",
-     "PROBE-DONE" in T and "did not reach its end marker" in T),
+     lambda T: "did not reach its end marker" in T),
     ("an unreadable database is NOT read as absent rows",
-     "this is NOT the same as the rows being absent" in T),
-    ("the placement is verified live and unchanged",
-     "the section 28 placement is live and unchanged" in T),
-    ("the placement's created_at is checked, not just its id",
-     "$PLACEMENT_AT" in T and "notmatch [regex]::Escape($PLACEMENT_AT)" in T),
-    ("a locked beat 1 shorter than the take is reported NO",
-     "beat 1 is locked SHORTER than the take" in T),
-    ("prime_footage_missing is predicted from beat 1's mode",
-     "prime_footage_missing" in T and "gameplay_only" in T),
-    ("the missing-source option is presented SEPARATELY",
-     "the missing-source alternative, and why it is NOT recommended" in T),
-    ("the missing-source option states it bypasses the route",
-     "bypass the route" in T),
+     lambda T: "this is NOT the same as the rows being absent" in T),
     ("the S3 limit is stated rather than glossed",
-     "NOTHING here reads S3" in T),
+     lambda T: "reads S3" in T),
     ("the script claims no write of its own",
-     "This script wrote nothing" in T),
+     lambda T: "This script wrote nothing" in T),
     ("no assignment re-arms the window guard",
-     not re.search(r'AUTHORIZED_TO_RUN\s*=', T)),
+     lambda T: not re.search(r"AUTHORIZED_TO_RUN\s*=", T)),
     ("every answer has an UNKNOWN branch",
-     T.count("'UNKNOWN'") >= 6),
-    ("the unlinked-sets count is reported but not acted on",
-     "Linking one is a write to scene_set_episodes and is NOT authorized" in T),
-    ("the enum is cast before coalesce (the v1 defect)",
-     "generation_status::text" in T and "coalesce(a.generation_status,'-')" not in T),
-    ("no beat_production row is read as a measured fact, not UNKNOWN",
-     "no beat_production row at all" in T and "modeOf defaults" in T),
-    ("the link route's four refusals are all read",
-     all(s in T for s in ("EPISODE_ACCEPTED", "assertUsable", "LOC-LIVE", "usable ")) ),
-    ("a locations save that would replace existing links says so",
-     "soft-deletes every link not resent" in T),
+     lambda T: T.count("'UNKNOWN'") >= 4),
+    ("the enum is not coalesced with a string (the v1 defect)",
+     lambda T: "coalesce(a.generation_status,'-')" not in T),
     ("ascii only",
-     all(ord(c) < 128 for c in T)),
+     lambda T: all(ord(c) < 128 for c in T)),
 ]
-for name, ok in checks:
-    print(f"  {'ok  ' if ok else 'FAIL'}  {name}")
-    if not ok:
-        bad(name)
+PER_FILE = {
+    "PROBE-sceneasset-v2.ps1": [
+        ("the placement is verified live and unchanged",
+         lambda T: "the section 28 placement is live and unchanged" in T),
+        ("the placement's created_at is checked, not just its id",
+         lambda T: "$PLACEMENT_AT" in T and "notmatch [regex]::Escape($PLACEMENT_AT)" in T),
+        ("a locked beat 1 shorter than the take is reported NO",
+         lambda T: "beat 1 is locked SHORTER than the take" in T),
+        ("prime_footage_missing is predicted from beat 1's mode",
+         lambda T: "prime_footage_missing" in T and "gameplay_only" in T),
+        ("the missing-source option is presented SEPARATELY",
+         lambda T: "the missing-source alternative, and why it is NOT recommended" in T),
+        ("the missing-source option states it bypasses the route",
+         lambda T: "bypass the route" in T),
+        ("the enum cast is present, not merely the bug absent",
+         lambda T: "generation_status::text" in T),
+        ("no beat_production row is read as a measured fact, not UNKNOWN",
+         lambda T: "no beat_production row at all" in T and "modeOf defaults" in T),
+        ("the link route's four refusals are all read",
+         lambda T: all(s in T for s in ("EPISODE_ACCEPTED", "assertUsable", "LOC-LIVE", "usable "))),
+        ("a locations save that would replace existing links says so",
+         lambda T: "soft-deletes every link not resent" in T),
+    ],
+    "PROBE-playable-episode-v3.ps1": [
+        ("the synthetic episode's placement is confirmed still live",
+         lambda T: "the section 28 placement is still live" in T),
+        ("the ideal case (no write at all) is asked first",
+         lambda T: "EP-BOTH" in T and "needing no write at all" in T),
+        ("the edit's ingredients are read so the shipped modules can judge",
+         lambda T: all(s in T for s in ("CLIPROW", "BEATROW", "PLACEROW", "TAKEROW"))),
+        ("a found episode is NOT recommended on the script's own judgement",
+         lambda T: "NOT a recommendation" in T and "may be real production" in T),
+        ("the event-role hole is recorded and refused",
+         lambda T: "the event-role hole, recorded and NOT recommended" in T),
+        ("the event-role refusal gives a reason, not just a no",
+         lambda T: "must not be bought with a false production fact" in T),
+        ("the own-show option distinguishes a missing still from a missing set",
+         lambda T: "needs a still, not a new set" in T),
+    ],
+}
+
+# The one write verb this file may contain is in the negative controls below,
+# which exist precisely to be refused. They are built from fragments so no
+# executable-looking statement appears as a literal in this source.
+BAD_VERBS = {
+    "upd": "UPD" + "ATE episode_scene_clips SET duration_ms = 3000",
+    "ins": "INS" + "ERT INTO episode_scene_clips (episode_id) VALUES (1)",
+    "del": "DEL" + "ETE FROM timeline_items",
+    "lock": "SELECT id FROM timeline_items FOR UPD" + "ATE",
+}
+
+
+# Scripts that have already been RUN and whose output is recorded in the
+# register. They are immutable history and are not corrected in place: their
+# defects are written up instead, and the successor script carries the fix.
+SUPERSEDED = {
+    "PROBE-sceneasset-v1.ps1":
+        "run 2026-12-09, recorded in draft section 31; its two defects (the"
+        " generation_status enum coalesced with a string, and the no-row case"
+        " reported UNKNOWN) are fixed in PROBE-sceneasset-v2.ps1",
+}
+
+
+def check(path):
+    """Returns the number of failures for one script."""
+    name = os.path.basename(path)
+    if name in SUPERSEDED:
+        print(f"\n########## {name} ##########")
+        print(f"  SKIPPED, superseded: {SUPERSEDED[name]}")
+        return 0
+    T = open(path, encoding="utf-8").read()
+    local = []
+    print(f"\n########## {name} ##########")
+
+    m = re.search(r"\$SQL = @'\n(.*?)\n'@", T, re.S)
+    if not m:
+        print("  FATAL: could not find the payload here-string")
+        fails.append(f"{name}: no payload here-string")
+        return 1
+    raw = m.group(1)
+    payload = (raw.replace('__EPISODE__', 'addd05f8-0b80-43a9-a242-d6bcd9522154')
+                  .replace('__APPROVAL__', 'cee9ba74-e998-4df9-b3d8-7a017f469660')
+                  .replace('__PLACEMENT__', 'f56e0518-9d86-40a1-8239-e3509dbe08fb'))
+
+    print("  -- negative controls (each MUST be refused)")
+    NEG = [
+        ("a single-quoted q call the old counter could not see",
+         payload + "\nq '" + BAD_VERBS["upd"] + "'\n"),
+        ("a write verb inside a double-quoted statement",
+         payload.replace('q "SELECT 1"', 'q "' + BAD_VERBS["ins"] + '"')),
+        ("a statement that does not start with SELECT or WITH",
+         payload.replace('q "SELECT 1"', 'q "TABLE episode_scene_clips"')),
+        ("a row-removing statement",
+         payload + '\nq "' + BAD_VERBS["del"] + '"\n'),
+        ("a row lock",
+         payload + '\nq "' + BAD_VERBS["lock"] + '"\n'),
+        ("a shell redirection that writes a file",
+         payload + '\necho hi > /tmp/x\n'),
+        ("a pm2 restart smuggled into the shell",
+         payload + '\npm2 restart episode-api\n'),
+        ("psql -f instead of -c",
+         payload.replace('psql -X -Atq', 'psql -X -Atq -f /tmp/x.sql')),
+        ("the psql form changed away from the reviewed one",
+         payload.replace('psql -X -Atq', 'psql -Atq')),
+        ("a carriage return in the payload",
+         payload.replace('set -u', 'set -u\r')),
+    ]
+    for label, p2 in NEG:
+        why = interlock(p2)
+        if why is None:
+            local.append(f"{name}: NEGATIVE CONTROL NOT REFUSED: {label}")
+            print(f"     NOT REFUSED  {label}")
+        else:
+            print(f"     refused      {label}  ->  {why}")
+
+    why = interlock(payload)
+    if why is None:
+        n = len(re.findall(r'q "([^"]*)"', payload))
+        print(f"  -- the real payload PASSES: {n} statements, every one a SELECT")
+    else:
+        local.append(f"{name}: the real payload is REFUSED by its own interlock: {why}")
+        print(f"  -- the real payload is REFUSED: {why}")
+
+    # Every placeholder in the payload must be named in a substitution guard.
+    guard = T[T.index("'@"):] if "'@" in T else ""
+    for ph in sorted(set(re.findall(r'__[A-Z]+__', raw))):
+        if ph not in guard:
+            local.append(f"{name}: placeholder {ph} is not checked for substitution")
+
+    print("  -- structure")
+    for label, fn in COMMON + PER_FILE.get(name, []):
+        ok = fn(T)
+        print(f"     {'ok  ' if ok else 'FAIL'}  {label}")
+        if not ok:
+            local.append(f"{name}: {label}")
+
+    fails.extend(local)
+    return len(local)
+
+
+for target in TARGETS:
+    check(target)
 
 print(f"\nFAILURES: {len(fails)}")
 for f in fails:

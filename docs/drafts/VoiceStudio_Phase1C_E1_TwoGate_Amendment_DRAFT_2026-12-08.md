@@ -3905,3 +3905,150 @@ Phase 1C remains **NO-GO**. Playback is feasible in code (§30) and currently im
 data: there is no linked scene set, so there is no asset the Editor would accept. Nothing was
 placed, linked, uploaded or deployed. `.w6` remains prepared and unauthorized.
 `AUTHORIZED_TO_RUN = $false`.
+
+## §32 Every set with a still belongs to another show. The reuse option is closed.
+
+`PROBE-sceneasset-v2.ps1`, run by Evoni on the laptop, 2026-12-09.
+`Status=Success ResponseCode=0`, `PROBE-DONE` reached. Nothing was written.
+
+### §32.1 Both v1 defects are confirmed fixed
+
+Q6 ran clean — no `invalid input value for enum` line anywhere in the output — and the beat
+verdicts now read as the measured facts of §31.4 rather than as UNKNOWN:
+
+```
+beat 1 has no locked length (no beat_production row at all) YES  a clip of 3000 ms would last 3000 ms
+beat 1 prime_mode (no row: modeOf defaults)                 FOUND  required -- so 15/1 becomes 14 blocking / 0 warnings
+```
+
+The placement is still live and unchanged, still the only one, and the take is still
+3000 ms with `superseded no`.
+
+### §32.2 The answer: nothing is usable
+
+```
+EPISODE|7ddd08ce-d21b-410b-af63-f00c63b4c991|(null)|1
+LOC-LIVE|0
+CAND|8bfd4031-...|Lala's bedroom                       |show 9bd0655f-...|HOME_BASE      |stills 3|usable false
+CAND|6c437cb4-...|Lala's home                          |show 9bd0655f-...|HOME_BASE      |stills 1|usable false
+CAND|5a82a3c8-...|STUDIO BY SABLE's Studio             |show 9bd0655f-...|EVENT_LOCATION |stills 4|usable false
+CAND|ca7f427c-...|Sable Okonkwo-Reyes's Place of work  |show 9bd0655f-...|OTHER          |stills 3|usable false
+CAND|d4335867-...|The honey Table                      |show 9bd0655f-...|EVENT_LOCATION |stills 6|usable false
+```
+
+The synthetic episode is on show **`7ddd08ce`**. All five live sets holding a still image are
+on show **`9bd0655f`**. `assertUsable` refuses a non-event set whose `show_id` differs from
+the episode's (`episodeLocationsService.js:99`), so every one answers
+`"<name>" belongs to another show`. `Q9d` returned no rows at all, which is the consistent
+result: its filter is the same predicate, and nothing satisfies it.
+
+Two facts that would have mattered are both favourable and both now moot: the episode's
+`evaluation_status` is null, so `PUT /locations` would not answer 409 `EPISODE_ACCEPTED`; and
+`LOC-LIVE` is 0, so a locations save would replace an empty list and lose nothing.
+
+**This closes the reuse option.** §31.7 said that if all five belonged to another show, every
+remaining route would create a scene asset rather than reuse one, and that this would be
+reported rather than taken. That is what has happened.
+
+### §32.3 The event-role hole, recorded and refused
+
+There is one way the five sets could be reached, and it should be written down precisely so
+that no one rediscovers it later and mistakes it for a clever shortcut:
+
+```js
+if (l.role !== 'event' && set.show_id && String(set.show_id) !== String(showId)) {
+  throw new EpisodeLocationsError(`"${set.name}" belongs to another show`);
+}
+```
+
+`episodeLocationsService.js:99`. **The `event` role is exempt from the show check.** A set
+from any show can be linked to this episode as its event location.
+
+It is not proposed. Submitting an event location sends `saveEpisodeLocations` down the Place
+finalizer path: it locks the event row and every episode linked to it, and rewrites the
+episode's event Place (`episodeLocationsService.js:308-321`). That is production meaning,
+not a test fixture — the episode would be recorded as happening somewhere it does not happen.
+A playback test must not be bought with a false production fact.
+
+Whether the exemption is correct as a design is a separate question and not one this audit
+was asked. It is noted here as an open observation, not a finding.
+
+### §32.4 What remains, and what it costs
+
+None of this is taken. Each needs its own authorization.
+
+| Option | What it writes | Assessment |
+| --- | --- | --- |
+| **A. Another episode already has both** | nothing | If some episode already holds a live scene clip and a live dialogue placement, audible playback needs **no write at all** — a window and the Play control. Not yet measured. |
+| **B. Another episode has a clock** | one placement | The same write class already made once (§28), on an episode that already has a duration. Not yet measured. |
+| **C. A still on a set already in scope** | one still, one link | Smaller than creating a set, if show `7ddd08ce` has a set with angles but no still. Not yet measured. |
+| **D. Create a set, an angle and a still** | a set, an angle, an image | The scene generation pipeline, with its AI image cost. Largest. |
+| **E. The event role** | the episode's event Place | §32.3. Refused. |
+| **F. A direct INSERT of a sourceless clip** | one row, no route | §30.7. Refused. |
+
+A, B and C are all cheaper than D, and **none of the three has been measured**. That is the
+gap this section closes next.
+
+### §32.5 `PROBE-playable-episode-v3.ps1`
+
+Prepared, not run. 396 lines, SELECT-only, one SSM payload, **17 statements, every one a
+`SELECT`**. It asks A, B and C in one read:
+
+- **R2/R3** — every episode holding **both** a live scene clip and a live dialogue placement,
+  and for each, every ingredient of its edit: the scene clips, the beat production rows, the
+  placements with their anchors and offsets, and each named take's trim and `s3_key`
+  presence. The point of reading the ingredients rather than a verdict is that the prediction
+  can then be made by `beatTimeline` and `mixPlan` **themselves**, offline, with the same
+  harness §30 already built — not by the script's own arithmetic.
+- **R4** — episodes with clips but no placement, with a count of their approvals in force, so
+  it is visible whether such an episode has a take to place at all.
+- **R5/R6** — live sets on the synthetic episode's **own** show, with their angle and still
+  counts, which distinguishes "a set needs a still" from "a set must be created"; and live
+  sets with `show_id` null, which `assertUsable` accepts for any show.
+- **R7** — the §28 placement, confirmed still live by the same read.
+
+It says in its own output that an episode it finds **is not a recommendation**: it cannot tell
+a fixture from real production content, so it prints the show, the number and the status and
+leaves the decision to Evoni.
+
+`test-probe-interlock.py` was generalised to sweep every `PROBE-*.ps1` beside it, with the
+ten negative controls applied to each and per-script structure checks keyed by filename.
+v1 is listed as **superseded**: it has been run and its output is in §31, so it is not
+corrected in place — the register's rule for a merged artifact applied to a spent script.
+
+```
+########## PROBE-playable-episode-v3.ps1 ##########
+  -- negative controls (each MUST be refused)
+     refused      a single-quoted q call the old counter could not see  ->  18 q-invocations but 17 double-quoted statements
+     refused      a write verb inside a double-quoted statement
+     refused      a statement that does not start with SELECT or WITH
+     refused      a row-removing statement
+     refused      a row lock
+     refused      a shell redirection that writes a file
+     refused      a pm2 restart smuggled into the shell
+     refused      psql -f instead of -c
+     refused      the psql form changed away from the reviewed one
+     refused      a carriage return in the payload
+  -- the real payload PASSES: 17 statements, every one a SELECT
+  -- structure: 15 ok, 0 FAIL
+
+########## PROBE-sceneasset-v1.ps1 ##########
+  SKIPPED, superseded: run 2026-12-09, recorded in draft section 31 ...
+
+########## PROBE-sceneasset-v2.ps1 ##########
+  -- the real payload PASSES: 31 statements, every one a SELECT
+  -- structure: 18 ok, 0 FAIL
+
+FAILURES: 0
+```
+
+### §32.6 Position
+
+Phase 1C remains **NO-GO**. The code supports playback (§30, 36 tests, 12 caught mutations).
+The synthetic episode's data does not, and cannot be made to without a write that either
+creates a scene asset or falsifies a production fact. Whether any **other** episode already
+holds what playback needs is unmeasured, and is the one remaining question that costs
+nothing to ask.
+
+Nothing was placed, linked, uploaded or deployed. `.w6` remains prepared and unauthorized.
+`AUTHORIZED_TO_RUN = $false`.
