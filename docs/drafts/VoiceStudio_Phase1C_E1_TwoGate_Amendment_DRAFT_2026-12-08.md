@@ -5014,3 +5014,146 @@ defect in the guard function.
 `AUTHORIZED_TO_RUN = $false`. `.w6` prepared and unauthorized. No seventh E1
 window. Phase 1C remains NO-GO until the existing dialogue can be played
 audibly and the development environment safely restored.
+
+## §37 The three writes ran and succeeded. The fixture exists.
+
+Evoni ran `FIXTURE-steps123-v1.ps1` on the laptop at `b42dc953b`, `PARSE: OK`,
+under her "Phase 1C Scene Fixture Authorization" of 2026-12-09. The write
+interlock self-tested first (1 positive control permitted, 9 of 9 negative
+controls refused, including step 4's own path by name), then the ADMIN
+credential was confirmed against both precheck routes, then the duplicate
+check, then the three writes. All three succeeded and all three verified.
+
+### §37.1 The created resources
+
+| | |
+|---|---|
+| scene set | `ed303567-3fa3-42f2-8151-7ab13a350661` |
+| angle | `5c4a661f-5aea-4c72-8c7a-0d0c5f21cb0d` |
+| still | one S3 object, 72 bytes, `image/png`, sha256 `b4f60d0c2af23b9c5f74aca9c81cd536dea7378ec55783208e63dc904d2a6481`, **RETAINED** |
+
+Name `TEST -- Phase 1C playback fixture (do not use in production)`,
+`scene_type` `OTHER`, show `7ddd08ce-d21b-410b-af63-f00c63b4c991`.
+
+### §37.2 Verification, as measured
+
+**Write 1.** `success=True`, `generation_status pending`, `show_id` equal to the
+target show. Read back through `GET /scene-sets/:id`: `episodes` = **1**, that
+one link being `addd05f8-0b80-43a9-a242-d6bcd9522154` (episode number 1), and
+`angles` = 0. Linked to the intended synthetic episode and to nothing else.
+
+**Write 2.** `success=True`, `scene_set_id` equal to the set just created,
+`generation_status pending`, `still_image_url` absent. Read back: exactly one
+angle on the set, and it is the one created.
+
+**Write 3.** `HTTP 200`, `success=True`, `generation_status complete`,
+`still_image_url` present. Read back the same. The URL was never printed: only
+its shape, `present, 181 characters, https=yes, extension=png`.
+
+The pre-write duplicate check measured `the show's scene sets: 0`, which agrees
+exactly with §35's `OWN-SETS|0` and confirms nothing had changed since.
+
+### §37.3 Step 3 closed the gap §35.3 left open
+
+`PROBE-preflight-v4.ps1` could not read the running API process's environment
+(`PROC|UNREADABLE`), so whether the **live process** had the bucket variable
+was unconfirmed -- only `dev.env` had been read. §35.3 said the gap would be
+closed by the shape of the plan rather than by a new probe, because the upload
+route resolves `S3_BUCKET` at module load inside the running process
+(`sceneSetRoutes.js:104`), so a missing variable would make step 3 fail.
+
+**Step 3 returned 200 with a stored URL, so the running process has the
+bucket and can write to S3.** The prediction held and the gap is closed by a
+write that had to happen anyway, at no extra cost and with no window.
+
+### §37.4 One real finding: the still is stored at a URL that is not publicly readable
+
+`HEAD` against the stored URL returned **403**. The bucket does not serve
+unauthenticated reads.
+
+This is not a cosmetic footnote, so it is worth being precise about what it
+does and does not mean.
+
+**What it does mean.** The upload route stores a **plain, unsigned** public S3
+URL (`sceneSetRoutes.js:1951`: `https://<bucket>.s3.<region>.amazonaws.com/<key>`),
+and the Editor uses that string **directly**. The angle reaches the browser
+through `GET /scene-sets` into `mediaIndex` (`EpisodeEditor.jsx:136-159`), and
+`framePlan` reads it raw (`previewPlan.js:73`:
+`url: a ? (a.still_image_url || a.thumbnail_url || null) : null`). Nothing
+presigns it. So the `<img>` will 403 and the frame will not render.
+
+**And nothing in the application will say so.** `framePlan` reports
+`name: 'Missing angle'` only when the source does not *resolve*; here it
+resolves to a non-null URL that happens to be unfetchable, so no "missing"
+state is reached. `coverageFindings` raises `scene_missing` from the absence of
+a clip, not from an unreachable picture, so no finding appears either. The
+Editor will show a blank or broken frame and report nothing wrong -- which is
+exactly the kind of silent state this programme keeps running into, and a
+future reviewer could easily misread it as the fixture having failed.
+
+**What it does not mean.** It does not affect audibility, and that is not an
+assumption:
+
+- `sceneSource` checks only that `still_image_url` is non-null
+  (`episodeEditService.js:714`), so **step 4 would still succeed**.
+- `beatTimeline` takes the clip's length from `duration_ms` on the clip row,
+  never from the image, so the timeline would still become 3000 ms.
+- the audio comes from the take's presigned URL through `takeSigner`, an
+  entirely separate path, whose object §35 measured as present.
+
+**Scope, honestly stated.** This says something about the product beyond this
+fixture: any still stored by this route is stored as a public URL in a bucket
+that refuses public reads, so no such still is renderable without a presign or
+a public-read policy. Whether the five existing still-bearing sets on show
+`9bd0655f` render is **unmeasured** -- they may have been written when the
+bucket policy differed, or by a different path. Recorded as an observation for
+a separate read, not as a Phase 1C finding and not acted on here.
+
+### §37.5 The script is now disarmed
+
+`$FIXTURE_AUTHORIZED` is set back to `$false` with a SPENT banner naming the
+run and the three ids. A second invocation would create a duplicate scene set
+on a live show, and re-arming it is Evoni's decision rather than a session's.
+`test-fixture-guard.py` now asserts that a script declaring itself SPENT is
+disarmed, so this is kept by the harness and not by a memory of intent.
+`FAILURES: 0` with that check in place.
+
+### §37.6 Unresolved risks
+
+1. **The still is not renderable (§37.4), and nothing reports it.** Harmless
+   to audibility, misleading to a reviewer. If it matters, the fix is a product
+   decision -- presign the still on read, or allow public reads on that prefix
+   -- and neither is authorized or proposed here.
+2. **The S3 object is retained and cannot be removed** without a separate
+   explicit yes, per CLAUDE.md. One orphaned 72-byte development image.
+3. **The dialogue placement and the edit revision are still unverified by
+   measurement.** Nothing in these three writes touches `timeline_items` --
+   they wrote `scene_sets`, `scene_angles` and `scene_set_episodes` only -- but
+   that remains an argument rather than a measurement. `PROBE-preflight-v4.ps1`
+   re-run is the measurement (R1 revision still 1, R2 placement live, id and
+   `created_at` unchanged). Read-only, already reviewed, and needing its own
+   authorization since the last one covered a single execution.
+4. **`placeSceneClip` has still never run against real data on this
+   deployment** (§33). Whatever runs step 4 exercises that route for the first
+   time in production, so a route failure there must be read as a route
+   failure, not as evidence that playback is impossible.
+5. **The TEST set is visible to any signed-in account** in show `7ddd08ce`'s
+   Scene Sets list, because `GET /scene-sets` is `requireAuth` only
+   (`sceneSetRoutes.js:267`). That is why it is named as it is.
+
+### §37.7 Position
+
+The fixture exists and is correct: one TEST scene set linked only to the
+synthetic episode, one angle under it, one stored still. Every prerequisite
+step 4 needs is now in place -- the angle is linked, so `ANGLE_NOT_LINKED` no
+longer applies, and `still_image_url` is non-null, so `NO_STILL` no longer
+applies.
+
+Step 4 was not attempted and is not authorized. It is the only remaining write
+and the only one needing a window, and it would need `edit_revision` re-read
+immediately beforehand rather than assumed to still be 1.
+
+`AUTHORIZED_TO_RUN = $false`. `FIXTURE_AUTHORIZED` disarmed. `.w6` prepared and
+unauthorized. No seventh E1 window. No gate opened, no restart, no AI call, no
+deletion, no Save Draft. Phase 1C remains NO-GO until the existing dialogue can
+be played audibly and the development environment safely restored.

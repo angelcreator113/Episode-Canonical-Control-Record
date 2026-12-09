@@ -220,6 +220,14 @@ CHECKS = [
      lambda t: "does NOT affect audibility" in t),
     ("what the script cannot verify is stated, not glossed",
      lambda t: "STILL UNVERIFIED HERE" in t and "an argument," in t),
+    # Added after the authorized run: a script whose header declares itself
+    # SPENT must be disarmed, or a second invocation would create a duplicate
+    # scene set on a live show. The harness, not a memory of intent, is what
+    # keeps it disarmed.
+    ("a SPENT script is disarmed",
+     lambda t: ("# SPENT." not in t)
+               or ("$FIXTURE_AUTHORIZED = $false" in CODE
+                   and "$FIXTURE_AUTHORIZED = $true" not in CODE)),
     ("ascii only",
      lambda t: all(ord(c) < 128 for c in t)),
 ]

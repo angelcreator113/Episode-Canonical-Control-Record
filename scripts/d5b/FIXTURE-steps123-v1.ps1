@@ -82,9 +82,14 @@ $ProgressPreference    = 'SilentlyContinue'
 # this one line covers the JSON writes and the multipart upload both.
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-# ONE run, under the authorization quoted in the header. This is NOT the E1
+# SPENT. The one authorized run happened on 2026-12-09 and succeeded: scene
+# set ed303567-3fa3-42f2-8151-7ab13a350661, angle
+# 5c4a661f-5aea-4c72-8c7a-0d0c5f21cb0d, one 72-byte PNG uploaded and retained.
+# Recorded in the draft amendment as section 37. DISARMED so a second run
+# cannot create a duplicate set: another run needs another authorization, and
+# re-arming this is Evoni's decision, not a session's. This is NOT the E1
 # window guard; see the header note.
-$FIXTURE_AUTHORIZED = $true
+$FIXTURE_AUTHORIZED = $false
 
 $ADMIN_PROBE_PATH = '/admin/rate-limit-refusals'
 
