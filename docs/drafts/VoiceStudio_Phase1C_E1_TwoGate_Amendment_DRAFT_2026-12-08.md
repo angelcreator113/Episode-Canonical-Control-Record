@@ -6582,3 +6582,142 @@ safe restoration.
 Next, in order, each needing its own authorization: arm and run the `.w6`
 relocation (which also takes the timer measurement and the PM2 restart
 accounting); then the seventh window to §41's and §42.6's sequence.
+
+---
+
+## §46 — `.w6` relocation: armed, and verified armed
+
+Authorization: "Prime Studios — .w6 Relocation Execution Authorization",
+Evoni, 2026-12-09, accepting §45 at `066c933a3`. ONE execution of the existing
+`RELOCATE-w6-v1.ps1`, subject to STEP 2's preconditions. **Nothing has been
+executed at the time of writing**: the script is armed in the tree and the run
+is hers to make. This section records the arming and the offline verification;
+its successor records the run.
+
+### §46.1 Step 1: the arming, as two commits
+
+**`c802cb042`, the harness.** Her step 1 requires the verification repeated
+"against the exact armed file", so the harness had to be runnable against an
+armed file rather than only against the disarmed default. The committed-state
+family is now two-state — four checks either way, each labelled with the state
+it belongs to, so the difference appears in the output instead of hiding
+behind an unchanged total:
+
+| State | The four checks |
+|---|---|
+| DISARMED | flag is `$false`; date empty; note empty; the file as committed **refuses** |
+| ARMED | flag is exactly `$true`; date is a real `YYYY-MM-DD`, today or yesterday; note names a dated authorization; the file as committed **permits** |
+
+The fourth armed check is **deliberately inverted and says so** — the point of
+arming is that the guard permits. Both armed date checks use the **real current
+date**, not the frozen date the decision controls use, so an arming that has
+gone stale fails in the harness before anyone runs the script. That is what
+the expiry in the guard is for.
+
+**The total is 84 in both states.** Her instruction was to explain and verify a
+change in the count rather than assume the earlier one applies: the count did
+not change, and the four checks that differ are named above and labelled
+`ARMED:` in the output. Nothing was removed to keep the number the same.
+
+**`735d61c20`, the arming — authorization changes only, three lines:**
+
+```powershell
+$RELOCATION_AUTHORIZED = $true
+$RELOCATION_AUTH_DATE  = '2026-12-09'
+$RELOCATION_AUTH_NOTE  = 'Evoni, .w6 Relocation Execution Authorization, 2026-12-09: ONE execution of the reviewed w6 relocation'
+```
+
+The whole diff of that commit is those three lines. The relocation payloads,
+target paths, hashes, preconditions and recovery behaviour are untouched.
+
+**The arming expires on its own.** Valid for execution on **2026-12-09 or
+2026-12-10**; from 2026-12-11 the guard refuses with "the authorization dated
+'2026-12-09' is N days old and has expired", and a re-arm for the day of
+execution is required. The harness reports it too.
+
+### §46.2 Step 1: verification against the exact armed file
+
+Offline, in the cloud container, at `735d61c20`:
+
+```
+test-relocate-guard.py      CHECKS: 84   FAILURES: 0
+test-probe-interlock.py     FAILURES: 0
+test-fixture-guard.py       FAILURES: 0
+test-clear-payload.sh       passed 20, failed 0
+```
+
+with the committed-state family reading:
+
+```
+  -- the committed state is ARMED
+     ok    the guard constant exists at all
+     ok    ARMED: $RELOCATION_AUTHORIZED is exactly $true
+     ok    ARMED: $RELOCATION_AUTH_DATE is a real date, today or yesterday
+     ok    ARMED: $RELOCATION_AUTH_NOTE names a dated authorization
+     ok    nothing else in the file assigns the three constants
+     ...
+     ok    ARMED: the file AS COMMITTED permits, today
+```
+
+All eleven `PROBE-LISTED` controls passed unchanged — zero `PASS`, one and two
+`FAIL`, absent / empty / whitespace / a word / an error message / trailing
+junk / negative all `NOT CONFIRMED`, a leading-zero count `FAIL` — with
+exactly one of eleven permitting the rename. The reachability family passed
+unchanged: `AssertArmed` is still the first statement of `Ssm`, still ahead of
+the interlock, the temp-file write and every `aws` invocation, and every `aws`
+invocation is still inside `Ssm`.
+
+The armed file, for the record:
+
+| | |
+|---|---|
+| git blob | `4afcb12bbf68f8eb5ff8632a3015389fe23312e3` |
+| sha256, LF | `36C5B803E6EE9D0A4D49ED54508A33BE444816A3013AE22E37297D008DEFF855` |
+| sha256, CRLF | `1F992E7BA12E651CE9C0B880EA8E0DF9E0C899AB14DFE641CA961C2798F5A645` |
+| lines | 921 |
+| `$READ` payload | `90854ce4…51a02` — unchanged since §42 |
+| `$MOVE` payload | `34d137a5…eedff` — unchanged since §42 |
+
+**§45's and §44.2's hash evidence is retired** for this file: blob
+`3f8faaa4cd50…` / CRLF `7DA3BAE8…702E2` describe the disarmed file and must
+not be cited for the armed one. `PARSE: OK` must be measured again against
+blob `4afcb12bbf68…`; there is no PowerShell in this container, so it is
+**NOT VERIFIED** here.
+
+### §46.3 What STEP 2 will assert before either rename
+
+Her step 2 list, mapped to the conditions already in the script. Any verdict
+but `PASS` prints the failing conditions and exits 3 **before** the `$MOVE`
+payload is built, so a miss cannot reach a rename.
+
+| Her precondition | The condition |
+|---|---|
+| both gates disabled | `both feature gates disabled` (each asked separately, unauthenticated) |
+| `dev.env` matches the baseline | `dev.env at the established baseline` (fingerprint `f4840e3b…`, 19 lines, `ubuntu:ubuntu\|600`) |
+| `app.env` unchanged | `app.env unchanged` (sha `8083256607…`) |
+| both sources present | `both rename sources exist` |
+| both `.w6` destinations absent | `both .w6 destinations do NOT exist` |
+| `.w1`–`.w5` and Stage A preserved | five `both .wN artefacts … present and readable` conditions, plus `both retained Stage A artefacts preserved`, plus the sixteen-path distinctness assertion |
+| worker inventory and restart count measured | `PM2INV\|<name>\|<status>\|<restart_time>` through the reviewed `^pm2 jlist$` allowlist, with `VOICEWORKER-ONLINE` and `WORKER-SAYS-DISABLED` |
+| both failsafe timers inactive, nothing pending | `two-gate timer inactive, nothing pending` and `retained one-gate timer inactive, nothing pending`, via `TimerQuiet` over `LoadState`, both `is-active`, both `NextElapse` and `list-timers` |
+| **no probe timer pending** | `no d5b-e1-probe timer is listed` — **new in §44**, numeric and zero, missing or malformed failing closed |
+| source hashes, metadata, wrapper pin | `both sources: hash, owner and permissions read`, `the live backup IS the restored dev.env baseline, byte for byte`, `the failsafe source is the fifth window wrapper, byte for byte`, `installed revision unchanged` |
+
+**This is the first run in which the probe-timer condition can stop
+anything.** Its value on the box has never been measured against a gate; §42.5
+found it printed and ungated, and §44 made it a precondition. If it is
+non-zero, missing or malformed, the run stops with no rename — and that is the
+correct outcome, not a defect in the script.
+
+### §46.4 State
+
+`RELOCATION_AUTHORIZED = $true`, dated 2026-12-09, note set — **armed, not
+run.** `AUTHORIZED_TO_RUN = $false`. `FIXTURE_AUTHORIZED` disarmed.
+`PROBE-preflight-v6.ps1` retired. No SSM call made, no rename, no gate
+enablement, no scene-clip write, no change to the §28 placement, no Save
+Draft, no E2, no voice or AI generation, no deployment, no application-code
+change, no S3 policy change, no artefact deleted. Phase 1C remains NO-GO.
+
+Owed before execution: `PARSE: OK` and the SHA-256 against blob
+`4afcb12bbf68…` on the laptop. Owed immediately after closure: the disarming
+commit.
