@@ -6524,3 +6524,61 @@ generation, no deployment, no artefact deleted. The §28 placement untouched.
 Phase 1C remains NO-GO.
 
 **One open item from this turn:** the parse check on the corrected file.
+
+---
+
+## §45 — The corrected relocation script verified on the laptop
+
+The one item §44.4 left open is closed by measurement, 2026-12-09, against
+revision `d9a09b3a2`.
+
+```
+git pull --ff-only
+Updating 059eefb6d..d9a09b3a2
+Fast-forward
+
+Get-FileHash -Path scripts\d5b\RELOCATE-w6-v1.ps1 -Algorithm SHA256
+SHA256   7DA3BAE83CEBBF3B5CBB3B630448C53BCCE9E036E3B387DBB3C12FBE46C702E2
+
+powershell -ExecutionPolicy Bypass -File scripts\d5b\ps-parse-check.ps1 -Path scripts\d5b\RELOCATE-w6-v1.ps1
+PARSE: OK      scripts\d5b\RELOCATE-w6-v1.ps1
+PARSE: OK (every file above parsed with zero errors)
+
+python -I scripts\d5b\test-relocate-guard.py
+CHECKS: 84
+FAILURES: 0
+```
+
+The hash is the predicted CRLF value, so the parse is tied to the exact file
+in the tree: blob `3f8faaa4cd505b614b605fd9440da2a1c888ecf3`, LF sha256
+`CDB77966…B544`, 921 lines. §43.1's evidence stays retired.
+
+The harness ran on her PowerShell 5.1 working tree, where the file is CRLF,
+and returned the same 84 checks and 0 failures as on the LF tree — which is
+the point of the normalisation at the top of both the harness and the
+script's own interlock, after a CRLF-versus-LF anchoring defect once cost a
+run of this script (recorded in `Interlock`'s own comment).
+
+All eleven `PROBE-LISTED` controls behaved as designed on her machine, with
+exactly one permitting the rename. The guard remains disarmed and the file as
+committed refuses.
+
+**Verified, and bounded honestly:** the script parses, its offline checks
+pass, and it cannot reach SSM while disarmed. That is not evidence about the
+box. No probe timer has been measured on the server — the relocation has not
+run, so `PROBE-LISTED` has no real value yet. The condition is now one that
+*can* fail; whether it passes is for the run.
+
+### §45.1 State
+
+`RELOCATION_AUTHORIZED = $false`, no date, no note.
+`AUTHORIZED_TO_RUN = $false`. `FIXTURE_AUTHORIZED` disarmed.
+`PROBE-preflight-v6.ps1` retired. Nothing run on the server this turn or the
+last: no SSM call, no relocation, no gate, no scene-clip POST, no seventh
+window, no deployment, no application-code change, no artefact deleted. The
+§28 placement untouched. Phase 1C remains NO-GO pending audible playback and
+safe restoration.
+
+Next, in order, each needing its own authorization: arm and run the `.w6`
+relocation (which also takes the timer measurement and the PM2 restart
+accounting); then the seventh window to §41's and §42.6's sequence.
