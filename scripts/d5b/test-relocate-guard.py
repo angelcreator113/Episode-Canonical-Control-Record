@@ -104,20 +104,58 @@ def body_of(func):
 
 
 print("\n########## RELOCATE-w6-v1.ps1 : the execution guard ##########")
-print("  -- the committed state is DISARMED")
 
 AUTHORIZED = scalar("RELOCATION_AUTHORIZED")
 AUTH_DATE = scalar("RELOCATION_AUTH_DATE")
 AUTH_NOTE = scalar("RELOCATION_AUTH_NOTE")
 
+# The committed state is normally DISARMED, and that is what this family
+# asserts. For one authorized execution the file is ARMED in a tracked
+# commit, and the harness has to be runnable against THAT file -- Evoni,
+# ".w6 Relocation Execution Authorization" (2026-12-09), step 1: "repeat the
+# required verification against the exact armed file".
+#
+# So the family has two states and four checks either way, each labelled with
+# the state it belongs to, so the difference is visible in the output rather
+# than hidden behind an unchanged total. Armed, the fourth check is
+# DELIBERATELY INVERTED: the committed literals must PERMIT. It says so.
+#
+# The armed checks use the REAL current date, not the frozen date the decision
+# controls below use, so an arming that has gone stale is reported here before
+# anyone runs the script.
+ARMED = AUTHORIZED == "$true"
+print("  -- the committed state is %s" % ("ARMED" if ARMED else "DISARMED"))
+
 check("the guard constant exists at all", AUTHORIZED is not None,
       "no top-level $RELOCATION_AUTHORIZED assignment found")
-check("$RELOCATION_AUTHORIZED is committed as $false",
-      AUTHORIZED == "$false", "it is %r" % (AUTHORIZED,))
-check("$RELOCATION_AUTH_DATE is committed empty",
-      AUTH_DATE == "''", "it is %r" % (AUTH_DATE,))
-check("$RELOCATION_AUTH_NOTE is committed empty",
-      AUTH_NOTE == "''", "it is %r" % (AUTH_NOTE,))
+
+if not ARMED:
+    check("$RELOCATION_AUTHORIZED is committed as $false",
+          AUTHORIZED == "$false", "it is %r" % (AUTHORIZED,))
+    check("$RELOCATION_AUTH_DATE is committed empty",
+          AUTH_DATE == "''", "it is %r" % (AUTH_DATE,))
+    check("$RELOCATION_AUTH_NOTE is committed empty",
+          AUTH_NOTE == "''", "it is %r" % (AUTH_NOTE,))
+else:
+    _d = (AUTH_DATE or "").strip("'").strip()
+    _n = (AUTH_NOTE or "").strip("'").strip()
+    _today = datetime.date.today()
+    check("ARMED: $RELOCATION_AUTHORIZED is exactly $true",
+          AUTHORIZED == "$true", "it is %r" % (AUTHORIZED,))
+    _valid = re.match(r"^\d{4}-\d{2}-\d{2}$", _d) is not None
+    _age = None
+    if _valid:
+        try:
+            _age = (_today - datetime.datetime.strptime(_d, "%Y-%m-%d").date()).days
+        except ValueError:
+            _valid = False
+    check("ARMED: $RELOCATION_AUTH_DATE is a real date, today or yesterday",
+          _valid and _age is not None and 0 <= _age <= 1,
+          "the date is %r, %s" % (_d, "not YYYY-MM-DD" if not _valid
+                                  else "%d days old -- re-arm for the day of execution" % _age))
+    check("ARMED: $RELOCATION_AUTH_NOTE names a dated authorization",
+          bool(_n) and re.search(r"\d{4}-\d{2}-\d{2}", _n) is not None,
+          "the note is %r" % (_n,))
 check("nothing else in the file assigns the three constants",
       len(re.findall(r"(?m)^\s*\$(?:script:)?RELOCATION_AUTH(?:ORIZED|_DATE|_NOTE)\s*=", CODE)) == 3,
       "found %d assignments, expected exactly the three declarations"
@@ -261,8 +299,17 @@ committed = assert_armed(
     "" if AUTH_DATE == "''" else (AUTH_DATE or "").strip("'"),
     "" if AUTH_NOTE == "''" else (AUTH_NOTE or "").strip("'"),
     TODAY)
-check("the file AS COMMITTED refuses", committed is not None,
-      "the committed literals would PERMIT a run")
+if ARMED:
+    # Inverted on purpose, and only while armed: the point of arming is that
+    # the guard permits. Re-measured against the real current date, so an
+    # expired arming fails here even though it would have passed on its day.
+    live = assert_armed(True, (AUTH_DATE or "").strip("'"),
+                        (AUTH_NOTE or "").strip("'"), datetime.date.today())
+    check("ARMED: the file AS COMMITTED permits, today", live is None,
+          "the guard would refuse its own arming: %s" % live)
+else:
+    check("the file AS COMMITTED refuses", committed is not None,
+          "the committed literals would PERMIT a run")
 
 # ---------------------------------------------------------------------------
 # PRESERVATION: the guard changed nothing else.
