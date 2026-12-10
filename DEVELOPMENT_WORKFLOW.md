@@ -149,6 +149,8 @@ Optional but recommended: install the **Claude GitHub App** on this one reposito
 2. **SSH to the box (optional).** A key for the `ubuntu` user as an environment secret. The environment's network policy must allow the box.
 3. **The database** is reachable only from the box, so a cloud session runs `psql` through SSH or SSM there.
 
+**The key belongs to one environment.** A session started in a different cloud environment does not have it. There the `aws` CLI still finds `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, but they are short placeholder values the cloud runtime supplies, and every call answers `InvalidClientTokenId`. That error in a cloud session means "this environment has no key" before it means "the key is bad": check which environment the session runs in, and which one holds the variables, before replacing anything (measured 2026-12-10: the variables were in the environment named Default, and the session was in another one).
+
 Every session in that environment holds these credentials, including scheduled ones (§9.1). To revoke them, delete the secrets, then deactivate the IAM key.
 
 **The guard** (`.claude/hooks/guard-dangerous-commands.js`):

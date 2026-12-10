@@ -325,7 +325,7 @@ A cloud session reaches the box through SSM (`AWS-RunShellScript` on `i-016395bb
 
 **Never in any sequence:** printing a secret; a delete (files, trees, the local database, S3 objects); a change to the security group, the instance or its role. Each of those is its own request, and the deletes need Evoni's explicit yes for that one action.
 
-**Uploads on dev.** A session has no application login, so it cannot use the app's upload routes (the Voice Studio source upload in `src/routes/voiceStudioRoutes.js`, the footage upload in `src/routes/footage.js`, the scene-set angle upload in `src/routes/sceneSetRoutes.js`). Those need an ADMIN token from Evoni's own sign-in, and a token is a secret that never goes into a conversation. `claude-code-ops` cannot write to S3 either. Uploading test media to dev stays Evoni's action, through the app.
+**Uploads on dev.** The existing path works: on 2026-12-07 a WAV was uploaded through the app's own authenticated upload on this box and read back by signed link (`docs/audit/VoiceStudio_Phase1C_ReadinessVerification_Record_2026-12-07.md` §4). What a cloud session lacks is an ADMIN sign-in to the app, not an upload system or an S3 permission, and none is to be added for it (Evoni, 2026-12-10). A session has no application login, so it cannot use the app's upload routes (the Voice Studio source upload in `src/routes/voiceStudioRoutes.js`, the footage upload in `src/routes/footage.js`, the scene-set angle upload in `src/routes/sceneSetRoutes.js`). Those need an ADMIN token from Evoni's own sign-in, and a token is a secret that never goes into a conversation. `claude-code-ops` cannot write to S3 either. Uploading test media to dev stays Evoni's action, through the app.
 
 ## Checks
 
