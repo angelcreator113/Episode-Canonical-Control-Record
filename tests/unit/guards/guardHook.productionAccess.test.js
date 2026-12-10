@@ -106,6 +106,9 @@ describe('settings: the static deny list matches F-Tools-5', () => {
   });
 
   test('no allow rule pre-approves a command the guard would ask about', () => {
-    expect(settings.permissions.allow.join(' ')).not.toMatch(/\b(aws|gh|psql|ssh|pm2)\b/);
+    // `gh` is on the list for reads and draft pull requests only (2026-12-10);
+    // guardHook.permissions.test.js pins which, and that the guard still
+    // answers for every command those rules also match.
+    expect(settings.permissions.allow.join(' ')).not.toMatch(/\b(aws|psql|ssh|pm2)\b/);
   });
 });
