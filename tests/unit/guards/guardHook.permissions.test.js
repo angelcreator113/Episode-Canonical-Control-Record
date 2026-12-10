@@ -52,6 +52,11 @@ describe('the allow list holds routine work only', () => {
     'git switch -c claude/issue-1-x', 'git push -u origin claude/issue-1-x', 'git push origin claude/issue-1-x',
     'gh pr view 4008', 'gh pr checks 4008', 'gh run view 1 --log-failed', 'gh issue view 12',
     'gh pr create --draft --title "x [skip-automerge]" --body-file body.md --base main',
+    'gh workflow list', 'gh workflow view deploy.yml', 'gh run watch 1',
+    'aws sts get-caller-identity', 'aws ssm describe-instance-information --region us-east-1',
+    'aws ssm list-commands --instance-id i-016395bb5f7a51a0b', 'aws ssm get-command-invocation --command-id c --instance-id i',
+    'aws ec2 describe-instances --instance-ids i-016395bb5f7a51a0b', 'aws elbv2 describe-target-health --target-group-arn arn',
+    'aws rds describe-db-snapshots --db-instance-identifier episode-control-dev',
   ])('pre-approved and passed by the guard: %s', (command) => {
     expect(allowed(command)).toBe(true);
     expect(decide(command)).toBe('pass');
@@ -63,19 +68,27 @@ describe('the allow list holds routine work only', () => {
     'git reset --hard origin/main', 'git checkout -- src/app.js', 'git clean -fd',
     'gh pr merge 1 --squash', 'gh pr create --title x', 'gh workflow run deploy.yml', 'gh api repos/o/r/pulls',
     'gh run rerun 1', 'gh secret set X', 'npm run migrate:undo', 'npm run migrate:up', 'npm install',
-    'aws ec2 describe-instances', 'psql -c "select 1"', 'ssh box', 'pm2 restart episode-api',
+    'aws ssm send-command --instance-ids i-1 --document-name AWS-RunShellScript', 'aws ssm cancel-command --command-id c',
+    'aws ssm start-session --target i-1', 'aws ssm get-parameter --name x --with-decryption', 'aws s3 ls', 'aws s3 cp a s3://b/a',
+    'aws ec2 describe-instance-attribute --attribute userData --instance-id i-1', 'aws ec2 stop-instances --instance-ids i-1',
+    'aws rds create-db-snapshot --db-snapshot-identifier agent-x', 'aws iam list-users', 'aws secretsmanager get-secret-value --secret-id x',
+    'psql -c "select 1"', 'ssh box', 'pm2 restart episode-api',
   ])('not pre-approved: %s', (command) => {
     expect(allowed(command)).toBe(false);
   });
 
   test('no rule names a production tool, a merge, a force flag or a branch delete', () => {
     const text = allow.join('\n');
-    expect(text).not.toMatch(/\b(aws|psql|ssh|scp|pm2|sequelize|migrate)\b/);
+    expect(text).not.toMatch(/\b(psql|ssh|scp|pm2|sequelize|migrate)\b/);
+    // aws: a fixed set of reads (2026-12-10). No send-command, no write, no
+    // call that returns a secret, no service beyond these five.
+    const aws = allow.filter((rule) => /^Bash\(aws /.test(rule));
+    aws.forEach((rule) => expect(rule).toMatch(/^Bash\(aws (sts get-caller-identity|ssm (describe-instance-information|list-commands|list-command-invocations|get-command-invocation)|ec2 describe-(instances|instance-status|security-groups|security-group-rules)|elbv2 describe-(load-balancers|listeners|rules|target-groups|target-health)|rds describe-(db-instances|db-snapshots))( \*)?\)$/));
     expect(text).not.toMatch(/git (merge|rebase|reset|clean|restore|stash)/);
     expect(text).not.toMatch(/--force|\s-f\b|--delete|\s-d\b/);
     // gh: reads, and a draft pull request. Nothing that merges, runs, re-runs, edits or deletes.
     const gh = allow.filter((rule) => /^Bash\(gh /.test(rule));
-    gh.forEach((rule) => expect(rule).toMatch(/^Bash\(gh (pr (view|list|checks|diff|status)|run (list|view)|issue (view|list)|pr create --draft )/));
+    gh.forEach((rule) => expect(rule).toMatch(/^Bash\(gh (pr (view|list|checks|diff|status)|run (list|view|watch)|workflow (list|view)|issue (view|list)|pr create --draft )/));
   });
 
   test('git add is pre-approved for named paths; adding everything is denied', () => {
@@ -97,6 +110,11 @@ describe('the allow list holds routine work only', () => {
     ['ask', 'gh pr create --draft --title x && gh secret set DEPLOY_KEY < key'],
     ['ask', 'npx jest tests/unit; aws s3 rm s3://bucket/x'],
     ['ask', 'npm test && psql -h db -c "DROP TABLE users"'],
+    ['ask', 'aws ec2 describe-instances --instance-ids i-1; aws ec2 terminate-instances --instance-ids i-1'],
+    ['ask', 'aws rds describe-db-snapshots --max-items 5 && aws rds delete-db-snapshot --db-snapshot-identifier s'],
+    ['ask', 'aws ssm list-commands --max-items 5; aws ssm cancel-command --command-id 11111111-2222-3333-4444-555555555555'],
+    ['deny', 'aws ssm get-command-invocation --command-id c --instance-id i; aws secretsmanager get-secret-value --secret-id x'],
+    ['deny', 'aws sts get-caller-identity && aws configure export-credentials'],
     ['deny', 'git commit -m x; cat .env'],
     ['deny', 'npx eslint src; printenv'],
   ])('%s by the guard although an allow rule matches: %s', (want, command) => {

@@ -109,6 +109,9 @@ describe('settings: the static deny list matches F-Tools-5', () => {
     // `gh` is on the list for reads and draft pull requests only (2026-12-10);
     // guardHook.permissions.test.js pins which, and that the guard still
     // answers for every command those rules also match.
-    expect(settings.permissions.allow.join(' ')).not.toMatch(/\b(aws|psql|ssh|pm2)\b/);
+    // `aws` is on the list for a fixed set of reads only (2026-12-10), pinned
+    // in the same file: no send-command, no write, no call that returns a secret.
+    const rules = settings.permissions.allow.filter((rule) => !/^Bash\(aws (sts get-caller-identity|ssm (describe-instance-information|list-commands|list-command-invocations|get-command-invocation)|(ec2|elbv2|rds) describe-[a-z-]+)( \*)?\)$/.test(rule));
+    expect(rules.join(' ')).not.toMatch(/\b(aws|psql|ssh|pm2)\b/);
   });
 });

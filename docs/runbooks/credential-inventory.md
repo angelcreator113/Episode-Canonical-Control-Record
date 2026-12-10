@@ -6,7 +6,7 @@
 
 It never prints a value. It is the before/after evidence step for credential remediation and for proving a provider key has left the app server (AI gateway G3, slice S-1).
 
-**Status:** local use only. Running it on production needs Evoni's separate approval. When approved, it runs only through read-only SSM (the `AWS-RunShellScript` pattern used for other read-only checks), as root, so readers can be checked.
+**Status:** it has been run locally only. On the dev box or the production box a session runs it when Evoni asks for that run (`DEVELOPMENT_WORKFLOW.md` §7.0 class B), through read-only SSM (the `AWS-RunShellScript` pattern used for other read-only checks), as root, so readers can be checked.
 
 ## Run it
 
