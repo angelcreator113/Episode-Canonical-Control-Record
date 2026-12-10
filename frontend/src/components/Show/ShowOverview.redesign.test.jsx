@@ -31,7 +31,16 @@ const routes = (url) => {
   if (url.startsWith('/api/v1/thumbnails/')) throw new Error(`old thumbnail read: ${url}`);
   if (url === '/api/v1/episode-clips/ep-1') return { data: { success: true, data: [{ id: 'c1', label: 'Lala_CamA.mp4', performer: 'lala', thumbnail_url: 'c.jpg', duration_seconds: 45 }, { id: 'c2', label: 'Guest.mov', performer: 'guest', guest_name: 'Tasha' }] } };
   if (url === '/api/v1/episodes/ep-1/scene-sets') return { data: { success: true, data: [{ id: 's1', name: 'Studio Interior' }] } };
-  if (url.startsWith('/api/v1/registries')) return { data: { registries: [{ characters: [{ id: 'r1', character_key: 'lala', display_name: 'Lala' }, { id: 'r3', character_key: 'sable', display_name: 'Sable', role_type: 'support', role_label: 'Creative Partner' }] }] } };
+  // The real path (routes/characterRegistry.js). This mock named
+  // /api/v1/registries, which is not mounted, so it certified the 404 the
+  // component actually got instead of catching it.
+  //
+  // The fields are the ones that endpoint really returns: its include lists
+  // id, character_key, status, role_type, display_name, icon, sort_order,
+  // portrait_url and cover_url. role_label is NOT among them, so this
+  // fixture no longer invents it, and the Cast row falls back to the
+  // capitalised role_type, which is what a producer sees.
+  if (url.startsWith('/api/v1/character-registry/registries')) return { data: { registries: [{ characters: [{ id: 'r1', character_key: 'lala', display_name: 'Lala' }, { id: 'r3', character_key: 'sable', display_name: 'Sable', role_type: 'support', sort_order: 1 }] }] } };
   return { data: {} };
 };
 
@@ -125,9 +134,113 @@ describe('ShowOverview, an episode in production', () => {
     renderIt();
     const cast = screen.getByTestId('sov-cast');
     await waitFor(() => expect(cast.textContent).toContain('Sable'));
-    expect(cast.textContent).toContain('Creative Partner');
+    // The endpoint returns no role_label, so the Cast row shows the existing
+    // fallback: role_type with its first letter capitalised. No new
+    // formatter, and the API is unchanged.
+    expect(cast.textContent).toContain('Support');
+    expect(cast.textContent).not.toContain('Creative Partner');
     await waitFor(() => expect(cast.textContent).toContain('Tasha'));
     expect(within(cast).getByRole('link', { name: 'Manage Cast' }).getAttribute('href')).toBe('/character-registry');
+  });
+
+  // The three ways the registry read can land (PR-B review, point 5). Each
+  // asks the mounted path through the file's own `routes` fixture, so every
+  // other request still gets its ordinary answer; only the registry's reply
+  // differs. Each test records what was asked, because "the Cast section
+  // looks right" can also be true when a DIFFERENT request failed — the two
+  // earlier versions of these tests called an undefined helper and passed
+  // for exactly that reason.
+  //
+  // 'Tasha' is the proof that the ordinary fixtures are live: the Guests row
+  // comes from /api/v1/episode-clips/ep-1, read by the same component as the
+  // cast, so it can only appear when a non-registry request succeeded.
+  const REG = '/api/v1/character-registry/registries';
+
+  test('an empty registry: the mounted endpoint answered, and no registry character is listed', async () => {
+    const asked = [];
+    vi.mocked(api.get).mockImplementation(async (url) => {
+      asked.push(url);
+      if (url.startsWith(REG)) return { data: { registries: [] } };
+      return routes(url);
+    });
+    renderIt();
+    const cast = screen.getByTestId('sov-cast');
+    // The ordinary fixtures arrived, so nothing else quietly failed.
+    await waitFor(() => expect(cast.textContent).toContain('Tasha'));
+    // The mounted endpoint is what was asked, with this show.
+    expect(asked.filter((u) => u.startsWith(REG))).toEqual([`${REG}?show_id=show-1`]);
+    expect(asked.some((u) => u === '/api/v1/episode-clips/ep-1')).toBe(true);
+    // The section is unchanged: its heading, its link, and mainCharacters'
+    // floor of three rows — Lala, JustAWoman, Guests. A registry character
+    // would make a fourth. Counted, not substring-matched: the JustAWoman
+    // row's own tag is "Supporting", so looking for "Support" always hits.
+    expect(within(cast).getByRole('link', { name: 'Manage Cast' }).getAttribute('href')).toBe('/character-registry');
+    expect(cast.textContent).toContain('Lala');
+    expect(cast.textContent).toContain('JustAWoman');
+    expect(cast.textContent).not.toContain('Sable');
+    expect(within(cast).getAllByRole('listitem')).toHaveLength(3);
+  });
+
+  // A real show id (PR-B review). The rest of this file renders with
+  // showId="show-1", which the server would reject outright: GET /registries
+  // answers 400 "show_id must be a show id (UUID)" for anything that is not
+  // a UUID (characterRegistry.js's SHOW_ID_RE). So the tests above prove the
+  // path and the plumbing, and this one proves the request a producer's
+  // browser actually sends. It overrides only showId; every other fixture in
+  // the file is untouched.
+  test('a real show UUID: the exact request goes out, and its supporting character is listed', async () => {
+    const SHOW_UUID = '3f2a9c14-8b7e-4d61-9a05-6c1e2f7b4d83';
+    const asked = [];
+    vi.mocked(api.get).mockImplementation(async (url) => {
+      asked.push(url);
+      if (url.startsWith(REG)) {
+        return { data: { registries: [{ characters: [{ id: 'r9', character_key: 'nova', display_name: 'Nova Reyes', role_type: 'mirror', sort_order: 1 }] }] } };
+      }
+      return routes(url);
+    });
+    renderIt({ showId: SHOW_UUID });
+    const cast = screen.getByTestId('sov-cast');
+    await waitFor(() => expect(cast.textContent).toContain('Nova Reyes'));
+    // The exact request, with the show id encoded as the component sends it.
+    expect(asked.filter((u) => u.startsWith(REG)))
+      .toEqual([`${REG}?show_id=${encodeURIComponent(SHOW_UUID)}`]);
+    // Spelled out as well, so a change to either side is visible here.
+    expect(asked).toContain(`/api/v1/character-registry/registries?show_id=${SHOW_UUID}`);
+    // The character is listed, with the role_type fallback the endpoint's
+    // fields leave it (no role_label), and it is a fourth row beside the
+    // three mainCharacters always returns.
+    expect(cast.textContent).toContain('Mirror');
+    expect(within(cast).getAllByRole('listitem')).toHaveLength(4);
+  });
+
+  test('a failed registry read: the request was made and rejected, and the rest of the Overview still works', async () => {
+    const asked = [];
+    let rejected = 0;
+    vi.mocked(api.get).mockImplementation(async (url) => {
+      asked.push(url);
+      if (url.startsWith(REG)) { rejected += 1; throw new Error('500 from the registry'); }
+      return routes(url);
+    });
+    renderIt();
+    const cast = screen.getByTestId('sov-cast');
+    // The rest of the page keeps working, which is what quietGet is for:
+    // the Guests row and the assets card both come from other requests.
+    await waitFor(() => expect(cast.textContent).toContain('Tasha'));
+    const assets = await screen.findByTestId('sov-assets');
+    // The Scene Sets tab's count comes from /api/v1/episodes/ep-1/scene-sets,
+    // so the label proves that request answered. The set's name itself only
+    // renders once that tab is clicked, which this test has no need to do.
+    await waitFor(() => expect(within(assets).getByRole('tab', { name: 'Scene Sets (1)' })).toBeTruthy());
+    expect(within(assets).getByRole('tab', { name: 'Raw Clips (2)' })).toBeTruthy();
+
+    // The registry request really happened, and really rejected.
+    expect(asked.filter((u) => u.startsWith(REG))).toEqual([`${REG}?show_id=show-1`]);
+    expect(rejected).toBe(1);
+    // And no registry character is listed.
+    expect(within(cast).getByRole('link', { name: 'Manage Cast' }).getAttribute('href')).toBe('/character-registry');
+    expect(cast.textContent).toContain('Main Characters');
+    expect(cast.textContent).not.toContain('Sable');
+    expect(within(cast).getAllByRole('listitem')).toHaveLength(3);
   });
 
   test('the money from the linked event\'s forecast', async () => {

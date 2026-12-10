@@ -69,6 +69,18 @@ function classify(err) {
   if (/is not installed on the server/.test(msg)) {
     return new FootageJobError('NO_FFMPEG', `${msg}. Nothing was changed.`);
   }
+  // The content address of this clip's sound is already held by a voice source
+  // of another kind (voiceStudioService.createExtractedSource, 409
+  // SOURCE_KEY_TAKEN; Evoni, 2026-12-09). The key is the sha256 of the bytes,
+  // so every further attempt extracts the same sound, computes the same key
+  // and is refused again: retrying cannot clear it, and nor can Prepare Voice.
+  // Never retryable, and the message must not send her to a button that will
+  // re-read and re-encode the whole video for nothing.
+  if (err?.code === 'SOURCE_KEY_TAKEN') {
+    return new FootageJobError('SOURCE_KEY_TAKEN',
+      "This clip's sound is already stored for this episode as a voice source of another kind, so it was not prepared again. "
+      + 'Nothing was changed, and Prepare Voice will refuse it the same way. The other source has to be dealt with first.');
+  }
   return new FootageJobError('EXTRACT_FAILED', "The clip's sound could not be extracted. Nothing was changed. Press Prepare Voice to try again.");
 }
 

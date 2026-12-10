@@ -601,7 +601,7 @@ function ScriptLine({ voice = null, look = [], line, number = null, beatId, line
     )}
     {canVoice && voiceOpen && (
       <VoiceRecordPanel episodeId={voice.episodeId} line={voice.line} clip={voice.clip} testId="script-voice-panel"
-        onSaved={voice.onSaved} onRemoved={voice.onRemoved} onNotReady={voice.onNotReady} onClose={() => setVoiceOpen(false)} />
+        onSaved={voice.onSaved} onRemoved={voice.onRemoved} onNotReady={voice.onNotReady} onFailed={voice.onFailed} onClose={() => setVoiceOpen(false)} />
     )}
     </>
   );
@@ -1530,6 +1530,10 @@ export default function EpisodeScriptTab({ episode, show, onSaved, onDirtyChange
     onSaved: (clip) => setVoiceClips((cs) => withClip(cs, clip)),
     onRemoved: (id) => setVoiceClips((cs) => cs.filter((c) => c.id !== id)),
     onNotReady: () => setVoiceReady(false),
+    // A clip's url is a short-lived signed link: when one will not play, read
+    // the episode's clips again through the same authorized GET. The panel
+    // bounds this to one attempt per (clip, url).
+    onFailed: () => voiceClipsApi.list(episodeId).then((rows) => setVoiceClips(rows)),
   } : null), [episodeId, voiceReady, voiceByLine]);
   const showId = show?.id || episode?.show_id;
   const [scriptText, setScriptText] = useState(episode?.script_content || '');

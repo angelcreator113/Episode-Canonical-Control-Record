@@ -246,18 +246,125 @@ async function fail(sequelize, jobId, workerId, err) {
   });
 }
 
+/** A whole number, or null for anything else (an absent or malformed column value). */
+const intOrNull = (v) => {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isInteger(n) ? n : null;
+};
+
+/**
+ * Whether a succeeded job's output source really is this clip's extracted
+ * audio, judged from the joined source row alone (Evoni, 2026-12-09).
+ * Fail-closed: the source id is offered ONLY when every part holds, so a row
+ * that is inconsistent — for any reason, including rows written before
+ * createExtractedSource stopped reusing a same-file upload — is reported as
+ * 'unverified' and is never passed off as extracted audio.
+ *
+ *   1. the source is of kind 'extracted';
+ *   2. its source_raw_clip_id IS this job's clip;
+ *   3. it belongs to this job's episode;
+ *   4. it is live (not soft-deleted, and the row is actually there);
+ *   5. its range is present and ordered (0 <= in < out).
+ *
+ * Resolves { source_id, source_kind, provenance, source_duration_ms }:
+ * provenance is 'extracted' (usable), 'unverified' (there, not usable) or
+ * null (the job has produced nothing yet). source_kind is reported whatever
+ * the verdict, so the page can say what the source actually is.
+ */
+function sourceProvenance(job) {
+  if (job.status !== 'succeeded' || !job.output_source_id) {
+    return { source_id: null, source_kind: null, provenance: null, source_duration_ms: null };
+  }
+  const kind = job.src_kind || null;
+  const inMs = intOrNull(job.src_in_ms);
+  const outMs = intOrNull(job.src_out_ms);
+  const verified = kind === 'extracted'
+    && job.src_raw_clip_id != null && String(job.src_raw_clip_id) === String(job.raw_clip_id)
+    && job.src_episode_id != null && String(job.src_episode_id) === String(job.episode_id)
+    && job.src_deleted_at == null
+    && inMs != null && outMs != null && inMs >= 0 && inMs < outMs;
+  if (!verified) return { source_id: null, source_kind: kind, provenance: 'unverified', source_duration_ms: null };
+  return {
+    source_id: job.output_source_id,
+    source_kind: kind,
+    provenance: 'extracted',
+    source_duration_ms: intOrNull(job.src_duration_ms),
+  };
+}
+
 /**
  * The Files page's voice line for each clip of the episode (admin): the
  * latest job per clip as { [clipId]: { status, attempt, error, retrying,
  * finished_at } }.
+ *
+ * It also carries what a take needs (Evoni, 2026-12-09), so Voice Studio can
+ * make a take from a clip's prepared audio without a second endpoint:
+ * source_id / source_kind / provenance (sourceProvenance, fail-closed) and
+ * the clip's own beat markers, passed through exactly as they are stored —
+ * nothing here estimates or interpolates a time. Still one episode: the job
+ * rows are filtered by episode_id, and a source is only offered when it
+ * belongs to that same episode.
+ *
+ * beat_marks and end_beat_number are read the way rawClipsService reads them
+ * (through to_jsonb, so a database where 20261023235900 / 20261028120000 have
+ * not run answers "not supported" instead of failing).
+ *
+ * What marks_supported does and does not establish (Evoni, 2026-12-09).
+ * to_jsonb(row) carries a key for every column the row has, so a column that
+ * EXISTS but is NULL is JSON null — present, and distinguishable from a
+ * column that is not there, whose key is absent and whose `->` is SQL NULL.
+ * That is the whole of what the probe reads. It is NOT a column check: this
+ * query LEFT JOINs the clip, and when no clip row matches, to_jsonb(c) is
+ * itself SQL NULL, so the probe answers exactly as it would for a missing
+ * column while saying nothing about the schema. has_clip separates the two,
+ * and marks_supported is therefore THREE-valued:
+ *
+ *   true   the column is there for this clip (markers may still be null);
+ *   false  the clip is there and the column is not (migration not run);
+ *   null   no clip row joined, so the column was never examined.
+ *
+ * Nothing here queries information_schema, so a false is evidence from this
+ * clip's own row, not a verified statement about the table.
+ *
+ * The source's own row is NOT joined here. Design R5.5 B1-12 keeps the Voice
+ * Studio table names inside voiceStudioService, and this service is allowed
+ * the source as a foreign key only (tests/unit/guards/voiceStudioGuard.test.js
+ * holds that line, and caught the join that used to be in this query). So the
+ * lineage is asked of the owning service, by the ids the job rows already
+ * hold, and merged onto the rows under the same src_* names sourceProvenance
+ * reads. studio is injectable for tests.
  */
-async function statusForEpisode(sequelize, episodeId) {
+async function statusForEpisode(sequelize, episodeId, { studio = require('./voiceStudioService') } = {}) {
   const latest = await rows(sequelize,
-    `SELECT DISTINCT ON (raw_clip_id) ${JOB_COLUMNS} FROM voice_footage_jobs
-      WHERE episode_id = :episodeId AND kind = :kind AND deleted_at IS NULL
-      ORDER BY raw_clip_id, created_at DESC`, { episodeId, kind: KIND_EXTRACT });
+    `SELECT DISTINCT ON (j.raw_clip_id) j.*,
+        c.beat_number AS clip_beat_number, c.label AS clip_label,
+        c.id IS NOT NULL AS has_clip,
+        to_jsonb(c) -> 'beat_marks' AS beat_marks,
+        (to_jsonb(c) -> 'beat_marks') IS NOT NULL AS has_beat_marks,
+        to_jsonb(c) -> 'end_beat_number' AS end_beat_number,
+        (to_jsonb(c) -> 'end_beat_number') IS NOT NULL AS has_end_beat
+      FROM voice_footage_jobs j
+      LEFT JOIN episode_raw_clips c ON c.id = j.raw_clip_id
+      WHERE j.episode_id = :episodeId AND j.kind = :kind AND j.deleted_at IS NULL
+      ORDER BY j.raw_clip_id, j.created_at DESC`, { episodeId, kind: KIND_EXTRACT });
+  const lineage = await studio.sourceLineage(sequelize, latest.map((j) => j.output_source_id));
   const out = {};
-  for (const j of latest) {
+  for (const row of latest) {
+    const src = row.output_source_id ? lineage.get(String(row.output_source_id)) : null;
+    // An id with no row is "not there at all", which sourceProvenance already
+    // refuses: src_kind stays null and the range is absent, so it cannot verify.
+    const j = {
+      ...row,
+      src_kind: src ? src.source_kind : null,
+      src_raw_clip_id: src ? src.source_raw_clip_id : null,
+      src_episode_id: src ? src.episode_id : null,
+      src_in_ms: src ? src.source_in_ms : null,
+      src_out_ms: src ? src.source_out_ms : null,
+      src_duration_ms: src ? src.duration_ms : null,
+      src_deleted_at: src ? src.deleted_at : null,
+    };
+    const marks = j.has_beat_marks && Array.isArray(j.beat_marks) ? j.beat_marks : null;
     out[j.raw_clip_id] = {
       status: j.status,
       attempt: j.attempt,
@@ -265,6 +372,14 @@ async function statusForEpisode(sequelize, episodeId) {
       waiting_for_retry: j.status === 'queued' && j.trigger === 'retry',
       needs_action: j.status === 'failed',
       updated_at: j.updated_at,
+      ...sourceProvenance(j),
+      clip_label: j.clip_label || null,
+      beat_number: intOrNull(j.clip_beat_number),
+      end_beat_number: j.has_end_beat ? intOrNull(j.end_beat_number) : null,
+      beat_marks: marks,
+      // Three-valued on purpose: null is "not examined" (no clip row joined),
+      // never a claim that the column is missing.
+      marks_supported: j.has_clip ? Boolean(j.has_beat_marks) : null,
     };
   }
   return out;
@@ -284,4 +399,8 @@ module.exports = {
   KIND_EXTRACT, HEARTBEAT_MS, STALE_MS, MAX_ATTEMPTS, RETRY_DELAYS_MS, ELIGIBLE_PERFORMERS,
   FootageJobError, enabled, footageExtractionEnabledFor, extractKey,
   enqueueExtract, onClipUploaded, prepare, claimNext, recoverStale, heartbeat, succeed, fail, statusForEpisode, workerName,
+  // Exported for the unit tests: the database's own constraints make several
+  // inconsistent source rows impossible to insert, so the fail-closed rule is
+  // proven against this function directly rather than against a fixture.
+  sourceProvenance,
 };

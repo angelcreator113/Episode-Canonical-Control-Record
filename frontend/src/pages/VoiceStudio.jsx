@@ -26,6 +26,7 @@ import { Link, Navigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, RefreshCw, AlertTriangle, CheckCircle2, X } from 'lucide-react';
 import { voiceStudioApi, explainError } from '../lib/voiceStudioApi';
 import { arrange } from '../lib/voiceStudioView';
+import { voiceFootageApi } from '../lib/voiceFootageApi';
 import LineDetail from '../components/VoiceStudio/LineDetail';
 import { ReviewPanel, AttentionList, UnassignedTakes } from '../components/VoiceStudio/BeatReview';
 import useAudition from '../components/VoiceStudio/useAudition';
@@ -76,7 +77,15 @@ export default function VoiceStudio({ episodeId: givenId = null, embedded = fals
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState(null);
   const [speaker, setSpeaker] = useState('all');
-  const audition = useAudition();
+  // A take's audio_url is a short-lived signed link. When one expires, re-read
+  // the studio through the same authorized GET and hand the player the fresh
+  // URL for that take; useAudition bounds this to one attempt per URL.
+  const refreshTakeUrl = useCallback(async (takeId) => {
+    const fresh = await voiceStudioApi.view(episodeId);
+    setView(fresh);
+    return (fresh?.takes || []).find((t) => String(t.id) === String(takeId))?.audio_url || null;
+  }, [episodeId]);
+  const audition = useAudition(refreshTakeUrl);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -89,6 +98,19 @@ export default function VoiceStudio({ episodeId: givenId = null, embedded = fals
     } finally { setLoading(false); }
   }, [episodeId]);
   useEffect(() => { load(); }, [load]);
+
+  // The clips whose voice is prepared, so a line can take one instead of an
+  // upload or a recording. Never fatal: voice from footage is off by default
+  // and the read answers null then (404/403), and Voice Studio works without
+  // it exactly as it did before.
+  const [footage, setFootage] = useState(null);
+  const loadFootage = useCallback(async () => {
+    try { setFootage(await voiceFootageApi.status(episodeId)); } catch (err) {
+      console.error('[VoiceStudio] the prepared-voice status was not read:', err);
+      setFootage(null);
+    }
+  }, [episodeId]);
+  useEffect(() => { loadFootage(); }, [loadFootage]);
 
   const arranged = useMemo(() => (view ? arrange(view) : null), [view]);
   const usableBeats = arranged?.beats || [];
@@ -157,7 +179,8 @@ export default function VoiceStudio({ episodeId: givenId = null, embedded = fals
 
       {vtab === 'library' ? (
         <div role="tabpanel" id="vs-panel-library" aria-labelledby="vs-tab-library">
-          <DialogueLibrary episodeId={episodeId} arranged={arranged} statusLabel={STATUS_LABEL} audition={audition} onOpenLine={openLine} />
+          <DialogueLibrary episodeId={episodeId} arranged={arranged} statusLabel={STATUS_LABEL} audition={audition} onOpenLine={openLine}
+            scriptRevision={view.script_revision} canEdit={view.can_edit} onChanged={changed} onMessage={setMessage} />
         </div>
       ) : (
         <div role="tabpanel" id="vs-panel-attention" aria-labelledby="vs-tab-attention">
@@ -220,7 +243,7 @@ export default function VoiceStudio({ episodeId: givenId = null, embedded = fals
                       <X size={14} aria-hidden="true" /> Back to the lines
                     </button>
                     <LineDetail key={line.key} episodeId={episodeId} line={line} beat={beat} scriptRevision={view.script_revision}
-                      canEdit={view.can_edit} audition={audition} onChanged={changed} onMessage={setMessage} />
+                      canEdit={view.can_edit} audition={audition} onChanged={changed} onMessage={setMessage} footage={footage} />
                   </>
                 ) : (
                   <p className="vs-note vs-pick">Choose a line to hear its takes, record or upload one, and approve it.</p>

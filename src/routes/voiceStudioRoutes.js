@@ -15,7 +15,9 @@
  *   POST   /:episodeId/sources                         upload or recording (multipart `audio`, `kind`)
  *   POST   /:episodeId/candidates                      a take for a source { source_asset_id, label, in_ms, out_ms }
  *   POST   /:episodeId/candidates/:candidateId/revisions    trim, gain, fades { in_ms, out_ms, gain_db, fade_in_ms, fade_out_ms, normalise }
- *   POST   /:episodeId/candidates/:candidateId/associate    tie it to a line { script_revision, beat_number, line_index }
+ *   POST   /:episodeId/candidates/:candidateId/associate    tie it to a line { script_revision, beat_number, line_index,
+ *                                                      registry_character_id?,
+ *                                                      identity_mismatch_ack?: { registry_character_id, character_key, speaker_key } }
  *   POST   /:episodeId/candidates/:candidateId/approve      { candidate_revision_id, script_revision, expected_approval_id }
  *   POST   /:episodeId/approvals/:approvalId/resolve   a moved or ambiguous line confirmed { script_revision, line_index, expected_approval_id }
  *   POST   /:episodeId/approvals/:approvalId/revoke    withdraw an approval (kept as history)
@@ -41,6 +43,7 @@ const { v4: uuidv4 } = require('uuid');
 const { requireAuth, authorize } = require('../middleware/auth');
 const models = require('../models');
 const studio = require('../services/voiceStudioService');
+const { NO_BUCKET_MESSAGE } = require('../services/assetBucket');
 
 const router = express.Router();
 const MAX_MB = Number(process.env.VOICE_SOURCE_MAX_MB) || 50;
@@ -76,7 +79,22 @@ function sendError(res, err, what) {
   if (err instanceof studio.VoiceStudioError) {
     return res.status(err.status).json({ success: false, error: err.message, code: err.code, ...err.extra });
   }
+  // A status the service deliberately set is the answer it meant to give. Its
+  // MESSAGE is only passed on when it was written for a client: a 4xx, or the
+  // one 503 that names a missing setting. Any other 5xx message is an internal
+  // string -- it stays in the log and the client gets the generic line.
   console.error(`[VoiceStudio] ${what} failed:`, err.message);
+  if (Number.isInteger(err?.status) && err.status >= 400 && err.status <= 599) {
+    const tellable = err.status < 500 || err.message === NO_BUCKET_MESSAGE;
+    // No `code` here. The typed branches above carry codes the client is meant
+    // to read; an untyped error's `code` is whatever threw it -- a Node errno, a
+    // Postgres SQLSTATE, an SDK name -- and that is an internal detail. Nothing
+    // reachable sets one today; this keeps it that way (Evoni, 2026-12-07).
+    return res.status(err.status).json({
+      success: false,
+      error: tellable ? err.message : 'Something went wrong. Nothing was changed.',
+    });
+  }
   return res.status(500).json({ success: false, error: 'Something went wrong. Nothing was changed.' });
 }
 
@@ -133,7 +151,17 @@ router.post('/:episodeId/candidates/:candidateId/revisions', ...admin, handle('r
 
 router.post('/:episodeId/candidates/:candidateId/associate', ...admin, handle('associate', (req) => studio.associate(s(), {
   episodeId: req.params.episodeId, candidateId: req.params.candidateId, scriptRevision: req.body?.script_revision,
-  beatNumber: req.body?.beat_number, lineIndex: req.body?.line_index, userId: userOf(req),
+  beatNumber: req.body?.beat_number, lineIndex: req.body?.line_index,
+  // Who the speaker is (Voice Identity Phase 1). Both are optional: without
+  // them the speaker is matched by exact key within the episode's show, and
+  // an unresolved speaker never stops the take being tied to the line.
+  // identity_mismatch_ack is what the admin was SHOWN --
+  // { registry_character_id, character_key, speaker_key } -- and all three
+  // must still hold, so an acknowledgement cannot be replayed against a
+  // different choice, nor survive the character being renamed between the
+  // warning and the confirmation (Evoni's review of PR #4017).
+  registryCharacterId: req.body?.registry_character_id, identityMismatchAck: req.body?.identity_mismatch_ack,
+  userId: userOf(req),
 })));
 
 router.post('/:episodeId/candidates/:candidateId/approve', ...admin, handle('approve', (req) => studio.approve(s(), {

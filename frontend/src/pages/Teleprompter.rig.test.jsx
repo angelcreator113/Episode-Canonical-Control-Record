@@ -205,6 +205,50 @@ describe('Rig mode', () => {
   });
 });
 
+/**
+ * Synchronizing on an upload part being DISPATCHED, rather than polling for
+ * it.
+ *
+ * The two tests below used `waitFor(() => expect(uploads.parts).toHaveLength(2))`
+ * after Stop. That polls a mock side-effect array inside waitFor's 1000 ms
+ * default budget, and the dispatch it waits for is several scheduler-bound
+ * hops past Stop: the finished file is read and its length patched
+ * (lib/takeDuration), React commits `playable`, an effect calls
+ * live.finish(), and only then does the part go out. None of those is slow by
+ * design -- the header read measures ~4 ms on a 10 MB take here -- but under
+ * CI load this suite runs about twice as slow and the budget is missed. It
+ * failed that way on two heads of PR #4011, on the part-count wait in the
+ * test below, while the identical code passed on the head 19 minutes earlier.
+ *
+ * The dispatch itself is the signal the tests actually want, so the fake
+ * transport reports it: no polling and no budget, and the wait cannot finish
+ * before the part is genuinely in flight.
+ *
+ * A part that never goes out leaves the await pending, and the case then
+ * fails on Vitest's own test timeout -- a bounded, ordinary failure. There is
+ * deliberately no custom watchdog and no raised ceiling here.
+ */
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+};
+
+/**
+ * Resolves the moment the transport is HANDED part `n` -- before its request
+ * runs, not after it resolves. The tests are about a part being in flight, so
+ * the signal has to be the hand-off itself.
+ */
+const dispatchOf = (n) => {
+  const d = deferred();
+  const put = vi.mocked(api.put).getMockImplementation();
+  vi.mocked(api.put).mockImplementation((url, data) => {
+    if (url.endsWith(`/parts/${n}`)) d.resolve();
+    return put(url, data);
+  });
+  return d.promise;
+};
+
 describe('Save while you record', () => {
   async function recordHere() {
     render(<TeleprompterReader source={source} startBeat={2} countdownMs={10} onClose={() => {}} />);
@@ -224,9 +268,11 @@ describe('Save while you record', () => {
     expect(uploads.starts[0].body.filename).toBe('beat-2-take-1.webm');
     expect(uploads.starts[0].body).not.toHaveProperty('size');
     expect(uploads.parts[0].data.size).toBe(8 * MB);
+    const part2 = dispatchOf(2);
     fireEvent.click(screen.getByTestId('stp-stop'));
     await screen.findByTestId('stp-review');
     // The last (smaller) part goes up while she reviews: 11 MB, two parts.
+    await part2;
     await waitFor(() => expect(screen.getByTestId('stp-live-saved').textContent).toBe('Saved while recording: 100%. Save take finishes it.'));
     expect(uploads.parts.map((p) => p.url.split('/').pop())).toEqual(['1', '2']);
     expect(uploads.parts[1].data.size).toBe(3 * MB);
@@ -243,9 +289,12 @@ describe('Save while you record', () => {
   test('Save pressed while parts are still going up waits for them: no part twice', async () => {
     let release;
     const gate = new Promise((r) => { release = r; });
+    // Resolved the moment part 2 is handed over, BEFORE the gate holds it:
+    // the part is then in flight, which is the state this test is about.
+    const part2 = deferred();
     vi.mocked(api.put).mockImplementation(async (url, data) => {
       uploads.parts.push({ url, data });
-      if (url.endsWith('/parts/2')) await gate;
+      if (url.endsWith('/parts/2')) { part2.resolve(); await gate; }
       return { data: { success: true } };
     });
     const rec = await recordHere();
@@ -253,6 +302,7 @@ describe('Save while you record', () => {
     await waitFor(() => expect(uploads.parts).toHaveLength(1));
     fireEvent.click(screen.getByTestId('stp-stop'));
     await screen.findByTestId('stp-review');
+    await part2.promise;
     await waitFor(() => expect(uploads.parts).toHaveLength(2));
     fireEvent.click(screen.getByTestId('stp-save'));
     await new Promise((r) => { setTimeout(r, 30); });

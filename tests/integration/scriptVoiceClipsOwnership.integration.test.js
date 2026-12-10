@@ -15,6 +15,9 @@ jest.mock('../../src/services/rawClipMedia', () => {
     ...actual,
     uploadFile: jest.fn(async (_p, key) => `https://s3.example/${key}`),
     removeFile: jest.fn(async () => {}),
+    // D5b: a clip is served by a short-lived signed GET, computed on every
+    // read. Stubbed so no test signs for real; async, as the real signer is.
+    signedUrl: jest.fn(async (key) => `https://s3.example/${key}?X-Amz-Signature=stub`),
   };
 });
 
