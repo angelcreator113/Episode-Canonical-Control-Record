@@ -57,6 +57,8 @@ describe('the allow list holds routine work only', () => {
     'aws ssm list-commands --instance-id i-016395bb5f7a51a0b', 'aws ssm get-command-invocation --command-id c --instance-id i',
     'aws ec2 describe-instances --instance-ids i-016395bb5f7a51a0b', 'aws elbv2 describe-target-health --target-group-arn arn',
     'aws rds describe-db-snapshots --db-instance-identifier episode-control-dev',
+    // With no arguments too: a rule ending in ` *` does not match the bare command.
+    'aws elbv2 describe-load-balancers', 'aws rds describe-db-instances', 'aws ec2 describe-instances', 'aws ec2 describe-security-groups',
   ])('pre-approved and passed by the guard: %s', (command) => {
     expect(allowed(command)).toBe(true);
     expect(decide(command)).toBe('pass');
@@ -89,6 +91,14 @@ describe('the allow list holds routine work only', () => {
     // gh: reads, and a draft pull request. Nothing that merges, runs, re-runs, edits or deletes.
     const gh = allow.filter((rule) => /^Bash\(gh /.test(rule));
     gh.forEach((rule) => expect(rule).toMatch(/^Bash\(gh (pr (view|list|checks|diff|status)|run (list|view|watch)|workflow (list|view)|issue (view|list)|pr create --draft )/));
+  });
+
+  test('every aws read rule has both forms: bare, and with arguments', () => {
+    const aws = allow.filter((rule) => /^Bash\(aws /.test(rule));
+    const bare = aws.filter((rule) => !/ \*\)$/.test(rule));
+    expect(bare.length).toBeGreaterThan(0);
+    expect(aws.length).toBe(bare.length * 2);
+    bare.forEach((rule) => expect(aws).toContain(rule.replace(/\)$/, ' *)')));
   });
 
   test('git add is pre-approved for named paths; adding everything is denied', () => {

@@ -111,7 +111,10 @@ describe('settings: the static deny list matches F-Tools-5', () => {
     // answers for every command those rules also match.
     // `aws` is on the list for a fixed set of reads only (2026-12-10), pinned
     // in the same file: no send-command, no write, no call that returns a secret.
-    const rules = settings.permissions.allow.filter((rule) => !/^Bash\(aws (sts get-caller-identity|ssm (describe-instance-information|list-commands|list-command-invocations|get-command-invocation)|(ec2|elbv2|rds) describe-[a-z-]+)( \*)?\)$/.test(rule));
+    // The operation names are written out, the same list guardHook.permissions.test.js
+    // pins: `describe-<anything>` would also accept ec2 describe-instance-attribute,
+    // which can return an instance's user data.
+    const rules = settings.permissions.allow.filter((rule) => !/^Bash\(aws (sts get-caller-identity|ssm (describe-instance-information|list-commands|list-command-invocations|get-command-invocation)|ec2 describe-(instances|instance-status|security-groups|security-group-rules)|elbv2 describe-(load-balancers|listeners|rules|target-groups|target-health)|rds describe-(db-instances|db-snapshots))( \*)?\)$/.test(rule));
     expect(rules.join(' ')).not.toMatch(/\b(aws|psql|ssh|pm2)\b/);
   });
 });
