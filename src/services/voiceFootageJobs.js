@@ -326,13 +326,18 @@ function sourceProvenance(job) {
  *
  * Nothing here queries information_schema, so a false is evidence from this
  * clip's own row, not a verified statement about the table.
+ *
+ * The source's own row is NOT joined here. Design R5.5 B1-12 keeps the Voice
+ * Studio table names inside voiceStudioService, and this service is allowed
+ * the source as a foreign key only (tests/unit/guards/voiceStudioGuard.test.js
+ * holds that line, and caught the join that used to be in this query). So the
+ * lineage is asked of the owning service, by the ids the job rows already
+ * hold, and merged onto the rows under the same src_* names sourceProvenance
+ * reads. studio is injectable for tests.
  */
-async function statusForEpisode(sequelize, episodeId) {
+async function statusForEpisode(sequelize, episodeId, { studio = require('./voiceStudioService') } = {}) {
   const latest = await rows(sequelize,
     `SELECT DISTINCT ON (j.raw_clip_id) j.*,
-        s.source_kind AS src_kind, s.source_raw_clip_id AS src_raw_clip_id, s.episode_id AS src_episode_id,
-        s.source_in_ms AS src_in_ms, s.source_out_ms AS src_out_ms, s.duration_ms AS src_duration_ms,
-        s.deleted_at AS src_deleted_at,
         c.beat_number AS clip_beat_number, c.label AS clip_label,
         c.id IS NOT NULL AS has_clip,
         to_jsonb(c) -> 'beat_marks' AS beat_marks,
@@ -340,12 +345,25 @@ async function statusForEpisode(sequelize, episodeId) {
         to_jsonb(c) -> 'end_beat_number' AS end_beat_number,
         (to_jsonb(c) -> 'end_beat_number') IS NOT NULL AS has_end_beat
       FROM voice_footage_jobs j
-      LEFT JOIN voice_source_assets s ON s.id = j.output_source_id
       LEFT JOIN episode_raw_clips c ON c.id = j.raw_clip_id
       WHERE j.episode_id = :episodeId AND j.kind = :kind AND j.deleted_at IS NULL
       ORDER BY j.raw_clip_id, j.created_at DESC`, { episodeId, kind: KIND_EXTRACT });
+  const lineage = await studio.sourceLineage(sequelize, latest.map((j) => j.output_source_id));
   const out = {};
-  for (const j of latest) {
+  for (const row of latest) {
+    const src = row.output_source_id ? lineage.get(String(row.output_source_id)) : null;
+    // An id with no row is "not there at all", which sourceProvenance already
+    // refuses: src_kind stays null and the range is absent, so it cannot verify.
+    const j = {
+      ...row,
+      src_kind: src ? src.source_kind : null,
+      src_raw_clip_id: src ? src.source_raw_clip_id : null,
+      src_episode_id: src ? src.episode_id : null,
+      src_in_ms: src ? src.source_in_ms : null,
+      src_out_ms: src ? src.source_out_ms : null,
+      src_duration_ms: src ? src.duration_ms : null,
+      src_deleted_at: src ? src.deleted_at : null,
+    };
     const marks = j.has_beat_marks && Array.isArray(j.beat_marks) ? j.beat_marks : null;
     out[j.raw_clip_id] = {
       status: j.status,

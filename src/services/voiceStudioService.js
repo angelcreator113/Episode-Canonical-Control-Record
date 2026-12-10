@@ -442,6 +442,32 @@ async function rawClipVoiceUses(sequelize, { episodeId, clipId }, t) {
   return found.map((r) => ({ source_id: r.source_id, takes: Number(r.takes), approved: Number(r.approved) }));
 }
 
+/**
+ * The lineage of these sources, read only (Evoni, 2026-12-09). For a caller
+ * that holds source ids but must not name the Voice Studio tables itself:
+ * design R5.5 B1-12 keeps those table names inside this service, and the
+ * footage jobs service is allowed the source as a FOREIGN KEY only (its
+ * guard, tests/unit/guards/voiceStudioGuard.test.js). So it asks here
+ * instead of joining, and this stays the one place those tables are named.
+ *
+ * ids: source ids, in any order, duplicates and nulls allowed. Resolves a Map
+ * of id (as text) -> { source_kind, source_raw_clip_id, episode_id,
+ * source_in_ms, source_out_ms, duration_ms, deleted_at }. A soft-deleted
+ * source IS returned, with its deleted_at, so the caller can tell "deleted"
+ * from "not there at all"; an id with no row is simply absent from the Map.
+ * Nothing is written, and no episode is assumed: the caller checks that the
+ * source belongs where it is about to be used.
+ */
+async function sourceLineage(sequelize, ids, t) {
+  const want = [...new Set((ids || []).filter((id) => id != null).map(String))];
+  if (!want.length) return new Map();
+  for (const id of want) checkId(id, 'Source');
+  const found = await rows(sequelize, `SELECT id, source_kind, source_raw_clip_id, episode_id,
+      source_in_ms, source_out_ms, duration_ms, deleted_at
+    FROM voice_source_assets WHERE id IN (:want)`, { want }, t);
+  return new Map(found.map((r) => [String(r.id), r]));
+}
+
 // ── Candidates and their revisions ───────────────────────────────────────────
 
 function readSettings(body, durationMs, base = null) {
@@ -1272,7 +1298,7 @@ async function importLegacy(sequelize, { episodeId, userId = null }) {
 module.exports = {
   VoiceStudioError, STATE_REASONS, STATES, AUDIO_EXTS, MAX_SECONDS, isPlayable,
   setMedia, readAudioProbe, readSettings, settingsHash, episodeState,
-  createSource, createExtractedSource, rawClipVoiceUses, createCandidate, reviseCandidate, associate, approve, resolveApproval, revokeApproval,
+  createSource, createExtractedSource, rawClipVoiceUses, sourceLineage, createCandidate, reviseCandidate, associate, approve, resolveApproval, revokeApproval,
   summary, playableApprovals, approvalHistory, reconfirm, removeCandidate, listTakes, importLegacy, studioView,
   showCharacters, characterById, charactersByIds, identityBySpeaker, shownCharacters, SELECTION_FAILURES,
 };

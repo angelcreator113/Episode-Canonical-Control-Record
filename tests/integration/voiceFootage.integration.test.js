@@ -485,7 +485,11 @@ const BUCKET = 'voice-v2-local-test';
       const before = await rows('SELECT id FROM voice_source_assets WHERE episode_id = :ep', { ep });
       const made = await request(app).post(`/api/v1/voice-studio/${ep}/candidates`)
         .set('Authorization', `Bearer ${adminToken}`).send({ source_asset_id: src.id });
-      expect(made.status).toBe(201);
+      // 200, not 201: every Voice Studio write answers through the routes'
+      // `handle` wrapper, which is res.json(...). Asserting 201 was this
+      // test's own wrong guess at an existing contract, caught by CI.
+      expect(made.status).toBe(200);
+      expect(made.body.success).toBe(true);
       expect(made.body.data.candidate.source_asset_id).toBe(src.id);
       // The take names the source that was already there: no second source row.
       expect(await rows('SELECT id FROM voice_source_assets WHERE episode_id = :ep', { ep })).toHaveLength(before.length);
