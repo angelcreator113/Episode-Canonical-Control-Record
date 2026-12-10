@@ -151,6 +151,8 @@ Optional but recommended: install the **Claude GitHub App** on this one reposito
 
 **The key belongs to one environment.** A session started in a different cloud environment does not have it. There the `aws` CLI still finds `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, but they are short placeholder values the cloud runtime supplies, and every call answers `InvalidClientTokenId`. That error in a cloud session means "this environment has no key" before it means "the key is bad": check which environment the session runs in, and which one holds the variables, before replacing anything (measured 2026-12-10: the variables were in the environment named Default, and the session was in another one).
 
+**Which environment for which work (Evoni, 2026-12-10).** *Default* holds the AWS key: AWS and SSM operations, approved dev box maintenance, infrastructure diagnostics and deploy verification run in a session started there. *Prime Studios — GitHub Intake* holds no AWS key and gets none: repository work, pull requests and CI monitoring run there. A request made in one session does not carry over to another; each session follows what Evoni asked in its own conversation.
+
 Every session in that environment holds these credentials, including scheduled ones (§9.1). To revoke them, delete the secrets, then deactivate the IAM key.
 
 **The guard** (`.claude/hooks/guard-dangerous-commands.js`):
