@@ -26,7 +26,8 @@ const { allow, deny } = settings.permissions;
 
 const decide = (command, { mode = 'default', transcript } = {}) => {
   const r = spawnSync(process.execPath, [HOOK], {
-    input: JSON.stringify({ tool_name: 'Bash', permission_mode: mode, tool_input: { command }, transcript_path: transcript }),
+    // cwd: no repository, so no case depends on the branch CI has checked out.
+    input: JSON.stringify({ tool_name: 'Bash', permission_mode: mode, cwd: os.tmpdir(), tool_input: { command }, transcript_path: transcript }),
     encoding: 'utf8',
     env: { ...process.env, CLAUDE_CODE_REMOTE: '' },
   });
@@ -141,6 +142,7 @@ describe('cancelling an SSM command', () => {
     ['the transcript holds another command id', () => transcript('other.jsonl', [use('t1', SEND), result('t1', OTHER)])],
     ['the id came from a call that was not send-command', () => transcript('listed.jsonl', [use('t1', 'aws ssm list-commands --max-results 5'), result('t1', ID)])],
     ['send-command is only words in another command', () => transcript('echo.jsonl', [use('t1', `echo "aws ssm send-command"; echo ${ID}`), result('t1', ID)])],
+    ['the sending call itself printed the id', () => transcript('printed.jsonl', [use('t1', `${SEND}; echo ${ID}`), result('t1', `${OTHER}\n${ID}`)])],
     ['the id is in the command that was sent, not in its result', () => transcript('input.jsonl', [use('t1', `${SEND} --comment ${ID}`), result('t1', OTHER)])],
     ['the send-command call failed', () => transcript('failed.jsonl', [use('t1', SEND), result('t1', `error mentioning ${ID}`, { is_error: true })])],
     ['the result belongs to another tool', () => transcript('tool.jsonl', [use('t1', SEND, 'Read'), result('t1', ID)])],
@@ -163,6 +165,87 @@ describe('cancelling an SSM command', () => {
     expect(decide(`aws ssm cancel-command --command-id ${ID}; aws s3 rm s3://bucket/x`, { transcript: file })).toBe('ask');
     expect(decide('aws ec2 stop-instances --instance-ids i-1', { transcript: file })).toBe('ask');
     expect(decide('aws ssm delete-document --name x', { transcript: file })).toBe('ask');
+  });
+});
+
+describe('a push that names no branch', () => {
+  // The guard asks git which branch is checked out, and which it tracks, in
+  // the directory the command runs in. Each case gets its own repository.
+  let base;
+  const git = (dir, ...args) => {
+    const r = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`);
+  };
+  const repo = (name, branch, { tracks } = {}) => {
+    const dir = path.join(base, name);
+    fs.mkdirSync(dir);
+    git(dir, 'init', '-q', '-b', branch);
+    git(dir, '-c', 'user.email=t@example.com', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'first');
+    if (tracks) {
+      git(dir, 'update-ref', `refs/remotes/origin/${tracks}`, 'HEAD');
+      git(dir, 'config', 'remote.origin.url', 'https://example.invalid/x.git');
+      git(dir, 'config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*');
+      git(dir, 'branch', `--set-upstream-to=origin/${tracks}`);
+    }
+    return dir;
+  };
+  const at = (cwd, command, mode = 'default') => {
+    const r = spawnSync(process.execPath, [HOOK], {
+      input: JSON.stringify({ tool_name: 'Bash', permission_mode: mode, cwd, tool_input: { command } }),
+      encoding: 'utf8',
+      env: { ...process.env, CLAUDE_CODE_REMOTE: '' },
+    });
+    return r.status === 2 ? `deny: ${r.stderr.split('\n')[0]}` : 'pass';
+  };
+
+  beforeAll(() => { base = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-push-')); });
+  afterAll(() => { fs.rmSync(base, { recursive: true, force: true }); });
+
+  test.each(['main', 'dev'])('is refused while %s is checked out, in every mode and every spelling', (branch) => {
+    const dir = repo(`on-${branch}`, branch);
+    for (const command of ['git push', 'git push origin', 'git push -u origin', 'git push origin HEAD', 'git push origin @',
+      'git push 2>&1 | tail -1', 'git push > push.log', 'git status; git push', 'git push -o ci.skip origin', 'git push --tags origin HEAD']) {
+      expect([command, at(dir, command)]).toEqual([command, expect.stringMatching(new RegExp(`^deny: .*${branch} is checked out`))]);
+      expect(at(dir, command, 'auto')).toMatch(/^deny/);
+    }
+  });
+
+  test('is refused when the checked-out branch tracks main, as a branch made from origin/main does', () => {
+    const dir = repo('tracks-main', 'claude/x', { tracks: 'main' });
+    expect(at(dir, 'git push')).toMatch(/^deny: .*tracks main/);
+    expect(at(dir, 'git push origin')).toMatch(/^deny: .*tracks main/);
+    // Naming the branch, or HEAD, pushes claude/x to claude/x.
+    expect(at(dir, 'git push -u origin claude/x')).toBe('pass');
+    expect(at(dir, 'git push origin HEAD')).toBe('pass');
+  });
+
+  test('passes on a task branch, with or without its own upstream', () => {
+    const plain = repo('task', 'claude/x');
+    const own = repo('task-own', 'claude/y', { tracks: 'claude/y' });
+    for (const dir of [plain, own]) {
+      for (const command of ['git push', 'git push origin', 'git push origin HEAD', 'git push -u origin HEAD']) {
+        expect([command, at(dir, command)]).toEqual([command, 'pass']);
+      }
+    }
+  });
+
+  test('git -C names the repository the push runs in', () => {
+    const onMain = repo('c-main', 'main');
+    const onTask = repo('c-task', 'claude/z');
+    expect(at(onTask, `git -C ${onMain} push`)).toMatch(/^deny: .*main is checked out/);
+    expect(at(onMain, `git -C ${onTask} push`)).toBe('pass');
+  });
+
+  test('outside a repository there is nothing to push, and nothing is refused', () => {
+    const dir = path.join(base, 'not-a-repo');
+    fs.mkdirSync(dir);
+    expect(at(dir, 'git push')).toBe('pass');
+  });
+
+  test('a push that names a task branch never asks git, wherever it runs', () => {
+    const dir = repo('named', 'main');
+    expect(at(dir, 'git push -u origin claude/x')).toBe('pass');
+    expect(at(dir, 'git push origin v1.2.3')).toBe('pass');
   });
 });
 

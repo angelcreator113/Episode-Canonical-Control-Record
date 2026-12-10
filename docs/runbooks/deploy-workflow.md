@@ -2,7 +2,7 @@
 
 `.github/workflows/deploy.yml` (Task #2837) deploys `main` to production and runs its migrations, after Evoni approves each run. It is built on the plan in `docs/reads/2026-10-10-deploy-path-read.md` §6–§9, under Evoni's Rule 7 decision (`docs/audit/F-Deploy-1_Rule7_DeployWorkflow_Ruling_2026-10-10.md`).
 
-**Who does what.** Approving a run in the `production` environment is Evoni's, always (her decision, 2026-12-10). The one-time AWS, IAM and GitHub settings steps in §2 are hers too. Since F-Tools-5 (`docs/audit/F-Tools-5_AgentProductionAccess_Ruling_2026-10-31.md`, 2026-10-31) an agent session may start or re-run the workflow, and read the box, when she asks for it in the conversation; it then tells her the run is waiting and never approves it. Sessions change the workflow and its scripts through reviewed PRs.
+**Who does what.** Evoni approves each run in the `production` environment herself (her instruction, 2026-12-10; F-Tools-5 §8 Q2 still allows a session to approve when she asks it to for that run). The one-time AWS, IAM and GitHub settings steps in §2 are hers too. Since F-Tools-5 (`docs/audit/F-Tools-5_AgentProductionAccess_Ruling_2026-10-31.md`, 2026-10-31) an agent session may start or re-run the workflow, and read the box, when she asks for it in the conversation; it then tells her the run is waiting and leaves the approval to her. Sessions change the workflow and its scripts through reviewed PRs.
 
 **Status until set up.** The workflow is off. Its job runs only when the repository variable `DEPLOY_ENABLED` is `true`, and Evoni sets that last (§2.4). Until her first approved run, the earlier rule applies in full: deploys stay her manual action (`DEVELOPMENT_WORKFLOW.md` §7.1, `scripts/deploy-prod.sh`).
 

@@ -262,7 +262,7 @@ Commands and skills are the same mechanism in Claude Code; these live in `.claud
 
 ## 7. Production work: who does what (F-Tools-5)
 
-Sessions may do production work you ask for (§0). One request from you covers the bounded sequence it names (for example: deploy to dev, restart the dev app, start and stop its worker, verify, put the settings back): the session does not ask again for a step inside it. It asks again for anything outside that sequence, and for any step that brings a materially new risk. These are the parts that stay with you, or that need care:
+Sessions may do production work you ask for (§0). One request from you covers the bounded sequence it names (for example: deploy to dev, restart the dev app, start and stop its worker, verify, put the settings back): the session does not ask again for a step inside it. It asks again for anything outside that sequence, and for any step that brings a materially new risk. A delete or irreversible change inside the sequence still needs its own yes (F-Tools-5 §4). These are the parts that stay with you, or that need care:
 
 | Action | Who | How |
 |---|---|---|
@@ -270,7 +270,7 @@ Sessions may do production work you ask for (§0). One request from you covers t
 | Deploys and migrations | A session or you | The Deploy workflow is the preferred path, because it snapshots the database first (F-Tools-5 §3). A manual deploy on the box follows §7.1–§7.3. |
 | Anything on the production box (process manager, reboot, `.env`, deploy) | A session or you | Mind the split-brain hazard (`F-Deploy-1_PROD_SplitBrain_HAZARD.md`): check which database the `.env` points at before any reload. Reading or editing the `.env` must never print its values (§5). |
 | Credentials: creating, storing, rotating | You | Laptop logins and cloud environment secrets (§2.7). A session never asks you to paste a secret, and never prints one. |
-| Approving a run in the protected `production` environment | You (your decision, 2026-12-10; F-Tools-5 §8 Q2's recommended alternative) | GitHub's required reviewer is your account, and that approval is the one control GitHub itself enforces. A session starts or re-runs the Deploy workflow when you ask, tells you it is waiting, and never approves it. Nothing technical stops a session's approval call; this is a rule sessions follow. |
+| Approving a run in the protected `production` environment | You (your instruction, 2026-12-10). F-Tools-5 §8 Q2 still allows a session to approve when you ask it to for that run | GitHub's required reviewer is your account, and that approval is the one control GitHub itself enforces. A session starts or re-runs the Deploy workflow when you ask, tells you it is waiting, and leaves the approval to you. Making "a session never approves" the rule needs an amendment to F-Tools-5 (a new `docs/audit/` file and a banner on the ruling); until then no hook refuses the approval call. |
 | Merging PRs | You or a session, when you ask (§8 Q1 default) | Squash-merge, delete the branch. Auto-merge stays off. |
 
 ### 7.1 Manual deploy: check for pending migrations before the restart

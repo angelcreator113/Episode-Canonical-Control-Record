@@ -169,8 +169,12 @@ process.stdin.on('end', () => {
   // dropped, as the shell drops them, so a quoted flag is still a flag. When
   // the end cannot be told (an open quote or substitution) the rest of the
   // command is kept, which can only refuse more.
-  const pushes = (() => {
-    const start = new RegExp(`(^|[\\n;&|(\`]\\s*|\\$\\(\\s*)${WRAP}git(?:\\.exe)?(?:\\s+(?:-[Cc]\\s+\\S+|--?[A-Za-z][\\w-]*(?:=\\S*)?))*\\s+push\\b`, 'g');
+  // `git` may be written with a path, a leading backslash or quotes, and the
+  // wrapper may quote the whole command (`eval "git push …"`).
+  // Each push also records whether an argument is a variable or a command's
+  // output (`expands`), and git's own options before `push` (for `-C`).
+  const pushInfo = (() => {
+    const start = new RegExp(`(^|[\\n;&|(\`]\\s*|\\$\\(\\s*)${WRAP}["']?\\\\?(?:[\\w.~-]*\\/)*git(?:\\.exe)?["']?((?:\\s+(?:-[Cc]\\s+\\S+|--?[A-Za-z][\\w-]*(?:=\\S*)?))*)\\s+push\\b`, 'g');
     const found = [];
     let m;
     while ((m = start.exec(scan))) {
@@ -178,6 +182,7 @@ process.stdin.on('end', () => {
       let quote = null;
       let depth = 0;
       let ticked = false;
+      let expands = false;
       for (let i = m.index + m[0].length; i < scan.length; i++) {
         const c = scan[i];
         if (c === '\\' && quote !== "'") {
@@ -190,10 +195,12 @@ process.stdin.on('end', () => {
         }
         if (quote) {
           if (c === quote) quote = null; else text += c;
+          if (quote === '"' && (c === '$' || c === '`')) expands = true;
           continue;
         }
         if (c === '"' || c === "'") { quote = c; continue; }
-        if (c === '`') { ticked = !ticked; text += ' '; continue; }
+        if (c === '$') expands = true;
+        if (c === '`') { ticked = !ticked; expands = true; text += ' '; continue; }
         if (c === '(') { depth++; text += c; continue; }
         if (c === ')') {
           if (depth === 0) break;
@@ -203,10 +210,11 @@ process.stdin.on('end', () => {
         if (depth === 0 && !ticked && (c === '\n' || c === ';' || c === '&' || c === '|')) break;
         text += c;
       }
-      found.push(` ${text.replace(/\r/g, ' ')} `);
+      found.push({ text: ` ${text.replace(/\r/g, ' ')} `, expands, options: m[2] || '' });
     }
     return found;
   })();
+  const pushes = pushInfo.map((p) => p.text);
   // --force, --force-with-lease, --force-if-includes, -f alone or among
   // short flags (-uf), and a `+` refspec, which forces that one branch.
   if (pushes.some((t) => /\s(--force(-with-lease|-if-includes)?(?![\w-])|-[A-Za-z]*f[A-Za-z]*(?![\w-])|\+\S)/.test(t))) {
@@ -214,6 +222,48 @@ process.stdin.on('end', () => {
   }
   if (pushes.some((t) => /(\s|:|refs\/heads\/)(main|dev)(?![\w./-])/.test(t))) {
     refuse('direct push to main or dev. Work lands by PR + squash-merge.');
+  }
+  // An argument that is a variable or a command's output can be any flag or
+  // any branch, so the push cannot be read.
+  if (pushInfo.some((p) => p.expands)) {
+    refuse('a push whose arguments hold a variable or a command substitution, which the guard cannot read. Write the remote, the branch and the flags out.');
+  }
+  // --all, --branches and a wildcard refspec push every local branch, and
+  // main or dev can be among them.
+  if (pushes.some((t) => /\s(--all|--branches)(?![\w-])|\*/.test(t))) {
+    refuse('a push of every branch (--all, --branches or a wildcard refspec), which can include main or dev. Name the one branch.');
+  }
+  // A push that names no branch, or names HEAD or @, pushes the branch that
+  // is checked out, or the branch it tracks. Git is asked which that is, in
+  // the directory the command runs in (`-C` when given). Outside a
+  // repository git answers nothing and there is nothing to push.
+  const PUSH_VALUE_OPTIONS = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
+  const askGit = (dir, args) => {
+    try {
+      const r = require('child_process').spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', timeout: 4000, shell: false });
+      return r.status === 0 ? String(r.stdout || '').trim() : '';
+    } catch (e) {
+      console.error('[guard] could not ask git which branch is checked out:', e.message);
+      return '';
+    }
+  };
+  for (const { text, options } of pushInfo) {
+    const words = text.trim().split(/\s+/).filter(Boolean);
+    const positional = [];
+    for (let i = 0; i < words.length; i++) {
+      if (PUSH_VALUE_OPTIONS.has(words[i]) || /^\d*(>>?|<)$/.test(words[i])) { i++; continue; }
+      if (words[i].startsWith('-') || /^\d*[<>]/.test(words[i])) continue;
+      positional.push(words[i]);
+    }
+    const refspecs = positional.slice(1);
+    if (refspecs.length > 0 && !refspecs.some((r) => /^(HEAD|@)$/.test(r))) continue;
+    const given = (options.match(/-C\s+(\S+)/) || [])[1];
+    const dir = require('path').resolve(String(event.cwd || process.cwd()), given ? given.replace(/^['"]|['"]$/g, '') : '.');
+    const branch = askGit(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    const tracked = refspecs.length === 0 ? askGit(dir, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}']).replace(/^[^/]+\//, '') : '';
+    if (/^(main|dev)$/.test(branch) || /^(main|dev)$/.test(tracked)) {
+      refuse(`a push that names no branch while ${/^(main|dev)$/.test(branch) ? `${branch} is checked out` : `the checked-out branch tracks ${tracked}`}, so it would push to main or dev. Name the branch: git push -u origin claude/<slug>.`);
+    }
   }
 
   /* ── F-Tools-5 Amendment 1 §5: the cloud identity's reversible list ── */
@@ -290,7 +340,9 @@ process.stdin.on('end', () => {
               const { svc, op } = awsParts(words);
               return svc === 'ssm' && op === 'send-command';
             });
-            if (sent) sends.add(block.id);
+            // The id has to come back from AWS: a call that already names it
+            // (`…; echo <id>`) proves nothing about who started the command.
+            if (sent && !String((block.input || {}).command || '').toLowerCase().includes(id)) sends.add(block.id);
           }
           if (block.type === 'tool_result' && sends.has(block.tool_use_id) && block.is_error !== true
             && JSON.stringify(block.content === undefined ? '' : block.content).toLowerCase().includes(id)) return true;

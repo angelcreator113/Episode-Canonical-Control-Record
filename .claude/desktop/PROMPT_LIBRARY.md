@@ -144,7 +144,7 @@ Review this PR for the Prime Studios repo. Check: [skip-automerge] in the title;
 
 ## Do-not-ask list (the planning project must never generate these)
 
-- Production work with no bound: "SSH to the server and check…", "restart pm2", "run aws …" and the like are allowed since F-Tools-5, but a prompt that asks for one names the exact work and its target, says that any delete or irreversible change waits for Evoni's explicit yes in that session, and never asks a session to approve a `production` deploy run.
+- Production work with no bound: "SSH to the server and check…", "restart pm2", "run aws …" and the like are allowed since F-Tools-5, but a prompt that asks for one names the exact work and its target, says that any delete or irreversible change waits for Evoni's explicit yes in that session, and leaves approving a `production` deploy run to Evoni.
 - "Edit docs/audit/<filed document> to say…" (use an amendment or banner instead).
 - "Edit migration <already-run file>".
 - "Push to main/dev", "force-push", "rebase the shared branch".

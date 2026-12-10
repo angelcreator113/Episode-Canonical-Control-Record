@@ -8,6 +8,10 @@
 const { spawnSync } = require('child_process');
 const path = require('path');
 const HOOK = path.join(__dirname, 'guard-dangerous-commands.js');
+// The hook asks git which branch is checked out when a push names none. The
+// cases run in a directory that is no repository, so none of them depends
+// on the branch this file happens to be run from.
+const NO_REPO = require('fs').mkdtempSync(path.join(require('os').tmpdir(), 'guard-matrix-'));
 
 const DENY = 'deny', ASK = 'ask', PASS = 'pass';
 const cases = [
@@ -133,6 +137,25 @@ const cases = [
   [ASK, 'git push origin -d claude/old'],
   [ASK, 'git push --mirror origin'],
   [ASK, 'git push --prune origin'],
+  // A push the guard cannot read is refused: a variable or a command's
+  // output can be any flag or any branch.
+  [DENY, 'F=--force; git push $F origin claude/x'],
+  [DENY, 'git push origin "$BRANCH"'],
+  [DENY, 'git push origin ${TARGET}'],
+  [DENY, 'git push origin `git branch --show-current`'],
+  [DENY, 'git push -u origin $(git rev-parse --abbrev-ref HEAD)'],
+  [PASS, "git push -u origin 'claude/price-in-$'"],
+  // `git` behind a path, a backslash, quotes or a quoting wrapper.
+  [DENY, '/usr/bin/git push --force origin claude/x'],
+  [DENY, '\\git push origin main'],
+  [DENY, '"git" push --force origin claude/x'],
+  [DENY, 'eval "git push --force origin claude/x"'],
+  [DENY, "sh -c 'git push origin main'"],
+  [PASS, '/usr/bin/git push -u origin claude/x'],
+  // Every branch at once can include main or dev.
+  [DENY, 'git push --all origin'],
+  [DENY, 'git push --branches origin'],
+  [DENY, 'git push origin "refs/heads/*:refs/heads/*"'],
   // The end of a push that cannot be told keeps the rest, and refuses more.
   [DENY, 'bash -c "git push origin claude/x" && git fetch origin main'],
 
@@ -202,7 +225,7 @@ const automatic = [
 ];
 
 const decide = (command, mode = 'default') => {
-  const input = JSON.stringify({ tool_name: 'Bash', permission_mode: mode, tool_input: { command } });
+  const input = JSON.stringify({ tool_name: 'Bash', permission_mode: mode, cwd: NO_REPO, tool_input: { command } });
   // The matrix describes the guard outside a cloud session; the cloud list
   // (F-Tools-5 Amendment 1) has its own tests in tests/unit/guards/.
   const r = spawnSync(process.execPath, [HOOK], { input, encoding: 'utf8', env: { ...process.env, CLAUDE_CODE_REMOTE: '' } });
@@ -219,5 +242,6 @@ const check = (want, got, label) => {
 };
 for (const [want, command] of cases) check(want, decide(command), command);
 for (const [mode, command] of automatic) check(DENY, decide(command, mode), `[${mode}] ${command}`);
+require('fs').rmSync(NO_REPO, { recursive: true, force: true });
 console.log(failed ? `\n${failed} case(s) failed` : '\nall cases passed');
 process.exit(failed ? 1 : 0);
