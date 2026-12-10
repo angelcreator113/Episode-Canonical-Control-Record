@@ -58,6 +58,17 @@ function classify(err) {
   if (err?.name === 'NoSuchKey' || err?.name === 'NotFound' || status === 404) {
     return new FootageJobError('ORIGINAL_MISSING', "The clip's original video could not be found in storage, so its voice was not prepared.");
   }
+  // A refused read is a permissions fault, not a passing one: the same bytes
+  // will be refused on every further attempt, and Prepare Voice would re-read
+  // and re-encode the whole video for nothing. Permanent, and it says what has
+  // to change (Evoni, 2026-12-10, after the D5b run found this falling through
+  // to EXTRACT_FAILED's "try again"). Before the retryable check below, because
+  // some SDK shapes carry $retryable on a 403.
+  if (err?.name === 'AccessDenied' || err?.Code === 'AccessDenied' || err?.code === 'AccessDenied' || status === 403) {
+    return new FootageJobError('STORAGE_DENIED',
+      "The server is not allowed to read this clip's original video from storage, so its voice was not prepared. "
+      + 'Nothing was changed, and Prepare Voice will be refused the same way until the storage permissions are changed.');
+  }
   if (NETWORK.has(err?.code) || status >= 500 || status === 429 || err?.$retryable != null
     || /Server returned 5\d\d|Connection (reset|refused|timed out)|Input\/output error|End of file/i.test(msg)
     || /^Sequelize(Connection|ConnectionRefused|HostNotReachable|ConnectionTimedOut)Error$/.test(String(err?.name || ''))) {

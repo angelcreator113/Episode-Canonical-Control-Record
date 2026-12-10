@@ -242,3 +242,54 @@ describe('classify: an impossible source-key conflict is permanent and says so',
     expect(extract.classify(storage).retryable).toBe(true);
   });
 });
+
+// D5b (Evoni, 2026-12-10). A refused read — S3 403 AccessDenied — matched no
+// branch and fell through to EXTRACT_FAILED, whose words send her to Prepare
+// Voice. That button re-reads and re-encodes the whole video to be refused
+// again: the permission has to change first. Permanent, like SOURCE_KEY_TAKEN,
+// and the transient branch must keep its retries.
+describe('classify: a refused read is a permanent permissions fault', () => {
+  const denied = (shape) => {
+    const err = new Error('Access Denied');
+    return Object.assign(err, shape);
+  };
+
+  const SHAPES = {
+    'name AccessDenied': { name: 'AccessDenied' },
+    'Code AccessDenied': { Code: 'AccessDenied' },
+    'code AccessDenied': { code: 'AccessDenied' },
+    'http 403': { $metadata: { httpStatusCode: 403 } },
+    '403 the SDK marked retryable': { $metadata: { httpStatusCode: 403 }, $retryable: { throttling: false } },
+  };
+
+  for (const [what, shape] of Object.entries(SHAPES)) {
+    test(`${what} is STORAGE_DENIED and never retried`, () => {
+      const out = extract.classify(denied(shape));
+      expect(out.code).toBe('STORAGE_DENIED');
+      expect(out.retryable).toBe(false);
+    });
+  }
+
+  test('it does not send her to Prepare Voice, and says what has to change', () => {
+    const out = extract.classify(denied({ name: 'AccessDenied' }));
+    expect(out.code).not.toBe('EXTRACT_FAILED');
+    expect(out.message).not.toMatch(/to try again/i);
+    expect(out.message).toMatch(/not allowed to read/i);
+    expect(out.message).toMatch(/storage permissions/i);
+    expect(out.message).toMatch(/Nothing was changed/);
+  });
+
+  test('transient storage and network failures still retry, unchanged', () => {
+    const transient = [
+      Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }),
+      Object.assign(new Error('slow down'), { $metadata: { httpStatusCode: 429 } }),
+      Object.assign(new Error('Server returned 503'), { $metadata: { httpStatusCode: 503 } }),
+    ];
+    for (const e of transient) expect(extract.classify(e)).toMatchObject({ code: 'STORAGE_TROUBLE', retryable: true });
+  });
+
+  test('a missing original is still ORIGINAL_MISSING, not a permissions fault', () => {
+    expect(extract.classify(denied({ name: 'NoSuchKey' })).code).toBe('ORIGINAL_MISSING');
+    expect(extract.classify(denied({ $metadata: { httpStatusCode: 404 } })).code).toBe('ORIGINAL_MISSING');
+  });
+});
