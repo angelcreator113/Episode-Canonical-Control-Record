@@ -30,7 +30,7 @@ These come from the repo's audit register (`docs/audit/NEW_CHAT_ONBOARDING.md` �
 | **`[skip-automerge]`** | Every commit subject and PR title carries it. Auto-merge is disabled today; the token stays because the guard that failed once (2026-05-30) was "remember the tag". | PR template, `/task` skill |
 | **FD-21 commit hygiene** | No `closes`/`fixes`/`resolves` next to `#N`. Reference issues as plain text `Task: #N`. PR bodies via `--body-file`, never inline in PowerShell. | `/pr` skill |
 | **Explicit-path `git add`** | Never `git add .` or `-A`. Review `git diff --cached` before every commit. | `/task` skill, root-junk pre-commit guard |
-| **One issue = one branch = one PR** | Branch `claude/issue-N-slug` from `origin/main`. Base `main`. Squash-merge, delete branch. `dev` receives nothing (328 commits behind). | convention; `/pr` refuses base `dev` |
+| **One issue = one branch = one PR** | Branch `claude/issue-N-slug` from `origin/main`. Base `main`. Squash-merge; the merged branch is deleted by you, or by a session after your explicit yes. Nothing is pushed to `dev` (the remote no longer has that branch, #3774). | convention; `/pr` refuses base `dev` |
 | **Register documents are immutable** | Nothing under `docs/audit/` is edited in place after merge. Corrections are new amendments or additive, dated banners. | `/audit-file` skill |
 | **H1 — paste the command and its output** | "Validation passed" is not evidence. The raw tail of each check is. | `/validate` skill, PR template |
 
@@ -112,8 +112,8 @@ When you first run `claude` in the repo it asks you to trust the folder and to a
 | File | Purpose |
 |---|---|
 | `CLAUDE.md` | Standing instructions loaded every session (short; points at `PROJECT_CONTEXT.md`). |
-| `.claude/settings.json` | Allow-list for the validation commands; **deny-list** for pushes to `main`/`dev`, force-push and auto-merge; `Read` deny for `.env*` and `backups/`; the SessionStart dependency hook; the PreToolUse guards. Production tools are not in the static list (F-Tools-5). |
-| `.claude/hooks/guard-dangerous-commands.js` | F-Tools-5's two limits: `ask` before deletes and irreversible changes (refused in automatic permission modes), and a refusal for anything that prints a secret; plus no push to `main`/`dev` and no force-push. Matches command position and parsed arguments, so documents that mention these words are not blocked. Exit 2 shows Claude why. |
+| `.claude/settings.json` | Allow-list for routine work that needs no prompt on the laptop (validation, lint, tests, builds, explicit-path staging, commits, pushes to `claude/*` branches, read-only `gh` and draft PRs); the guard below still runs for every one of them, and its refusal or prompt wins over an allow rule. **Deny-list** for pushes to `main`/`dev`, force-push and auto-merge; `Read` deny for `.env*` and `backups/`; the SessionStart dependency hook; the PreToolUse guards. Production tools are not in the static list (F-Tools-5). |
+| `.claude/hooks/guard-dangerous-commands.js` | F-Tools-5's two limits: `ask` before deletes and irreversible changes (refused in automatic permission modes), and a refusal for anything that prints a secret; plus no push to `main`/`dev` and no force-push, each push read with its own arguments only. A session may cancel an SSM command its own transcript shows it started. Matches command position and parsed arguments, so documents that mention these words are not blocked. Exit 2 shows Claude why. |
 | `.claude/hooks/session-start.js` | In cloud sessions (`CLAUDE_CODE_REMOTE=true`) installs backend and frontend deps in the background. Does nothing locally. |
 | `.claude/skills/*` | `/wake-up`, `/task N`, `/validate`, `/pr N`, `/audit-file` (§6). |
 | `.mcp.json` | GitHub MCP server (hosted, `https://api.githubcopilot.com/mcp/`) authenticated with `${GITHUB_PAT}`. |
@@ -198,7 +198,7 @@ Projects and connectors are on the Claude mobile app too, so this planning step 
 
 Ask the project for the next task. It answers with a filled **Claude Code task** form: lane, area, goal, the exact prompt, acceptance checks, guardrail confirmation. Say "create it" and the GitHub connector opens the issue with the `claude-task` label. If the connector is off, copy the text and use GitHub Mobile → Issues → New → *Claude Code task*.
 
-What a good prompt contains (the project is instructed to produce this shape): the goal in one sentence; the files it may touch; the conventions that apply (from `CLAUDE.md`); the validation commands; the branch name; the PR title with `[skip-automerge]`; the words "no host, AWS, database, or Cognito contact".
+What a good prompt contains (the project is instructed to produce this shape): the goal in one sentence; the files it may touch; the conventions that apply (from `CLAUDE.md`); the validation commands; the branch name; the PR title with `[skip-automerge]`. A prompt that needs production work names it, and says that any delete or irreversible change waits for your explicit yes in that session (F-Tools-5 §4).
 
 ### Step 2 — Execute (choose a lane)
 
@@ -251,7 +251,7 @@ Do not use *Rebase and merge* or *Create a merge commit*; the register's ancestr
 | Skill | Use | What it refuses |
 |---|---|---|
 | `/wake-up` | Position: fetch --prune, basis SHA, open PRs, POSITION vs `origin/main`, shallow check, register tail. Paste-the-output style. | Reading anything before position is known. |
-| `/task N` | Reads issue N, quotes its prompt back, creates `claude/issue-N-slug` from `origin/main`, restates the plan, executes under the conventions, validates, commits with explicit paths and `[skip-automerge]`, pushes, hands off to `/pr`. | Any issue asking for host/AWS/DB contact, in-place edits to `docs/audit`, or edits to already-run migrations. |
+| `/task N` | Reads issue N, quotes its prompt back, creates `claude/issue-N-slug` from `origin/main`, restates the plan, executes under the conventions, validates, commits with explicit paths and `[skip-automerge]`, pushes, hands off to `/pr`. | In-place edits to `docs/audit`, or edits to already-run migrations. Production work an issue asks for waits until you ask for it in the conversation (F-Tools-5 §1.2). |
 | `/validate` | The four static checks + `node -c` on touched files + Vite build/Vitest when the frontend changed. Raw output only. | Declaring `npm test` passed in a cloud session (no DB there; CI covers it). |
 | `/pr N` | Drafts title/body from the template; creates the PR against `main` when you asked for it, or asks first (F-Tools-5 §8 Q1); prints URL. | Base `dev`, merging, auto-merge, Copilot review. |
 | `/audit-file` | Files a register document with basis SHA, standing labels, re-derived tails, additive banners. | Editing filed documents, minting FD/XK/PE numbers. |
@@ -262,7 +262,7 @@ Commands and skills are the same mechanism in Claude Code; these live in `.claud
 
 ## 7. Production work: who does what (F-Tools-5)
 
-Sessions may do production work you ask for (§0). These are the parts that stay with you, or that need care:
+Sessions may do production work you ask for (§0). One request from you covers the bounded sequence it names (for example: deploy to dev, restart the dev app, start and stop its worker, verify, put the settings back): the session does not ask again for a step inside it. It asks again for anything outside that sequence, and for any step that brings a materially new risk. These are the parts that stay with you, or that need care:
 
 | Action | Who | How |
 |---|---|---|
@@ -270,14 +270,14 @@ Sessions may do production work you ask for (§0). These are the parts that stay
 | Deploys and migrations | A session or you | The Deploy workflow is the preferred path, because it snapshots the database first (F-Tools-5 §3). A manual deploy on the box follows §7.1–§7.3. |
 | Anything on the production box (process manager, reboot, `.env`, deploy) | A session or you | Mind the split-brain hazard (`F-Deploy-1_PROD_SplitBrain_HAZARD.md`): check which database the `.env` points at before any reload. Reading or editing the `.env` must never print its values (§5). |
 | Credentials: creating, storing, rotating | You | Laptop logins and cloud environment secrets (§2.7). A session never asks you to paste a secret, and never prints one. |
-| Approving a run in the protected `production` environment | You or a session, when you ask (§8 Q2 default) | GitHub's required reviewer is your account; a session acting as you can approve. |
+| Approving a run in the protected `production` environment | You (your decision, 2026-12-10; F-Tools-5 §8 Q2's recommended alternative) | GitHub's required reviewer is your account, and that approval is the one control GitHub itself enforces. A session starts or re-runs the Deploy workflow when you ask, tells you it is waiting, and never approves it. Nothing technical stops a session's approval call; this is a rule sessions follow. |
 | Merging PRs | You or a session, when you ask (§8 Q1 default) | Squash-merge, delete the branch. Auto-merge stays off. |
 
 ### 7.1 Manual deploy: check for pending migrations before the restart
 
 **The by-hand fallback.** The Deploy workflow took over at Deploy #21 (2026-10-10; `docs/runbooks/deploy-workflow.md`, `docs/audit/F-Deploy-1_Rule7_DeployWorkflow_Ruling_2026-10-10.md`), and migrations and deploys normally go through it, because it snapshots the database before it migrates. This manual path is the documented fallback: for a range the workflow's plan phase refuses — a lockfile or other dependency-bearing package change, or a modified existing migration — and for recovery, per §4 and §6 of that runbook. Every safeguard below still applies on this path, and it takes no snapshot of its own, so take one first (`docs/runbooks/prod-db-snapshot.md`).
 
-The manual deploy is Evoni's own action on the box: fast-forward the working tree to `origin/main`, then `pm2 restart`. A fast-forward runs no migration, so add one read-only step between the two:
+The manual deploy is run on the box by you, or by a session when you ask (F-Tools-5 §3): fast-forward the working tree to `origin/main`, then `pm2 restart`. A fast-forward runs no migration, so add one read-only step between the two:
 
 1. Fast-forward the working tree to `origin/main`.
 2. From the repo root: `NODE_ENV=production node scripts/check-pending-migrations.js`. Pin `NODE_ENV=production` — the API runs under it, and without it the script falls back to the `development` block, which prefers a `DATABASE_URL` over the `DB_*` the API uses. It sends only `SELECT name FROM "SequelizeMeta"` (no DDL) and lists every `src/migrations/*.js` file the database has not recorded, in run order.
@@ -290,7 +290,7 @@ The manual deploy is Evoni's own action on the box: fast-forward the working tre
 
 Whether the app's database user can `SELECT` from `SequelizeMeta` is unverified; if the first run exits 2 with "permission denied", that is the answer.
 
-**The script** (Task #2161). `bash scripts/deploy-prod.sh`, run by Evoni on the box from the repo root, automates the steps above together with §7.3's `frontend/dist` backup and build, and §7.2's `--update-env` restart plus `pm2 save` when given `--update-env`. It stops with a plain message at each hazard: a modified tracked file, a migration or package file in the range, a refused fast-forward, a failed build, a pending-migration check that doesn't exit 0, a "no" at either prompt, or `/health` not healthy within 60 s. When it stops after the fast-forward, it prints the rollback steps as text and runs none of them. It ends with a summary to paste into a session for the deploy record, with no host, IP address or key value in it. It never edits `.env`, runs migrations, runs `npm ci` or `npm install`, resets or deletes anything, and it refuses to start inside a Claude Code session (`CLAUDECODE` set); the guard hook also blocks any agent Bash command that executes it (reading, editing and git commands on it stay allowed). The manual steps above stay valid, with or without the script.
+**The script** (Task #2161). `bash scripts/deploy-prod.sh`, run on the box from the repo root by you or by a session when you ask, automates the steps above together with §7.3's `frontend/dist` backup and build, and §7.2's `--update-env` restart plus `pm2 save` when given `--update-env`. It stops with a plain message at each hazard: a modified tracked file, a migration or package file in the range, a refused fast-forward, a failed build, a pending-migration check that doesn't exit 0, a "no" at either prompt, or `/health` not healthy within 60 s. When it stops after the fast-forward, it prints the rollback steps as text and runs none of them. It ends with a summary to paste into a session for the deploy record, with no host, IP address or key value in it. It never edits `.env`, runs migrations, runs `npm ci` or `npm install`, resets or deletes anything, and it refuses to start inside a Claude Code session (`CLAUDECODE` set); the guard hook also blocks any agent Bash command that executes it (reading, editing and git commands on it stay allowed). The manual steps above stay valid, with or without the script.
 
 The load balancer's health check is `GET /health`, expecting 200 (`docs/audit/F-Deploy-1_Fix_Plan_v1.56.md` §1); any change to `/health` must keep that.
 
@@ -405,7 +405,7 @@ The `intake-gate.yml` workflow runs on `issues.labeled` with one permission, `is
 | `/web-setup` says "Unknown command" | Signed in with an API key. `/login` with the claude.ai account. |
 | GitHub MCP shows disconnected | `GITHUB_PAT` not in the environment of the terminal that launched `claude`, or expired. `setx` then open a new terminal; `claude mcp reset-project-choices`. |
 | Session expired | Reopen from claude.ai/code; history restores, background processes do not. |
-| The session wants to run `ssh`, the process manager, or the AWS CLI | It is blocked by design. If the task truly needs it, the task is Evoni's, not the agent's (§7). |
+| A session says it cannot run `ssh`, the process manager, or the AWS CLI | It can, for what you ask (F-Tools-5; §0, §7). If it still refuses, it read an old prompt or note: point it at `CLAUDE.md`. If the tool itself fails, the credentials are missing or rejected (§2.7). |
 | The guard blocks a legitimate command | Heredocs to `cat`/`tee` are ignored, prose is ignored; only command position matches. If a real command is wrongly blocked, run it yourself and file a task to adjust `.claude/hooks/guard-dangerous-commands.js` with a test case. |
 | Issue prompt mentions Neon, "memories.js is 12K lines", "use optionalAuth" | Stale facts from old `CLAUDE.md`. `PROJECT_CONTEXT.md` has the current ones (RDS, `src/routes/memories/` directory, F-AUTH-1 tiers). |
 
@@ -427,6 +427,6 @@ GOAL: <one sentence>
 FILES: <list>
 CONVENTIONS: CLAUDE.md + .github/instructions/<area>.instructions.md
 VALIDATE: /validate
-STOP before pushing and show me the diff summary and the PR title (must end with [skip-automerge]).
-No host, AWS, database, or Cognito contact.
+Push the branch and open a draft PR; its title must end with [skip-automerge]. Show me the diff summary and the PR link.
+No production work: repository changes only.
 ```

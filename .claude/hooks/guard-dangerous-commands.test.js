@@ -90,6 +90,56 @@ const cases = [
   [DENY, 'git push origin HEAD:main'],
   [DENY, 'git push --force origin claude/x'],
 
+  // A push is read with its own arguments only (2026-12-10): what follows
+  // the end of that one command belongs to the next command.
+  [PASS, 'git push -u origin claude/x && gh api -X POST repos/o/r/pulls -f title=x -f head=claude/x -f base=main'],
+  [PASS, 'git push -u origin claude/x; git fetch origin main'],
+  [PASS, 'git push -u origin claude/x; git branch -d old-local'],
+  [PASS, 'git push origin claude/x 2>&1 | tail -1; git diff --stat main'],
+  [PASS, 'git push -u origin claude/x\ngit checkout main'],
+  [PASS, 'git push -u origin claude/x || echo "a push to main is refused"'],
+  [PASS, 'git push origin claude/x && git branch -D claude/old && rm -f push.log'],
+  [PASS, 'git push origin "claude/x" ; echo --force'],
+  [PASS, 'git push origin claude/dev-tools'],
+  [PASS, 'git push origin claude/main-fix'],
+  [PASS, 'git push --follow-tags origin claude/x'],
+  [PASS, 'git push --dry-run origin claude/x'],
+  [PASS, 'git -C . push -u origin claude/x'],
+  // A protected push stays refused wherever it sits in the line, and however
+  // its flag is written.
+  [DENY, 'echo ok; git push --force origin claude/x'],
+  [DENY, 'git status && git push origin main'],
+  [DENY, 'git fetch origin | cat; git push origin HEAD:main'],
+  [DENY, 'true || git push -f origin claude/x'],
+  [DENY, 'echo start\ngit push origin claude/x --force-with-lease'],
+  [DENY, 'git push origin claude/x; git push origin main'],
+  [DENY, 'git push origin claude/x "--force"'],
+  [DENY, "git push origin 'claude/x' '-f'"],
+  [DENY, 'git push origin "main"'],
+  [DENY, 'git push origin claude/x \\; --force'],
+  [DENY, 'git push origin claude/x \\\n  --force'],
+  [DENY, 'git push origin $(echo claude/x; echo --force)'],
+  [DENY, 'git push origin claude/x --force-with-lease=claude/x'],
+  [DENY, 'git push origin +claude/x'],
+  [DENY, 'git push -uf origin claude/x'],
+  [DENY, 'git -C . push --force origin claude/x'],
+  [DENY, 'git -c push.default=current push origin main'],
+  [DENY, 'bash -c "git push --force origin claude/x"'],
+  [DENY, 'git push origin HEAD:refs/heads/main'],
+  [DENY, 'git push origin claude/x:dev'],
+  [ASK, 'git status; git push origin --delete claude/old'],
+  [ASK, 'git push origin claude/x && git push origin :claude/old'],
+  [ASK, 'git push origin "--delete" claude/old'],
+  [ASK, 'git push origin -d claude/old'],
+  [ASK, 'git push --mirror origin'],
+  [ASK, 'git push --prune origin'],
+  // The end of a push that cannot be told keeps the rest, and refuses more.
+  [DENY, 'bash -c "git push origin claude/x" && git fetch origin main'],
+
+  // Cancelling an SSM command is gated unless the session's transcript shows
+  // it started that command (tests/unit/guards/guardHook.permissions.test.js).
+  [ASK, 'aws ssm cancel-command --command-id 11111111-2222-3333-4444-555555555555'],
+
   // §4: deletes and irreversible changes ask first.
   [ASK, 'aws s3 rm s3://bucket/episodes/x/cutout.webm'],
   [ASK, 'aws s3 rb s3://bucket --force'],
@@ -144,6 +194,11 @@ const automatic = [
   ['dontAsk', 'psql -h db -c "DROP TABLE users"'],
   ['bypassPermissions', 'gh repo delete o/r --yes'],
   ['auto', 'gh workflow run diagnostics.yml -f check=db-snapshot'],
+  ['auto', 'git status; git push origin --delete claude/old'],
+  ['auto', 'aws ssm cancel-command --command-id 11111111-2222-3333-4444-555555555555'],
+  // The local test database is not exempt: no rule tells it from another one.
+  ['auto', 'psql -h localhost -U postgres -c "DROP DATABASE IF EXISTS episode_metadata_test;"'],
+  ['auto', 'NODE_ENV=test npx sequelize-cli db:migrate:undo'],
 ];
 
 const decide = (command, mode = 'default') => {
