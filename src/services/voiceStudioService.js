@@ -379,8 +379,24 @@ async function createExtractedSource(sequelize, { episodeId, rawClipId, localPat
   const sha = await media().sha256File(localPath);
   const { size } = await fs.promises.stat(localPath);
   const key = `episodes/${episodeId}/voice/sources/${sha}${ext}`;
-  const sameFile = await one(sequelize, 'SELECT * FROM voice_source_assets WHERE s3_key = :key', { key });
-  if (sameFile) return { source: sameFile, existed: true };
+  // The same bytes already stored for this episode. Only an 'extracted' row
+  // of THIS clip may be reused (Evoni, 2026-12-09): the key is the content
+  // address, so a byte-identical take an admin had uploaded would otherwise
+  // be handed back as this clip's extracted audio — a source with no
+  // raw-clip lineage, which the render's dialogue_not_placed_on_source check
+  // silently skips. Anything else that holds the key is left alone, and the
+  // row below is written. The key is UNIQUE, so a row of another kind holding
+  // it is refused in plain words here rather than as a raw constraint error.
+  const sameKey = await one(sequelize, 'SELECT * FROM voice_source_assets WHERE s3_key = :key', { key });
+  const reusable = sameKey
+    && sameKey.source_kind === 'extracted'
+    && String(sameKey.source_raw_clip_id || '') === String(rawClipId)
+    && sameKey.deleted_at == null;
+  if (reusable) return { source: sameKey, existed: true };
+  if (sameKey) {
+    fail(409, 'SOURCE_KEY_TAKEN',
+      "This clip's sound is already stored for this episode as another kind of voice source, so it was not prepared again. Nothing was changed.");
+  }
 
   await media().upload(localPath, key, contentType);
   try {
@@ -424,6 +440,32 @@ async function rawClipVoiceUses(sequelize, { episodeId, clipId }, t) {
     FROM voice_source_assets s
     WHERE s.episode_id = :episodeId AND s.source_raw_clip_id = :clipId AND s.deleted_at IS NULL ORDER BY s.created_at, s.id`, { episodeId, clipId }, t);
   return found.map((r) => ({ source_id: r.source_id, takes: Number(r.takes), approved: Number(r.approved) }));
+}
+
+/**
+ * The lineage of these sources, read only (Evoni, 2026-12-09). For a caller
+ * that holds source ids but must not name the Voice Studio tables itself:
+ * design R5.5 B1-12 keeps those table names inside this service, and the
+ * footage jobs service is allowed the source as a FOREIGN KEY only (its
+ * guard, tests/unit/guards/voiceStudioGuard.test.js). So it asks here
+ * instead of joining, and this stays the one place those tables are named.
+ *
+ * ids: source ids, in any order, duplicates and nulls allowed. Resolves a Map
+ * of id (as text) -> { source_kind, source_raw_clip_id, episode_id,
+ * source_in_ms, source_out_ms, duration_ms, deleted_at }. A soft-deleted
+ * source IS returned, with its deleted_at, so the caller can tell "deleted"
+ * from "not there at all"; an id with no row is simply absent from the Map.
+ * Nothing is written, and no episode is assumed: the caller checks that the
+ * source belongs where it is about to be used.
+ */
+async function sourceLineage(sequelize, ids, t) {
+  const want = [...new Set((ids || []).filter((id) => id != null).map(String))];
+  if (!want.length) return new Map();
+  for (const id of want) checkId(id, 'Source');
+  const found = await rows(sequelize, `SELECT id, source_kind, source_raw_clip_id, episode_id,
+      source_in_ms, source_out_ms, duration_ms, deleted_at
+    FROM voice_source_assets WHERE id IN (:want)`, { want }, t);
+  return new Map(found.map((r) => [String(r.id), r]));
 }
 
 // ── Candidates and their revisions ───────────────────────────────────────────
@@ -1256,7 +1298,7 @@ async function importLegacy(sequelize, { episodeId, userId = null }) {
 module.exports = {
   VoiceStudioError, STATE_REASONS, STATES, AUDIO_EXTS, MAX_SECONDS, isPlayable,
   setMedia, readAudioProbe, readSettings, settingsHash, episodeState,
-  createSource, createExtractedSource, rawClipVoiceUses, createCandidate, reviseCandidate, associate, approve, resolveApproval, revokeApproval,
+  createSource, createExtractedSource, rawClipVoiceUses, sourceLineage, createCandidate, reviseCandidate, associate, approve, resolveApproval, revokeApproval,
   summary, playableApprovals, approvalHistory, reconfirm, removeCandidate, listTakes, importLegacy, studioView,
   showCharacters, characterById, charactersByIds, identityBySpeaker, shownCharacters, SELECTION_FAILURES,
 };
