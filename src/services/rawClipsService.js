@@ -49,12 +49,150 @@ const END_BEAT_COLUMNS = `to_jsonb(episode_raw_clips) -> 'end_beat_number' AS en
 const END_BEAT_MISSING = "The beat a clip ends on can't be saved yet: the database update that adds it (20261028120000) hasn't run yet. Everything else about the clip still works.";
 const END_BEAT_RULE = 'end_beat_number must be a whole number from 1 to 14, no earlier than the beat the clip starts on, or null';
 
+// s3_key_raw, s3_key_cutout and thumbnail_key are read with every row because
+// a browser-facing URL is signed against the row's own key (playable), and the
+// media work has always needed them. playable takes all three off again before
+// a row leaves for a browser: a key is this server's reference, not the API's.
 const COLUMNS = `id, episode_id, show_id, performer, guest_name, label, beat_number, original_filename, content_type,
   file_size_bytes, duration_seconds, width, height, url_raw, thumbnail_url,
+  s3_key_raw, s3_key_cutout, thumbnail_key,
   key_status, key_strength, url_cutout, key_error, key_started_at, key_finished_at, created_at, updated_at,
   ${TAKE_COLUMNS},
   ${MARKS_COLUMNS},
   ${END_BEAT_COLUMNS}`;
+
+// The browser-facing media on a clip row: the stored URL, the S3 key that URL
+// has to agree with, and the field that says why it could not be signed. Each
+// is checked on its own and none ever stands in for another (issue #4034).
+const MEDIA_REFERENCES = Object.freeze([
+  Object.freeze({ url: 'url_raw', key: 's3_key_raw', unavailable: 'raw_unavailable', video: true }),
+  Object.freeze({ url: 'url_cutout', key: 's3_key_cutout', unavailable: 'cutout_unavailable', video: true }),
+  Object.freeze({ url: 'thumbnail_url', key: 'thumbnail_key', unavailable: 'thumbnail_unavailable', video: false }),
+]);
+// The columns playable removes before a row leaves for a browser.
+const STORED_KEY_COLUMNS = Object.freeze(MEDIA_REFERENCES.map((r) => r.key));
+// Why one reference could not be signed. A code, never a key, URL or host.
+const MEDIA_REFUSALS = Object.freeze({
+  NOT_RECOGNISED: 'REFERENCE_NOT_RECOGNISED',
+  MISMATCH: 'REFERENCE_MISMATCH',
+  NOT_APPROVED: 'BUCKET_NOT_APPROVED',
+  NOT_CONFIGURED: 'BUCKET_NOT_CONFIGURED',
+});
+
+const { NO_BUCKET_MESSAGE } = require('./assetBucket');
+// The one recognised "this server cannot serve media at all" failure, by its
+// exact shape, as voiceStudioService and episodeEditService already read it.
+const isBucketNotConfigured = (err) => err?.status === 503 && err?.message === NO_BUCKET_MESSAGE;
+
+/**
+ * The clip rows as a browser may have them: each stored media reference signed,
+ * or null with a reason, and no S3 key.
+ *
+ * `media` is rawClipMedia, required lazily (it requires this module) and
+ * injectable for tests.
+ *
+ * A reference is signed only when its own two halves agree. The stored URL's
+ * host must name a bucket this server may sign for (assetBucket's approved
+ * set, asked through rawClipMedia.bucketForStoredUrl), and the stored URL's
+ * path must be the key this row holds FOR THAT SAME FIELD. Raw footage, the
+ * cut-out and the thumbnail are checked one at a time; none is ever signed
+ * against another's bucket or key, and nothing is substituted when one fails.
+ * A row that holds a key and no URL at all takes the documented fallback --
+ * the configured bucket, where this module has always put and found an object
+ * whose row says nothing else.
+ *
+ * A reference that fails comes back null with an additive marker saying why:
+ * raw_unavailable, cutout_unavailable or thumbnail_unavailable, carrying a
+ * code from MEDIA_REFUSALS. Everything else about the row -- its label,
+ * performer, beat, length, status and markers -- is returned either way: a
+ * clip list is a producer's record of what was filmed and must not empty
+ * itself because one object could not be signed. Anything that is not a
+ * recognised refusal (credentials, an S3 error, a mistake of ours) is thrown,
+ * and still fails the request.
+ *
+ * cutout_stored says whether a cut-out FILE exists -- the row holds its key --
+ * which is not the same question as whether a link to it could be signed. A
+ * reader deciding whether a cut-out is ready must use that flag and never the
+ * URL, so that a signing problem cannot read as missing media (editTimeline's
+ * mediaChoice). Rows that never pass through here, the render manifest's and
+ * this server's own, do not carry the flag and are read exactly as before.
+ *
+ * Signing is local SigV4 over cached credentials, so a whole list costs HMACs
+ * and no AWS call. One log line per call, not per row: a ten-clip episode must
+ * not print one fact ten times, and the line carries no key, URL or credential.
+ *
+ * Nothing stored is altered and no input row is mutated: each row is copied.
+ */
+async function playable(rows, { media = null } = {}) {
+  if (rows == null) return rows;
+  const single = !Array.isArray(rows);
+  const list = (single ? [rows] : rows).filter((row) => row && typeof row === 'object');
+  const s3 = media || require('./rawClipMedia');
+  let told = false;
+  const refused = (code) => {
+    if (!told) {
+      told = true;
+      console.error(`[RawClips] a clip's media could not be signed: ${code}`);
+    }
+    return code;
+  };
+
+  const signRow = async (row) => {
+    const out = { ...row, cutout_stored: Boolean(row.s3_key_cutout) };
+    for (const ref of MEDIA_REFERENCES) {
+      const stored = row[ref.url];
+      const key = row[ref.key];
+      // Nothing stored for this field at all: the row's own null, not a
+      // refusal -- a clip with no cut-out has no cut-out. A URL with no key
+      // beside it is different: there is nothing to check it against, so it
+      // is refused like any other reference that does not check out, rather
+      // than quietly emptied.
+      if (key == null || key === '') {
+        out[ref.url] = null;
+        if (stored != null && stored !== '') out[ref.unavailable] = refused(MEDIA_REFUSALS.MISMATCH);
+        continue;
+      }
+      let bucket = null;
+      let refusal = null;
+      if (stored == null || stored === '') {
+        try {
+          bucket = s3.bucketForStoredUrl(null);
+        } catch (err) {
+          if (!isBucketNotConfigured(err)) throw err;
+          refusal = MEDIA_REFUSALS.NOT_CONFIGURED;
+        }
+      } else {
+        // Two questions, both answered by the resolver that owns them
+        // (rawClipMedia, over assetBucket's approved set), so this file holds
+        // no second copy of what may be signed for: what does the host say,
+        // and may this server sign for it?
+        const named = s3.bucketFromStoredUrl(stored);
+        const approved = named === null ? null : s3.bucketForStoredUrl(stored);
+        if (named === null) refusal = MEDIA_REFUSALS.NOT_RECOGNISED;
+        else if (approved === null) refusal = MEDIA_REFUSALS.NOT_APPROVED;
+        else if (s3.keyFromStoredUrl(stored) !== key) refusal = MEDIA_REFUSALS.MISMATCH;
+        else bucket = approved;
+      }
+      if (refusal === null) {
+        const expiresIn = ref.video ? s3.videoUrlSeconds(row.duration_seconds) : s3.SIGNED_URL_SECONDS;
+        try {
+          out[ref.url] = await s3.signedUrl(key, expiresIn, bucket);
+          continue;
+        } catch (err) {
+          if (!isBucketNotConfigured(err)) throw err;
+          refusal = MEDIA_REFUSALS.NOT_CONFIGURED;
+        }
+      }
+      out[ref.url] = null;
+      out[ref.unavailable] = refused(refusal);
+    }
+    for (const column of STORED_KEY_COLUMNS) delete out[column];
+    return out;
+  };
+
+  const signed = await Promise.all(list.map(signRow));
+  return single ? (signed[0] ?? null) : signed;
+}
 
 // A job still queued or processing this long after its last update was cut
 // off (the server restarted mid-job); list marks it failed so Retry shows.
@@ -266,7 +404,7 @@ async function listClips(sequelize, episodeId, { activeIds = [], since = null } 
 /** One live clip of the episode, with its S3 keys (for the media work), or null. */
 async function getClip(sequelize, episodeId, clipId) {
   const [[row]] = await sequelize.query(
-    `SELECT ${COLUMNS}, s3_key_raw, thumbnail_key, s3_key_cutout FROM episode_raw_clips
+    `SELECT ${COLUMNS} FROM episode_raw_clips
       WHERE id = :clipId AND episode_id = :episodeId AND deleted_at IS NULL LIMIT 1`,
     { replacements: { episodeId, clipId } });
   return shapeRow(row) || null;
@@ -922,6 +1060,7 @@ function readFrameRate(json) {
 module.exports = {
   PERFORMERS, KEY_STATUSES, KEY_STRENGTHS, STALE_HOURS, STALE_MESSAGE, CANCELLED_MESSAGE, DEFAULT_KEY_COLOR, STRENGTH_SIMILARITY,
   TAKE_FIELDS, TAKE_FIELDS_MISSING, BEAT_MARKS_MISSING, END_BEAT_MISSING, MAX_BEAT_MARKS, MAX_MARK_SECONDS,
+  MEDIA_REFERENCES, MEDIA_REFUSALS, STORED_KEY_COLUMNS, playable,
   UPLOAD_EXTRAS, RawClipError, readFields, readBeatMarks, readStrength, readTakeSeconds, readVideoSize, truthy, findEpisode, shapeRow, assertFirstTakeAllowed,
   listClips, getClip, createClip, updateClip, storeTakeExtras, setKeyState, removeClip, CLIP_IN_USE,
   KEY_MB_PER_SECOND, KEY_MIN_BYTES, KEY_MARGIN_BYTES, KEY_UNKNOWN_SECONDS, keyRoomNeeded, cutoutKeyFor, netInputArgs, CutoutIncompleteError, cutoutComplete,

@@ -34,6 +34,16 @@
  * green_screen on upload queues green removal at once. The original is
  * never changed; the cut-out is a second file (rawClipMedia).
  *
+ * Every answer carrying a clip row sends its media as a short-lived signed
+ * link rather than a stored URL (issue #4034), signed against the bucket and
+ * key that row itself names. url_raw, url_cutout and thumbnail_url are each
+ * signed on their own; one that cannot be signed comes back null with an
+ * additive raw_unavailable / cutout_unavailable / thumbnail_unavailable code
+ * and the rest of the row unchanged, so a clip never disappears from the list
+ * because one object could not be read. cutout_stored says whether a cut-out
+ * file exists at all, which readers use instead of url_cutout to decide
+ * readiness. s3_key_raw, s3_key_cutout and thumbnail_key are never sent.
+ *
  * is_favorite and start_line come with migration 20261020090000; until it
  * has run, clips list without them and a PATCH of them is a 409 that says so.
  * beat_marks comes with migration 20261023235900, the same way, and
@@ -87,6 +97,19 @@ const { friendlyError, NO_ROOM, KeyNoRoomError } = require('../services/rawClipE
 const router = express.Router();
 // Footage is production material (Evoni, 2026-11-16): every route here is an ADMIN's.
 const admin = [requireAuth, authorize(['ADMIN'])];
+
+// Every answer that carries a clip row goes through `playable`: its media is
+// signed against the bucket and key that row itself names, and its S3 keys are
+// taken off (issue #4034). The signed links are short-lived credentials, so
+// such an answer is never kept by a cache -- `private, no-store`, the
+// convention routes/episodes.js already uses for a signed or private payload.
+// Signing happens HERE, at the answer, and never on a row this file keeps or
+// hands to a job: a stored link would be a persisted credential, and an
+// upload's remembered result (`entry.result`) is replayed long after signing.
+const sendRow = async (res, status, body) => {
+  res.set('Cache-Control', 'private, no-store');
+  return res.status(status).json({ ...body, data: await clips.playable(body.data) });
+};
 
 const MAX_MB = Number(process.env.RAW_CLIP_MAX_MB) || 500;
 const VIDEO_EXTS = ['.mp4', '.mov', '.m4v', '.webm', '.avi', '.mkv', '.3gp'];
@@ -386,7 +409,7 @@ router.post('/:episodeId/uploads/:uploadId/complete', ...admin, async (req, res)
   try {
     const entry = ownUpload(req);
     // Finished already (its answer was lost on the way): the same clip, not a second one.
-    if (entry.result) return res.status(201).json(entry.result);
+    if (entry.result) return sendRow(res, 201, entry.result);
     const body = req.body || {};
     // Started while recording: the size comes now (a known one must match).
     parts.setSize(entry, body.size);
@@ -402,7 +425,7 @@ router.post('/:episodeId/uploads/:uploadId/complete', ...admin, async (req, res)
         .finally(() => { entry.completing = null; });
     }
     const out = await entry.completing;
-    return res.status(201).json(out);
+    return sendRow(res, 201, out);
   } catch (err) {
     return sendError(res, err, 'upload complete');
   }
@@ -427,7 +450,7 @@ router.get('/:episodeId', ...admin, async (req, res) => {
     // A running green removal says how far it has got (in memory, this process only).
     const progress = media.keyProgress();
     const data = rows.map((r) => (progress[r.id] && r.key_status === 'processing' ? { ...r, key_progress: progress[r.id] } : r));
-    return res.json({ success: true, data });
+    return sendRow(res, 200, { success: true, data });
   } catch (err) {
     return sendError(res, err, 'list');
   }
@@ -515,7 +538,7 @@ router.post('/:episodeId', ...admin, async (req, res) => {
         if (kept.row) row = { ...row, ...kept.row };
         ({ stored, notStored } = kept);
       }
-      return res.status(201).json({ success: true, data: row, stored, not_stored: notStored });
+      return sendRow(res, 201, { success: true, data: row, stored, not_stored: notStored });
     } catch (err) {
       return sendError(res, err, 'upload');
     } finally {
@@ -529,7 +552,7 @@ router.patch('/:episodeId/:clipId', ...admin, async (req, res) => {
   try {
     const row = await clips.updateClip(models.sequelize, req.params.episodeId, req.params.clipId, req.body || {});
     if (!row) return res.status(404).json({ success: false, error: 'Clip not found' });
-    return res.json({ success: true, data: row });
+    return sendRow(res, 200, { success: true, data: row });
   } catch (err) {
     return sendError(res, err, 'update');
   }
@@ -551,7 +574,7 @@ router.post('/:episodeId/:clipId/remove-green', ...admin, async (req, res) => {
     }
     const row = await clips.setKeyState(models.sequelize, clip.id, 'queued', { strength });
     media.enqueueKey(models.sequelize, { clipId: clip.id, episodeId: clip.episode_id, s3KeyRaw: clip.s3_key_raw, strength, durationSeconds: clip.duration_seconds, hadCutout });
-    return res.status(202).json({ success: true, data: row });
+    return sendRow(res, 202, { success: true, data: row });
   } catch (err) {
     return sendError(res, err, 'remove-green');
   }
@@ -569,7 +592,7 @@ router.post('/:episodeId/:clipId/stop-green', ...admin, async (req, res) => {
     const row = stopped === 'queued'
       ? await clips.setKeyState(models.sequelize, clip.id, 'failed', { error: clips.CANCELLED_MESSAGE })
       : clip;
-    return res.status(202).json({ success: true, stopped, data: row });
+    return sendRow(res, 202, { success: true, stopped, data: row });
   } catch (err) {
     return sendError(res, err, 'stop-green');
   }

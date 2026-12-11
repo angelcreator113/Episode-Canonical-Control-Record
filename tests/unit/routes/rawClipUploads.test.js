@@ -187,6 +187,15 @@ describe('POST /:episodeId/uploads/:uploadId/complete', () => {
     expect(again.body.data.id).toBe(started.clipId);
     expect(sent('CompleteMultipartUpload')).toHaveLength(1);
     expect(mockQuery.mock.calls.filter(([sql]) => /INSERT INTO episode_raw_clips/.test(sql))).toHaveLength(1);
+    // Issue #4034: the remembered answer is signed afresh at each reply and
+    // never stored signed, and neither reply carries an S3 key.
+    for (const reply of [res, again]) {
+      expect(reply.headers['cache-control']).toBe('private, no-store');
+      expect(reply.body.data).not.toHaveProperty('s3_key_raw');
+      expect(reply.body.data).not.toHaveProperty('s3_key_cutout');
+      expect(reply.body.data).not.toHaveProperty('thumbnail_key');
+      expect(reply.body.data).toHaveProperty('cutout_stored');
+    }
   });
 
   test('ffprobe failing keeps the browser\'s length; green screen queues removal from S3 (no local file)', async () => {
