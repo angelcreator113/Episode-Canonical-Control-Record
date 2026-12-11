@@ -12,6 +12,11 @@
 //       rule is her explicit yes in the conversation; this is the backstop.
 //   §5  a command that would print a secret is refused, in every mode.
 //   Git: no push to main or dev, no force-push (also in settings.json).
+//        Each `git push` is read with its own arguments only, up to the end
+//        of that one command, so a flag of the next command in the line is
+//        not taken for the push's (2026-12-10).
+//   A session may cancel an SSM command only when its own transcript shows
+//   it started that command (2026-12-10); otherwise cancelling is gated.
 // F-Tools-5 Amendment 1 (2026-11-13,
 // docs/audit/F-Tools-5_AgentProductionAccess_Ruling_Amendment1_2026-11-13.md)
 // §5: in a cloud session whose AWS identity is claude-code-ops, a short list
@@ -67,9 +72,9 @@ process.stdin.on('end', () => {
   // command substitution `$( … )`, where its output feeds another command
   // instead of the screen.
   const WRAP = `(?:sudo\\s+(?:-\\S+\\s+)*|env\\s+(?:-\\S+\\s+)*(?:[A-Za-z_]+=\\S*\\s+)*|xargs\\s+(?:-\\S+\\s+)*|(?:nohup|time|watch|eval|exec|command)\\s+|(?:bash|sh|zsh|dash|pwsh|powershell|cmd)(?:\\.exe)?\\s+(?:[-/]\\S+\\s+)*["']?|ssh\\s+(?:-\\S+\\s+(?:(?!-)\\S+\\s+)?)*\\S+\\s+["']?|[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*`;
-  const invocations = (tool) => {
+  const invocations = (tool, text = scan) => {
     const re = new RegExp(`(^|[\\n;&|(\`]\\s*|\\$\\(\\s*)${WRAP}${tool}(?:\\.exe)?(?:\\s+([^\\n;&|]*)|\\s*$)`, 'gm');
-    return [...scan.matchAll(re)].map((m) => ({
+    return [...text.matchAll(re)].map((m) => ({
       substituted: /\$\(\s*$/.test(m[1] || ''),
       words: (m[2] || '').trim().split(/\s+/).filter(Boolean).map((w) => w.replace(/^['"]|['"]$/g, '')),
     }));
@@ -156,11 +161,109 @@ process.stdin.on('end', () => {
   }
 
   /* ── Git conventions (every mode) ──────────────────────────────────── */
-  if (/(^|[\n;&|(`]\s*)git\s+push\b[^\n]*(--force\b|\s-f\b|--force-with-lease)/.test(scan)) {
+  // Every `git push` at command position (behind the same wrappers as above,
+  // and with git's own options before `push`), as the text of its arguments:
+  // from `push` to the end of that one command. The end is the first newline,
+  // `;`, `&` or `|` that is not quoted, not escaped and not inside `$( … )`
+  // or backticks; a line continuation joins the next line. Quotes are
+  // dropped, as the shell drops them, so a quoted flag is still a flag. When
+  // the end cannot be told (an open quote or substitution) the rest of the
+  // command is kept, which can only refuse more.
+  // `git` may be written with a path, a leading backslash or quotes, and the
+  // wrapper may quote the whole command (`eval "git push …"`).
+  // Each push also records whether an argument is a variable or a command's
+  // output (`expands`), and git's own options before `push` (for `-C`).
+  const pushInfo = (() => {
+    const start = new RegExp(`(^|[\\n;&|(\`]\\s*|\\$\\(\\s*)${WRAP}["']?\\\\?(?:[\\w.~-]*\\/)*git(?:\\.exe)?["']?((?:\\s+(?:-[Cc]\\s+\\S+|--?[A-Za-z][\\w-]*(?:=\\S*)?))*)\\s+push\\b`, 'g');
+    const found = [];
+    let m;
+    while ((m = start.exec(scan))) {
+      let text = '';
+      let quote = null;
+      let depth = 0;
+      let ticked = false;
+      let expands = false;
+      for (let i = m.index + m[0].length; i < scan.length; i++) {
+        const c = scan[i];
+        if (c === '\\' && quote !== "'") {
+          const next = scan[i + 1];
+          if (next === undefined) break;
+          i++;
+          if (next === '\r' && scan[i + 1] === '\n') i++;
+          text += next === '\n' || next === '\r' ? ' ' : next;
+          continue;
+        }
+        if (quote) {
+          if (c === quote) quote = null; else text += c;
+          if (quote === '"' && (c === '$' || c === '`')) expands = true;
+          continue;
+        }
+        if (c === '"' || c === "'") { quote = c; continue; }
+        if (c === '$') expands = true;
+        if (c === '`') { ticked = !ticked; expands = true; text += ' '; continue; }
+        if (c === '(') { depth++; text += c; continue; }
+        if (c === ')') {
+          if (depth === 0) break;
+          depth--; text += c;
+          continue;
+        }
+        if (depth === 0 && !ticked && (c === '\n' || c === ';' || c === '&' || c === '|')) break;
+        text += c;
+      }
+      found.push({ text: ` ${text.replace(/\r/g, ' ')} `, expands, options: m[2] || '' });
+    }
+    return found;
+  })();
+  const pushes = pushInfo.map((p) => p.text);
+  // --force, --force-with-lease, --force-if-includes, -f alone or among
+  // short flags (-uf), and a `+` refspec, which forces that one branch.
+  if (pushes.some((t) => /\s(--force(-with-lease|-if-includes)?(?![\w-])|-[A-Za-z]*f[A-Za-z]*(?![\w-])|\+\S)/.test(t))) {
     refuse('force push (settings.json denies it too). History on a shared branch is not rewritten; if it is truly needed, Evoni runs it.');
   }
-  if (/(^|[\n;&|(`]\s*)git\s+push\b[^\n]*(\s|:)(origin\s+)?(main|dev)(\s|$)/.test(scan)) {
+  if (pushes.some((t) => /(\s|:|refs\/heads\/)(main|dev)(?![\w./-])/.test(t))) {
     refuse('direct push to main or dev. Work lands by PR + squash-merge.');
+  }
+  // An argument that is a variable or a command's output can be any flag or
+  // any branch, so the push cannot be read.
+  if (pushInfo.some((p) => p.expands)) {
+    refuse('a push whose arguments hold a variable or a command substitution, which the guard cannot read. Write the remote, the branch and the flags out.');
+  }
+  // --all, --branches and a wildcard refspec push every local branch, and
+  // main or dev can be among them.
+  if (pushes.some((t) => /\s(--all|--branches)(?![\w-])|\*/.test(t))) {
+    refuse('a push of every branch (--all, --branches or a wildcard refspec), which can include main or dev. Name the one branch.');
+  }
+  // A push that names no branch, or names HEAD or @, pushes the branch that
+  // is checked out, or the branch it tracks. Git is asked which that is, in
+  // the directory the command runs in (`-C` when given). Outside a
+  // repository git answers nothing and there is nothing to push.
+  const PUSH_VALUE_OPTIONS = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
+  const askGit = (dir, args) => {
+    try {
+      const r = require('child_process').spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8', timeout: 4000, shell: false });
+      return r.status === 0 ? String(r.stdout || '').trim() : '';
+    } catch (e) {
+      console.error('[guard] could not ask git which branch is checked out:', e.message);
+      return '';
+    }
+  };
+  for (const { text, options } of pushInfo) {
+    const words = text.trim().split(/\s+/).filter(Boolean);
+    const positional = [];
+    for (let i = 0; i < words.length; i++) {
+      if (PUSH_VALUE_OPTIONS.has(words[i]) || /^\d*(>>?|<)$/.test(words[i])) { i++; continue; }
+      if (words[i].startsWith('-') || /^\d*[<>]/.test(words[i])) continue;
+      positional.push(words[i]);
+    }
+    const refspecs = positional.slice(1);
+    if (refspecs.length > 0 && !refspecs.some((r) => /^(HEAD|@)$/.test(r))) continue;
+    const given = (options.match(/-C\s+(\S+)/) || [])[1];
+    const dir = require('path').resolve(String(event.cwd || process.cwd()), given ? given.replace(/^['"]|['"]$/g, '') : '.');
+    const branch = askGit(dir, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    const tracked = refspecs.length === 0 ? askGit(dir, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}']).replace(/^[^/]+\//, '') : '';
+    if (/^(main|dev)$/.test(branch) || /^(main|dev)$/.test(tracked)) {
+      refuse(`a push that names no branch while ${/^(main|dev)$/.test(branch) ? `${branch} is checked out` : `the checked-out branch tracks ${tracked}`}, so it would push to main or dev. Name the branch: git push -u origin claude/<slug>.`);
+    }
   }
 
   /* ── F-Tools-5 Amendment 1 §5: the cloud identity's reversible list ── */
@@ -208,6 +311,49 @@ process.stdin.on('end', () => {
   const choosesIdentity = (words) =>
     words.some((w) => /^--(profile|endpoint-url)(=|$)/.test(w)) || /(^|[\s;&|(])(export\s+)?AWS_[A-Z0-9_]+=/.test(scan);
 
+  /* ── An SSM command this session started may be cancelled by it ─────── */
+  // Cancelling stops a command; it undoes nothing and deletes nothing. It is
+  // let through only when this session's own transcript (the file Claude
+  // Code writes, named in the hook's input) holds a Bash or PowerShell call
+  // that ran `aws ssm send-command` and whose result carries that command
+  // id. Anything else stays gated: no transcript, an id that is not written
+  // out in the command, a command someone else started, or one this session
+  // started before the transcript it now has (a sub-agent, a resumed session).
+  const COMMAND_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const startedByThisSession = (flags) => {
+    const ids = [...flags.matchAll(/--command-id[=\s]+["']?([^\s"']+)/g)].map((m) => m[1]);
+    if (ids.length !== 1 || !COMMAND_ID.test(ids[0])) return false;
+    const id = ids[0].toLowerCase();
+    try {
+      const fs = require('fs');
+      const file = String(event.transcript_path || '');
+      if (!file || fs.statSync(file).size > 256 * 1024 * 1024) return false;
+      const sends = new Set();
+      for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+        if (!line.includes('send-command') && !line.toLowerCase().includes(id)) continue;
+        let entry;
+        try { entry = JSON.parse(line); } catch (e) { continue; } // a line still being written
+        const blocks = entry && entry.message && Array.isArray(entry.message.content) ? entry.message.content : [];
+        for (const block of blocks) {
+          if (block.type === 'tool_use' && /^(Bash|PowerShell)$/.test(String(block.name)) && block.id) {
+            const sent = invocations('aws', String((block.input || {}).command || '')).some(({ words }) => {
+              const { svc, op } = awsParts(words);
+              return svc === 'ssm' && op === 'send-command';
+            });
+            // The id has to come back from AWS: a call that already names it
+            // (`…; echo <id>`) proves nothing about who started the command.
+            if (sent && !String((block.input || {}).command || '').toLowerCase().includes(id)) sends.add(block.id);
+          }
+          if (block.type === 'tool_result' && sends.has(block.tool_use_id) && block.is_error !== true
+            && JSON.stringify(block.content === undefined ? '' : block.content).toLowerCase().includes(id)) return true;
+        }
+      }
+    } catch (e) {
+      console.error('[guard] could not read the session transcript:', e.message);
+    }
+    return false;
+  };
+
   /* ── §4: gated, irreversible actions ───────────────────────────────── */
   const DESTRUCTIVE_OP = /^(?:admin-)?(?:delete|remove|terminate|deregister|purge|stop|reboot|restore|revoke|disable|detach|disassociate|cancel|modify)-/;
   for (const { words } of aws) {
@@ -220,6 +366,7 @@ process.stdin.on('end', () => {
       }
       if (!problem && !choosesIdentity(words) && isOpsIdentity()) continue; // listed, readable, and bounded by that identity's IAM policy
     }
+    if (svc === 'ssm' && op === 'cancel-command' && startedByThisSession(flags)) continue;
     if (DESTRUCTIVE_OP.test(op)) gate(`aws ${svc} ${op}`);
     if (svc === 's3' && ['rm', 'rb', 'mv'].includes(op)) gate(`aws s3 ${op}`);
     if (svc === 's3' && ['cp', 'sync'].includes(op) && (/^s3:\/\//.test(positional[positional.length - 1] || '') || /--delete\b/.test(flags))) gate(`aws s3 ${op} into production storage (it can overwrite or delete objects)`);
@@ -240,7 +387,9 @@ process.stdin.on('end', () => {
     if (group === 'api' && /(?:-X\s*|--method[=\s]+)DELETE\b/i.test(rest)) gate('a GitHub API DELETE');
     if (group === 'api' && /(?:-X\s*|--method[=\s]+)(PUT|POST|PATCH)\b/i.test(rest) && /\/(protection|rulesets|environments|actions\/(secrets|variables|permissions))\b/.test(rest)) gate('a GitHub settings, environment or secret change');
   }
-  if (/(^|[\n;&|(`]\s*)git\s+push\b[^\n]*(\s--delete\b|\s-d\b|\s:[^\s]+)/.test(scan)) gate('deleting a remote branch or tag');
+  // --delete, -d alone or among short flags, an empty-source refspec (`:branch`),
+  // and --mirror / --prune, which delete what the remote has and the clone does not.
+  if (pushes.some((t) => /\s(--delete(?![\w-])|-[A-Za-z]*d[A-Za-z]*(?![\w-])|:\S|--mirror(?![\w-])|--prune(?![\w-]))/.test(t))) gate('deleting a remote branch or tag');
 
   // The database: destructive SQL and schema changes, wherever the command
   // sends SQL (psql, a migration tool, SSM or SSH to the box).

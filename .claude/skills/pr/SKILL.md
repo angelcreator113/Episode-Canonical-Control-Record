@@ -11,7 +11,7 @@ arguments: issue
 DRAFT. Show, do not send:
 - Title: conventional prefix, imperative, ends with ` [skip-automerge]`. Example: `fix(routes): return 404 for missing scene set [skip-automerge]`.
 - Body: use `.github/pull_request_template.md`. Reference the issue as plain text `Task: #$issue` (no `closes`/`fixes`/`resolves` - FD-21). Paste the raw validation output from `/validate`. Tick only guardrail boxes you actually satisfied.
-- Base: `main`. Never `dev` (dev is 328 commits behind main and receives nothing).
+- Base: `main`. Never `dev` (the remote no longer has a `dev` branch, #3774, and nothing is pushed to one).
 - Confirm the branch is pushed: `git ls-remote --heads origin <branch>` and paste it. The pre-push hook printing "All checks passed" is not evidence the push landed.
 
 CONFIRM. If Evoni already asked for this PR (the task, or her message, says to open it), go on: F-Tools-5 §8 Q1 needs no separate yes for a PR. Otherwise ask: "Create this PR now? (yes/no)" and wait.
