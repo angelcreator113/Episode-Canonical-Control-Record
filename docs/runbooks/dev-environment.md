@@ -68,7 +68,7 @@ Over SSM, run it with `bash -c '…'` if you add pipes, because `AWS-RunShellScr
 | Memory | 1.9 GiB RAM + 1 GiB swap (`/swapfile`, in `/etc/fstab`). |
 | Cognito | `COGNITO_USER_POOL_ID`, `COGNITO_CLIENT_ID` and `COGNITO_REGION` in `app.env` are **production's** pool and app client (Evoni, 2026-11-10; no dev pool). The client has no secret, so the box holds none. Login is server-side `InitiateAuth` (`USER_PASSWORD_AUTH`): there are no callback URLs to register. |
 | Not configured | Every AI/media API key, S3 bucket names, email. AI features return 503. `JWT_SECRET` is a dev-only value. |
-| AWS access | The box role `episode-dev-backend-role` can read (`s3:GetObject`, `s3:ListBucket`) the five `-dev` buckets and cannot write or delete in them (Evoni, 2026-11-10). Production keeps its media in `episode-metadata-storage-dev` and `episode-metadata-thumbnails-dev`, so uploads, generated thumbnails and media deletes fail on dev with `AccessDenied`; reading existing media works. |
+| AWS access | The box role `episode-dev-backend-role` can read (`s3:GetObject`, `s3:ListBucket`) the five `-dev` buckets and cannot write or delete in them (Evoni, 2026-11-10). Production keeps its media in `episode-metadata-storage-dev` and `episode-metadata-thumbnails-dev`, so uploads, generated thumbnails and media deletes fail on dev with `AccessDenied`; reading existing media works. **Out of date in part (noted 2026-12-10):** the Voice Studio windows of 2026-12-07 uploaded a WAV through the app on this box and read it back by signed link (`docs/audit/VoiceStudio_Phase1C_ReadinessVerification_Record_2026-12-07.md` §4, `…StageB_Window5_Amendment_2026-12-07.md` §1), so the app has a bucket it can write to. Which bucket, and the role's current policy, are not recorded in this repository and have not been re-read; this row and the "Not configured" row below describe 2026-11-10 until they are. |
 
 ### Installing a commit
 
@@ -305,6 +305,27 @@ aws ssm create-document --name EpisodeDevRefresh --document-type Command --docum
 3. **GitHub environment `dev-refresh`** (Settings → Environments). Deployment branches: **`main` only**. **No required reviewers** (Evoni's choice, 2026-11-05): anyone who can dispatch workflows on `main` can start a refresh, and the refresh is read-only against production.
 
 Undo: delete the role, the SSM document (`aws ssm delete-document --name EpisodeDevRefresh`) and the environment. Nothing else depends on them.
+
+## Dev box operations a session runs
+
+Under `docs/audit/F-Tools-5_AgentProductionAccess_Ruling_2026-10-31.md`, a session runs these when Evoni asks. The classes are in `DEVELOPMENT_WORKFLOW.md` §7.0. One request covers the whole sequence it names; the session reports each command with its output, and puts back every setting it changed before it says it is done.
+
+A cloud session reaches the box through SSM (`AWS-RunShellScript` on `i-016395bb5f7a51a0b`) as `claude-code-ops`, and the dev site over HTTPS. It needs a working key in the cloud environment (`DEVELOPMENT_WORKFLOW.md` §2.7) and `dev.primepisodes.com` in the environment's allowed hosts.
+
+| Sequence (one request) | Steps | Not part of it |
+|---|---|---|
+| **Deploy to dev** | Dispatch *Deploy to Development* on `main` (optionally with `commit`); watch the run; `/health` on the dev site must say `"environment":"production"`; report the installed commit | A commit that adds a migration (Evoni, 2026-11-21, above) |
+| **Refresh dev data** | Dispatch *Refresh dev data*; read the summary (tables match, rows match) | Any other way of replacing the local database |
+| **Restart the dev app** | `pm2 restart episode-api` as `ubuntu`; `ss -ltn` shows `127.0.0.1:3002` only; `/health` | `pm2 delete`, `kill` or `flush` (gated) |
+| **Dev worker test** | Record the current setting; set `GENERATION_WORKER_ENABLED=true` in the dev `.env` without printing the file; `pm2 restart episode-worker --update-env`; run the test; put the setting back; restart again; confirm the log says the worker is disabled | Leaving the worker on; `pm2 save` with the test setting in place |
+| **Open and close a feature gate** | The same shape as the worker test, for a flag in `dev.env` (the Voice Studio windows of 2026-12-07 and 2026-12-09 did this by hand) | A gate left open |
+| **Reload dev nginx** | `nginx -t`, then `systemctl reload nginx`; `/health` through the public name | Editing site files outside a reviewed change to `scripts/dev-db/nginx/` |
+| **Read the dev database** | `SELECT` statements through `psql` on the box, as `episode_dev` | Any write. `DROP`, `TRUNCATE`, unscoped `DELETE`/`UPDATE`, `psql -f` and `dropdb` are gated by the guard and are Evoni's to run |
+| **Read the box** | Process list, ports, disk, memory, the installed commit, log tails with values masked | Printing `.env`, `dev.env`, `local-db.env` or `pm2 env` (F-Tools-5 §5) |
+
+**Never in any sequence:** printing a secret; a delete (files, trees, the local database, S3 objects); a change to the security group, the instance or its role. Each of those is its own request, and the deletes need Evoni's explicit yes for that one action.
+
+**Uploads on dev.** The existing path works: on 2026-12-07 a WAV was uploaded through the app's own authenticated upload on this box and read back by signed link (`docs/audit/VoiceStudio_Phase1C_ReadinessVerification_Record_2026-12-07.md` §4). What a cloud session lacks is an ADMIN sign-in to the app, not an upload system or an S3 permission, and none is to be added for it (Evoni, 2026-12-10). A session has no application login, so it cannot use the app's upload routes (the Voice Studio source upload in `src/routes/voiceStudioRoutes.js`, the footage upload in `src/routes/footage.js`, the scene-set angle upload in `src/routes/sceneSetRoutes.js`). Those need an ADMIN token from Evoni's own sign-in, and a token is a secret that never goes into a conversation. `claude-code-ops` cannot write to S3 either. Uploading test media to dev stays Evoni's action, through the app.
 
 ## Checks
 

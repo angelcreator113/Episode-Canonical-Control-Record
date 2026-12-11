@@ -2,7 +2,12 @@
 
 Rulings: `docs/audit/F-Tools-3_TaskScopedProductionReads_Ruling_2026-10-29.md` (default-deny; short-lived credentials only), `docs/audit/F-Tools-1_AWSReadAccess_Ruling_2026-09-16.md` and `docs/audit/F-Tools-2_ReadOnlyProdVisibility_Ruling_2026-10-29.md` (no long-lived keys in a session).
 
-**Evoni runs everything here. An agent session never runs `scripts/setup-agent-access.sh` or any AWS command.**
+> **Read this first (2026-12-10).** This runbook describes one thing only: the short-lived role `PrimeStudios-AgentAccess-GHA`. Its statements about what a session may do were written under F-Tools-1 to F-Tools-3, which `docs/audit/F-Tools-5_AgentProductionAccess_Ruling_2026-10-31.md` superseded on 2026-10-31. Today:
+> - A session may run AWS commands for what Evoni asks. `DEVELOPMENT_WORKFLOW.md` §7.0 says which need no further asking and which need her yes.
+> - A cloud session's AWS identity is the IAM user `claude-code-ops`, whose key Evoni keeps in the cloud environment's secrets (`DEVELOPMENT_WORKFLOW.md` §2.7; F-Tools-5 Amendment 1 §6). So §3's "Claude Code's environment secrets stay free of AWS credentials" and §6's "No session … holds its credentials" no longer describe the cloud environment as a whole; they still describe this role.
+> - Still true: `scripts/setup-agent-access.sh` makes IAM changes, so it is Evoni's to run (F-Tools-5 §4).
+
+**Evoni runs everything here. An agent session never runs `scripts/setup-agent-access.sh`.**
 
 ## 1. What this sets up, and what it does not
 
