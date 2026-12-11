@@ -40,7 +40,7 @@ const { KeyNoRoomError, friendlyKeyError } = require('./rawClipErrors');
 
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
 const FFPROBE = process.env.FFPROBE_PATH || 'ffprobe';
-const { ASSET_BUCKET: BUCKET, requireAssetBucket } = require('./assetBucket');
+const { ASSET_BUCKET: BUCKET, requireAssetBucket, isApprovedBucket, UNAPPROVED_BUCKET_MESSAGE } = require('./assetBucket');
 const REGION = process.env.AWS_REGION || 'us-east-1';
 // Four hours (was two until 2026-10-31, when 4481.mp4, 3:04 of 4K, ran past
 // it on the t3.small). rawClipErrors says the same number.
@@ -79,9 +79,74 @@ const SIGNED_URL_SECONDS = 15 * 60;
  *
  * Signed links are credentials. Never persist one, never log one.
  */
-const signedUrl = (key, expiresIn = SIGNED_URL_SECONDS) =>
-  getSignedUrl(getS3(), new GetObjectCommand({ Bucket: requireAssetBucket(), Key: key }), { expiresIn });
+const signedUrl = (key, expiresIn = SIGNED_URL_SECONDS, bucket = null) => {
+  if (bucket != null && !isApprovedBucket(bucket)) throw unapprovedBucket();
+  return getSignedUrl(getS3(), new GetObjectCommand({ Bucket: bucket || requireAssetBucket(), Key: key }), { expiresIn });
+};
 const clipPrefix = (episodeId, clipId) => `episodes/${episodeId}/raw-clips/${clipId}`;
+
+/** A bucket a caller asked for that this server may not sign for. */
+function unapprovedBucket() {
+  const err = new Error(UNAPPROVED_BUCKET_MESSAGE);
+  err.status = 400;
+  return err;
+}
+
+/**
+ * The bucket named inside a stored asset URL, or null when the string is not
+ * one this reader recognises.
+ *
+ * It recognises exactly what publicUrl writes, and nothing else: an https
+ * URL whose host is `<bucket>.s3.amazonaws.com` or
+ * `<bucket>.s3.<region>.amazonaws.com`, with no port, no userinfo, and no
+ * query or fragment. Path-style URLs (`s3.<region>.amazonaws.com/<bucket>/`),
+ * CloudFront hosts and anything else are not recognised -- not because they
+ * could not be parsed, but because a stored value this reader does not
+ * already write is a value nobody has checked.
+ *
+ * A stored URL carrying a query string is refused rather than read: the
+ * footage contract stores unsigned URLs, so a signature in a row would mean
+ * a credential had been persisted, and reading it as data would hide that.
+ *
+ * This answers what the host says. It does not say the bucket may be signed
+ * for; bucketForStoredUrl does.
+ */
+const S3_VIRTUAL_HOST = /^([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])\.s3(?:\.([a-z0-9-]{1,32}))?\.amazonaws\.com$/;
+
+function bucketFromStoredUrl(stored) {
+  if (typeof stored !== 'string' || stored === '') return null;
+  let parsed;
+  try { parsed = new URL(stored); } catch { return null; }
+  if (parsed.protocol !== 'https:') return null;
+  if (parsed.username || parsed.password) return null;
+  if (parsed.port) return null;
+  if (parsed.search || parsed.hash) return null;
+  const match = S3_VIRTUAL_HOST.exec(parsed.hostname);
+  return match ? match[1] : null;
+}
+
+/**
+ * The bucket to sign one stored object against, or null to sign nothing.
+ *
+ * - A recognised URL naming an approved bucket: that bucket, so a clip
+ *   uploaded before the server's bucket changed is still found where it is.
+ * - A recognised URL naming a bucket that is not approved: null. The row is
+ *   not permission (assetBucket APPROVED_BUCKETS).
+ * - A URL this reader does not recognise: null. Unknown shapes fail safe.
+ * - No stored URL at all (null, undefined or ''): the configured bucket,
+ *   which is where this module has always put and found an object whose row
+ *   says nothing else. With no bucket configured that throws the same 503
+ *   requireAssetBucket has always thrown.
+ *
+ * Nothing stored is altered: the URL is read, never rewritten, and the key is
+ * the caller's own.
+ */
+function bucketForStoredUrl(stored) {
+  if (stored == null || stored === '') return requireAssetBucket();
+  const named = bucketFromStoredUrl(stored);
+  if (named === null) return null;
+  return isApprovedBucket(named) ? named : null;
+}
 
 async function tmpPath(name) {
   await fsp.mkdir(TMP_DIR, { recursive: true });
@@ -545,6 +610,7 @@ async function freeBytes(dir = TMP_DIR) {
 
 module.exports = {
   BUCKET, TMP_DIR, TMP_MAX_AGE_MS, FFMPEG, FFPROBE, publicUrl, signedUrl, SIGNED_URL_SECONDS, clipPrefix, tmpPath, removeFile, getS3, openStoredFile,
+  bucketFromStoredUrl, bucketForStoredUrl,
   run, uploadFile, downloadFile, deleteStoredObject, inspect, enqueueKey, cancelKey, activeIds, keyProgress, startedAt, storeRetry, paceCheck, roomToKey, keyClip,
   sweepTmp, startTmpSweeper, freeBytes,
 };

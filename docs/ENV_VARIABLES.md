@@ -59,7 +59,22 @@ S3_PRIMARY_BUCKET=episode-metadata-storage-production
 S3_THUMBNAIL_BUCKET=episode-metadata-thumbnails-production
 
 MAX_FILE_UPLOAD_SIZE_MB=500
+
+# Older asset buckets this server may still read, comma separated. Optional
+# and empty by default.
+S3_LEGACY_ASSET_BUCKETS=older-bucket,older-still
 ```
+
+A server's asset bucket can change. A clip uploaded before the change still
+lives in the older bucket, and the only record of which bucket holds it is the
+hostname inside the URL stored on its row — `episode_raw_clips` has no bucket
+column. `S3_LEGACY_ASSET_BUCKETS` is how an older bucket is approved for
+signing: a bucket named in a row is signed for only when it also appears here
+or is the configured bucket (`src/services/assetBucket.js`,
+`APPROVED_BUCKETS`). Left empty, only the configured bucket is approved and an
+older clip resolves to nothing rather than to a bucket nobody vouched for.
+Setting it grants read access to nothing by itself — the server still needs
+`s3:GetObject` on that bucket.
 
 #### SQS Queue
 ```env
