@@ -433,7 +433,18 @@ function mediaChoice({ purpose, layer, useCutout, clip }) {
   const original = { use: 'original', blocked: false, reason: null };
   if (layer === 'scene') return original;
   const status = (clip && clip.key_status) || 'none';
-  const ready = status === 'done' && Boolean(clip && (clip.url_cutout || clip.s3_key_cutout));
+  // Whether a cut-out FILE exists, which is not whether a link to it could be
+  // signed. A browser's row carries cutout_stored (rawClipsService.playable)
+  // and its url_cutout is a short-lived signed link that can be absent for a
+  // moment -- an unapproved bucket, a reference that does not check out --
+  // while the file itself is there; reading the URL here would turn a signing
+  // problem into missing media and block a final render (issue #4034). Rows
+  // that do not carry the flag, the render manifest's and this server's own,
+  // are read exactly as before.
+  const storedCutout = clip && (clip.cutout_stored === undefined
+    ? Boolean(clip.url_cutout || clip.s3_key_cutout)
+    : clip.cutout_stored === true);
+  const ready = status === 'done' && Boolean(storedCutout);
   const missing = { use: 'original', blocked: purpose === 'final', reason: 'cutout_missing' };
   if (layer === 'pip') {
     if (!useCutout) return original;

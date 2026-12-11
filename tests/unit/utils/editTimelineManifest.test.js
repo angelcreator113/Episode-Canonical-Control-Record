@@ -155,6 +155,63 @@ describe('mediaChoice', () => {
     expect(choose(purpose, 'performer', {})).toEqual(original);
     expect(choose(purpose, 'performer', null)).toEqual(original);
   });
+
+  // Issue #4034: a browser's clip row carries url_cutout as a short-lived
+  // signed link, which can be absent for a moment while the FILE is there
+  // (an unapproved bucket, a reference that did not check out). Readiness
+  // follows cutout_stored, so a signing problem never reads as missing media
+  // and never blocks a final; a cut-out that genuinely is not there still does.
+  describe('a cut-out whose link could not be signed (cutout_stored)', () => {
+    const unsigned = { key_status: 'done', url_cutout: null, cutout_unavailable: 'BUCKET_NOT_APPROVED', cutout_stored: true };
+    const absent = { key_status: 'done', url_cutout: null, cutout_stored: false };
+
+    test.each(['final', 'preview'])('(%s) a stored cut-out with no link is still the cutout, and a final is not blocked', (purpose) => {
+      expect(choose(purpose, 'performer', unsigned)).toEqual(cutout);
+      expect(choose(purpose, 'pip', unsigned, true)).toEqual(cutout);
+    });
+
+    test('a cut-out that is genuinely absent is still missing, and still blocks a final', () => {
+      expect(choose('final', 'performer', absent)).toEqual({ use: 'original', blocked: true, reason: 'cutout_missing' });
+      expect(choose('preview', 'performer', absent)).toEqual({ use: 'original', blocked: false, reason: 'cutout_missing' });
+      expect(choose('final', 'pip', absent, true)).toEqual({ use: 'original', blocked: true, reason: 'cutout_missing' });
+    });
+
+    test('cutout_stored is believed over the URL in both directions', () => {
+      // A link present but the file gone: not ready (the flag is the answer).
+      expect(choose('final', 'performer', { key_status: 'done', url_cutout: 'https://cdn.example/cut.webm', cutout_stored: false }))
+        .toEqual({ use: 'original', blocked: true, reason: 'cutout_missing' });
+      // A file there with no link: ready.
+      expect(choose('final', 'performer', { key_status: 'done', cutout_stored: true })).toEqual(cutout);
+    });
+
+    test('a signing problem does not make a clip ready that green removal never finished', () => {
+      for (const status of ['none', 'queued', 'processing', 'failed']) {
+        const clip = { key_status: status, url_cutout: null, cutout_unavailable: 'BUCKET_NOT_APPROVED', cutout_stored: true };
+        expect(choose('final', 'performer', clip).use).toBe('original');
+        expect(choose('final', 'pip', clip, true)).toEqual({ use: 'original', blocked: true, reason: 'cutout_missing' });
+      }
+    });
+
+    // Evoni, 2026-12-11: LINK_NOT_SIGNED means the link could not be MADE. It
+    // never means the file is missing, deleted or in need of processing again,
+    // so it may not block a final render or read as cutout_missing.
+    test('a link that simply could not be signed is not a missing cut-out', () => {
+      for (const marker of ['LINK_NOT_SIGNED', 'BUCKET_NOT_CONFIGURED', 'BUCKET_NOT_APPROVED', 'REFERENCE_NOT_RECOGNISED', 'REFERENCE_MISMATCH']) {
+        const clip = { key_status: 'done', url_cutout: null, cutout_unavailable: marker, cutout_stored: true };
+        expect(choose('final', 'performer', clip)).toEqual(cutout);
+        expect(choose('final', 'pip', clip, true)).toEqual(cutout);
+        expect(choose('final', 'performer', clip).blocked).toBe(false);
+        expect(choose('final', 'performer', clip).reason).toBeNull();
+      }
+    });
+
+    test('rows that do not carry the flag -- the render manifest\'s and the server\'s own -- read exactly as before', () => {
+      expect(choose('final', 'performer', { key_status: 'done', url_cutout: 'https://cdn.example/cut.webm' })).toEqual(cutout);
+      expect(choose('final', 'performer', { key_status: 'done', s3_key_cutout: 'k/cutout-1.webm' })).toEqual(cutout);
+      expect(choose('final', 'performer', { key_status: 'done' })).toEqual({ use: 'original', blocked: true, reason: 'cutout_missing' });
+      expect('cutout_stored' in { key_status: 'done' }).toBe(false);
+    });
+  });
 });
 
 describe('audioOverlaps', () => {

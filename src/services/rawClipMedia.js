@@ -72,6 +72,30 @@ const publicUrl = (key) => `https://${BUCKET}.s3.${REGION}.amazonaws.com/${key}`
 // ffmpeg rather than for a listener.
 const SIGNED_URL_SECONDS = 15 * 60;
 
+// A video is fetched in ranges across the whole of its playback, so its link
+// has to outlive the clip and not just the moment Play is pressed: a signature
+// that dies part-way answers 403 to the next range request, mid-play. So a
+// clip's own length sets the life of its link, with a margin for seeking and
+// buffering, floored at the shared default and capped at an hour (Evoni,
+// 2026-12-11: duration-based, capped at 60 minutes). The cap is what bounds
+// the credential -- a take longer than the cap is refreshed by the reader
+// rather than signed for longer -- and the audio and multipart lives above are
+// deliberately left alone.
+const VIDEO_URL_MAX_SECONDS = 60 * 60;
+const VIDEO_URL_MARGIN_SECONDS = 5 * 60;
+
+/**
+ * How long one clip's video link should live, from the clip's own measured
+ * length. A length that is missing, zero or not a number falls back to the
+ * shared default rather than guessing: an unmeasured clip is not a long one.
+ */
+function videoUrlSeconds(durationSeconds) {
+  const seconds = Number(durationSeconds);
+  if (!Number.isFinite(seconds) || seconds <= 0) return SIGNED_URL_SECONDS;
+  const wanted = Math.ceil(seconds) + VIDEO_URL_MARGIN_SECONDS;
+  return Math.min(VIDEO_URL_MAX_SECONDS, Math.max(SIGNED_URL_SECONDS, wanted));
+}
+
 /**
  * A short-lived signed GET for one stored object: the only signer in the app.
  * It is a local SigV4 computation over the cached client's credentials -- no
@@ -146,6 +170,26 @@ function bucketForStoredUrl(stored) {
   const named = bucketFromStoredUrl(stored);
   if (named === null) return null;
   return isApprovedBucket(named) ? named : null;
+}
+
+/**
+ * The object key a stored asset URL names, or null when the string is not one
+ * this reader recognises.
+ *
+ * publicUrl writes the key into the path verbatim, so the path IS the key. The
+ * URL parser percent-encodes some characters as it parses, so the path is
+ * decoded back before it is returned; a malformed escape is refused rather
+ * than guessed at. Only a URL bucketFromStoredUrl already recognises is read,
+ * so the host has been checked before the path is.
+ *
+ * This answers what the URL says. It does not say the key is the row's own:
+ * the caller compares it with the key it holds (rawClipsService.playable).
+ */
+function keyFromStoredUrl(stored) {
+  if (bucketFromStoredUrl(stored) === null) return null;
+  let parsed;
+  try { parsed = new URL(stored); } catch { return null; }
+  try { return decodeURIComponent(parsed.pathname.replace(/^\//, '')); } catch { return null; }
 }
 
 async function tmpPath(name) {
@@ -610,7 +654,8 @@ async function freeBytes(dir = TMP_DIR) {
 
 module.exports = {
   BUCKET, TMP_DIR, TMP_MAX_AGE_MS, FFMPEG, FFPROBE, publicUrl, signedUrl, SIGNED_URL_SECONDS, clipPrefix, tmpPath, removeFile, getS3, openStoredFile,
-  bucketFromStoredUrl, bucketForStoredUrl,
+  bucketFromStoredUrl, bucketForStoredUrl, keyFromStoredUrl,
+  VIDEO_URL_MAX_SECONDS, VIDEO_URL_MARGIN_SECONDS, videoUrlSeconds,
   run, uploadFile, downloadFile, deleteStoredObject, inspect, enqueueKey, cancelKey, activeIds, keyProgress, startedAt, storeRetry, paceCheck, roomToKey, keyClip,
   sweepTmp, startTmpSweeper, freeBytes,
 };

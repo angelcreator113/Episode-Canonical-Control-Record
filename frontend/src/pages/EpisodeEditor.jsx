@@ -66,6 +66,24 @@ const MIN_PX_PER_MS = 0.004; // 4 px a second
 const MAX_PX_PER_MS = 0.6; // 600 px a second
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 
+// At most this many fresh links are asked for per stored object before the
+// preview gives up on it and says so (the dialogue's own bound, for video).
+const VIDEO_REFRESHES = 2;
+/**
+ * The stored object a video link points at: the link without its signature.
+ * Every signed link for one object shares its path, so counting by this bounds
+ * the refresh per object rather than per link -- which is what stops a server
+ * handing back a run of fresh-but-unusable links from being asked for ever more.
+ */
+const videoObjectOf = (src) => {
+  try {
+    const u = new URL(src, window.location.origin);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return String(src);
+  }
+};
+
 /**
  * A read's state: { loading, data, error, reload }. reload() reads again and
  * keeps showing the last answer until the new one arrives; it rejects when
@@ -210,7 +228,12 @@ export default function EpisodeEditor() {
     // graphic just placed has to resolve at once, and one just removed has
     // to stop being read. The same refresh the findings already use.
     sources.reload().catch((err) => console.error('[EpisodeEditor] sources reload failed:', err?.message));
-  }, [edit.reload, findings.reload, sources.reload]);
+    // A clip's url_raw and url_cutout are short-lived signed links (issue
+    // #4034), and this is the only read that renews them: the clips were read
+    // once on arrival and never again, so without this a video would stop
+    // playing when its link ran out and nothing would fetch another.
+    rawClips.reload().catch((err) => console.error('[EpisodeEditor] footage reload failed:', err?.message));
+  }, [edit.reload, findings.reload, sources.reload, rawClips.reload]);
   // Editing is an admin's (the server refuses anyone else's writes): others get the editor read
   // only, and useEditOps sends nothing for them, whatever starts the change (a key, a drop, a field).
   const { user } = useAuth();
@@ -258,8 +281,40 @@ export default function EpisodeEditor() {
   });
   const [previewMuted, setPreviewMuted] = useState(false);
   const setVolume = (v) => { setVolumeState(v); writeStored('tle-preview-volume', v); };
+  // A video that will not load may simply have outlived its signed link, so
+  // the first failure asks for a fresh one, exactly as a dialogue take's
+  // expired audio does (usePreviewPlayback). It asks rawClips.reload, the one
+  // read that owns a clip's links (media is built from rawClips alone), not
+  // the whole reloadAll: that keeps three unrelated reads out of a video
+  // failure, and it is the only form that REPORTS a read that itself failed
+  // -- reloadAll logs each branch's rejection and resolves regardless -- so a
+  // refresh that cannot be fetched marks the source at once instead of waiting
+  // for a second error event that a browser may never fire. Bounded the same two ways, so no failure can start a
+  // loop: once per URL, so a server handing back the SAME link is not asked
+  // twice, and at most VIDEO_REFRESHES per stored object however much its URLs
+  // differ, so a run of fresh-but-unusable links ends too. The object is the
+  // link without its query, which is what makes the second bound hold: every
+  // signature of one object shares its path. Past the bound the source is
+  // marked failed and the preview says so, and a deliberate Play gives the
+  // budget back (the effect below), which is the only way it returns.
   const [failedVideo, setFailedVideo] = useState({});
-  const onVideoFailed = useCallback((src) => { if (src) setFailedVideo((cur) => ({ ...cur, [src]: true })); }, []);
+  const videoTried = useRef(new Set());
+  const videoRefreshes = useRef(new Map());
+  const onVideoFailed = useCallback((src) => {
+    if (!src) return;
+    const object = videoObjectOf(src);
+    const used = videoRefreshes.current.get(object) || 0;
+    if (videoTried.current.has(src) || used >= VIDEO_REFRESHES) {
+      setFailedVideo((cur) => (cur[src] ? cur : { ...cur, [src]: true }));
+      return;
+    }
+    videoTried.current.add(src);
+    videoRefreshes.current.set(object, used + 1);
+    rawClips.reload().catch((err) => {
+      console.error('[EpisodeEditor] re-reading the footage failed:', err?.message || err);
+      setFailedVideo((cur) => ({ ...cur, [src]: true }));
+    });
+  }, [rawClips.reload]);
   const player = usePreviewPlayback({
     duration: model?.duration || 0, playhead, setPlayhead, soundsAt, masterVolume: previewMuted ? 0 : volume,
     // A take's audio_url is a short-lived signed link. reloadAll is the read the
@@ -268,6 +323,19 @@ export default function EpisodeEditor() {
     onFailed: reloadAll,
   });
   const sounds = useMemo(() => soundsAt(playhead).map((s) => ({ ...s, failed: Boolean(player.failed[s.key]) })), [soundsAt, playhead, player.failed]);
+
+  // A deliberate Play is the editor's retry for video, as it already is for
+  // dialogue (usePreviewPlayback clears its own budget in play()): the refresh
+  // budget and the failed marks go back, so a source silenced earlier in the
+  // session is not silenced for the rest of it. Safe against a loop because
+  // only the person pressing Play gets here -- a seek while paused does not
+  // start the clock, and the refresh path itself never plays.
+  useEffect(() => {
+    if (!player.playing) return;
+    videoTried.current.clear();
+    videoRefreshes.current.clear();
+    setFailedVideo((cur) => (Object.keys(cur).length ? {} : cur));
+  }, [player.playing]);
 
   const seek = useCallback((t) => {
     const at = snapToFrame(clamp(Math.round(t), 0, model?.duration || 0));

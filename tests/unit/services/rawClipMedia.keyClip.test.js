@@ -152,7 +152,10 @@ const puts = () => sent.filter((c) => c.name === 'PutObjectCommand').map((c) => 
 const deletes = () => sent.filter((c) => /Delete/.test(c.name));
 const LOG = () => path.join(work, 'ffmpeg.log');
 const ffmpegCalls = () => (fs.existsSync(LOG()) ? fs.readFileSync(LOG(), 'utf8').trim().split('\n') : []);
-const cutoutStatements = () => db.statements.filter((s) => /s3_key_cutout/.test(s.sql));
+// Statements that WRITE the cut-out's key. Since issue #4034 the column is
+// also read back by every RETURNING (rawClipsService COLUMNS), so matching the
+// name alone would count reads; an assignment is what these tests mean.
+const cutoutStatements = () => db.statements.filter((s) => /s3_key_cutout\s*=/.test(s.sql));
 const tmpFiles = () => (fs.existsSync(media.TMP_DIR) ? fs.readdirSync(media.TMP_DIR) : []);
 let tmpBefore = [];
 // Temp files this test's jobs left behind (the temp folder may be shared).
