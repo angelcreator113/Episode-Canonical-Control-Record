@@ -243,7 +243,7 @@ describe("a cut-out that exists but has no link: which reason the monitor gives"
   });
 
   test('every marker this build knows reads the same way', () => {
-    for (const marker of ['BUCKET_NOT_CONFIGURED', 'BUCKET_NOT_APPROVED', 'REFERENCE_NOT_RECOGNISED', 'REFERENCE_MISMATCH']) {
+    for (const marker of ['BUCKET_NOT_CONFIGURED', 'BUCKET_NOT_APPROVED', 'REFERENCE_NOT_RECOGNISED', 'REFERENCE_MISMATCH', 'LINK_NOT_SIGNED']) {
       expect(primeVideo(unservable({ cutout_unavailable: marker }), true, false).note).toMatch(/can't be served/);
     }
   });

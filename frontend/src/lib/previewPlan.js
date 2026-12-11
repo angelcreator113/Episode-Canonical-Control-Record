@@ -38,7 +38,7 @@ export const isSafari = (ua = (typeof navigator !== 'undefined' ? navigator.user
 // other value, or none, keeps the message it always gave. Neither sentence
 // claims the stored file was checked -- nothing in this path reads S3, exactly
 // as for a dialogue take's audio below (Evoni, 2026-12-07).
-const CUTOUT_UNSERVABLE = ['BUCKET_NOT_CONFIGURED', 'BUCKET_NOT_APPROVED', 'REFERENCE_NOT_RECOGNISED', 'REFERENCE_MISMATCH'];
+const CUTOUT_UNSERVABLE = ['BUCKET_NOT_CONFIGURED', 'BUCKET_NOT_APPROVED', 'REFERENCE_NOT_RECOGNISED', 'REFERENCE_MISMATCH', 'LINK_NOT_SIGNED'];
 const unservableCutout = (clip) => clip.key_status === 'done'
   && clip.cutout_stored === true
   && CUTOUT_UNSERVABLE.includes(clip.cutout_unavailable);

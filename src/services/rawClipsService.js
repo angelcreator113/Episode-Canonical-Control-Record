@@ -77,6 +77,11 @@ const MEDIA_REFUSALS = Object.freeze({
   MISMATCH: 'REFERENCE_MISMATCH',
   NOT_APPROVED: 'BUCKET_NOT_APPROVED',
   NOT_CONFIGURED: 'BUCKET_NOT_CONFIGURED',
+  // Anything else that stopped a link being made: the signer or the resolver
+  // threw. The row still goes out (approved scope item 5), so a write that
+  // committed is never reported as a failure because its picture could not be
+  // signed afterwards.
+  FAILED: 'LINK_NOT_SIGNED',
 });
 
 const { NO_BUCKET_MESSAGE } = require('./assetBucket');
@@ -152,35 +157,43 @@ async function playable(rows, { media = null } = {}) {
         if (stored != null && stored !== '') out[ref.unavailable] = refused(MEDIA_REFUSALS.MISMATCH);
         continue;
       }
-      let bucket = null;
+      // One field's link is never allowed to fail the whole answer: this read
+      // serves the clip's metadata, and the row is the result of a write that
+      // has already committed by the time anything is signed. So every fault
+      // here -- a resolver that throws, a signer that throws, a bucket that is
+      // not configured -- becomes a refusal on THIS field and nothing more
+      // (approved scope item 5). Nothing is substituted: the field goes out
+      // null with a marker beside it.
       let refusal = null;
-      if (stored == null || stored === '') {
-        try {
+      try {
+        let bucket = null;
+        if (stored == null || stored === '') {
           bucket = s3.bucketForStoredUrl(null);
-        } catch (err) {
-          if (!isBucketNotConfigured(err)) throw err;
-          refusal = MEDIA_REFUSALS.NOT_CONFIGURED;
+        } else {
+          // Two questions, both answered by the resolver that owns them
+          // (rawClipMedia, over assetBucket's approved set), so this file holds
+          // no second copy of what may be signed for: what does the host say,
+          // and may this server sign for it?
+          const named = s3.bucketFromStoredUrl(stored);
+          const approved = named === null ? null : s3.bucketForStoredUrl(stored);
+          if (named === null) refusal = MEDIA_REFUSALS.NOT_RECOGNISED;
+          else if (approved === null) refusal = MEDIA_REFUSALS.NOT_APPROVED;
+          else if (s3.keyFromStoredUrl(stored) !== key) refusal = MEDIA_REFUSALS.MISMATCH;
+          else bucket = approved;
         }
-      } else {
-        // Two questions, both answered by the resolver that owns them
-        // (rawClipMedia, over assetBucket's approved set), so this file holds
-        // no second copy of what may be signed for: what does the host say,
-        // and may this server sign for it?
-        const named = s3.bucketFromStoredUrl(stored);
-        const approved = named === null ? null : s3.bucketForStoredUrl(stored);
-        if (named === null) refusal = MEDIA_REFUSALS.NOT_RECOGNISED;
-        else if (approved === null) refusal = MEDIA_REFUSALS.NOT_APPROVED;
-        else if (s3.keyFromStoredUrl(stored) !== key) refusal = MEDIA_REFUSALS.MISMATCH;
-        else bucket = approved;
-      }
-      if (refusal === null) {
-        const expiresIn = ref.video ? s3.videoUrlSeconds(row.duration_seconds) : s3.SIGNED_URL_SECONDS;
-        try {
+        if (refusal === null) {
+          const expiresIn = ref.video ? s3.videoUrlSeconds(row.duration_seconds) : s3.SIGNED_URL_SECONDS;
           out[ref.url] = await s3.signedUrl(key, expiresIn, bucket);
           continue;
-        } catch (err) {
-          if (!isBucketNotConfigured(err)) throw err;
-          refusal = MEDIA_REFUSALS.NOT_CONFIGURED;
+        }
+      } catch (err) {
+        if (isBucketNotConfigured(err)) refusal = MEDIA_REFUSALS.NOT_CONFIGURED;
+        else {
+          refusal = MEDIA_REFUSALS.FAILED;
+          // The error's kind, never its message: an SDK error can carry the
+          // bucket, the key or the URL it was signing, and none of those may
+          // reach a log (issue #4034).
+          console.error(`[RawClips] a media link could not be signed (${err?.name || 'error'})`);
         }
       }
       out[ref.url] = null;

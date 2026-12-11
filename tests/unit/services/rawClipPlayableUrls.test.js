@@ -249,11 +249,75 @@ describe('#4034 PR 2a: a reference that does not check out is refused, not guess
     expect(calls).toEqual([]);
   });
 
-  test('a failure that is not one of the recognised ones is thrown, not softened', async () => {
+  // This replaces an assertion that said the opposite -- that an unrecognised
+  // signer failure is rethrown. It was wrong: the row is the result of a write
+  // that has already committed, so rethrowing turned a successful PATCH into a
+  // 500 whenever the signer faulted, which is exactly what the integration
+  // suite caught (a stubbed S3 client, no presigner). Approved scope item 5
+  // says the clip's metadata stays available when a link cannot be made.
+  test('a signer that throws for any other reason refuses THAT field and still answers', async () => {
     const { clips, media } = load();
     const boom = new Error('credentials are not available');
-    const out = clips.playable(row(), { media: { ...media, signedUrl: () => { throw boom; } } });
-    await expect(out).rejects.toThrow('credentials are not available');
+    const out = await clips.playable(row(), { media: { ...media, signedUrl: () => { throw boom; } } });
+    expect(out.url_raw).toBeNull();
+    expect(out.url_cutout).toBeNull();
+    expect(out.thumbnail_url).toBeNull();
+    expect(out.raw_unavailable).toBe('LINK_NOT_SIGNED');
+    expect(out.cutout_unavailable).toBe('LINK_NOT_SIGNED');
+    expect(out.thumbnail_unavailable).toBe('LINK_NOT_SIGNED');
+    // The metadata the read exists to serve is untouched.
+    expect(out.label).toBe('Closet take 1');
+    expect(out.key_status).toBe('done');
+    expect(out.cutout_stored).toBe(true);
+  });
+
+  test('the CI fault exactly: a stubbed S3 client, so the presigner throws a TypeError', async () => {
+    const { clips, media } = load();
+    const out = await clips.playable(row(), {
+      media: { ...media, signedUrl: () => { throw new TypeError("Cannot read properties of undefined (reading 'endpointProvider')"); } },
+    });
+    expect(out.raw_unavailable).toBe('LINK_NOT_SIGNED');
+    expect(out.label).toBe('Closet take 1');
+  });
+
+  test('a resolver that throws is a refusal too, not a thrown answer', async () => {
+    const { clips, media } = load();
+    for (const broken of ['bucketFromStoredUrl', 'bucketForStoredUrl', 'keyFromStoredUrl', 'videoUrlSeconds']) {
+      const out = await clips.playable(row(), {
+        media: { ...media, [broken]: () => { throw new Error('resolver fault'); } },
+      });
+      expect(out.raw_unavailable).toBe('LINK_NOT_SIGNED');
+      expect(out.label).toBe('Closet take 1');
+    }
+  });
+
+  test('one field failing to sign leaves the others signed', async () => {
+    const { clips, media } = load();
+    let n = 0;
+    const out = await clips.playable(row(), {
+      media: { ...media, signedUrl: (...args) => { n += 1; if (n === 1) throw new Error('just this one'); return media.signedUrl(...args); } },
+    });
+    expect(out.url_raw).toBeNull();
+    expect(out.raw_unavailable).toBe('LINK_NOT_SIGNED');
+    expect(out.url_cutout).toContain(CUT_KEY);
+    expect(out.thumbnail_url).toContain(THUMB_KEY);
+    expect(out.cutout_unavailable).toBeUndefined();
+  });
+
+  test('the log for a signer fault names the error kind and nothing else', async () => {
+    const { clips, media } = load();
+    const spy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await clips.playable(row(), { media: { ...media, signedUrl: () => { throw new TypeError('secret-bucket/secret/key.mp4 is unreachable'); } } });
+      const printed = spy.mock.calls.map((c) => c.join(' ')).join('\n');
+      expect(printed).toContain('TypeError');
+      // Not the message: an SDK error can carry the bucket, key or URL.
+      expect(printed).not.toContain('secret-bucket');
+      expect(printed).not.toContain('secret/key.mp4');
+      expect(printed).not.toContain(RAW_KEY);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
