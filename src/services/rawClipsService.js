@@ -77,10 +77,18 @@ const MEDIA_REFUSALS = Object.freeze({
   MISMATCH: 'REFERENCE_MISMATCH',
   NOT_APPROVED: 'BUCKET_NOT_APPROVED',
   NOT_CONFIGURED: 'BUCKET_NOT_CONFIGURED',
-  // Anything else that stopped a link being made: the signer or the resolver
+  // Anything else that stopped a link being MADE: the signer or the resolver
   // threw. The row still goes out (approved scope item 5), so a write that
   // committed is never reported as a failure because its picture could not be
   // signed afterwards.
+  //
+  // LINK_NOT_SIGNED says one thing only: this server could not produce a
+  // playable link just now. It does NOT say the file is missing, deleted, or
+  // in need of processing again, and nothing may read it that way (Evoni,
+  // 2026-12-11). Whether the FILE is there is a different question, answered
+  // by cutout_stored and by the row's own keys -- never by a marker, and never
+  // by whether a URL came back. A retry later may well sign the same object
+  // without anything about it having changed.
   FAILED: 'LINK_NOT_SIGNED',
 });
 
@@ -128,17 +136,46 @@ const isBucketNotConfigured = (err) => err?.status === 503 && err?.message === N
  *
  * Nothing stored is altered and no input row is mutated: each row is copied.
  */
+/**
+ * One line for every refusal a call made: which codes, how often, and -- for a
+ * genuine signing failure -- the field, the clip it belongs to, and the error's
+ * kind and HTTP status, which is what makes a real fault diagnosable (expired
+ * credentials read as CredentialsProviderError, a denied object as AccessDenied
+ * with 403, a stubbed client as TypeError).
+ *
+ * What it never carries, whatever the error held: a bucket name, an object key,
+ * a stored or signed URL, a credential, or the error's own message, since an
+ * SDK error routinely carries the first four inside the last (F-Tools-5 Sec 5,
+ * issue #4034). A clip id is the row's own id, which the operator already sees;
+ * it is not a key, and on its own it does not compose one.
+ */
+function describeRefusals(faults, rows) {
+  const counts = new Map();
+  for (const f of faults) counts.set(f.code, (counts.get(f.code) || 0) + 1);
+  const kinds = [...counts].map(([code, n]) => (n > 1 ? `${code} x${n}` : code)).join(', ');
+  const signing = faults.find((f) => f.code === MEDIA_REFUSALS.FAILED && f.name);
+  const detail = signing
+    ? `; ${signing.field} of clip ${signing.clip} raised ${signing.name}${signing.status == null ? '' : ` (${signing.status})`}`
+    : '';
+  return `${faults.length} media link(s) across ${rows} clip row(s) could not be made: ${kinds}${detail}`;
+}
+
 async function playable(rows, { media = null } = {}) {
   if (rows == null) return rows;
   const single = !Array.isArray(rows);
   const list = (single ? [rows] : rows).filter((row) => row && typeof row === 'object');
   const s3 = media || require('./rawClipMedia');
-  let told = false;
-  const refused = (code) => {
-    if (!told) {
-      told = true;
-      console.error(`[RawClips] a clip's media could not be signed: ${code}`);
-    }
+  // Every refusal this call made, reported as ONE line at the end (below), so
+  // a list of fifty clips cannot print a hundred and fifty.
+  const faults = [];
+  const refused = (code, ref, row, err = null) => {
+    faults.push({
+      code,
+      field: ref.url,
+      clip: row.id == null ? null : String(row.id),
+      name: err?.name || null,
+      status: err?.$metadata?.httpStatusCode ?? err?.status ?? null,
+    });
     return code;
   };
 
@@ -154,7 +191,7 @@ async function playable(rows, { media = null } = {}) {
       // than quietly emptied.
       if (key == null || key === '') {
         out[ref.url] = null;
-        if (stored != null && stored !== '') out[ref.unavailable] = refused(MEDIA_REFUSALS.MISMATCH);
+        if (stored != null && stored !== '') out[ref.unavailable] = refused(MEDIA_REFUSALS.MISMATCH, ref, row);
         continue;
       }
       // One field's link is never allowed to fail the whole answer: this read
@@ -165,6 +202,7 @@ async function playable(rows, { media = null } = {}) {
       // (approved scope item 5). Nothing is substituted: the field goes out
       // null with a marker beside it.
       let refusal = null;
+      let fault = null;
       try {
         let bucket = null;
         if (stored == null || stored === '') {
@@ -188,22 +226,17 @@ async function playable(rows, { media = null } = {}) {
         }
       } catch (err) {
         if (isBucketNotConfigured(err)) refusal = MEDIA_REFUSALS.NOT_CONFIGURED;
-        else {
-          refusal = MEDIA_REFUSALS.FAILED;
-          // The error's kind, never its message: an SDK error can carry the
-          // bucket, the key or the URL it was signing, and none of those may
-          // reach a log (issue #4034).
-          console.error(`[RawClips] a media link could not be signed (${err?.name || 'error'})`);
-        }
+        else { refusal = MEDIA_REFUSALS.FAILED; fault = err; }
       }
       out[ref.url] = null;
-      out[ref.unavailable] = refused(refusal);
+      out[ref.unavailable] = refused(refusal, ref, row, fault);
     }
     for (const column of STORED_KEY_COLUMNS) delete out[column];
     return out;
   };
 
   const signed = await Promise.all(list.map(signRow));
+  if (faults.length) console.error(`[RawClips] ${describeRefusals(faults, list.length)}`);
   return single ? (signed[0] ?? null) : signed;
 }
 

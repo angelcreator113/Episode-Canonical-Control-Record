@@ -192,6 +192,19 @@ describe('mediaChoice', () => {
       }
     });
 
+    // Evoni, 2026-12-11: LINK_NOT_SIGNED means the link could not be MADE. It
+    // never means the file is missing, deleted or in need of processing again,
+    // so it may not block a final render or read as cutout_missing.
+    test('a link that simply could not be signed is not a missing cut-out', () => {
+      for (const marker of ['LINK_NOT_SIGNED', 'BUCKET_NOT_CONFIGURED', 'BUCKET_NOT_APPROVED', 'REFERENCE_NOT_RECOGNISED', 'REFERENCE_MISMATCH']) {
+        const clip = { key_status: 'done', url_cutout: null, cutout_unavailable: marker, cutout_stored: true };
+        expect(choose('final', 'performer', clip)).toEqual(cutout);
+        expect(choose('final', 'pip', clip, true)).toEqual(cutout);
+        expect(choose('final', 'performer', clip).blocked).toBe(false);
+        expect(choose('final', 'performer', clip).reason).toBeNull();
+      }
+    });
+
     test('rows that do not carry the flag -- the render manifest\'s and the server\'s own -- read exactly as before', () => {
       expect(choose('final', 'performer', { key_status: 'done', url_cutout: 'https://cdn.example/cut.webm' })).toEqual(cutout);
       expect(choose('final', 'performer', { key_status: 'done', s3_key_cutout: 'k/cutout-1.webm' })).toEqual(cutout);

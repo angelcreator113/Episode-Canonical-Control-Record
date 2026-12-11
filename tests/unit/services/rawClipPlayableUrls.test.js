@@ -455,6 +455,58 @@ describe('#4034 PR 2a: nothing leaks and nothing is mutated', () => {
     }
   });
 
+  // Evoni, 2026-12-11: a genuine signing failure has to be diagnosable from
+  // the log alone, and still carry none of the four things that may not leave.
+  test('a real signer failure is diagnosable: the kind, the status, the field and the clip', async () => {
+    const { clips, media } = load({ AWS_S3_BUCKET: CURRENT });
+    const denied = Object.assign(new Error(`access denied for ${CURRENT}/${RAW_KEY}`), {
+      name: 'AccessDenied', $metadata: { httpStatusCode: 403 },
+    });
+    await clips.playable(row({ url_cutout: null, thumbnail_url: null }), {
+      media: { ...media, signedUrl: () => { throw denied; } },
+    });
+    expect(errors).toHaveBeenCalledTimes(1);
+    const line = errors.mock.calls.flat().join(' ');
+    // Diagnosable: what failed, on which field of which row, and how.
+    expect(line).toContain('LINK_NOT_SIGNED');
+    expect(line).toContain('AccessDenied');
+    expect(line).toContain('403');
+    expect(line).toContain('url_raw');
+    expect(line).toContain('clip-1');
+    // And none of the four that may not leave, though the error held them all.
+    for (const secret of [RAW_KEY, CUT_KEY, THUMB_KEY, CURRENT, UNAPPROVED, 'amazonaws', 'http', 'Signature', 'access denied for']) {
+      expect(line).not.toContain(secret);
+    }
+  });
+
+  test('expired credentials read as such, not as a missing file', async () => {
+    const { clips, media } = load({ AWS_S3_BUCKET: CURRENT });
+    const expired = Object.assign(new Error('token has expired'), { name: 'CredentialsProviderError' });
+    const out = await clips.playable(row(), {
+      media: { ...media, signedUrl: () => { throw expired; } },
+    });
+    const line = errors.mock.calls.flat().join(' ');
+    expect(line).toContain('CredentialsProviderError');
+    expect(line).not.toContain('token has expired');
+    // The row never claims the media is gone: the keys were there, so the
+    // stored-file answer stays true (Evoni, 2026-12-11).
+    expect(out.cutout_stored).toBe(true);
+    expect(out.raw_unavailable).toBe('LINK_NOT_SIGNED');
+  });
+
+  test('LINK_NOT_SIGNED is never one of the codes that mean the reference is wrong', async () => {
+    // The four reference/bucket codes say something about the STORED row. This
+    // fifth one says only that a link could not be made now, so it must stay
+    // distinct from them and must never be emitted for a reference problem.
+    const { clips } = load({ AWS_S3_BUCKET: CURRENT });
+    const wrongBucket = await clips.playable(row({ url_raw: publicUrl(UNAPPROVED, RAW_KEY) }));
+    expect(wrongBucket.raw_unavailable).toBe('BUCKET_NOT_APPROVED');
+    const notAUrl = await clips.playable(row({ url_raw: 'not a url at all' }));
+    expect(notAUrl.raw_unavailable).toBe('REFERENCE_NOT_RECOGNISED');
+    expect(Object.values(clips.MEDIA_REFUSALS)).toContain('LINK_NOT_SIGNED');
+    expect(new Set(Object.values(clips.MEDIA_REFUSALS)).size).toBe(5);
+  });
+
   test('a successful call says nothing at all', async () => {
     const { clips } = load();
     await clips.playable([row(), row({ id: 'clip-2' })]);

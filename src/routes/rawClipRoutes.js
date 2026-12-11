@@ -44,6 +44,15 @@
  * file exists at all, which readers use instead of url_cutout to decide
  * readiness. s3_key_raw, s3_key_cutout and thumbnail_key are never sent.
  *
+ * What the codes mean, which a reader must not blur (Evoni, 2026-12-11).
+ * BUCKET_NOT_CONFIGURED, BUCKET_NOT_APPROVED, REFERENCE_NOT_RECOGNISED and
+ * REFERENCE_MISMATCH each say something is wrong with the STORED reference or
+ * with this server's settings. LINK_NOT_SIGNED says only that a playable link
+ * could not be made just now: it does NOT say the file is missing, deleted or
+ * in need of processing again, and a later read may sign the same object
+ * without anything having changed. Whether a FILE exists is answered by
+ * cutout_stored and the row's keys, never by a marker or by a null URL.
+ *
  * is_favorite and start_line come with migration 20261020090000; until it
  * has run, clips list without them and a PATCH of them is a 409 that says so.
  * beat_marks comes with migration 20261023235900, the same way, and
