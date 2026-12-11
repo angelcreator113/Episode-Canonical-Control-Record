@@ -58,7 +58,7 @@ function TrimForm({ take, approved, onSave, onCancel, busy, suggest = null }) {
   const untrimmed = (take.in_ms || 0) === 0 && (take.out_ms || 0) === (take.source_duration_ms || 0);
   const start = suggest && untrimmed ? suggest : { in_ms: take.in_ms || 0, out_ms: take.out_ms || 0 };
   const [v, setV] = useState({
-    in_s: ((start.in_ms || 0) / 1000).toFixed(2), out_s: ((start.out_ms || 0) / 1000).toFixed(2),
+    in_s: ((start.in_ms || 0) / 1000).toFixed(3), out_s: ((start.out_ms || 0) / 1000).toFixed(3),
     gain_db: String(Number(take.gain_db) || 0), fade_in_ms: String(take.fade_in_ms || 0), fade_out_ms: String(take.fade_out_ms || 0),
     normalise: Boolean(take.normalise),
   });
@@ -72,8 +72,8 @@ function TrimForm({ take, approved, onSave, onCancel, busy, suggest = null }) {
   };
   return (
     <form className="vs-trim" onSubmit={submit} data-testid="vs-trim">
-      <label>In (s)<input type="number" step="0.01" min="0" value={v.in_s} onChange={set('in_s')} /></label>
-      <label>Out (s)<input type="number" step="0.01" min="0" max={(take.source_duration_ms || 0) / 1000} value={v.out_s} onChange={set('out_s')} /></label>
+      <label>In (s)<input type="number" step="0.001" min="0" value={v.in_s} onChange={set('in_s')} /></label>
+      <label>Out (s)<input type="number" step="0.001" min="0" max={(take.source_duration_ms || 0) / 1000} value={v.out_s} onChange={set('out_s')} /></label>
       <label>Level (dB)<input type="number" step="0.1" min="-24" max="12" value={v.gain_db} onChange={set('gain_db')} /></label>
       <label>Fade in (ms)<input type="number" step="10" min="0" max="2000" value={v.fade_in_ms} onChange={set('fade_in_ms')} /></label>
       <label>Fade out (ms)<input type="number" step="10" min="0" max="2000" value={v.fade_out_ms} onChange={set('fade_out_ms')} /></label>

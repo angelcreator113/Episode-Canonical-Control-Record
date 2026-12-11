@@ -151,8 +151,8 @@ describe('the suggested trim', () => {
     const form = await screen.findByTestId('vs-trim');
     expect(within(form).getByTestId('vs-trim-suggested').textContent).toMatch(/beat markers/);
     // Beat 2 is marked at 12.5 s and beat 3 at 40 s.
-    expect(within(form).getByLabelText(/In \(s\)/).value).toBe('12.50');
-    expect(within(form).getByLabelText(/Out \(s\)/).value).toBe('40.00');
+    expect(within(form).getByLabelText(/In \(s\)/).value).toBe('12.500');
+    expect(within(form).getByLabelText(/Out \(s\)/).value).toBe('40.000');
     // Suggesting is not saving: no revision has been written.
     expect(posted('/candidates/t-ex/revisions')).toHaveLength(0);
 
@@ -170,8 +170,8 @@ describe('the suggested trim', () => {
 
     const form = await screen.findByTestId('vs-trim');
     expect(within(form).queryByTestId('vs-trim-suggested')).toBeNull();
-    expect(within(form).getByLabelText(/In \(s\)/).value).toBe('0.00');
-    expect(within(form).getByLabelText(/Out \(s\)/).value).toBe('600.00');
+    expect(within(form).getByLabelText(/In \(s\)/).value).toBe('0.000');
+    expect(within(form).getByLabelText(/Out \(s\)/).value).toBe('600.000');
   });
 
   test('a take the operator has already trimmed is never overwritten by a suggestion', async () => {
@@ -182,8 +182,8 @@ describe('the suggested trim', () => {
 
     const form = await screen.findByTestId('vs-trim');
     expect(within(form).queryByTestId('vs-trim-suggested')).toBeNull();
-    expect(within(form).getByLabelText(/In \(s\)/).value).toBe('1.00');
-    expect(within(form).getByLabelText(/Out \(s\)/).value).toBe('4.00');
+    expect(within(form).getByLabelText(/In \(s\)/).value).toBe('1.000');
+    expect(within(form).getByLabelText(/Out \(s\)/).value).toBe('4.000');
   });
 
   test('an uploaded take gets no footage suggestion', async () => {
