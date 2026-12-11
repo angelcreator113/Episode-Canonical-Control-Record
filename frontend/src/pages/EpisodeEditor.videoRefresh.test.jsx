@@ -175,4 +175,83 @@ describe('#4034 PR 2a: an expired video link recovers once, and only so often', 
       expect(vi.mocked(api[method])).not.toHaveBeenCalled();
     }
   });
+
+  // Item 3: the refresh read ITSELF failing. The budget is already spent at
+  // that point, so what matters is that the operator is told and nothing
+  // retries behind her back.
+  test('a refresh read that fails marks the source at once and asks no more', async () => {
+    answer([link(1), link(2)]);
+    renderAt();
+    const el = await sceneVideo(link(1));
+
+    // From here the clip read is refused.
+    const inner = vi.mocked(api.get).getMockImplementation();
+    let clipReads = 0;
+    vi.mocked(api.get).mockImplementation((raw) => {
+      const url = String(raw || '');
+      if (url === `/api/v1/episode-clips/${EP}`) { clipReads += 1; return Promise.reject(new Error('network is down')); }
+      return inner(raw);
+    });
+
+    fireEvent.error(el);
+
+    // Told, straight away: no second error event is needed to surface it.
+    await waitFor(() => expect(screen.getByText(/the video could not load/i)).toBeTruthy());
+    expect(clipReads).toBe(1);
+
+    // And it does not keep asking, however often the element complains.
+    fireEvent.error(el);
+    fireEvent.error(el);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(clipReads).toBe(1);
+    for (const method of ['post', 'put', 'patch', 'delete']) {
+      expect(vi.mocked(api[method])).not.toHaveBeenCalled();
+    }
+  });
+
+  // Item 3: only a deliberate Play returns the budget. A seek, and a pause,
+  // must not -- otherwise scrubbing a broken source would reopen the loop the
+  // bound exists to prevent.
+  test('seeking and pausing do not give the budget back; only Play does', async () => {
+    answer([link(1), link(2), link(3), link(4), link(5), link(6), link(7)]);
+    renderAt();
+    fireEvent.error(await sceneVideo(link(1)));
+    fireEvent.error(await sceneVideo(link(2)));
+    fireEvent.error(await sceneVideo(link(3)));
+    await waitFor(() => expect(screen.getByText(/the video could not load/i)).toBeTruthy());
+    const spent = clipReadCount();
+    expect(spent).toBe(3);
+
+    // A seek while paused moves the playhead and nothing else.
+    const ruler = screen.getByTestId('editor-ruler');
+    fireEvent.click(ruler, { clientX: 120 });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.getByText(/the video could not load/i)).toBeTruthy();
+    expect(clipReadCount()).toBe(spent);
+
+    // Play IS the retry: the marks clear and the source is drawn again.
+    fireEvent.click(screen.getByLabelText('Play'));
+    await waitFor(() => expect(screen.queryByText(/the video could not load/i)).toBeNull());
+
+    // Pausing is not a second retry, and neither is seeking again: from that
+    // one Play there are exactly two refreshes, then it gives up again.
+    fireEvent.click(screen.getByLabelText('Pause'));
+    fireEvent.click(ruler, { clientX: 200 });
+    fireEvent.error(await sceneVideo(link(3)));
+    fireEvent.error(await sceneVideo(link(4)));
+    fireEvent.error(await sceneVideo(link(5)));
+    await waitFor(() => expect(screen.getByText(/the video could not load/i)).toBeTruthy());
+    expect(clipReadCount()).toBe(spent + 2);
+
+    // Nothing further, however much it is scrubbed: a source given up on is
+    // not drawn at all, so it cannot even raise another error to be asked
+    // about -- which is the last reason no cycle is possible here.
+    fireEvent.click(ruler, { clientX: 260 });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(document.querySelector(`video[src="${link(5)}"]`)).toBeNull();
+    expect(clipReadCount()).toBe(spent + 2);
+    for (const method of ['post', 'put', 'patch', 'delete']) {
+      expect(vi.mocked(api[method])).not.toHaveBeenCalled();
+    }
+  });
 });

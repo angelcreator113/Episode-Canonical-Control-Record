@@ -282,9 +282,14 @@ export default function EpisodeEditor() {
   const [previewMuted, setPreviewMuted] = useState(false);
   const setVolume = (v) => { setVolumeState(v); writeStored('tle-preview-volume', v); };
   // A video that will not load may simply have outlived its signed link, so
-  // the first failure asks for a fresh one -- reloadAll, the read the editor
-  // already uses -- exactly as a dialogue take's expired audio does
-  // (usePreviewPlayback). Bounded the same two ways, so no failure can start a
+  // the first failure asks for a fresh one, exactly as a dialogue take's
+  // expired audio does (usePreviewPlayback). It asks rawClips.reload, the one
+  // read that owns a clip's links (media is built from rawClips alone), not
+  // the whole reloadAll: that keeps three unrelated reads out of a video
+  // failure, and it is the only form that REPORTS a read that itself failed
+  // -- reloadAll logs each branch's rejection and resolves regardless -- so a
+  // refresh that cannot be fetched marks the source at once instead of waiting
+  // for a second error event that a browser may never fire. Bounded the same two ways, so no failure can start a
   // loop: once per URL, so a server handing back the SAME link is not asked
   // twice, and at most VIDEO_REFRESHES per stored object however much its URLs
   // differ, so a run of fresh-but-unusable links ends too. The object is the
@@ -305,11 +310,11 @@ export default function EpisodeEditor() {
     }
     videoTried.current.add(src);
     videoRefreshes.current.set(object, used + 1);
-    reloadAll().catch((err) => {
+    rawClips.reload().catch((err) => {
       console.error('[EpisodeEditor] re-reading the footage failed:', err?.message || err);
       setFailedVideo((cur) => ({ ...cur, [src]: true }));
     });
-  }, [reloadAll]);
+  }, [rawClips.reload]);
   const player = usePreviewPlayback({
     duration: model?.duration || 0, playhead, setPlayhead, soundsAt, masterVolume: previewMuted ? 0 : volume,
     // A take's audio_url is a short-lived signed link. reloadAll is the read the

@@ -219,3 +219,50 @@ describe('a dialogue event with no file: which reason the monitor gives', () => 
     expect(mixPlan(moved).dialogue).toEqual([]);
   });
 });
+
+// #4034 PR 2a: a cut-out's url_cutout is a short-lived signed link. When it
+// could not be signed the file is still there, and the monitor must not tell
+// the operator green removal is unfinished -- she would re-key a finished
+// take. Neither sentence claims the stored file was checked.
+describe("a cut-out that exists but has no link: which reason the monitor gives", () => {
+  const unservable = (over = {}) => ({
+    url_raw: 'raw.mp4', url_cutout: null, key_status: 'done',
+    cutout_stored: true, cutout_unavailable: 'BUCKET_NOT_APPROVED', ...over,
+  });
+
+  test('Prime: the note says the cut-out cannot be served, and the original is drawn', () => {
+    const got = primeVideo(unservable(), true, false);
+    expect(got).toEqual({ url: 'raw.mp4', cutout: false, note: "Prime's cutout can't be served right now: she is shown with her background." });
+  });
+
+  test('a performer, named: the same reason', () => {
+    expect(performerVideo(unservable({ performer: 'lala' }), false).note)
+      .toBe("Lala's cutout can't be served right now: she is shown with her background.");
+    expect(performerVideo(unservable({ performer: 'guest', guest_name: 'Maya' }), false).note)
+      .toBe("Maya's cutout can't be served right now: she is shown with her background.");
+  });
+
+  test('every marker this build knows reads the same way', () => {
+    for (const marker of ['BUCKET_NOT_CONFIGURED', 'BUCKET_NOT_APPROVED', 'REFERENCE_NOT_RECOGNISED', 'REFERENCE_MISMATCH']) {
+      expect(primeVideo(unservable({ cutout_unavailable: marker }), true, false).note).toMatch(/can't be served/);
+    }
+  });
+
+  test('a cut-out that is genuinely not there keeps the message it always gave', () => {
+    // No flag at all (the server's own rows, the render manifest's).
+    expect(primeVideo({ url_raw: 'raw.mp4', key_status: 'done' }, true, false).note).toMatch(/cutout isn't ready/);
+    // The flag says the file is NOT stored: not a signing problem.
+    expect(primeVideo(unservable({ cutout_stored: false }), true, false).note).toMatch(/cutout isn't ready/);
+    // Stored, but green removal never finished: not ready is the truth.
+    expect(primeVideo(unservable({ key_status: 'queued' }), true, false).note).toMatch(/cutout isn't ready/);
+    // A marker this build does not know is not read.
+    expect(primeVideo(unservable({ cutout_unavailable: 'SOMETHING_NEW' }), true, false).note).toMatch(/cutout isn't ready/);
+    // A marker with no stored flag is not enough either.
+    expect(performerVideo({ url_raw: 'raw.mp4', key_status: 'done', cutout_unavailable: 'BUCKET_NOT_APPROVED' }, false).note).toMatch(/cutout isn't ready/);
+  });
+
+  test('a link that IS signed still wins, and no note is given', () => {
+    expect(primeVideo(unservable({ url_cutout: 'cut.webm', cutout_unavailable: undefined }), true, false))
+      .toEqual({ url: 'cut.webm', cutout: true, note: null });
+  });
+});

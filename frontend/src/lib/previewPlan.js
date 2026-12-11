@@ -28,6 +28,24 @@ export const dbToLinear = (db) => 10 ** ((Number(db) || 0) / 20);
 export const isSafari = (ua = (typeof navigator !== 'undefined' ? navigator.userAgent : '')) =>
   /safari/i.test(ua) && !/chrome|chromium|crios|fxios|android|edg\//i.test(ua);
 
+// Why a cut-out has no link to draw it with, which is not the same as not
+// having a cut-out (issue #4034). A browser's row carries cutout_stored, the
+// recorded fact that the file exists, and -- when a link for it could not be
+// signed -- a cutout_unavailable marker. Then the original is shown and the
+// note says the cut-out cannot be served, not that green removal is
+// unfinished, which would be untrue and would send the operator to re-key a
+// take that is already done. Only the markers this build knows are read: any
+// other value, or none, keeps the message it always gave. Neither sentence
+// claims the stored file was checked -- nothing in this path reads S3, exactly
+// as for a dialogue take's audio below (Evoni, 2026-12-07).
+const CUTOUT_UNSERVABLE = ['BUCKET_NOT_CONFIGURED', 'BUCKET_NOT_APPROVED', 'REFERENCE_NOT_RECOGNISED', 'REFERENCE_MISMATCH'];
+const unservableCutout = (clip) => clip.key_status === 'done'
+  && clip.cutout_stored === true
+  && CUTOUT_UNSERVABLE.includes(clip.cutout_unavailable);
+const cutoutNote = (clip, who) => (unservableCutout(clip)
+  ? `${who}'s cutout can't be served right now: she is shown with her background.`
+  : `${who}'s cutout isn't ready yet: she is shown with her background.`);
+
 /** Which file shows Prime: her cutout when the edit asks for it and this browser can draw it. */
 export function primeVideo(clip, useCutout, safari) {
   if (!clip) return { url: null, cutout: false, note: null };
@@ -35,7 +53,7 @@ export function primeVideo(clip, useCutout, safari) {
   if (useCutout && clip.url_cutout && safari) {
     return { url: clip.url_raw || null, cutout: false, note: "This browser can't show transparent video: Prime is shown with her background. Use Chrome or Edge." };
   }
-  if (useCutout && !clip.url_cutout) return { url: clip.url_raw || null, cutout: false, note: "Prime's cutout isn't ready yet: she is shown with her background." };
+  if (useCutout && !clip.url_cutout) return { url: clip.url_raw || null, cutout: false, note: cutoutNote(clip, 'Prime') };
   return { url: clip.url_raw || null, cutout: false, note: null };
 }
 
@@ -48,7 +66,7 @@ export function performerVideo(clip, safari) {
   if (clip.url_cutout && clip.key_status === 'done' && !safari) return { url: clip.url_cutout, cutout: true, note: null };
   const who = clip.performer === 'guest' ? (clip.guest_name || 'The guest') : 'Lala';
   if (clip.url_cutout && safari) return { url: clip.url_raw || null, cutout: false, note: `This browser can't show transparent video: ${who} is shown with her background. Use Chrome or Edge.` };
-  return { url: clip.url_raw || null, cutout: false, note: `${who}'s cutout isn't ready yet: she is shown with her background.` };
+  return { url: clip.url_raw || null, cutout: false, note: cutoutNote(clip, who) };
 }
 
 /**
