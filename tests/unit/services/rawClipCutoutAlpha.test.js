@@ -411,6 +411,75 @@ describe('every unexpected sampler failure is an explicit unknown', () => {
   });
 });
 
+
+// These drive real child processes, using node itself as the child so they run
+// on every platform (Evoni, review of 54197085e).
+describe("run()'s stdout cap, which the sampler asks for", () => {
+  const NODE = process.execPath;
+  const write = (n) => ['-e', `process.stdout.write('x'.repeat(${n}))`];
+
+  test('a child that stays under the cap resolves normally', async () => {
+    const r = await media.run(NODE, write(1000), { maxStdoutBytes: 50000, timeoutMs: 20000 });
+    expect(r.stdout.length).toBe(1000);
+  }, 30000);
+
+  test('a child that goes over the cap is STOPPED, and says why', async () => {
+    await expect(media.run(NODE, write(400000), { maxStdoutBytes: 1000, timeoutMs: 20000 }))
+      .rejects.toThrow(/wrote more than the 1000 bytes asked for and was stopped/);
+  }, 30000);
+
+  test('the reason is the cap, not a timeout: those are different faults', async () => {
+    await expect(media.run(NODE, write(400000), { maxStdoutBytes: 1000, timeoutMs: 20000 }))
+      .rejects.not.toThrow(/took too long/);
+  }, 30000);
+
+  test('it is held to the cap, so a huge child cannot be buffered whole', async () => {
+    // 80 MiB offered, 1 KiB allowed. If the cap were checked after collecting,
+    // this test would hold 80 MiB before noticing.
+    const before = process.memoryUsage().heapUsed;
+    await expect(media.run(NODE, write(80 * 1024 * 1024), { maxStdoutBytes: 1024, timeoutMs: 30000 }))
+      .rejects.toThrow(/wrote more than/);
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(40 * 1024 * 1024);
+  }, 40000);
+
+  test('WITHOUT a cap nothing changes, so no other ffmpeg call is affected', async () => {
+    const r = await media.run(NODE, write(400000), { timeoutMs: 20000 });
+    expect(r.stdout.length).toBe(400000);
+  }, 30000);
+
+  test('the cap the sampler asks for is the one its stats enforce', async () => {
+    const seen = [];
+    const runner = (cmd, args, opts) => { seen.push(opts); return Promise.resolve({ stdout: Buffer.alloc(10, 255) }); };
+    await media.inspectCutoutAlpha('/tmp/c.webm', 10, { runner });
+    expect(seen).toHaveLength(clips.ALPHA_SAMPLES);
+    for (const o of seen) expect(o.maxStdoutBytes).toBe(clips.ALPHA_SAMPLE_MAX_BYTES);
+  });
+});
+
+describe('the child onSpawn hands out is the live one, so a kill lands', () => {
+  const NODE = process.execPath;
+
+  test('killing it through onSpawn settles the call promptly', async () => {
+    const t0 = Date.now();
+    const p = media.run(NODE, ['-e', 'setTimeout(() => {}, 60000)'], {
+      timeoutMs: 60000,
+      onSpawn: (child) => setTimeout(() => child.kill('SIGKILL'), 50),
+    });
+    await expect(p).rejects.toThrow();
+    // not waiting out the 60 s timeout
+    expect(Date.now() - t0).toBeLessThan(10000);
+  }, 30000);
+
+  test('the sampler passes onSpawn through on every sample', async () => {
+    const seen = [];
+    const runner = (cmd, args, opts) => { seen.push(opts.onSpawn); return Promise.resolve({ stdout: Buffer.alloc(10, 0) }); };
+    const hook = () => {};
+    await media.inspectCutoutAlpha('/tmp/c.webm', 10, { runner, onSpawn: hook });
+    expect(seen).toHaveLength(clips.ALPHA_SAMPLES);
+    for (const h of seen) expect(h).toBe(hook);
+  });
+});
+
 // ── With the real ffmpeg, where it is installed ─────────────────────────────
 const ffmpegAt = process.env.FFMPEG_PATH || 'ffmpeg';
 const haveFfmpeg = (() => {

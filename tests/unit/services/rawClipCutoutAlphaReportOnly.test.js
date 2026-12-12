@@ -51,6 +51,8 @@ case "$*" in
     if [ "$FAKE_ALPHA" = "fail" ]; then echo "Requested planes not available." >&2; exit 1; fi
     if [ "$FAKE_ALPHA" = "empty" ]; then exit 0; fi
     if [ "$FAKE_ALPHA" = "opaque" ]; then i=0; while [ $i -lt 100 ]; do printf '\\377'; i=$((i+1)); done; exit 0; fi
+    if [ "$FAKE_ALPHA" = "slow" ]; then sleep 5; i=0; while [ $i -lt 100 ]; do printf '\\377'; i=$((i+1)); done; exit 0; fi
+    if [ "$FAKE_ALPHA" = "huge" ]; then head -c 400000 /dev/zero; exit 0; fi
     i=0; while [ $i -lt 30 ]; do printf '\\377'; i=$((i+1)); done
     i=0; while [ $i -lt 70 ]; do printf '\\000'; i=$((i+1)); done
     exit 0 ;;
@@ -124,14 +126,26 @@ printf '184.0' > "$last"
   }
 
   const JOB = { clipId: 'c1', episodeId: 'ep1', s3KeyRaw: 'episodes/ep1/raw-clips/c1/original.mp4', strength: 'medium', durationSeconds: 184 };
-  const run = async () => {
-    expect(media.enqueueKey(db.sequelize, JOB)).toBe(true);
+  const drain = async () => {
     for (let i = 0; i < 9000 && media.activeIds().length; i += 1) {
       // eslint-disable-next-line no-await-in-loop
       await new Promise((r) => setTimeout(r, 10));
     }
     expect(media.activeIds()).toEqual([]);
     return db.state;
+  };
+  const run = async () => {
+    expect(media.enqueueKey(db.sequelize, JOB)).toBe(true);
+    return drain();
+  };
+  const until = async (cond, ms = 15000) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      if (cond()) return true;
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return false;
   };
   const calls = () => {
     const f = path.join(work, 'ffmpeg.log');
@@ -140,6 +154,10 @@ printf '184.0' > "$last"
   const alphaCalls = () => calls().filter((c) => /alphaextract/.test(c));
   const puts = () => sent.filter((c) => c.name === 'PutObjectCommand').map((c) => c.key);
 
+  // Every test below runs a job through to its end. The claim is that the
+  // check changes nothing about an UNINTERRUPTED job; a job that is stopped
+  // mid-check is the subject of its own tests further down, and there the
+  // clip is deliberately NOT stored.
   test('switched OFF: nothing samples the alpha, and the clip is stored', async () => {
     start(undefined);
     const state = await run();
@@ -205,6 +223,66 @@ printf '184.0' > "$last"
     expect(line).toBeTruthy();
     expect(line).not.toMatch(/c1|ep1|alpha-test-bucket|episodes\/|\.webm|http/);
   }, 30000);
+
+
+  test('Stop pressed DURING a sample kills it, and the clip is never stored', async () => {
+    start('report', 'slow'); // each sample would take 5 s
+    expect(media.enqueueKey(db.sequelize, JOB)).toBe(true);
+    expect(await until(() => alphaCalls().length >= 1)).toBe(true);
+    const t0 = Date.now();
+    expect(media.cancelKey('c1')).toBe('running');
+    const state = await drain();
+    const waited = Date.now() - t0;
+
+    // it did not sit out the sample in hand, let alone the 20 s timeout
+    expect(waited).toBeLessThan(4000);
+    // and the stopped job did not go on to store
+    expect(puts()).toHaveLength(0);
+    expect(state.key_status).not.toBe('done');
+    expect(state.s3_key_cutout).toBeNull();
+  }, 40000);
+
+  test('a Stop while sampling is not turned into a verdict about the matte', async () => {
+    start('report', 'slow');
+    expect(media.enqueueKey(db.sequelize, JOB)).toBe(true);
+    expect(await until(() => alphaCalls().length >= 1)).toBe(true);
+    media.cancelKey('c1');
+    await drain();
+    const line = logged.find((l) => /report only/.test(l));
+    // either nothing was reported, or it was reported as a failure - never
+    // as 'valid' or 'invalid', which are claims about the picture
+    if (line) expect(line).toMatch(/unknown/);
+    expect(puts()).toHaveLength(0);
+  }, 40000);
+
+  test('only ONE sample ran before the Stop: it did not work through all six', async () => {
+    start('report', 'slow');
+    expect(media.enqueueKey(db.sequelize, JOB)).toBe(true);
+    expect(await until(() => alphaCalls().length >= 1)).toBe(true);
+    media.cancelKey('c1');
+    await drain();
+    expect(alphaCalls().length).toBe(1);
+  }, 40000);
+
+  test('a sampler that floods stdout is cut off, and the clip still stores', async () => {
+    start('report', 'huge'); // 400 kB offered against a 51,200 byte cap
+    const state = await run();
+    expect(logged.join('\n')).toMatch(/report only.*unknown/);
+    // report-only: the flood is the check's problem, not the clip's
+    expect(state.key_status).toBe('done');
+    expect(puts()).toHaveLength(1);
+    expect(state.key_error).toBeNull();
+  }, 60000);
+
+  test('the flood leaves nothing running behind it', async () => {
+    start('report', 'huge');
+    await run();
+    expect(media.activeIds()).toEqual([]);
+    // every sample was attempted and every one ended; nothing is still open
+    expect(alphaCalls().length).toBeGreaterThanOrEqual(1);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(media.activeIds()).toEqual([]);
+  }, 60000);
 
   test('with the check on, the same S3 commands are sent as with it off', async () => {
     start(undefined);
