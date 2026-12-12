@@ -935,6 +935,120 @@ function cutoutComplete(gotSeconds, expectedSeconds) {
   return Number(gotSeconds) >= Number(expectedSeconds) - Math.max(0.5, Number(expectedSeconds) * 0.01);
 }
 
+/**
+ * Whether a cut-out's alpha looks like a usable cut-out at all (Stage 1,
+ * Evoni, 2026-12-12). Duration alone cannot tell a good cut-out from one the
+ * Strong setting erased: both are the right length.
+ *
+ * Reading the alpha has a trap that is silent, so it is worth stating here.
+ * A cut-out is VP9 with alpha in a WebM; the alpha rides in BlockAdditional,
+ * and ffprobe reports pix_fmt=yuv420p for a perfectly good one, so pix_fmt
+ * and alpha_mode say nothing. Worse, `-vf format=yuva420p,alphaextract` on
+ * the native decoder does not fail: format=yuva420p ADDS an opaque alpha
+ * plane when the decoder gives none, so every cut-out reads back as 100%
+ * solid and nothing is ever rejected. Measured 2026-12-12 on a real cut-out:
+ * native + format=yuva420p gave mean alpha 255.0 (solid 100%, clear 0%);
+ * `-c:v libvpx-vp9 -vf alphaextract` gave mean 41.0 (solid 4.08%, clear
+ * 70.15%). The decoder must be named, which is why cutoutAlphaArgs does.
+ *
+ * Sampling is at a reduced width to bound memory, with flags=neighbor:
+ * interpolation blends 0 and 255 into values that are neither, which moves
+ * the counts. Measured on the same cut-out: full size solid 3.89% / clear
+ * 71.79%, neighbour 3.88% / 71.76%, bilinear 3.24% / 70.84%.
+ */
+const ALPHA_SAMPLES = 6;
+const ALPHA_SAMPLE_WIDTH = 160;
+const ALPHA_CLEAR_AT_MOST = 2;    // a pixel counted as fully see-through
+const ALPHA_SOLID_AT_LEAST = 250; // a pixel counted as fully kept
+/**
+ * EXPERIMENTAL thresholds, not proven universal rules (Evoni, 2026-12-12).
+ * They come from 26 frames of ONE recording, one backdrop, one lighting
+ * setup. The tightest real margins measured were clear 9.50% against the 5%
+ * floor and solid 0.59% against the 0.1% floor, so a tighter close-up or a
+ * paler set could cross them. They are why this runs report-only.
+ */
+const ALPHA_MIN_CLEAR_SHARE = 0.05;
+const ALPHA_MIN_SOLID_SHARE = 0.001;
+const ALPHA_MIN_PASSING_FRAMES = 0.70;
+const ALPHA_REVIEW_SOLID_SHARE = 0.01;
+const ALPHA_SAMPLE_TIMEOUT_MS = 20000;
+const ALPHA_TOTAL_TIMEOUT_MS = 60000;
+
+/** Timestamps spread across a cut-out of `seconds`; none if it has no length. */
+function cutoutAlphaTimes(seconds, samples = ALPHA_SAMPLES) {
+  const d = Number(seconds);
+  const n = Math.max(1, Math.floor(samples));
+  if (!(d > 0)) return [];
+  const out = [];
+  for (let i = 0; i < n; i += 1) out.push(Math.round((d * (i + 0.5)) / n * 1000) / 1000);
+  return out;
+}
+
+/**
+ * ffmpeg arguments: one frame's alpha plane at `at` seconds, as raw grey
+ * bytes on stdout. -c:v libvpx-vp9 names the decoder that can read the
+ * alpha, and comes before -i because it applies to the input.
+ */
+function cutoutAlphaArgs(input, at, { width = ALPHA_SAMPLE_WIDTH } = {}) {
+  return [
+    '-hide_banner', '-v', 'error', '-nostdin',
+    '-ss', String(at),
+    '-c:v', 'libvpx-vp9',
+    '-i', input,
+    '-vf', `alphaextract,scale=${width}:-2:flags=neighbor`,
+    '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1',
+  ];
+}
+
+/** { solid, clear } as shares of one sampled alpha plane; null if it is empty. */
+function alphaFrameStats(buffer) {
+  if (!buffer || typeof buffer.length !== 'number' || buffer.length === 0) return null;
+  let solid = 0;
+  let clear = 0;
+  for (let i = 0; i < buffer.length; i += 1) {
+    const a = buffer[i];
+    if (a >= ALPHA_SOLID_AT_LEAST) solid += 1;
+    else if (a <= ALPHA_CLEAR_AT_MOST) clear += 1;
+  }
+  return { solid: solid / buffer.length, clear: clear / buffer.length, pixels: buffer.length };
+}
+
+/**
+ * A verdict on sampled frames: 'valid', 'invalid', 'review' (it may be a
+ * stretch with nobody in shot) or 'unknown' (the check itself could not be
+ * completed). 'unknown' is never a pass: a decoder that failed, a sample
+ * that came back empty or a run that ran out of time all land there.
+ */
+function cutoutAlphaVerdict(frames, { asked = 0 } = {}) {
+  if (!Array.isArray(frames) || frames.length === 0) {
+    return { verdict: 'unknown', reason: 'no alpha was read' };
+  }
+  if (asked && frames.length < asked) {
+    return { verdict: 'unknown', reason: `only ${frames.length} of ${asked} samples were read` };
+  }
+  const usable = frames.filter((f) => f.clear >= ALPHA_MIN_CLEAR_SHARE && f.solid >= ALPHA_MIN_SOLID_SHARE);
+  const share = usable.length / frames.length;
+  const maxSolid = frames.reduce((m, f) => Math.max(m, f.solid), 0);
+  const maxClear = frames.reduce((m, f) => Math.max(m, f.clear), 0);
+  const pct = (v) => `${(v * 100).toFixed(2)}%`;
+  const detail = { frames: frames.length, passing: usable.length, maxSolid, maxClear };
+  if (share < ALPHA_MIN_PASSING_FRAMES) {
+    let reason;
+    if (maxSolid < ALPHA_MIN_SOLID_SHARE) reason = `nothing was kept anywhere (most solid ${pct(maxSolid)})`;
+    else if (maxClear < ALPHA_MIN_CLEAR_SHARE) reason = `nothing was removed anywhere (most see-through ${pct(maxClear)})`;
+    else reason = `only ${usable.length} of ${frames.length} sampled frames are usable`;
+    return { verdict: 'invalid', reason, detail };
+  }
+  if (maxSolid < ALPHA_REVIEW_SOLID_SHARE) {
+    return { verdict: 'review', reason: `very little kept (most solid ${pct(maxSolid)}); nobody may be in shot`, detail };
+  }
+  return {
+    verdict: 'valid',
+    reason: `${usable.length} of ${frames.length} frames usable, most solid ${pct(maxSolid)}, most see-through ${pct(maxClear)}`,
+    detail,
+  };
+}
+
 // The cut-out's frame rate cap: a 60 fps phone clip is keyed at 30, half the
 // work (Evoni, 2026-10-31: 4481.mp4 ran past the time limit).
 const KEY_MAX_FPS = 30;
@@ -1110,6 +1224,20 @@ module.exports = {
   UPLOAD_EXTRAS, RawClipError, readFields, readBeatMarks, readStrength, readTakeSeconds, readVideoSize, truthy, findEpisode, shapeRow, assertFirstTakeAllowed,
   listClips, getClip, createClip, updateClip, storeTakeExtras, setKeyState, removeClip, CLIP_IN_USE,
   KEY_MB_PER_SECOND, KEY_MIN_BYTES, KEY_MARGIN_BYTES, KEY_UNKNOWN_SECONDS, keyRoomNeeded, cutoutKeyFor, netInputArgs, CutoutIncompleteError, cutoutComplete,
+  ALPHA_SAMPLES,
+  ALPHA_SAMPLE_WIDTH,
+  ALPHA_CLEAR_AT_MOST,
+  ALPHA_SOLID_AT_LEAST,
+  ALPHA_MIN_CLEAR_SHARE,
+  ALPHA_MIN_SOLID_SHARE,
+  ALPHA_MIN_PASSING_FRAMES,
+  ALPHA_REVIEW_SOLID_SHARE,
+  ALPHA_SAMPLE_TIMEOUT_MS,
+  ALPHA_TOTAL_TIMEOUT_MS,
+  cutoutAlphaTimes,
+  cutoutAlphaArgs,
+  alphaFrameStats,
+  cutoutAlphaVerdict,
   KEY_MAX_FPS, pickKeyColor, chromakeyArgs, progressSeconds, progressView, sampleFrameArgs,
   KEY_PACE_MIN_SECONDS, KEY_NO_PROGRESS_SECONDS, KEY_PACE_SHARE, keyPaceVerdict, KeyTooSlowError, thumbnailArgs, probeArgs, readProbe, readFrameRate,
   CLIP_EPISODE_DELETED, storedKeysReferenced,
