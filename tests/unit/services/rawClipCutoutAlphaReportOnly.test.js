@@ -51,7 +51,7 @@ case "$*" in
     if [ "$FAKE_ALPHA" = "fail" ]; then echo "Requested planes not available." >&2; exit 1; fi
     if [ "$FAKE_ALPHA" = "empty" ]; then exit 0; fi
     if [ "$FAKE_ALPHA" = "opaque" ]; then i=0; while [ $i -lt 100 ]; do printf '\\377'; i=$((i+1)); done; exit 0; fi
-    if [ "$FAKE_ALPHA" = "slow" ]; then sleep 5; i=0; while [ $i -lt 100 ]; do printf '\\377'; i=$((i+1)); done; exit 0; fi
+    if [ "$FAKE_ALPHA" = "slow" ]; then exec sleep 5; fi
     if [ "$FAKE_ALPHA" = "huge" ]; then head -c 400000 /dev/zero; exit 0; fi
     i=0; while [ $i -lt 30 ]; do printf '\\377'; i=$((i+1)); done
     i=0; while [ $i -lt 70 ]; do printf '\\000'; i=$((i+1)); done
@@ -236,6 +236,17 @@ printf '184.0' > "$last"
 
     // it did not sit out the sample in hand, let alone the 20 s timeout
     expect(waited).toBeLessThan(4000);
+
+    // Timing alone cannot tell a kill that landed from one that never did:
+    // both end when the sample would have ended. The REASON can. A killed
+    // sample makes ffmpeg fail, so the sampler reports that it could not be
+    // read; a sample left to finish exits cleanly with an empty plane and
+    // reports no alpha instead. So this is the assertion that the existing
+    // cancellation actually reached the running process.
+    const line = logged.find((l) => /report only/.test(l)) || '';
+    expect(line).toMatch(/a sample could not be read/);
+    expect(line).not.toMatch(/came back with no alpha/);
+
     // and the stopped job did not go on to store
     expect(puts()).toHaveLength(0);
     expect(state.key_status).not.toBe('done');
