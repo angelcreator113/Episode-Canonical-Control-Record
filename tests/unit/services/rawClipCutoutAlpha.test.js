@@ -56,7 +56,12 @@ describe('reading the alpha at all (the trap this check exists to avoid)', () =>
   });
 
   test('scaling is nearest-neighbour: interpolation moves the counts it is measuring', () => {
-    expect(args.join(' ')).toMatch(/scale=\d+:-2:flags=neighbor/);
+    expect(args.join(' ')).toMatch(/flags=neighbor/);
+  });
+
+  test('the sampled plane is bounded in BOTH directions, not just width', () => {
+    expect(args.join(' ')).toMatch(/scale=160:320:force_original_aspect_ratio=decrease/);
+    expect(clips.ALPHA_SAMPLE_MAX_BYTES).toBe(160 * 320);
   });
 
   test('it seeks, asks for one frame, and writes to a pipe (no temp file)', () => {
@@ -245,7 +250,9 @@ describe('report-only: it cannot change what happens to media', () => {
 
   test('there is no enforcing path: the verdict is logged and nothing reads it', () => {
     const src = fs.readFileSync(require.resolve('../../../src/services/rawClipMedia'), 'utf8');
-    const call = src.slice(src.indexOf("if (ALPHA_CHECK === 'report')"), src.indexOf("if (ALPHA_CHECK === 'report')") + 600);
+    const at = src.indexOf("if (ALPHA_CHECK === 'report'");
+    expect(at).toBeGreaterThan(-1);
+    const call = src.slice(at, at + 600);
     expect(call).toMatch(/console\.log/);
     expect(call).not.toMatch(/throw|setKeyState|CutoutIncompleteError|return/);
   });
@@ -278,6 +285,129 @@ describe('report-only: it cannot change what happens to media', () => {
     expect(clips.cutoutComplete(0, 184)).toBe(false);
     expect(clips.cutoutComplete(5, 0)).toBe(true);     // unknown original: not checkable
     expect(clips.cutoutComplete(183.6, 184)).toBe(true); // within half a second
+  });
+});
+
+
+describe('the 70% threshold, at six samples', () => {
+  const pass = REAL.fullBody;
+  const fail = REAL.strong;
+  const mix = (good) => [...Array(good).fill(pass), ...Array(6 - good).fill(fail)];
+
+  test('six of six passing', () => expect(verdictOf(mix(6))).toBe('valid'));
+
+  test('FIVE of six passing is 83.3%, over the line', () => {
+    expect(5 / 6).toBeGreaterThanOrEqual(clips.ALPHA_MIN_PASSING_FRAMES);
+    expect(verdictOf(mix(5))).toBe('valid');
+  });
+
+  test('FOUR of six passing is 66.7%, under the line', () => {
+    expect(4 / 6).toBeLessThan(clips.ALPHA_MIN_PASSING_FRAMES);
+    expect(verdictOf(mix(4))).toBe('invalid');
+  });
+
+  test('only the count matters, not where the bad frames fall', () => {
+    // four passing is under the line however the clip is ordered
+    expect(verdictOf([fail, pass, pass, fail, pass, pass])).toBe('invalid');
+    expect(verdictOf([pass, pass, pass, pass, fail, fail])).toBe('invalid');
+    // five passing is over it, however it is ordered
+    expect(verdictOf([fail, pass, pass, pass, pass, pass])).toBe('valid');
+    expect(verdictOf([pass, pass, pass, pass, pass, fail])).toBe('valid');
+  });
+
+  test('three of six and below', () => {
+    expect(verdictOf(mix(3))).toBe('invalid');
+    expect(verdictOf(mix(0))).toBe('invalid');
+  });
+
+  test('the ratio is of SAMPLED frames, so one bad frame weighs more in a short clip', () => {
+    expect(verdictOf([pass, pass, fail])).toBe('invalid');        // 2 of 3 = 66.7%, under
+    expect(verdictOf([pass, pass, pass, fail])).toBe('valid');    // 3 of 4 = 75%, over
+    // which is the argument for sampling a fixed six rather than however few exist
+    expect(clips.cutoutAlphaTimes(1.2)).toHaveLength(clips.ALPHA_SAMPLES);
+  });
+});
+
+describe('what the runtime switch can and cannot do', () => {
+  const src = () => fs.readFileSync(require.resolve('../../../src/services/rawClipMedia'), 'utf8');
+
+  test('unset means off', () => {
+    expect(process.env.CUTOUT_ALPHA_CHECK).toBeUndefined();
+    expect(src()).toMatch(/CUTOUT_ALPHA_CHECK \|\| 'off'/);
+  });
+
+  test("'report' is the ONLY value that does anything: no other mode is compared anywhere", () => {
+    const compares = src().match(/ALPHA_CHECK\s*(===|!==|==|!=)\s*'[^']*'/g) || [];
+    expect(compares.length).toBeGreaterThan(0);
+    for (const c of compares) expect(c).toMatch(/'report'/);
+  });
+
+  test('no enforcing value exists to be set by accident', () => {
+    expect(src()).not.toMatch(/ALPHA_CHECK[^\n]*(enforce|strict|block|reject|fail)/i);
+  });
+
+  test('the value is lower-cased and string-coerced, so stray casing cannot surprise', () => {
+    expect(src()).toMatch(/String\(process\.env\.CUTOUT_ALPHA_CHECK \|\| 'off'\)\.toLowerCase\(\)/);
+  });
+});
+
+describe('every unexpected sampler failure is an explicit unknown', () => {
+  const bad = async (runner) => (await media.inspectCutoutAlpha('/tmp/c.webm', 10, { runner })).verdict;
+
+  test('the runner rejects with something that is not an Error', async () => {
+    expect(await bad(() => Promise.reject('just a string'))).toBe('unknown');
+  });
+
+  test('the runner throws synchronously', async () => {
+    expect(await bad(() => { throw new Error('boom'); })).toBe('unknown');
+  });
+
+  test('the runner resolves with nothing at all', async () => {
+    expect(await bad(() => Promise.resolve(undefined))).toBe('unknown');
+  });
+
+  test('the runner resolves without a stdout', async () => {
+    expect(await bad(() => Promise.resolve({}))).toBe('unknown');
+  });
+
+  test('a sample that is not a Buffer is a failure, never a judgement', async () => {
+    // A string has .length, and its characters compare false against numbers,
+    // so counting it would quietly read as "invalid" rather than "unknown".
+    expect(clips.alphaFrameStats('\u00ff\u00ff\u00ff')).toBeNull();
+    expect(await bad(() => Promise.resolve({ stdout: '\u00ff\u00ff\u00ff' }))).toBe('unknown');
+  });
+
+  test('a sample larger than the cap is a failure, not read into a judgement', async () => {
+    const huge = Buffer.alloc(clips.ALPHA_SAMPLE_MAX_BYTES + 1, 255);
+    expect(clips.alphaFrameStats(huge)).toBeNull();
+    expect(await bad(() => Promise.resolve({ stdout: huge }))).toBe('unknown');
+  });
+
+  test('a sample exactly at the cap is still read', () => {
+    expect(clips.alphaFrameStats(Buffer.alloc(clips.ALPHA_SAMPLE_MAX_BYTES, 0))).not.toBeNull();
+  });
+
+  test('the job being stopped ends the check at the next sample', async () => {
+    let n = 0;
+    const runner = () => { n += 1; return Promise.resolve({ stdout: Buffer.alloc(100, 255) }); };
+    const r = await media.inspectCutoutAlpha('/tmp/c.webm', 10, { runner, shouldStop: () => n >= 2 });
+    expect(r.verdict).toBe('unknown');
+    expect(r.reason).toMatch(/stopped/);
+    expect(n).toBe(2); // it did not run the remaining four
+  });
+
+  test('a stop that is already asked for means no sample is taken at all', async () => {
+    let n = 0;
+    const runner = () => { n += 1; return Promise.resolve({ stdout: Buffer.alloc(100, 0) }); };
+    const r = await media.inspectCutoutAlpha('/tmp/c.webm', 10, { runner, shouldStop: () => true });
+    expect(r.verdict).toBe('unknown');
+    expect(n).toBe(0);
+  });
+
+  test('the call site skips the check outright when the job is already stopped', () => {
+    const src = fs.readFileSync(require.resolve('../../../src/services/rawClipMedia'), 'utf8');
+    expect(src).toMatch(/ALPHA_CHECK === 'report' && !controls\.cancelled/);
+    expect(src).toMatch(/shouldStop: \(\) => controls\.cancelled/);
   });
 });
 

@@ -958,6 +958,9 @@ function cutoutComplete(gotSeconds, expectedSeconds) {
  */
 const ALPHA_SAMPLES = 6;
 const ALPHA_SAMPLE_WIDTH = 160;
+const ALPHA_SAMPLE_HEIGHT = 320;
+/** The most one sampled plane can be, so the pipe cannot grow without bound. */
+const ALPHA_SAMPLE_MAX_BYTES = ALPHA_SAMPLE_WIDTH * ALPHA_SAMPLE_HEIGHT;
 const ALPHA_CLEAR_AT_MOST = 2;    // a pixel counted as fully see-through
 const ALPHA_SOLID_AT_LEAST = 250; // a pixel counted as fully kept
 /**
@@ -989,20 +992,24 @@ function cutoutAlphaTimes(seconds, samples = ALPHA_SAMPLES) {
  * bytes on stdout. -c:v libvpx-vp9 names the decoder that can read the
  * alpha, and comes before -i because it applies to the input.
  */
-function cutoutAlphaArgs(input, at, { width = ALPHA_SAMPLE_WIDTH } = {}) {
+function cutoutAlphaArgs(input, at, { width = ALPHA_SAMPLE_WIDTH, height = ALPHA_SAMPLE_HEIGHT } = {}) {
   return [
     '-hide_banner', '-v', 'error', '-nostdin',
     '-ss', String(at),
     '-c:v', 'libvpx-vp9',
     '-i', input,
-    '-vf', `alphaextract,scale=${width}:-2:flags=neighbor`,
+    // The box bounds BOTH sides: scale=W:-2 alone bounds only the width, so a
+    // very tall frame would still come back as megabytes on a pipe that is
+    // read into memory whole.
+    '-vf', `alphaextract,scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=neighbor`,
     '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1',
   ];
 }
 
 /** { solid, clear } as shares of one sampled alpha plane; null if it is empty. */
 function alphaFrameStats(buffer) {
-  if (!buffer || typeof buffer.length !== 'number' || buffer.length === 0) return null;
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) return null;
+  if (buffer.length > ALPHA_SAMPLE_MAX_BYTES) return null;
   let solid = 0;
   let clear = 0;
   for (let i = 0; i < buffer.length; i += 1) {
@@ -1226,6 +1233,8 @@ module.exports = {
   KEY_MB_PER_SECOND, KEY_MIN_BYTES, KEY_MARGIN_BYTES, KEY_UNKNOWN_SECONDS, keyRoomNeeded, cutoutKeyFor, netInputArgs, CutoutIncompleteError, cutoutComplete,
   ALPHA_SAMPLES,
   ALPHA_SAMPLE_WIDTH,
+  ALPHA_SAMPLE_HEIGHT,
+  ALPHA_SAMPLE_MAX_BYTES,
   ALPHA_CLEAR_AT_MOST,
   ALPHA_SOLID_AT_LEAST,
   ALPHA_MIN_CLEAR_SHARE,

@@ -233,12 +233,15 @@ function toolError(err, tool) {
  * that went wrong is ever reported as a pass - a failed decode, an empty
  * sample or a deadline all come back 'unknown'.
  */
-async function inspectCutoutAlpha(file, seconds, { runner = run, now = Date.now } = {}) {
+async function inspectCutoutAlpha(file, seconds, { runner = run, now = Date.now, shouldStop = null } = {}) {
   const times = clips.cutoutAlphaTimes(seconds);
   if (!times.length) return { verdict: 'unknown', reason: 'the cut-out has no readable length' };
   const until = now() + clips.ALPHA_TOTAL_TIMEOUT_MS;
   const frames = [];
   for (const at of times) {
+    // Stop is the operator waiting: between samples is the first chance to
+    // notice, and without this the wait for it grows by the whole deadline.
+    if (shouldStop && shouldStop()) return { verdict: 'unknown', reason: 'the job was stopped' };
     const left = until - now();
     if (left <= 0) return { verdict: 'unknown', reason: 'the check ran out of time' };
     let out;
@@ -621,9 +624,9 @@ async function keyClip({ sequelize, clipId, episodeId, s3KeyRaw, strength, local
     }
     // Report only: the verdict is logged and nothing acts on it. No clip id,
     // key, path or link goes into the line (Evoni, 2026-12-12).
-    if (ALPHA_CHECK === 'report') {
+    if (ALPHA_CHECK === 'report' && !controls.cancelled) {
       try {
-        const look = await inspectCutoutAlpha(output, got);
+        const look = await inspectCutoutAlpha(output, got, { shouldStop: () => controls.cancelled });
         console.log(`[rawClips] cut-out alpha check (report only, nothing acted on): ${look.verdict} - ${look.reason}`);
       } catch (err) {
         console.error('[rawClips] the cut-out alpha check could not run:', err && err.name);
