@@ -856,12 +856,98 @@ async function removeClip(sequelize, episodeId, clipId) {
 const STRENGTH_SIMILARITY = Object.freeze({ low: 0.1, medium: 0.16, high: 0.24 });
 const DEFAULT_KEY_COLOR = '0x00B140'; // chroma-key green
 
+// ffmpeg's chromakey compares each pixel's chroma with the key colour's:
+//   diff  = sqrt((du^2 + dv^2) / (2 * 255^2))
+//   alpha = clamp((diff - similarity) / blend, 0, 1)
+// So a key colour whose OWN chroma sits close to neutral keys out neutral
+// pixels - white clothing, skin, a grey floor - and erases the performer. A
+// sampled colour can land there, because sampleFrameArgs averages a frame
+// squashed to 16x16 and averaging desaturates (Stage 2, 2026-12-13).
+const KEY_BLEND = 0.08; // the blend chromakeyArgs passes; named so the two cannot drift
+// ffmpeg converts the key colour with limited-range chroma, so the distances it
+// compares are 224/255 of the full-range BT.601 ones. Measured against ffmpeg
+// 4.4.2 by keying a neutral patch and finding where it flips, this model is
+// within 0.013 on five colours: 0x00B140 model 0.244 / measured 0.232,
+// 0x65A86F 0.0938 / 0.094, 0x3BB143 0.167 / 0.170, 0x00FF00 0.367 / 0.378,
+// 0x2E8B57 0.129 / 0.120.
+const CHROMA_LIMITED_RANGE = 224 / 255;
+// A sampled colour is used only if a perfectly neutral pixel would nominally
+// keep half its opacity: diff - similarity >= blend / 2. Anchored by
+// measurement, not picked: at similarity 0.16 the proven-good 0x00B140
+// (distance 0.244) leaves a neutral patch 88% opaque and passes, while
+// 0x65A86F (0.0938), the colour that erased the performer, measures alpha 0 at
+// every strength and fails. The bound sits between the two.
+//
+// Two limits of that bound, both measured, neither of them something this
+// code can promise:
+//
+// 1. The model is accurate to about 0.013, so a colour accepted right at the
+//    bar can in truth sit a little below it. The margin is 0.04, so the worst
+//    case the model allows still leaves a neutral pixel about a third opaque,
+//    not half.
+// 2. THE FALLBACK IS NOT HELD TO THIS BAR. DEFAULT_KEY_COLOR is the colour the
+//    pipeline has always used, not one this check endorses, and at Strong it
+//    does not clear the bar either (0.244 against 0.24 + 0.04). Measured on a
+//    neutral patch at blend 0.08, 0x00B140 gives alpha 254 at Gentle and 223
+//    at Normal but 0 at Strong; and on the fixture that failed, Strong keyed
+//    on 0x00B140 is still invalid - nothing was kept anywhere (solid 0.00%,
+//    clear 98.30%), just as Strong keyed on 0x65A86F was.
+//
+// So this guard removes one way a cut-out is destroyed - a washed-out sample
+// at Gentle or Normal - and does NOT make Strong safe. Strong is aggressive
+// by design; whether it should stay that way is a decision about the product,
+// not one to settle by moving this number (Stage 2A, 2026-12-13).
+const KEY_SAFETY_MARGIN = KEY_BLEND / 2;
+
+/** The similarity chromakey uses for a strength; the one place that mapping lives. */
+function similarityFor(strength) {
+  return STRENGTH_SIMILARITY[strength] ?? STRENGTH_SIMILARITY.medium;
+}
+
+/**
+ * How far a key colour's own chroma sits from neutral, in the units ffmpeg's
+ * chromakey compares against `similarity`. Returns 0 for anything unreadable,
+ * so an unreadable colour is never treated as safe.
+ */
+function keyChromaDistance(color) {
+  if (!/^0x[0-9a-f]{6}$/i.test(String(color))) return 0;
+  const n = Number.parseInt(String(color).slice(2), 16);
+  const red = (n >> 16) & 255;
+  const green = (n >> 8) & 255;
+  const blue = n & 255;
+  const y = 0.299 * red + 0.587 * green + 0.114 * blue;
+  const u = 0.492 * (blue - y) * CHROMA_LIMITED_RANGE;
+  const v = 0.877 * (red - y) * CHROMA_LIMITED_RANGE;
+  return Math.sqrt((u * u + v * v) / (2 * 255 * 255));
+}
+
+/**
+ * Whether `color` clears the safety bound at `similarity`. Nominally that
+ * means a neutral pixel keeps half its opacity, but see KEY_SAFETY_MARGIN
+ * for the two things this does not promise: the model's ~0.013 error, and
+ * that DEFAULT_KEY_COLOR - the fallback - is not held to this bound and does
+ * not clear it at Strong.
+ */
+function keyColorIsSafe(color, similarity) {
+  const bar = Number(similarity);
+  if (!Number.isFinite(bar)) return false;
+  return keyChromaDistance(color) >= bar + KEY_SAFETY_MARGIN;
+}
+
 /**
  * The key colour from a small RGB frame (rgb24, size x size): the average of
  * the green-dominant pixels on the frame's edge, where the screen is.
- * Falls back to chroma-key green when the edge is not green.
+ * Falls back to chroma-key green when the edge is not green, and - when the
+ * caller passes the similarity it will key at - when the average is too close
+ * to neutral to key safely (keyColorIsSafe).
  */
-function pickKeyColor(rgb, size = 16) {
+function pickKeyColor(rgb, sizeOrOptions = 16) {
+  // A caller that is about to key passes { similarity } so the safety guard
+  // below can account for the strength in use; a caller that only wants the
+  // sampled average passes a size, or nothing, and gets it unguarded.
+  const opts = typeof sizeOrOptions === 'number' ? { size: sizeOrOptions } : (sizeOrOptions || {});
+  const size = opts.size ?? 16;
+  const similarity = opts.similarity ?? null;
   if (!rgb || rgb.length < size * size * 3) return DEFAULT_KEY_COLOR;
   let r = 0; let g = 0; let b = 0; let n = 0;
   for (let y = 0; y < size; y += 1) {
@@ -875,7 +961,14 @@ function pickKeyColor(rgb, size = 16) {
   // Under a quarter of the edge green: not a green-screen frame to sample.
   if (n < (size * 4 - 4) / 4) return DEFAULT_KEY_COLOR;
   const hex = (v) => Math.round(v / n).toString(16).padStart(2, '0').toUpperCase();
-  return `0x${hex(r)}${hex(g)}${hex(b)}`;
+  const picked = `0x${hex(r)}${hex(g)}${hex(b)}`;
+  // A washed-out sample keys out the performer, so it is refused and the
+  // known chroma-key green is used instead. Deterministic: same frame and
+  // same strength always give the same answer. The fallback is the pipeline's
+  // established colour, returned whether or not it would itself clear the bar -
+  // at Strong it does not. See KEY_SAFETY_MARGIN.
+  if (similarity != null && !keyColorIsSafe(picked, similarity)) return DEFAULT_KEY_COLOR;
+  return picked;
 }
 
 /**
@@ -1071,11 +1164,11 @@ const KEY_MAX_FPS = 30;
  * output, alpha kept. The files are about 1.9x larger.
  */
 function chromakeyArgs(input, output, { color = DEFAULT_KEY_COLOR, strength = 'medium', sourceFps = null } = {}) {
-  const similarity = STRENGTH_SIMILARITY[strength] ?? STRENGTH_SIMILARITY.medium;
+  const similarity = similarityFor(strength);
   const filter = [
     "scale='if(gte(iw,ih),min(1920,iw),-2)':'if(gte(iw,ih),-2,min(1920,ih))'",
     ...(Number(sourceFps) > KEY_MAX_FPS + 0.5 ? [`fps=${KEY_MAX_FPS}`] : []),
-    `chromakey=color=${color}:similarity=${similarity}:blend=0.08`,
+    `chromakey=color=${color}:similarity=${similarity}:blend=${KEY_BLEND}`,
     'despill=type=green',
     'format=yuva420p',
   ].join(',');
@@ -1248,6 +1341,7 @@ module.exports = {
   alphaFrameStats,
   cutoutAlphaVerdict,
   KEY_MAX_FPS, pickKeyColor, chromakeyArgs, progressSeconds, progressView, sampleFrameArgs,
+  KEY_BLEND, KEY_SAFETY_MARGIN, CHROMA_LIMITED_RANGE, similarityFor, keyChromaDistance, keyColorIsSafe,
   KEY_PACE_MIN_SECONDS, KEY_NO_PROGRESS_SECONDS, KEY_PACE_SHARE, keyPaceVerdict, KeyTooSlowError, thumbnailArgs, probeArgs, readProbe, readFrameRate,
   CLIP_EPISODE_DELETED, storedKeysReferenced,
 };
