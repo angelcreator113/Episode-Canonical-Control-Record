@@ -871,12 +871,32 @@ const KEY_BLEND = 0.08; // the blend chromakeyArgs passes; named so the two cann
 // 0x65A86F 0.0938 / 0.094, 0x3BB143 0.167 / 0.170, 0x00FF00 0.367 / 0.378,
 // 0x2E8B57 0.129 / 0.120.
 const CHROMA_LIMITED_RANGE = 224 / 255;
-// A sampled colour is used only if a perfectly neutral pixel would keep at
-// least half its opacity: diff - similarity >= blend / 2. Anchored by
+// A sampled colour is used only if a perfectly neutral pixel would nominally
+// keep half its opacity: diff - similarity >= blend / 2. Anchored by
 // measurement, not picked: at similarity 0.16 the proven-good 0x00B140
 // (distance 0.244) leaves a neutral patch 88% opaque and passes, while
 // 0x65A86F (0.0938), the colour that erased the performer, measures alpha 0 at
 // every strength and fails. The bound sits between the two.
+//
+// Two limits of that bound, both measured, neither of them something this
+// code can promise:
+//
+// 1. The model is accurate to about 0.013, so a colour accepted right at the
+//    bar can in truth sit a little below it. The margin is 0.04, so the worst
+//    case the model allows still leaves a neutral pixel about a third opaque,
+//    not half.
+// 2. THE FALLBACK IS NOT HELD TO THIS BAR. DEFAULT_KEY_COLOR is the colour the
+//    pipeline has always used, not one this check endorses, and at Strong it
+//    does not clear the bar either (0.244 against 0.24 + 0.04). Measured on a
+//    neutral patch at blend 0.08, 0x00B140 gives alpha 254 at Gentle and 223
+//    at Normal but 0 at Strong; and on the fixture that failed, Strong keyed
+//    on 0x00B140 is still invalid - nothing was kept anywhere (solid 0.00%,
+//    clear 98.30%), just as Strong keyed on 0x65A86F was.
+//
+// So this guard removes one way a cut-out is destroyed - a washed-out sample
+// at Gentle or Normal - and does NOT make Strong safe. Strong is aggressive
+// by design; whether it should stay that way is a decision about the product,
+// not one to settle by moving this number (Stage 2A, 2026-12-13).
 const KEY_SAFETY_MARGIN = KEY_BLEND / 2;
 
 /** The similarity chromakey uses for a strength; the one place that mapping lives. */
@@ -938,7 +958,9 @@ function pickKeyColor(rgb, sizeOrOptions = 16) {
   const picked = `0x${hex(r)}${hex(g)}${hex(b)}`;
   // A washed-out sample keys out the performer, so it is refused and the
   // known chroma-key green is used instead. Deterministic: same frame and
-  // same strength always give the same answer.
+  // same strength always give the same answer. The fallback is the pipeline's
+  // established colour, returned whether or not it would itself clear the bar -
+  // at Strong it does not. See KEY_SAFETY_MARGIN.
   if (similarity != null && !keyColorIsSafe(picked, similarity)) return DEFAULT_KEY_COLOR;
   return picked;
 }

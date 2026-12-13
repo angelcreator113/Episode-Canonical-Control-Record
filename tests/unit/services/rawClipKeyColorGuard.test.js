@@ -191,3 +191,48 @@ describe('nothing else moved', () => {
     expect(clips.ALPHA_MIN_PASSING_FRAMES).toBe(0.7);
   });
 });
+
+describe('what the guard does NOT promise at Strong', () => {
+  // Measured on a neutral patch (0x808080) at blend 0.08, ffmpeg 4.4.2:
+  //   0x00B140  Gentle alpha 254   Normal alpha 223   Strong alpha 0
+  //   0x65A86F  Gentle alpha   0   Normal alpha   0   Strong alpha 0
+  // and on the fixture that failed, Strong keyed on 0x00B140 is still
+  // "invalid - nothing was kept anywhere" (solid 0.00%, clear 98.30%).
+
+  test('the fallback is NOT held to the bar, and at Strong it does not clear it', () => {
+    expect(clips.keyColorIsSafe(clips.DEFAULT_KEY_COLOR, clips.similarityFor('high'))).toBe(false);
+    // ...yet it is still what pickKeyColor returns, because it is the colour the
+    // pipeline has always used and there is no third option to reach for.
+    expect(clips.pickKeyColor(frame(rgbOf('0x65A86F')), { similarity: clips.similarityFor('high') }))
+      .toBe(clips.DEFAULT_KEY_COLOR);
+  });
+
+  test('at Strong neither the sampled colour nor the fallback satisfies the requirement', () => {
+    const atHigh = clips.similarityFor('high');
+    expect(clips.keyColorIsSafe('0x65A86F', atHigh)).toBe(false);
+    expect(clips.keyColorIsSafe(clips.DEFAULT_KEY_COLOR, atHigh)).toBe(false);
+  });
+
+  test('the fallback IS decisively safer at Gentle and Normal, where this guard earns its keep', () => {
+    for (const strength of ['low', 'medium']) {
+      const similarity = clips.similarityFor(strength);
+      expect(clips.keyColorIsSafe(clips.DEFAULT_KEY_COLOR, similarity)).toBe(true);
+      expect(clips.keyColorIsSafe('0x65A86F', similarity)).toBe(false);
+      expect(clips.keyChromaDistance(clips.DEFAULT_KEY_COLOR))
+        .toBeGreaterThan(clips.keyChromaDistance('0x65A86F'));
+    }
+  });
+
+  test('the fallback is never closer to neutral than the sample it replaced', () => {
+    // If this ever failed, the guard would be swapping a colour for a worse one.
+    for (const color of Object.keys(MEASURED)) {
+      for (const strength of clips.KEY_STRENGTHS) {
+        const similarity = clips.similarityFor(strength);
+        if (clips.keyColorIsSafe(color, similarity)) continue;
+        if (color === clips.DEFAULT_KEY_COLOR) continue;
+        expect(clips.keyChromaDistance(clips.DEFAULT_KEY_COLOR))
+          .toBeGreaterThan(clips.keyChromaDistance(color));
+      }
+    }
+  });
+});
