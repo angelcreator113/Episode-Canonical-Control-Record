@@ -110,14 +110,44 @@ clear 100.00%, max 0, every frame.
 | face | 142.6, 123.8, 98.9 | 140.6, 117.9, 97.0 |
 | white pyjama | 235.0, 234.2, 233.7 | 233.5, 231.4, 232.7 |
 
-No tint, no wash-out. A raised-hand sample appeared desaturated but the sampling box was
-mostly backdrop, so that measurement is confounded — **do not cite it**.
+**What this table does and does not say.** It was taken with `format=rgb24`, which
+discards the alpha plane, so it measures only the *colour* the cut-out carries where it
+carries any. It shows no tint and no wash-out in the colour channels — true, and still
+true. It says nothing whatever about **opacity**, and during Stage 2A I read it as though
+it did. See the correction under Visual findings.
+
+A raised-hand sample appeared desaturated but the sampling box was mostly backdrop, so
+that measurement is confounded — **do not cite it**.
 
 ## Visual findings (confirmed by looking, not inferred from statistics)
 
-Good: face and skin intact, no holes, no green cast; all five fingers on both hands with
-the gaps between them keyed through; curls keep individual strand detail with a soft
-falloff; white pyjamas opaque and colour-true; nothing missing.
+Good, and unchallenged since: face and skin intact, no holes, no green cast; all five
+fingers on both hands with the gaps between them keyed through; curls keep individual
+strand detail with a soft falloff; nothing missing.
+
+### Correction — the garment was NOT opaque (Stage 2B, 2026-12-13)
+
+Stage 2A recorded the white pyjamas as "opaque and colour-true". **The first half of
+that was wrong.** The controlled C5 comparison measured the same garment region on the
+same frame and found the baseline at **mean alpha 228.9 with only 7.07% of pixels fully
+opaque** — 92.93% of it partial, passing roughly a tenth of whatever sits behind it.
+Over magenta the pyjamas visibly read **pink**: that was background bleeding through, not
+the garment's own pink bow print as Stage 2A concluded.
+
+Two things produced the wrong reading, and both are worth avoiding again:
+
+- The judgement came from a composite over **blue**, where a 10% bleed into white is
+  nearly invisible. Magenta exposes it immediately. **Check a pale garment against a
+  saturated background, not a muted one.**
+- The colour-fidelity table above was taken with alpha discarded, so "no tint" was a
+  statement about colour that I extended to opacity, which it could not support.
+
+Under C5 (`KEY_BLEND` 0.0636) the same region measures **mean alpha 255.0, 100.00% fully
+opaque**, and the garment reads white over magenta — while the curls, strand detail,
+finger separation and face recorded above are preserved unchanged.
+
+Every measurement in this file stands as recorded; it is the Stage 2A *interpretation* of
+the garment that is corrected here.
 
 Defect: **backdrop fold ghosting in the lower third** — a faint veil at roughly 6%
 opacity tracing the fold creases, with *zero* fully-opaque pixels. Visible against flat
