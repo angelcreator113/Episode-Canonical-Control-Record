@@ -371,7 +371,9 @@ describe('green removal pieces', () => {
   test('chromakeyArgs keys the colour at the strength, despills, and writes VP9 with alpha and Opus audio', () => {
     const args = clips.chromakeyArgs('in.mp4', 'out.webm', { color: '0x3BB143', strength: 'high' });
     const vf = args[args.indexOf('-vf') + 1];
-    expect(vf).toContain(`chromakey=color=0x3BB143:similarity=${clips.STRENGTH_SIMILARITY.high}:blend=0.08`);
+    // Blend read from the constant, not written down, so C5-style changes to
+    // KEY_BLEND cannot leave this expectation quietly asserting the old value.
+    expect(vf).toContain(`chromakey=color=0x3BB143:similarity=${clips.STRENGTH_SIMILARITY.high}:blend=${clips.KEY_BLEND}`);
     expect(vf).toContain('despill=type=green');
     expect(vf).toContain('min(1920,iw)');
     expect(args).toEqual(expect.arrayContaining(['-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-c:a', 'libopus']));
