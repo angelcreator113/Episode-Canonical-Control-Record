@@ -921,7 +921,13 @@ function keyChromaDistance(color) {
   return Math.sqrt((u * u + v * v) / (2 * 255 * 255));
 }
 
-/** Whether keying on `color` at `similarity` leaves a neutral pixel at least half opaque. */
+/**
+ * Whether `color` clears the safety bound at `similarity`. Nominally that
+ * means a neutral pixel keeps half its opacity, but see KEY_SAFETY_MARGIN
+ * for the two things this does not promise: the model's ~0.013 error, and
+ * that DEFAULT_KEY_COLOR - the fallback - is not held to this bound and does
+ * not clear it at Strong.
+ */
 function keyColorIsSafe(color, similarity) {
   const bar = Number(similarity);
   if (!Number.isFinite(bar)) return false;
