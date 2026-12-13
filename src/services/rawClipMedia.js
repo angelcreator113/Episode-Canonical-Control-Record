@@ -40,6 +40,15 @@ const { KeyNoRoomError, friendlyKeyError } = require('./rawClipErrors');
 
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
 const FFPROBE = process.env.FFPROBE_PATH || 'ffprobe';
+/**
+ * The cut-out alpha check (Stage 1, Evoni, 2026-12-12). 'report' samples the
+ * finished cut-out's alpha and writes the verdict to the log; it never
+ * changes what is accepted or stored. Off unless asked for, so a deploy that
+ * carries this code behaves exactly as before until it is switched on, and
+ * switching it back off is the whole rollback. There is deliberately no
+ * enforcing mode: that needs its own approval.
+ */
+const ALPHA_CHECK = String(process.env.CUTOUT_ALPHA_CHECK || 'off').toLowerCase();
 const { ASSET_BUCKET: BUCKET, requireAssetBucket, isApprovedBucket, UNAPPROVED_BUCKET_MESSAGE } = require('./assetBucket');
 const REGION = process.env.AWS_REGION || 'us-east-1';
 // Four hours (was two until 2026-10-31, when 4481.mp4, 3:04 of 4K, ran past
@@ -217,7 +226,45 @@ function toolError(err, tool) {
  * instead of being kept (ffmpeg's -progress output). onSpawn: given the
  * child process once it starts (so a job can be stopped).
  */
-function run(cmd, args, { low = false, timeoutMs = 10 * 60 * 1000, onLine = null, onSpawn = null } = {}) {
+/**
+ * Sample a finished cut-out's alpha and judge it. Bounded: a fixed number of
+ * samples, each a single frame at a reduced width, a timeout on each and a
+ * deadline over all of them. Nothing here throws into the job, and nothing
+ * that went wrong is ever reported as a pass - a failed decode, an empty
+ * sample or a deadline all come back 'unknown'.
+ */
+async function inspectCutoutAlpha(file, seconds, { runner = run, now = Date.now, shouldStop = null, onSpawn = null } = {}) {
+  const times = clips.cutoutAlphaTimes(seconds);
+  if (!times.length) return { verdict: 'unknown', reason: 'the cut-out has no readable length' };
+  const until = now() + clips.ALPHA_TOTAL_TIMEOUT_MS;
+  const frames = [];
+  for (const at of times) {
+    // Stop is the operator waiting: between samples is the first chance to
+    // notice, and without this the wait for it grows by the whole deadline.
+    if (shouldStop && shouldStop()) return { verdict: 'unknown', reason: 'the job was stopped' };
+    const left = until - now();
+    if (left <= 0) return { verdict: 'unknown', reason: 'the check ran out of time' };
+    let out;
+    try {
+      out = await runner(FFMPEG, clips.cutoutAlphaArgs(file, at), {
+        low: true,
+        timeoutMs: Math.min(clips.ALPHA_SAMPLE_TIMEOUT_MS, left),
+        maxStdoutBytes: clips.ALPHA_SAMPLE_MAX_BYTES,
+        onSpawn,
+      });
+    } catch (err) {
+      // ffmpeg's own words can carry the file path, so they are not repeated.
+      console.error('[rawClips] a cut-out alpha sample could not be read:', err && err.name);
+      return { verdict: 'unknown', reason: 'a sample could not be read' };
+    }
+    const stats = clips.alphaFrameStats(out && out.stdout);
+    if (!stats) return { verdict: 'unknown', reason: 'a sample came back with no alpha' };
+    frames.push(stats);
+  }
+  return clips.cutoutAlphaVerdict(frames, { asked: times.length });
+}
+
+function run(cmd, args, { low = false, timeoutMs = 10 * 60 * 1000, onLine = null, onSpawn = null, maxStdoutBytes = 0 } = {}) {
   return new Promise((resolve, reject) => {
     let child;
     try {
@@ -233,6 +280,8 @@ function run(cmd, args, { low = false, timeoutMs = 10 * 60 * 1000, onLine = null
       }
     }
     const out = [];
+    let outBytes = 0;
+    let overran = false;
     let err = '';
     let partial = '';
     const emit = (line) => {
@@ -241,7 +290,19 @@ function run(cmd, args, { low = false, timeoutMs = 10 * 60 * 1000, onLine = null
       }
     };
     child.stdout.on('data', (d) => {
-      if (!onLine) { out.push(d); return; }
+      if (!onLine) {
+        // Collected output is held in memory whole, so a caller that asks for
+        // a cap gets the process stopped at the cap rather than after it.
+        if (maxStdoutBytes) {
+          outBytes += d.length;
+          if (outBytes > maxStdoutBytes) {
+            if (!overran) { overran = true; child.kill('SIGKILL'); }
+            return;
+          }
+        }
+        out.push(d);
+        return;
+      }
       const lines = (partial + d.toString()).split('\n');
       partial = lines.pop();
       lines.forEach(emit);
@@ -252,6 +313,12 @@ function run(cmd, args, { low = false, timeoutMs = 10 * 60 * 1000, onLine = null
     child.on('close', (code, signal) => {
       clearTimeout(timer);
       if (onLine && partial) emit(partial);
+      // Checked before the exit code: the cap is why this one was killed, and
+      // 'took too long' would be the wrong reason to report.
+      if (overran) {
+        reject(new Error(`${path.basename(cmd)} failed: wrote more than the ${maxStdoutBytes} bytes asked for and was stopped`));
+        return;
+      }
       if (code === 0) resolve({ stdout: Buffer.concat(out), stderr: err });
       else {
         const why = signal === 'SIGKILL' ? 'took too long and was stopped' : (err.trim().split('\n').slice(-3).join(' ') || `exit ${code}`);
@@ -577,6 +644,31 @@ async function keyClip({ sequelize, clipId, episodeId, s3KeyRaw, strength, local
     if (!clips.cutoutComplete(got, expected)) {
       throw new clips.CutoutIncompleteError(`the cut-out is ${got ?? 'of unknown length'} s, the original ${expected} s`);
     }
+    // Report only: the verdict is logged and nothing acts on it. No clip id,
+    // key, path or link goes into the line (Evoni, 2026-12-12).
+    if (ALPHA_CHECK === 'report' && !controls.cancelled) {
+      try {
+        const look = await inspectCutoutAlpha(output, got, {
+          shouldStop: () => controls.cancelled,
+          // Registered the same way the keying ffmpeg is, so cancelKey can
+          // stop the sampler WHILE it runs. Checking between samples alone
+          // would leave a Stop waiting out the sample in hand.
+          onSpawn: (child) => {
+            controls.child = child;
+            if (controls.cancelled) child.kill('SIGTERM');
+          },
+        });
+        console.log(`[rawClips] cut-out alpha check (report only, nothing acted on): ${look.verdict} - ${look.reason}`);
+      } catch (err) {
+        console.error('[rawClips] the cut-out alpha check could not run:', err && err.name);
+      } finally {
+        controls.child = null;
+      }
+      // The check is the only thing between stopIfCancelled above and
+      // storeCutout below, so it closes the window it opened: a job stopped
+      // while it ran is never stored, whatever the verdict said or failed to.
+      stopIfCancelled(controls);
+    }
     // A new file for this run; the clip moves to it only once it is stored.
     const cutoutKey = clips.cutoutKeyFor(clipPrefix(episodeId, clipId));
     const cutoutUrl = await storeCutout(output, cutoutKey, controls);
@@ -656,6 +748,6 @@ module.exports = {
   BUCKET, TMP_DIR, TMP_MAX_AGE_MS, FFMPEG, FFPROBE, publicUrl, signedUrl, SIGNED_URL_SECONDS, clipPrefix, tmpPath, removeFile, getS3, openStoredFile,
   bucketFromStoredUrl, bucketForStoredUrl, keyFromStoredUrl,
   VIDEO_URL_MAX_SECONDS, VIDEO_URL_MARGIN_SECONDS, videoUrlSeconds,
-  run, uploadFile, downloadFile, deleteStoredObject, inspect, enqueueKey, cancelKey, activeIds, keyProgress, startedAt, storeRetry, paceCheck, roomToKey, keyClip,
+  run, inspectCutoutAlpha, uploadFile, downloadFile, deleteStoredObject, inspect, enqueueKey, cancelKey, activeIds, keyProgress, startedAt, storeRetry, paceCheck, roomToKey, keyClip,
   sweepTmp, startTmpSweeper, freeBytes,
 };
