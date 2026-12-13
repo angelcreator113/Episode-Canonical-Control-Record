@@ -863,10 +863,20 @@ const DEFAULT_KEY_COLOR = '0x00B140'; // chroma-key green
 // pixels - white clothing, skin, a grey floor - and erases the performer. A
 // sampled colour can land there, because sampleFrameArgs averages a frame
 // squashed to 16x16 and averaging desaturates (Stage 2, 2026-12-13).
-const KEY_BLEND = 0.08; // the blend chromakeyArgs passes; named so the two cannot drift
+// 0.0636 since C5 (2026-12-13): a narrower blend shortens the transition, so
+// pixels that were partly keyed become fully kept. Measured offline on the
+// approved fixture at Normal, 0.08 -> 0.0636: the white pyjama region goes
+// from 7.07% to 100% fully opaque (mean alpha 228.9 -> 255.0) while cleared
+// background barely moves (69.72% -> 69.63%), so the opacity gained is the
+// performer, not the backdrop. It costs 2.3% of filter time. The backdrop
+// folds low in frame ghost slightly harder for the same reason (lower-left
+// mean alpha 15.0 -> 19.0), still with no fully-opaque pixel there.
+const KEY_BLEND = 0.0636; // the blend chromakeyArgs passes; named so the two cannot drift
 // ffmpeg converts the key colour with limited-range chroma, so the distances it
 // compares are 224/255 of the full-range BT.601 ones. Measured against ffmpeg
 // 4.4.2 by keying a neutral patch and finding where it flips, this model is
+// (these distances are properties of the colour and do NOT depend on the
+// blend; only the resulting opacities below do)
 // within 0.013 on five colours: 0x00B140 model 0.244 / measured 0.232,
 // 0x65A86F 0.0938 / 0.094, 0x3BB143 0.167 / 0.170, 0x00FF00 0.367 / 0.378,
 // 0x2E8B57 0.129 / 0.120.
@@ -882,16 +892,23 @@ const CHROMA_LIMITED_RANGE = 224 / 255;
 // code can promise:
 //
 // 1. The model is accurate to about 0.013, so a colour accepted right at the
-//    bar can in truth sit a little below it. The margin is 0.04, so the worst
-//    case the model allows still leaves a neutral pixel about a third opaque,
-//    not half.
+//    bar can in truth sit a little below it. The margin is KEY_BLEND / 2 =
+//    0.0318, so the worst case the model allows still leaves a neutral pixel
+//    about 30% opaque, not half.
 // 2. THE FALLBACK IS NOT HELD TO THIS BAR. DEFAULT_KEY_COLOR is the colour the
 //    pipeline has always used, not one this check endorses, and at Strong it
-//    does not clear the bar either (0.244 against 0.24 + 0.04). Measured on a
-//    neutral patch at blend 0.08, 0x00B140 gives alpha 254 at Gentle and 223
-//    at Normal but 0 at Strong; and on the fixture that failed, Strong keyed
-//    on 0x00B140 is still invalid - nothing was kept anywhere (solid 0.00%,
-//    clear 98.30%), just as Strong keyed on 0x65A86F was.
+//    does not clear the bar either (0.244 against 0.24 + 0.0318). Measured on
+//    a neutral patch, 0x00B140 gives alpha 254 at Gentle and 223 at Normal but
+//    0 at Strong; on the fixture that failed, Strong keyed on 0x00B140 is
+//    still invalid - nothing was kept anywhere - just as Strong keyed on
+//    0x65A86F was.
+//
+//    CHANGING THE BLEND CANNOT RESCUE STRONG, and C5 did not. 0x00B140's
+//    MEASURED distance is 0.232, which is BELOW Strong's similarity of 0.24;
+//    once diff <= similarity the pixel is fully transparent whatever the blend
+//    is, because blend only scales the ramp above similarity. Measured on the
+//    fixture at Strong, 0.08 -> 0.0636 moves whole-frame mean alpha 0.84 ->
+//    1.06 and the garment region 0.30 -> 0.38, both still nothing.
 //
 // So this guard removes one way a cut-out is destroyed - a washed-out sample
 // at Gentle or Normal - and does NOT make Strong safe. Strong is aggressive

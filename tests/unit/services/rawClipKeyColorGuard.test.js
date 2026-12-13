@@ -43,9 +43,13 @@ describe('key colour safety: the chroma model', () => {
     }
   });
 
-  test('the margin is half the blend the filter uses, and the blend is unchanged', () => {
-    expect(clips.KEY_BLEND).toBe(0.08);
-    expect(clips.KEY_SAFETY_MARGIN).toBe(0.04);
+  test('the margin is half the blend the filter uses', () => {
+    // C5 (2026-12-13) narrowed the blend to keep white clothing fully opaque.
+    // These two move together ON PURPOSE: the margin is derived, not written
+    // down, so the half-opacity bound below survives the change. Updating
+    // either number alone is a mistake.
+    expect(clips.KEY_BLEND).toBe(0.0636);
+    expect(clips.KEY_SAFETY_MARGIN).toBe(0.0318);
     // The bound is where a perfectly neutral pixel keeps half its opacity:
     // alpha = (diff - similarity) / blend, so alpha >= 0.5 at similarity + blend/2.
     expect(clips.KEY_SAFETY_MARGIN).toBe(clips.KEY_BLEND / 2);
@@ -170,7 +174,7 @@ describe('nothing else moved', () => {
       const args = clips.chromakeyArgs('in.mp4', 'out.webm', { strength });
       const vf = args[args.indexOf('-vf') + 1];
       expect(vf).toContain(`similarity=${similarity}`);
-      expect(vf).toContain('blend=0.08');
+      expect(vf).toContain('blend=0.0636');
       expect(vf).toContain('despill=type=green');
       expect(vf).toContain('format=yuva420p');
     }
@@ -193,11 +197,19 @@ describe('nothing else moved', () => {
 });
 
 describe('what the guard does NOT promise at Strong', () => {
-  // Measured on a neutral patch (0x808080) at blend 0.08, ffmpeg 4.4.2:
+  // Chroma DISTANCES are properties of a colour and do not depend on the
+  // blend. The OPACITIES below do, and were measured on a neutral patch
+  // (0x808080) with ffmpeg 4.4.2 at the pre-C5 blend of 0.08:
   //   0x00B140  Gentle alpha 254   Normal alpha 223   Strong alpha 0
   //   0x65A86F  Gentle alpha   0   Normal alpha   0   Strong alpha 0
   // and on the fixture that failed, Strong keyed on 0x00B140 is still
-  // "invalid - nothing was kept anywhere" (solid 0.00%, clear 98.30%).
+  // "invalid - nothing was kept anywhere".
+  //
+  // C5 does not change any of that. 0x00B140's measured distance is 0.232,
+  // below Strong's similarity of 0.24, so a neutral pixel is fully
+  // transparent at Strong for ANY blend - blend only scales the ramp above
+  // similarity. Re-measured on the fixture at Strong, 0.08 -> 0.0636 moves
+  // whole-frame mean alpha 0.84 -> 1.06 and the garment 0.30 -> 0.38.
 
   test('the fallback is NOT held to the bar, and at Strong it does not clear it', () => {
     expect(clips.keyColorIsSafe(clips.DEFAULT_KEY_COLOR, clips.similarityFor('high'))).toBe(false);
