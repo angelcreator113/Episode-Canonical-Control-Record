@@ -587,7 +587,10 @@ async function keyClip({ sequelize, clipId, episodeId, s3KeyRaw, strength, local
     let color = clips.DEFAULT_KEY_COLOR;
     try {
       const { stdout } = await run(FFMPEG, clips.sampleFrameArgs(input, 1), { timeoutMs: 60 * 1000 });
-      color = clips.pickKeyColor(stdout);
+      // The strength goes in too, so a sample too close to neutral to key
+      // safely AT THIS similarity is refused in favour of chroma-key green
+      // (Stage 2A, 2026-12-13).
+      color = clips.pickKeyColor(stdout, { similarity: clips.similarityFor(strength) });
     } catch (err) {
       if (/not installed/.test(err.message)) throw err;
       console.error('[rawClips] could not sample the green; using chroma-key green:', err.message);
