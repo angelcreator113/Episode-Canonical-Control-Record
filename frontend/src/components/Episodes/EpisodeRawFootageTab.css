@@ -93,7 +93,7 @@
 
 /* Player */
 .erf-modal { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; padding: 16px; background: color-mix(in srgb, var(--lala-ink) 72%, transparent); }
-.erf-modal-card { display: flex; flex-direction: column; gap: 10px; width: min(960px, 100%); max-height: calc(100vh - 32px); padding: 14px; border-radius: 18px; border: 1.5px solid var(--lala-gold-line); background: var(--surface-card); color: var(--text-primary); }
+.erf-modal-card { display: flex; flex-direction: column; gap: 10px; width: min(960px, 100%); max-height: calc(100dvh - 32px); padding: 14px; border-radius: 18px; border: 1.5px solid var(--lala-gold-line); background: var(--surface-card); color: var(--text-primary); }
 .erf-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .erf .erf-modal-title { margin: 0; font-size: 16px; font-weight: 700; color: var(--text-primary); overflow-wrap: anywhere; }
 .erf-toggle { display: inline-flex; align-self: flex-start; gap: 4px; padding: 3px; border-radius: 999px; border: 1px solid var(--accent-light); background: var(--surface-card); }
@@ -105,7 +105,7 @@
   background-image: conic-gradient(var(--lala-parchment-3) 25%, var(--surface-card) 0 50%, var(--lala-parchment-3) 0 75%, var(--surface-card) 0);
   background-size: 24px 24px;
 }
-.erf-player video { display: block; width: 100%; max-height: calc(100vh - 180px); }
+.erf-player video { display: block; width: 100%; max-height: calc(100dvh - 180px); }
 
 @media (max-width: 1100px) {
   .erf-lanes { grid-template-columns: minmax(0, 1fr); }
