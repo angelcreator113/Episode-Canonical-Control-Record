@@ -23,6 +23,8 @@ import api from '../../services/api';
 import { rawClipsApi, clipLength } from '../../lib/rawClipsApi';
 import { beatImage, beatSetName, fmtType, SHOT_LABELS } from '../BeatPlan/BeatPlanParts';
 import { sceneSetPath } from '../../utils/sceneSets';
+// The one browser-support policy in the frontend; no second detector.
+import { noVp9Alpha } from '../../lib/previewPlan';
 import './EpisodeSceneWorkspace.css';
 
 export const getPlanApi = (episodeId) => api.get(`/api/v1/episode-brief/${episodeId}/plan`);
@@ -34,7 +36,44 @@ export const toggleLockApi = (episodeId, beatNumber) => api.post(`/api/v1/episod
 export const clipsFor = (clips, beatNumber) => (clips || [])
   .filter((c) => Number(c.beat_number) === Number(beatNumber))
   .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
-export const clipSource = (clip) => clip?.url_cutout || clip?.url_raw || null;
+/**
+ * The file a scene clip plays and whether it is a transparent cut-out THIS
+ * browser can composite: { url, cutout }.
+ *
+ * The two answers travel together on purpose. `.esw-player video.is-cutout`
+ * paints a checkerboard, which tells the viewer "the background behind this
+ * is gone". Keyed off the mere existence of url_cutout, as it was, that
+ * checkerboard appeared on every WebKit browser behind a video rendering
+ * fully opaque with its background still in it -- the strongest possible
+ * false claim of transparency. So where VP9 alpha cannot be composited the
+ * original plays and no checkerboard is drawn.
+ *
+ * METHOD C INTEGRATION POINT (Phase 3, not this change): a packed-alpha
+ * rendition would be chosen here and drawn by the shared compositor. This
+ * change does not request, generate or play one.
+ */
+export function clipPlayback(clip, { noAlpha = noVp9Alpha() } = {}) {
+  if (!clip) return { url: null, cutout: false, fallback: false };
+  if (clip.url_cutout && !noAlpha) return { url: clip.url_cutout, cutout: true, fallback: false };
+  // fallback says the one thing the note is allowed to claim: a cut-out IS
+  // saved, and the ORIGINAL is on screen because this browser cannot composite
+  // it. A clip with no cut-out says nothing, and neither does the rare clip
+  // whose only file is the cut-out -- there the cut-out still plays, so
+  // "the original video is shown instead" would not be true.
+  if (clip.url_cutout && clip.url_raw) return { url: clip.url_raw, cutout: false, fallback: true };
+  return { url: clip.url_raw || clip.url_cutout || null, cutout: false, fallback: false };
+}
+
+/**
+ * What the stage says when a saved cut-out cannot be shown transparently
+ * (Evoni's wording, 2026-12-15). Shown only when a cut-out exists AND the
+ * original is standing in for it; never when there is no cut-out, and never
+ * where transparent playback works.
+ */
+export const COMPAT_NOTE = "Transparent preview isn't available in this browser yet. Your background-removed footage is saved. The original video is shown instead.";
+
+/** The playable source of a scene clip. Kept for callers that need only the URL. */
+export const clipSource = (clip, opts) => clipPlayback(clip, opts).url;
 
 /** A scene's length: its linked clips added up, in seconds; null when none has a length. */
 export function sceneSeconds(clips, beatNumber) {
@@ -115,6 +154,8 @@ export default function EpisodeSceneWorkspace({ episode, onOpenTab, onToast, onC
   const sceneClips = clipsFor(clips, selected);
   const clipIndex = clipPick.beat === selected ? clipPick.index : 0;
   const clip = sceneClips[clipIndex] || sceneClips[0] || null;
+  // Which file plays and whether a transparency check pattern is honest.
+  const play = clipPlayback(clip);
   const angles = Array.isArray(set?.angles) ? set.angles : [];
   const chosenAngle = angles.find((a) => a.angle_label && a.angle_label === beat?.angle_label) || null;
   // The server's picture first: it is the dressed event look or the time and
@@ -219,13 +260,16 @@ export default function EpisodeSceneWorkspace({ episode, onOpenTab, onToast, onC
       <section className="esw-card esw-stage" aria-label={`Scene ${beat?.beat_number}`}>
         <div className="esw-player">
           {clip ? (
-            <video key={clipSource(clip)} src={clipSource(clip)} controls playsInline data-testid="esw-video" className={clip.url_cutout ? 'is-cutout' : ''} />
+            <video key={play.url} src={play.url} controls playsInline data-testid="esw-video" className={play.cutout ? 'is-cutout' : ''} aria-describedby={play.fallback ? 'esw-compat' : undefined} />
           ) : picture ? (
             <img src={picture} alt={`Scene ${beat.beat_number}`} data-testid="esw-picture" />
           ) : (
             <div className="esw-player-empty"><ImageOff size={28} aria-hidden /><span>No picture or clip yet</span></div>
           )}
         </div>
+        {clip && play.fallback && (
+          <p className="esw-hint" id="esw-compat" role="status" data-testid="esw-compat">{COMPAT_NOTE}</p>
+        )}
         {sceneClips.length > 1 && (
           <div className="esw-clip-pick" role="group" aria-label="Clips for this scene">
             {sceneClips.map((c, i) => (
