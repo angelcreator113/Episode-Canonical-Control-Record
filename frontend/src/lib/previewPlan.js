@@ -11,8 +11,9 @@
  * - "Normalise" on a take is not applied; the render applies it.
  * - Music and SFX have no files until the library exists (R8.8): they are
  *   listed as unavailable, never replaced by another sound (spec G-2).
- * - Safari cannot draw VP9 transparency: Prime is shown from her original
- *   video, with its background, and the preview says so.
+ * - WebKit cannot draw VP9 transparency: Prime is shown from her original
+ *   video, with its background, and the preview says so. That is every browser
+ *   on iPhone and iPad, not Safari alone (see noVp9Alpha).
  */
 import { layoutAt, layersAt, DEFAULT_LAYOUT } from './editTimeline';
 
@@ -24,9 +25,60 @@ export const snapToFrame = (ms) => Math.round((Math.round((Number(ms) || 0) * FP
 /** dB as a linear gain. */
 export const dbToLinear = (db) => 10 ** ((Number(db) || 0) / 20);
 
-/** Whether this browser is Safari (no VP9 alpha). */
-export const isSafari = (ua = (typeof navigator !== 'undefined' ? navigator.userAgent : '')) =>
-  /safari/i.test(ua) && !/chrome|chromium|crios|fxios|android|edg\//i.test(ua);
+// The one browser test in the frontend (there is deliberately no second
+// detector). The question it answers is not "is this the Safari app" but "can
+// this browser composite VP9 alpha", because that is what decides which file
+// Lala is shown from.
+//
+// Every browser on iPhone and iPad is WebKit, whatever its name: Chrome
+// (CriOS), Firefox (FxiOS) and Edge (EdgiOS) there are the same engine as
+// Safari and have the same missing VP9 alpha (WebKit bug 275908). The earlier
+// predicate excluded crios/fxios, so those browsers were handed the cut-out,
+// rendered it opaque and said nothing at all -- the Safari failure, silently.
+const APPLE_MOBILE = /\b(iphone|ipad|ipod|crios|fxios|edgios)\b/i;
+// iPadOS Safari asks for desktop sites by default and then reports itself as
+// Macintosh. A Mac with a touch screen does not exist, so touch points on a
+// "Macintosh" mean an iPad (the long-standing way to tell them apart).
+const touchMac = (ua, maxTouchPoints) => /macintosh/i.test(ua) && Number(maxTouchPoints) > 1;
+
+/** Whether this is an iPhone or iPad, where NO browser can show VP9 alpha. */
+export const isAppleMobile = (
+  ua = (typeof navigator !== 'undefined' ? navigator.userAgent : ''),
+  maxTouchPoints = (typeof navigator !== 'undefined' ? navigator.maxTouchPoints : 0),
+) => APPLE_MOBILE.test(ua) || touchMac(ua, maxTouchPoints);
+
+/** Whether this browser cannot composite VP9 alpha (every WebKit browser). */
+export const noVp9Alpha = (
+  ua = (typeof navigator !== 'undefined' ? navigator.userAgent : ''),
+  maxTouchPoints = (typeof navigator !== 'undefined' ? navigator.maxTouchPoints : 0),
+) => {
+  if (isAppleMobile(ua, maxTouchPoints)) return true;
+  // Elsewhere only Safari itself is WebKit: Chrome, Chromium, Edge and
+  // Firefox on macOS, Windows, Linux and Android all draw VP9 alpha.
+  return /safari/i.test(ua) && !/chrome|chromium|android|edg\//i.test(ua);
+};
+
+/** The name this predicate has always had, kept so call sites and tests do not churn. */
+export const isSafari = noVp9Alpha;
+
+/**
+ * Why transparency cannot be shown, in a person's words. Two sentences, not
+ * one, because the advice differs: on a Mac another browser on the same
+ * machine will do it, and on an iPhone or iPad none will, so telling an iPad
+ * "use Chrome" would send Evoni to a browser that fails the same way.
+ */
+export const noAlphaNote = (who, appleMobile) => (appleMobile
+  ? `No browser on iPhone or iPad can show transparent video yet: ${who} is shown with her background.`
+  : `This browser can't show transparent video: ${who} is shown with her background. Use Chrome or Edge.`);
+
+/**
+ * What a player says when the cut-out EXISTS but this browser cannot draw it
+ * transparently. It never claims the file is missing or unfinished, and never
+ * presents the original as though background removal were on screen.
+ */
+export const savedButNotTransparent = (appleMobile) => (appleMobile
+  ? 'The background-removed version is saved, but no browser on iPhone or iPad can show it transparently yet. This is the original.'
+  : "The background-removed version is saved, but Safari can't show it transparently. Use Chrome or Edge to see it; this is the original.");
 
 // Why a cut-out has no link to draw it with, which is not the same as not
 // having a cut-out (issue #4034). A browser's row carries cutout_stored, the
@@ -46,12 +98,27 @@ const cutoutNote = (clip, who) => (unservableCutout(clip)
   ? `${who}'s cutout can't be served right now: she is shown with her background.`
   : `${who}'s cutout isn't ready yet: she is shown with her background.`);
 
-/** Which file shows Prime: her cutout when the edit asks for it and this browser can draw it. */
-export function primeVideo(clip, useCutout, safari) {
+/**
+ * Which file shows Prime: her cutout when the edit asks for it and this browser
+ * can draw it.
+ *
+ * `cutout: true` means one thing only -- the file being played is a
+ * transparent cut-out AND this browser composites it. A player may draw its
+ * transparency check pattern when, and only when, that flag is true; drawing
+ * it from the mere existence of url_cutout claims a transparency the viewer
+ * is not getting.
+ *
+ * METHOD C INTEGRATION POINT (Phase 3, not this change): a third outcome
+ * belongs here -- a WebKit browser with a packed-alpha rendition ready would
+ * return that rendition with a flag of its own, and the shared compositor
+ * would draw it. Nothing in this change requests, generates, signs or plays
+ * such a rendition; this is the line it will be chosen on.
+ */
+export function primeVideo(clip, useCutout, safari, appleMobile = false) {
   if (!clip) return { url: null, cutout: false, note: null };
   if (useCutout && clip.url_cutout && !safari) return { url: clip.url_cutout, cutout: true, note: null };
   if (useCutout && clip.url_cutout && safari) {
-    return { url: clip.url_raw || null, cutout: false, note: "This browser can't show transparent video: Prime is shown with her background. Use Chrome or Edge." };
+    return { url: clip.url_raw || null, cutout: false, note: noAlphaNote('Prime', appleMobile) };
   }
   if (useCutout && !clip.url_cutout) return { url: clip.url_raw || null, cutout: false, note: cutoutNote(clip, 'Prime') };
   return { url: clip.url_raw || null, cutout: false, note: null };
@@ -61,11 +128,11 @@ export function primeVideo(clip, useCutout, safari) {
  * Which file shows Lala or a guest over the scene (D3): their cutout once its
  * green removal is done, else their original (with its background, and a note).
  */
-export function performerVideo(clip, safari) {
+export function performerVideo(clip, safari, appleMobile = false) {
   if (!clip) return { url: null, cutout: false, note: null };
   if (clip.url_cutout && clip.key_status === 'done' && !safari) return { url: clip.url_cutout, cutout: true, note: null };
   const who = clip.performer === 'guest' ? (clip.guest_name || 'The guest') : 'Lala';
-  if (clip.url_cutout && safari) return { url: clip.url_raw || null, cutout: false, note: `This browser can't show transparent video: ${who} is shown with her background. Use Chrome or Edge.` };
+  if (clip.url_cutout && safari) return { url: clip.url_raw || null, cutout: false, note: noAlphaNote(who, appleMobile) };
   return { url: clip.url_raw || null, cutout: false, note: cutoutNote(clip, who) };
 }
 
@@ -74,7 +141,7 @@ export function performerVideo(clip, safari) {
  * scene: { clip_id, kind: 'image' | 'video', url, source_time_ms, held, name }.
  * pip:   { segment_id, url, cutout, note, source_time_ms, layout, name }.
  */
-export function framePlan(edit, t, media, { safari = isSafari() } = {}) {
+export function framePlan(edit, t, media, { safari = noVp9Alpha(), appleMobile = isAppleMobile() } = {}) {
   const at = layoutAt(edit, t);
   let scene = null;
   if (at.scene) {
@@ -97,7 +164,7 @@ export function framePlan(edit, t, media, { safari = isSafari() } = {}) {
   let pip = null;
   if (at.pip) {
     const c = media.clips.get(String(at.pip.raw_clip_id));
-    const video = primeVideo(c, at.pip.cutout, safari);
+    const video = primeVideo(c, at.pip.cutout, safari, appleMobile);
     pip = {
       segment_id: at.pip.segment_id, ...video, poster: c?.thumbnail_url || null,
       source_time_ms: at.pip.source_time_ms, layout: at.pip.layout || DEFAULT_LAYOUT,
@@ -109,7 +176,7 @@ export function framePlan(edit, t, media, { safari = isSafari() } = {}) {
   const performers = layered.layers.filter((l) => l.kind === 'performer').map((l) => {
     const c = media.clips.get(String(l.raw_clip_id));
     return {
-      item_id: l.item_id, ...performerVideo(c, safari), poster: c?.thumbnail_url || null, source_time_ms: l.source_time_ms,
+      item_id: l.item_id, ...performerVideo(c, safari, appleMobile), poster: c?.thumbnail_url || null, source_time_ms: l.source_time_ms,
       layout: l.layout, opacity: l.opacity, layer: l.layer, name: c ? (c.label || c.original_filename || 'Performer take') : 'Missing take',
     };
   });

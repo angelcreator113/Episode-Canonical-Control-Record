@@ -36,6 +36,8 @@ import useWakeLock from '../../hooks/useWakeLock';
 import { clipMarks } from '../../lib/assembleTakes';
 import { clipRange, rangeText, rangeOverlaps, overlapText, beatNames } from '../../lib/clipRange';
 import { youtubeChapters, draftDescription } from '../../lib/youtubeChapters';
+// The one browser-support policy in the frontend; no second detector.
+import { noVp9Alpha, isAppleMobile, savedButNotTransparent } from '../../lib/previewPlan';
 import { copyText } from './ScriptReadActions';
 import { voiceFootageApi, voiceLane, voiceLine } from '../../lib/voiceFootageApi';
 import AuthContext from '../../contexts/AuthContext';
@@ -52,8 +54,25 @@ const STATUS = {
   failed: { label: "Couldn't remove green", Icon: CircleAlert, tone: 'is-failed' },
 };
 
-function ClipPlayer({ clip, onClose }) {
-  const [view, setView] = useState(clip.url_cutout ? 'cutout' : 'original');
+/**
+ * The clip in a modal, with its Original / Background removed toggle.
+ *
+ * Where the browser cannot composite VP9 alpha (every browser on iPhone and
+ * iPad, and Safari on a Mac), the cut-out is NOT offered: drawing it would
+ * show Lala with her background behind a checkerboard that says the
+ * background is gone. Instead the original plays, the toggle says the
+ * cut-out is saved but cannot be shown here, and Original stays available as
+ * it always was. Nothing about the stored cut-out or how it is delivered
+ * changes, and nothing is generated.
+ *
+ * METHOD C INTEGRATION POINT (Phase 3, not this change): this is where a
+ * packed-alpha rendition would become a third view, drawn by the shared
+ * compositor. This change neither requests nor plays one.
+ */
+function ClipPlayer({ clip, onClose, noAlpha = noVp9Alpha(), appleMobile = isAppleMobile() }) {
+  // The cut-out is a real view only where it can actually be composited.
+  const canShowCutout = Boolean(clip.url_cutout) && !noAlpha;
+  const [view, setView] = useState(canShowCutout ? 'cutout' : 'original');
   useEffect(() => {
     const onKey = (e) => { if (e.key === 'Escape') onClose(); };
     document.addEventListener('keydown', onKey);
@@ -70,10 +89,22 @@ function ClipPlayer({ clip, onClose }) {
         {clip.url_cutout && (
           <div className="erf-toggle" role="group" aria-label="Which version">
             <button type="button" className={view === 'original' ? 'is-on' : ''} aria-pressed={view === 'original'} onClick={() => setView('original')}>Original</button>
-            <button type="button" className={view === 'cutout' ? 'is-on' : ''} aria-pressed={view === 'cutout'} onClick={() => setView('cutout')}>Background removed</button>
+            <button
+              type="button" className={view === 'cutout' ? 'is-on' : ''}
+              aria-pressed={view === 'cutout'} disabled={!canShowCutout}
+              title={canShowCutout ? undefined : 'Not supported in this browser. The file is saved.'}
+              onClick={() => setView('cutout')}
+            >
+              Background removed
+            </button>
           </div>
         )}
-        <div className={`erf-player${view === 'cutout' ? ' is-checker' : ''}`}>
+        {clip.url_cutout && !canShowCutout && (
+          <p className="erf-note" role="status" data-testid="erf-no-alpha">{savedButNotTransparent(appleMobile)}</p>
+        )}
+        {/* The checkerboard says "what you see through here is transparent", so
+            it is drawn only when a transparent cut-out is actually on screen. */}
+        <div className={`erf-player${view === 'cutout' && canShowCutout ? ' is-checker' : ''}`}>
           {src ? <video key={src} src={src} controls autoPlay playsInline data-testid="erf-video" /> : <p className="erf-note">This clip has no file to play.</p>}
         </div>
       </div>
