@@ -220,7 +220,12 @@ const rows = async (sql, replacements = {}) => (await sequelize.query(sql, { rep
       const entry = (await auditOf(opp))[0];
       expect(Object.keys(entry.changes)).toEqual(['meta']);
       expect(Object.keys(entry.changes.meta).sort()).toEqual(['episode_id', 'event_id', 'from_status', 'reason', 'route', 'show_id', 'to_status']);
-      expect(JSON.stringify(entry.changes)).not.toMatch(/1200|payment|private note/);
+      // The key set is pinned above, so this looks at the values. The three *_id
+      // values are random UUIDs and one can hold '1200' on its own, so they are
+      // taken out first rather than scanned (see the same care at
+      // shopTheLookSite.integration.test.js).
+      const { show_id: _show, event_id: _event, episode_id: _episode, ...rest } = entry.changes.meta;
+      expect(JSON.stringify(rest)).not.toMatch(/1200|payment|private note/);
       // The note stays where it always was, in the history.
       expect((await oppRow(opp)).status_history.slice(-1)[0].note).toBe('a private note about the brand');
     });
