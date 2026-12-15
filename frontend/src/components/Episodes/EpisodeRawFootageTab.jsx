@@ -92,6 +92,10 @@ function ClipPlayer({ clip, onClose, noAlpha = noVp9Alpha(), appleMobile = isApp
             <button
               type="button" className={view === 'cutout' ? 'is-on' : ''}
               aria-pressed={view === 'cutout'} disabled={!canShowCutout}
+              // A disabled control can fall out of the accessibility tree, so
+              // the reason is tied to the button itself as well as announced:
+              // the note below is a live region AND this button's description.
+              aria-describedby={canShowCutout ? undefined : 'erf-no-alpha'}
               title={canShowCutout ? undefined : 'Not supported in this browser. The file is saved.'}
               onClick={() => setView('cutout')}
             >
@@ -100,7 +104,7 @@ function ClipPlayer({ clip, onClose, noAlpha = noVp9Alpha(), appleMobile = isApp
           </div>
         )}
         {clip.url_cutout && !canShowCutout && (
-          <p className="erf-note" role="status" data-testid="erf-no-alpha">{savedButNotTransparent(appleMobile)}</p>
+          <p className="erf-compat" id="erf-no-alpha" role="status" data-testid="erf-no-alpha">{savedButNotTransparent(appleMobile)}</p>
         )}
         {/* The checkerboard says "what you see through here is transparent", so
             it is drawn only when a transparent cut-out is actually on screen. */}

@@ -41,16 +41,22 @@ const APPLE_MOBILE = /\b(iphone|ipad|ipod|crios|fxios|edgios)\b/i;
 // "Macintosh" mean an iPad (the long-standing way to tell them apart).
 const touchMac = (ua, maxTouchPoints) => /macintosh/i.test(ua) && Number(maxTouchPoints) > 1;
 
+// The file's single read of the browser object, so that adding these two
+// predicates adds no further `navigator` reference for the root lint config
+// (which has no browser environment) to object to.
+const BROWSERLESS = Object.freeze({ userAgent: '', maxTouchPoints: 0 });
+const nav = () => (typeof navigator === 'undefined' ? BROWSERLESS : navigator);
+
 /** Whether this is an iPhone or iPad, where NO browser can show VP9 alpha. */
 export const isAppleMobile = (
-  ua = (typeof navigator !== 'undefined' ? navigator.userAgent : ''),
-  maxTouchPoints = (typeof navigator !== 'undefined' ? navigator.maxTouchPoints : 0),
+  ua = nav().userAgent,
+  maxTouchPoints = nav().maxTouchPoints,
 ) => APPLE_MOBILE.test(ua) || touchMac(ua, maxTouchPoints);
 
 /** Whether this browser cannot composite VP9 alpha (every WebKit browser). */
 export const noVp9Alpha = (
-  ua = (typeof navigator !== 'undefined' ? navigator.userAgent : ''),
-  maxTouchPoints = (typeof navigator !== 'undefined' ? navigator.maxTouchPoints : 0),
+  ua = nav().userAgent,
+  maxTouchPoints = nav().maxTouchPoints,
 ) => {
   if (isAppleMobile(ua, maxTouchPoints)) return true;
   // Elsewhere only Safari itself is WebKit: Chrome, Chromium, Edge and

@@ -1,5 +1,5 @@
 /**
- * Assets → Files, the clip player on a browser that cannot composite VP9
+ * Production → Files → Footage: the clip player on a browser that cannot composite VP9
  * alpha (Safari transparency, Phase 1).
  *
  * The behaviour under test is the honesty of the player, not the codec: the
@@ -100,6 +100,18 @@ describe.each([
     await openPlayer();
     expect(screen.getByTestId('erf-video').parentElement.className).not.toContain('is-checker');
   });
+
+  test('the reason is reachable from the disabled control, not only announced', async () => {
+    await openPlayer();
+    const cutoutBtn = screen.getByRole('button', { name: 'Background removed' });
+    const noteId = cutoutBtn.getAttribute('aria-describedby');
+    expect(noteId).toBe('erf-no-alpha');
+    const note = document.getElementById(noteId);
+    expect(note).toBeTruthy();
+    expect(note.getAttribute('role')).toBe('status');
+    expect(note.textContent).toMatch(/saved/);
+    expect(cutoutBtn.getAttribute('title')).toMatch(/saved/);
+  });
 });
 
 describe.each([
@@ -114,6 +126,12 @@ describe.each([
     expect(video.parentElement.className).toContain('is-checker');
     expect(screen.queryByTestId('erf-no-alpha')).toBeNull();
     expect(screen.getByRole('button', { name: 'Background removed' }).disabled).toBe(false);
+  });
+
+  test('no compatibility description is attached where none is needed', async () => {
+    await openPlayer();
+    expect(screen.getByRole('button', { name: 'Background removed' }).getAttribute('aria-describedby')).toBeNull();
+    expect(screen.getByTestId('erf-video').getAttribute('aria-describedby')).toBeNull();
   });
 
   test('toggling to Original still works', async () => {

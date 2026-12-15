@@ -53,6 +53,30 @@ describe('which browsers cannot composite VP9 alpha', () => {
     expect(noVp9Alpha(ua, touch)).toBe(false);
   });
 
+  // iPadOS "Request Desktop Website" is the dangerous case in BOTH directions:
+  // an iPad must not be read as a Mac, and a real touchscreen PC must not be
+  // read as an iPad.
+  test.each([
+    ['iPadOS Chrome in desktop mode', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36', 5, true],
+    ['iPadOS Firefox in desktop mode', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15', 5, true],
+    ['a Windows touchscreen laptop running Chrome CAN composite', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36', 10, false],
+    ['an Android tablet CAN composite', 'Mozilla/5.0 (Linux; Android 14; SM-X200) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36', 10, false],
+    ['a Linux touchscreen running Firefox CAN composite', 'Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0', 10, false],
+  ])('%s', (_name, ua, touch, expected) => {
+    expect(noVp9Alpha(ua, touch)).toBe(expected);
+  });
+
+  test('every iPhone and iPad user agent reads as Apple mobile', () => {
+    for (const ua of [UA.ipadSafari, UA.iphoneSafari, UA.iosChrome, UA.iosFirefox, UA.iosEdge]) {
+      expect(isAppleMobile(ua, 0)).toBe(true);
+    }
+  });
+
+  test('with no browser object at all the predicates do not throw and claim nothing', () => {
+    expect(noVp9Alpha('', 0)).toBe(false);
+    expect(isAppleMobile('', 0)).toBe(false);
+  });
+
   test('a Mac with no touch screen is a Mac, not an iPad', () => {
     expect(isAppleMobile(UA.macSafari, 0)).toBe(false);
     expect(isAppleMobile(UA.macChrome, 0)).toBe(false);

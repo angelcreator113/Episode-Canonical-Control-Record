@@ -53,10 +53,24 @@ export const clipsFor = (clips, beatNumber) => (clips || [])
  * change does not request, generate or play one.
  */
 export function clipPlayback(clip, { noAlpha = noVp9Alpha() } = {}) {
-  if (!clip) return { url: null, cutout: false };
-  if (clip.url_cutout && !noAlpha) return { url: clip.url_cutout, cutout: true };
-  return { url: clip.url_raw || clip.url_cutout || null, cutout: false };
+  if (!clip) return { url: null, cutout: false, fallback: false };
+  if (clip.url_cutout && !noAlpha) return { url: clip.url_cutout, cutout: true, fallback: false };
+  // fallback says the one thing the note is allowed to claim: a cut-out IS
+  // saved, and the ORIGINAL is on screen because this browser cannot composite
+  // it. A clip with no cut-out says nothing, and neither does the rare clip
+  // whose only file is the cut-out -- there the cut-out still plays, so
+  // "the original video is shown instead" would not be true.
+  if (clip.url_cutout && clip.url_raw) return { url: clip.url_raw, cutout: false, fallback: true };
+  return { url: clip.url_raw || clip.url_cutout || null, cutout: false, fallback: false };
 }
+
+/**
+ * What the stage says when a saved cut-out cannot be shown transparently
+ * (Evoni's wording, 2026-12-15). Shown only when a cut-out exists AND the
+ * original is standing in for it; never when there is no cut-out, and never
+ * where transparent playback works.
+ */
+export const COMPAT_NOTE = "Transparent preview isn't available in this browser yet. Your background-removed footage is saved. The original video is shown instead.";
 
 /** The playable source of a scene clip. Kept for callers that need only the URL. */
 export const clipSource = (clip, opts) => clipPlayback(clip, opts).url;
@@ -246,13 +260,16 @@ export default function EpisodeSceneWorkspace({ episode, onOpenTab, onToast, onC
       <section className="esw-card esw-stage" aria-label={`Scene ${beat?.beat_number}`}>
         <div className="esw-player">
           {clip ? (
-            <video key={play.url} src={play.url} controls playsInline data-testid="esw-video" className={play.cutout ? 'is-cutout' : ''} />
+            <video key={play.url} src={play.url} controls playsInline data-testid="esw-video" className={play.cutout ? 'is-cutout' : ''} aria-describedby={play.fallback ? 'esw-compat' : undefined} />
           ) : picture ? (
             <img src={picture} alt={`Scene ${beat.beat_number}`} data-testid="esw-picture" />
           ) : (
             <div className="esw-player-empty"><ImageOff size={28} aria-hidden /><span>No picture or clip yet</span></div>
           )}
         </div>
+        {clip && play.fallback && (
+          <p className="esw-hint" id="esw-compat" role="status" data-testid="esw-compat">{COMPAT_NOTE}</p>
+        )}
         {sceneClips.length > 1 && (
           <div className="esw-clip-pick" role="group" aria-label="Clips for this scene">
             {sceneClips.map((c, i) => (
