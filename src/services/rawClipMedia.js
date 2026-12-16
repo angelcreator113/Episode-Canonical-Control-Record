@@ -269,7 +269,11 @@ async function inspectCutoutAlpha(file, seconds, { runner = run, now = Date.now,
     if (!stats) return { verdict: 'unknown', reason: 'a sample came back with no alpha' };
     frames.push(stats);
   }
-  return clips.cutoutAlphaVerdict(frames, { asked: times.length });
+  // The per-frame shares come back with the verdict (Phase A.1). They were
+  // already computed and then dropped; carrying them changes no decision,
+  // launches nothing and costs no decode. A single bad frame is invisible in
+  // the maxSolid/maxClear the verdict reports, and that is what they are for.
+  return { ...clips.cutoutAlphaVerdict(frames, { asked: times.length }), frames };
 }
 
 function run(cmd, args, { low = false, timeoutMs = 10 * 60 * 1000, onLine = null, onSpawn = null, maxStdoutBytes = 0 } = {}) {
@@ -636,6 +640,7 @@ function finishReport(report, { termination, detail = null, now = Date.now() } =
     activeSeconds,
     processedVideoSeconds: progressDone(report),
     coverage: report.coverage ?? null,
+    alpha: report.alpha ?? { state: diag.ALPHA_STATE.NOT_REACHED, reason: 'no cut-out was made' },
     termination,
     pace: report.pace ?? null,
     detail,
@@ -829,6 +834,10 @@ async function keyClip({ sequelize, clipId, episodeId, s3KeyRaw, strength, local
     }
     // Report only: the verdict is logged and nothing acts on it. No clip id,
     // key, path or link goes into the line (Evoni, 2026-12-12).
+    // Phase A.1: the reading is kept as well as logged. Whether it RUNS, and
+    // what it decides, are untouched - this only stops the answer being
+    // thrown away. A gate that is off is recorded as off, never as a pass.
+    report.alpha = { state: diag.ALPHA_STATE.DISABLED, reason: 'the finished cut-out check is switched off' };
     if (ALPHA_CHECK === 'report' && !controls.cancelled) {
       try {
         const look = await inspectCutoutAlpha(output, got, {
@@ -842,8 +851,25 @@ async function keyClip({ sequelize, clipId, episodeId, s3KeyRaw, strength, local
           },
         });
         console.log(`[rawClips] cut-out alpha check (report only, nothing acted on): ${look.verdict} - ${look.reason}`);
+        report.alpha = {
+          state: diag.ALPHA_STATE.ATTEMPTED,
+          result: look,
+          requested: clips.cutoutAlphaTimes(got).length,
+          geometry: [clips.ALPHA_SAMPLE_WIDTH, clips.ALPHA_SAMPLE_HEIGHT],
+          thresholds: {
+            minClearShare: clips.ALPHA_MIN_CLEAR_SHARE,
+            minSolidShare: clips.ALPHA_MIN_SOLID_SHARE,
+            minPassingFrames: clips.ALPHA_MIN_PASSING_FRAMES,
+            reviewSolidShare: clips.ALPHA_REVIEW_SOLID_SHARE,
+            solidAtLeast: clips.ALPHA_SOLID_AT_LEAST,
+            clearAtMost: clips.ALPHA_CLEAR_AT_MOST,
+          },
+        };
       } catch (err) {
         console.error('[rawClips] the cut-out alpha check could not run:', err && err.name);
+        // The job is unaffected; the record says the check itself failed,
+        // which is not the same as the cut-out failing.
+        report.alpha = { state: diag.ALPHA_STATE.ERROR, reason: 'the check could not run' };
       } finally {
         controls.child = null;
       }

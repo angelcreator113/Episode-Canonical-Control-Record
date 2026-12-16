@@ -504,7 +504,7 @@ function buildKeyDiagnostics(input = {}, previous = null) {
     startedAt = null, finishedAt = null,
     startupSeconds = null, elapsedSeconds = null,
     activeSeconds = null, processedVideoSeconds = null,
-    coverage = null, termination = null, pace = null, detail = null,
+    coverage = null, alpha = null, termination = null, pace = null, detail = null,
   } = input;
 
   const throughput = (Number(activeSeconds) > 0 && Number(processedVideoSeconds) > 0)
@@ -543,6 +543,9 @@ function buildKeyDiagnostics(input = {}, previous = null) {
     processed_video_seconds: round2(processedVideoSeconds),
     throughput_video_seconds_per_second: throughput,
     coverage: coverage || null,
+    // C, in the four-way split: the only reading here taken from the OUTPUT.
+    // coverage above is A, an estimate from one frame of the source.
+    alpha: alphaRecord(alpha || {}),
     termination,
     pace: pace || null,
     detail: redactDetail(detail),
@@ -559,6 +562,103 @@ function buildKeyDiagnostics(input = {}, previous = null) {
   ).slice(0, KEEP_PRIOR_ATTEMPTS);
 
   return prior.length ? { ...current, prior_attempts: prior } : current;
+}
+
+// ── A.1: what the finished cut-out's alpha inspection found ───────────────
+
+/**
+ * HOW FAR THE INSPECTION GOT. This is not a verdict and never replaces one:
+ * the verdict is the inspector's own word (valid / invalid / review /
+ * unknown), kept verbatim. State says whether there was a verdict to have.
+ *
+ *   disabled    CUTOUT_ALPHA_CHECK is off, which is its default. Nothing was
+ *               measured. This is NOT a pass and must never read as one.
+ *   not_reached the run never produced a cut-out to inspect, because it
+ *               failed, was stopped, or ended before that point.
+ *   error       the inspection itself threw and was swallowed.
+ *   attempted   the inspector ran and returned. Its verdict says what it
+ *               found, INCLUDING 'unknown' - a decode that failed, a sample
+ *               that came back empty, or a deadline. 'unknown' is not a pass.
+ */
+const ALPHA_STATE = Object.freeze({
+  DISABLED: 'disabled',
+  NOT_REACHED: 'not_reached',
+  ERROR: 'error',
+  ATTEMPTED: 'attempted',
+});
+
+/** The inspector's own words, so nothing here invents a verdict. */
+const ALPHA_VERDICTS = Object.freeze(['valid', 'invalid', 'review', 'unknown']);
+
+/**
+ * The cut-out alpha reading, from what inspectCutoutAlpha ALREADY produced.
+ *
+ * WHAT THIS IS AND IS NOT. It is a measurement of the STORED CUT-OUT: how
+ * much of a handful of sampled frames came back fully kept and fully
+ * see-through. It is the only reading in this record that looks at the
+ * output; backgroundCoverage looks at one frame of the SOURCE before keying,
+ * and the rest of the record describes the run. A passing verdict says
+ * parts were kept and parts were removed in the frames sampled, at a reduced
+ * size, against thresholds drawn from 26 frames of ONE recording. It says
+ * nothing about hair, clothing edges, shadows, fringing or spill, and it is
+ * not visual acceptance. Nothing in the wording may suggest otherwise.
+ *
+ * NOTHING IS INVENTED. Only values the inspector really produced are kept.
+ * It measures a fully-kept share and a fully-see-through share per frame; it
+ * does NOT compute a mean alpha or a partial-alpha share, so neither appears
+ * here - not as a null either, because a null would read as "measured and
+ * missing" rather than "never measured". The thresholds travel WITH the
+ * reading because they are experimental and will move, and a stored verdict
+ * cannot be read later without the numbers it was judged against.
+ */
+function alphaRecord(input = {}) {
+  const {
+    state = null, result = null, reason = null, thresholds = null, geometry = null,
+  } = input;
+  if (!state || !Object.values(ALPHA_STATE).includes(state)) return null;
+
+  const base = {
+    state,
+    verdict: null,
+    reason: redactDetail(reason),
+    measured_on: 'the stored cut-out',
+  };
+  if (state !== ALPHA_STATE.ATTEMPTED) return base;
+
+  const verdict = ALPHA_VERDICTS.includes(result?.verdict) ? result.verdict : 'unknown';
+  const detail = result && typeof result.detail === 'object' && result.detail ? result.detail : null;
+  const framesIn = Array.isArray(result?.frames) ? result.frames : [];
+  const frames = framesIn
+    .filter((f) => f && Number.isFinite(Number(f.solid)) && Number.isFinite(Number(f.clear)))
+    .map((f) => ({ solid: round4(f.solid), clear: round4(f.clear), pixels: numOrNull(f.pixels) }));
+
+  const out = {
+    ...base,
+    verdict,
+    // The inspector's own sentence. Redacted as a backstop: its wording is
+    // built from percentages, but nothing may reach the column unchecked.
+    reason: redactDetail(result?.reason ?? reason),
+    frames_requested: numOrNull(input.requested),
+    frames_sampled: detail ? numOrNull(detail.frames) : (frames.length || null),
+    frames_passing: detail ? numOrNull(detail.passing) : null,
+    max_solid_share: detail ? round4(detail.maxSolid) : null,
+    max_clear_share: detail ? round4(detail.maxClear) : null,
+  };
+  if (frames.length) out.frames = frames;
+  if (geometry && numOrNull(geometry[0]) && numOrNull(geometry[1])) {
+    out.sample_geometry = [Number(geometry[0]), Number(geometry[1])];
+  }
+  if (thresholds && typeof thresholds === 'object') {
+    out.thresholds = {
+      min_clear_share: numOrNull(thresholds.minClearShare),
+      min_solid_share: numOrNull(thresholds.minSolidShare),
+      min_passing_frames: numOrNull(thresholds.minPassingFrames),
+      review_solid_share: numOrNull(thresholds.reviewSolidShare),
+      solid_at_least: numOrNull(thresholds.solidAtLeast),
+      clear_at_most: numOrNull(thresholds.clearAtMost),
+    };
+  }
+  return out;
 }
 
 // ── small helpers ─────────────────────────────────────────────────────────
@@ -579,5 +679,6 @@ module.exports = {
   isGreenSample, borderRing, cyclicRuns, percentile,
   backgroundCoverage, terminationReason, paceProjection,
   recipeOf, processingDimensions,
+  ALPHA_STATE, ALPHA_VERDICTS, alphaRecord,
   redactDetail, buildKeyDiagnostics, summariseAttempt,
 };

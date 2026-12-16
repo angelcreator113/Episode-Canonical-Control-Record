@@ -81,6 +81,89 @@ export function foregroundProtection(d) {
   return { tone: 'ok', text: 'Neutral foreground tones protected' };
 }
 
+
+/**
+ * C, in the four-way split: what the inspection of the FINISHED CUT-OUT
+ * found. A is the backdrop estimate from one frame of the source (coverage
+ * above), B is how the run went, C is this, and D - someone looking at it -
+ * is not in the system at all and is never implied by any of them.
+ *
+ * Two rules this function exists to keep:
+ *
+ *  - A check that did not run is not a pass. Disabled reads neutrally and
+ *    plainly, with no colour and no warning, because a switch being off is
+ *    not a problem with the clip and a warning on every card would be noise.
+ *  - A passing check is not visual acceptance. It means a few sampled frames
+ *    each had some pixels fully kept and some fully see-through, measured
+ *    small. It says nothing about hair, edges, shadows or spill, and the
+ *    wording never suggests it does.
+ */
+export function cutoutInspection(d) {
+  const a = d?.alpha;
+  if (!a || typeof a !== 'object' || Array.isArray(a)) return null;
+  if (a.state === 'disabled') {
+    return { tone: 'unknown', text: 'Finished cut-out inspection was not run', quiet: true };
+  }
+  if (a.state === 'not_reached') return null;       // there was no cut-out to look at
+  if (a.state === 'error') {
+    return { tone: 'unknown', text: 'The finished cut-out could not be inspected' };
+  }
+  if (a.state !== 'attempted') return null;
+  switch (a.verdict) {
+    case 'valid':
+      return { tone: 'ok', text: 'Finished cut-out inspected: parts kept, parts see-through' };
+    case 'review':
+      return { tone: 'info', text: 'Very little was kept — Lala may not be in the sampled frames' };
+    case 'invalid':
+      return { tone: 'warn', text: 'The finished cut-out does not look keyed' };
+    case 'unknown':
+    default:
+      return { tone: 'unknown', text: 'The finished cut-out could not be inspected' };
+  }
+}
+
+/** The inspection's own numbers, for the expandable. Never a judgement. */
+export function alphaRows(d) {
+  const a = d?.alpha;
+  if (!a || typeof a !== 'object' || Array.isArray(a) || a.state !== 'attempted') return [];
+  const rows = [];
+  const pct = (v) => (num(v) == null ? null : `${(Number(v) * 100).toFixed(2)}%`);
+  const sampled = num(a.frames_sampled);
+  const requested = num(a.frames_requested);
+  const passing = num(a.frames_passing);
+  if (sampled != null) {
+    rows.push({
+      label: 'Frames checked',
+      value: `${sampled}${requested != null ? ` of ${requested}` : ''}${passing != null ? `, ${passing} usable` : ''}`,
+    });
+  }
+  if (pct(a.max_solid_share)) rows.push({ label: 'Most kept in a frame', value: pct(a.max_solid_share) });
+  if (pct(a.max_clear_share)) rows.push({ label: 'Most see-through', value: pct(a.max_clear_share) });
+  if (Array.isArray(a.frames) && a.frames.length) {
+    rows.push({
+      label: 'Kept per frame',
+      value: a.frames.map((f) => pct(f.solid)).filter(Boolean).join('  '),
+    });
+    rows.push({
+      label: 'See-through per frame',
+      value: a.frames.map((f) => pct(f.clear)).filter(Boolean).join('  '),
+    });
+  }
+  const t = a.thresholds;
+  if (t) {
+    const bits = [pct(t.min_clear_share), pct(t.min_solid_share), pct(t.min_passing_frames)].filter(Boolean);
+    if (bits.length === 3) {
+      rows.push({ label: 'Judged against', value: `${bits[0]} see-through, ${bits[1]} kept, ${bits[2]} of frames` });
+    }
+  }
+  if (Array.isArray(a.sample_geometry) && a.sample_geometry.length === 2) {
+    rows.push({ label: 'Sampled at', value: `${a.sample_geometry[0]}x${a.sample_geometry[1]}` });
+  }
+  if (a.verdict) rows.push({ label: 'Verdict', value: a.verdict });
+  if (a.reason) rows.push({ label: 'Why', value: String(a.reason) });
+  return rows;
+}
+
 /**
  * The compact summary for a clip card, or null when there is nothing
  * recorded to show. Never invents a pass.
@@ -103,13 +186,17 @@ export function processingSummary(clip) {
   const termination = TERMINATION[d.termination] || null;
   const method = keyColourMethod(d);
   const foreground = foregroundProtection(d);
+  const inspection = cutoutInspection(d);
   const duration = processingDuration(d.elapsed_seconds);
 
   // Order matters: within one tone the first of these is the one a person
   // most needs, so it becomes the headline.
-  const readings = [coverage, foreground, method].filter(Boolean);
+  const readings = [coverage, foreground, method, inspection].filter(Boolean);
   const RANK = { warn: 3, unknown: 2, info: 1, ok: 0 };
-  const worst = readings.reduce((a, n) => (RANK[n.tone] > RANK[a] ? n.tone : a), 'ok');
+  // `quiet` readings (a check that was simply switched off) report a fact,
+  // not a concern: they stay out of the tone and out of the review prompt.
+  const worst = readings.filter((n) => !n.quiet)
+    .reduce((a, n) => (RANK[n.tone] > RANK[a] ? n.tone : a), 'ok');
 
   // Review is recommended when something was flagged, when the backdrop
   // could not be measured at all, or when the standard green was used
@@ -127,8 +214,9 @@ export function processingSummary(clip) {
   // Only something that needs attention displaces the coverage reading. A
   // refused sample is the guard working as designed, so it stays a note
   // rather than becoming the headline on every clip that falls back.
+  const leadable = readings.filter((n) => !n.quiet);
   const lead = failed ? null
-    : (readings.find((n) => n.tone === 'warn' || n.tone === 'unknown') || coverage || readings[0]);
+    : (leadable.find((n) => n.tone === 'warn' || n.tone === 'unknown') || coverage || leadable[0]);
   const headline = failed
     ? termination.text
     : (lead ? lead.text : 'Processing recorded');
@@ -201,6 +289,41 @@ export function technicalRows(d) {
   return rows
     .filter(([, v]) => v !== null && v !== undefined && v !== '')
     .map(([label, value]) => ({ label, value: String(value) }));
+}
+
+/**
+ * The three things the expandable must not let a reader merge (Evoni,
+ * 2026-12-16): what the RECORDING looked like where it was sampled, what the
+ * RUN did, and what the FINISHED CUT-OUT measured. One source of truth: the
+ * rows come from technicalRows and alphaRows; this only says where each goes.
+ *
+ * The fourth thing - someone looking at the cut-out - is deliberately not a
+ * group here. It is not a measurement and the card must never imply it.
+ */
+const RECORDING_ROWS = new Set([
+  'Source size', 'Frame rate in / out', 'Sampled colour', 'Sample accepted',
+  'Backdrop points measured', 'Distance mean / median', 'Distance max / p95',
+  'Clearing radius', 'Beyond clearing radius', 'Affected border regions',
+  'Coverage margin', 'Neutral protection margin',
+]);
+
+export function groupedRows(d) {
+  const all = technicalRows(d);
+  const recording = all.filter((r) => RECORDING_ROWS.has(r.label));
+  const run = all.filter((r) => !RECORDING_ROWS.has(r.label));
+  const cutout = alphaRows(d);
+  const a = d?.alpha;
+  // A group with no rows still has something to say when the check did not
+  // run: silence would read as "nothing to report", which is not the same.
+  const cutoutNote = (!a || a.state === 'not_reached') ? null
+    : (a.state === 'disabled' ? 'The finished cut-out check is switched off, so nothing was measured.'
+      : (a.state === 'error' ? 'The check could not run on this attempt.' : null));
+  return [
+    { key: 'recording', title: 'The recording, where it was sampled', rows: recording,
+      note: 'A 16x16 ring on ONE frame of the original, before any green was removed.' },
+    { key: 'run', title: 'The run', rows: run, note: null },
+    { key: 'cutout', title: 'The finished cut-out', rows: cutout, note: cutoutNote },
+  ].filter((g) => g.rows.length > 0 || g.note);
 }
 
 /** The pace rows for a run the guard stopped; empty otherwise. */

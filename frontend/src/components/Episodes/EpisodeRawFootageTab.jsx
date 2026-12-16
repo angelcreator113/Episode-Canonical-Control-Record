@@ -39,7 +39,7 @@ import { clipRange, rangeText, rangeOverlaps, overlapText, beatNames } from '../
 import { youtubeChapters, draftDescription } from '../../lib/youtubeChapters';
 // The one browser-support policy in the frontend; no second detector.
 import { noVp9Alpha, isAppleMobile, savedButNotTransparent } from '../../lib/previewPlan';
-import { processingSummary, technicalRows, paceRows } from '../../lib/clipDiagnostics';
+import { processingSummary, groupedRows, paceRows } from '../../lib/clipDiagnostics';
 import { copyText } from './ScriptReadActions';
 import { voiceFootageApi, voiceLane, voiceLine } from '../../lib/voiceFootageApi';
 import AuthContext from '../../contexts/AuthContext';
@@ -216,7 +216,7 @@ export function ProcessingQuality({ clip, errorShown = false }) {
   const summary = processingSummary(clip);
   if (!summary) return null;
   const Icon = QUALITY_ICON[summary.tone] || Info;
-  const rows = technicalRows(summary.diagnostics);
+  const groups = groupedRows(summary.diagnostics);
   const pace = paceRows(summary.diagnostics);
   // A failed clip already says what happened, in its own line above this
   // block. Saying it again here would be a second status line for one fact,
@@ -247,7 +247,7 @@ export function ProcessingQuality({ clip, errorShown = false }) {
           Worth looking at the cut-out before using it.
         </p>
       )}
-      {(rows.length > 0 || pace.length > 0) && (
+      {(groups.length > 0 || pace.length > 0) && (
         <details className="erf-quality-more">
           <summary data-testid="erf-quality-toggle">Processing details</summary>
           {pace.length > 0 && (
@@ -258,15 +258,21 @@ export function ProcessingQuality({ clip, errorShown = false }) {
               </dl>
             </>
           )}
-          {rows.length > 0 && (
-            <dl className="erf-quality-rows" data-testid="erf-quality-rows">
-              {rows.map((r) => (<Fragment key={r.label}><dt>{r.label}</dt><dd>{r.value}</dd></Fragment>))}
-            </dl>
-          )}
+          {groups.map((g) => (
+            <Fragment key={g.key}>
+              <p className="erf-quality-sub">{g.title}</p>
+              {g.rows.length > 0 && (
+                <dl className="erf-quality-rows" data-testid={`erf-quality-rows-${g.key}`}>
+                  {g.rows.map((r) => (<Fragment key={r.label}><dt>{r.label}</dt><dd>{r.value}</dd></Fragment>))}
+                </dl>
+              )}
+              {g.note && <p className="erf-quality-caveat">{g.note}</p>}
+            </Fragment>
+          ))}
           <p className="erf-quality-caveat">
-            Measured from a 16×16 sample of one frame’s edge. It does not show the middle of
-            the frame, the rest of the recording, or small patches, so it cannot say the
-            background came out clean.
+            None of this is a look at the cut-out. The backdrop reading comes from one frame’s
+            edge, and the cut-out check counts how much of a few frames is fully kept and fully
+            see-through — neither can tell you the edges, hair or shadows are right.
           </p>
         </details>
       )}
