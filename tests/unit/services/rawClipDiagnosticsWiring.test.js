@@ -359,6 +359,60 @@ describe('writing diagnostics never endangers the job state', () => {
     }
   });
 
+  test('an older attempt cannot write over a newer attempt\u2019s record', async () => {
+    // The guard is key_started_at: setKeyState('processing') stamps it, and
+    // the write lands only while the row still carries the value this attempt
+    // claimed it with. A newer attempt has stamped a different one, so the
+    // older write matches no row and takes nothing.
+    const db = stubDb([[[row()]], [[]]]);
+    const spy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const out = await clips.setKeyState(db, 'c1', 'done', {
+      cutoutKey: 'k', cutoutUrl: 'u', diagnostics: record(), attemptStartedAt: '2026-12-16T10:00:00.000Z',
+    });
+    spy.mockRestore();
+    expect(db.seen[1].sql).toMatch(/key_started_at IS NOT DISTINCT FROM/);
+    expect(db.seen[1].replacements.startedAt).toBe('2026-12-16T10:00:00.000Z');
+    // Nothing was stored, so nothing is reflected back as though it had been.
+    expect(out.key_diagnostics).toBeNull();
+    expect(out.key_status).toBe('done');
+  });
+
+  test('the guard never blocks the attempt that owns the row', async () => {
+    const db = stubDb([[[row()]], [[{ id: 'c1' }]]]);
+    const out = await clips.setKeyState(db, 'c1', 'done', {
+      cutoutKey: 'k', cutoutUrl: 'u', diagnostics: record(), attemptStartedAt: '2026-12-16T10:00:00.000Z',
+    });
+    expect(out.key_diagnostics.attempt_id).toBe('a1');
+  });
+
+  test('a caller that never reached the processing row still writes', async () => {
+    // Nothing claimed the clip, so there is no newer attempt to collide with.
+    const db = stubDb([[[row()]], [[{ id: 'c1' }]]]);
+    await clips.setKeyState(db, 'c1', 'failed', { error: 'x', diagnostics: record() });
+    expect(db.seen[1].replacements.startedAt).toBeNull();
+  });
+
+  test('a soft-deleted clip takes no diagnostics', async () => {
+    // deleted_at IS NULL is on both statements, so a clip deleted while its
+    // job ran matches neither.
+    const db = stubDb([[[]], [[]]]);
+    const out = await clips.setKeyState(db, 'c1', 'done', { cutoutKey: 'k', cutoutUrl: 'u', diagnostics: record() });
+    expect(out).toBeNull();
+    // The state write found no row, so no diagnostics write is even attempted.
+    expect(db.seen).toHaveLength(1);
+    expect(db.seen[0].sql).toMatch(/deleted_at IS NULL/);
+  });
+
+  test('a diagnostics write is never retried, so it cannot land late', async () => {
+    const db = stubDb([[[row()]], [[]]]);
+    const spy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    await clips.setKeyState(db, 'c1', 'done', {
+      cutoutKey: 'k', cutoutUrl: 'u', diagnostics: record(), attemptStartedAt: '2026-12-16T10:00:00.000Z',
+    });
+    spy.mockRestore();
+    expect(db.seen).toHaveLength(2);
+  });
+
   test('the stored JSON carries no link, token or storage path', async () => {
     const db = stubDb([[[row()]], [[{ id: 'c1' }]]]);
     const built = diag.buildKeyDiagnostics({

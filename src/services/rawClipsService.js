@@ -772,14 +772,35 @@ function readVideoSize(value) {
  * never turn a cut-out that was made and stored into a failed job, so this
  * is its own statement, after the state is already committed, and it
  * swallows its own errors. The job's own state is never at risk from it.
+ *
+ * GUARDED BY THE ATTEMPT'S OWN key_started_at. Because this lands after the
+ * state commit, an older attempt could in principle write over a newer
+ * attempt's record. Today it cannot: green removal runs only in the API
+ * process (the worker never loads rawClipMedia), that process runs with
+ * `instances: 1`, drain() works one job at a time, and enqueueKey refuses a
+ * clip that is already active until after this write has returned. So
+ * serialisation is what prevents it - and serialisation is a property of one
+ * process, not of the database. This guard makes it a property of the write:
+ * key_started_at is set by setKeyState('processing') and is the value the
+ * attempt captured, so a row claimed by a later attempt (a different
+ * key_started_at), reset to queued (NULL), or soft-deleted takes nothing.
+ * attemptStartedAt null means the caller never reached the processing row,
+ * so there is no newer attempt to collide with and the write goes ahead.
  */
-async function setKeyDiagnostics(sequelize, clipId, diagnostics) {
+async function setKeyDiagnostics(sequelize, clipId, diagnostics, attemptStartedAt = null) {
   if (!diagnostics || typeof diagnostics !== 'object' || Array.isArray(diagnostics)) return false;
   try {
     const [rows] = await sequelize.query(
-      'UPDATE episode_raw_clips SET key_diagnostics = CAST(:diag AS JSONB) WHERE id = :clipId AND deleted_at IS NULL RETURNING id',
-      { replacements: { clipId, diag: JSON.stringify(diagnostics) } });
-    return Array.isArray(rows) && rows.length > 0;
+      'UPDATE episode_raw_clips SET key_diagnostics = CAST(:diag AS JSONB) WHERE id = :clipId AND deleted_at IS NULL AND (CAST(:startedAt AS TIMESTAMPTZ) IS NULL OR key_started_at IS NOT DISTINCT FROM CAST(:startedAt AS TIMESTAMPTZ)) RETURNING id',
+      { replacements: { clipId, diag: JSON.stringify(diagnostics), startedAt: attemptStartedAt ?? null } });
+    const stored = Array.isArray(rows) && rows.length > 0;
+    if (!stored && attemptStartedAt != null) {
+      // The row moved on: another attempt claimed the clip, or it was
+      // deleted. Not an error, and not something to retry - the newer
+      // attempt's record is the one that should stand.
+      console.error(`[rawClips] processing diagnostics for ${clipId} were not stored: the attempt they describe is no longer the current one`);
+    }
+    return stored;
   } catch (err) {
     // Includes the column not existing yet (the migration has not run).
     console.error('[rawClips] processing diagnostics were not stored:', err.message);
@@ -789,8 +810,10 @@ async function setKeyDiagnostics(sequelize, clipId, diagnostics) {
 
 /**
  * Sets the green-removal state. extra: { strength, cutoutKey, cutoutUrl,
- * error, diagnostics }. diagnostics is written separately and best effort:
- * see setKeyDiagnostics for why it can never fail the state write.
+ * error, diagnostics, attemptStartedAt }. diagnostics is written separately
+ * and best effort: see setKeyDiagnostics for why it can never fail the state
+ * write, and why attemptStartedAt is what keeps an older attempt from
+ * overwriting a newer one's record.
  */
 async function setKeyState(sequelize, clipId, status, extra = {}) {
   if (!KEY_STATUSES.includes(status)) throw new RawClipError(400, `key_status must be one of ${KEY_STATUSES.join(', ')}`);
@@ -814,7 +837,7 @@ async function setKeyState(sequelize, clipId, status, extra = {}) {
   const raw = (rows || [])[0];
   const shaped = shapeRow(raw) || null;
   if (!shaped || extra.diagnostics == null) return shaped;
-  const stored = await setKeyDiagnostics(sequelize, clipId, extra.diagnostics);
+  const stored = await setKeyDiagnostics(sequelize, clipId, extra.diagnostics, extra.attemptStartedAt ?? null);
   // Only reflect what the database actually took.
   return stored && 'key_diagnostics' in shaped ? { ...shaped, key_diagnostics: extra.diagnostics } : shaped;
 }

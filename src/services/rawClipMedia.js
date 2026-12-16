@@ -541,7 +541,7 @@ async function drain() {
         }
         try {
           const error = stopped ? clips.CANCELLED_MESSAGE : friendlyKeyError(err, { hadCutout: job.hadCutout });
-          await clips.setKeyState(job.sequelize, job.clipId, 'failed', { error, diagnostics });
+          await clips.setKeyState(job.sequelize, job.clipId, 'failed', { error, diagnostics, attemptStartedAt: job.report?.attemptStartedAt ?? null });
         } catch (dbErr) {
           console.error('[rawClips] could not record the failure:', dbErr.message);
         }
@@ -698,6 +698,10 @@ async function keyClip({ sequelize, clipId, episodeId, s3KeyRaw, strength, local
   // which nothing in this job reads, so both stay null - a clip stored as
   // 3840x2160 may well decode portrait, and guessing which would be worse
   // than recording that it is unknown.
+  // The value this attempt claimed the clip with. setKeyDiagnostics writes
+  // only while the row still carries it, so a slow write from this attempt
+  // cannot land on top of a newer one's record.
+  report.attemptStartedAt = processingRow ? (processingRow.key_started_at ?? null) : null;
   report.sourceWidth = processingRow ? (processingRow.width ?? null) : null;
   report.sourceHeight = processingRow ? (processingRow.height ?? null) : null;
   // Before anything is written: is there room for the cut-out?
@@ -860,7 +864,7 @@ async function keyClip({ sequelize, clipId, episodeId, s3KeyRaw, strength, local
     } catch (e) {
       console.error('[rawClips] processing diagnostics could not be built:', e.message);
     }
-    await clips.setKeyState(sequelize, clipId, 'done', { cutoutKey, cutoutUrl, diagnostics });
+    await clips.setKeyState(sequelize, clipId, 'done', { cutoutKey, cutoutUrl, diagnostics, attemptStartedAt: report.attemptStartedAt ?? null });
     if (source) console.log(`[rawClips] green removed for ${clipId}, original read from storage:`, JSON.stringify(source.stats));
   } finally {
     progress.delete(clipId);
