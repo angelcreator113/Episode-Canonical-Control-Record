@@ -57,7 +57,7 @@ export function processingDuration(seconds) {
   if (s == null || s < 0) return null;
   if (s < 90) return `${Math.round(s)} s`;
   const m = Math.floor(s / 60);
-  if (m < 90) return `${m} min ${Math.round(s - m * 60)} s`;
+  if (m < 60) return `${m} min ${Math.round(s - m * 60)} s`;
   const h = Math.floor(m / 60);
   return `${h} h ${m - h * 60} min`;
 }
@@ -92,6 +92,12 @@ export function processingSummary(clip) {
   // measured, which this file renders as a quiet pass. shapeRow drops arrays
   // on the way out of the API too; this is the second lock on the same door.
   if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
+  // A record this build does not know how to read. A later pipeline may give
+  // a field a different meaning, so reading it with these rules could put a
+  // confident sentence on a card that the numbers do not support. The card
+  // then shows what it showed before Phase A: nothing. Additions that keep
+  // every existing field's meaning stay on schema 1 and are read normally.
+  if (Number(d.schema) !== 1) return null;
 
   const coverage = COVERAGE[d.coverage?.verdict] || null;
   const termination = TERMINATION[d.termination] || null;
@@ -128,9 +134,29 @@ export function processingSummary(clip) {
     : (lead ? lead.text : 'Processing recorded');
   const notes = readings.filter((n) => n !== lead);
 
+  // WHICH RUN THIS DESCRIBES. The column holds one record, replaced by each
+  // attempt, and it is written at the END of a run - so while a new run is
+  // queued or working, what is stored still describes the PREVIOUS one. And
+  // a failed re-key leaves the earlier cut-out in place, so the saved cut-out
+  // can be the work of a run these measurements are not about. Neither may be
+  // presented as the current state of the clip.
+  const running = clip?.key_status === 'queued' || clip?.key_status === 'processing';
+  const savedCutout = Boolean(clip?.url_cutout);
+  const describesSavedCutout = running ? false
+    : (failed ? (savedCutout ? false : null) : savedCutout);
+  const context = running
+    ? 'Removing the green now — this is the previous run.'
+    : (failed && savedCutout
+      ? 'The saved cut-out is from an earlier run. These measurements are from the attempt that failed.'
+      : null);
+
   return {
-    tone: failed ? termination.tone : worst,
+    // A run in flight never shows a finished tone: nothing here describes it.
+    tone: running ? 'unknown' : (failed ? termination.tone : worst),
     headline,
+    context,
+    running,
+    describesSavedCutout,
     notes: notes.map((n) => ({ tone: n.tone, text: n.text })),
     duration,
     reviewRecommended,

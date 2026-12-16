@@ -212,18 +212,29 @@ const QUALITY_ICON = { ok: CircleCheck, info: Info, warn: TriangleAlert, unknown
  */
 // Exported so a development preview (and a future mount test) can render the
 // real component rather than a copy of it. ClipCard is its only caller.
-export function ProcessingQuality({ clip }) {
+export function ProcessingQuality({ clip, errorShown = false }) {
   const summary = processingSummary(clip);
   if (!summary) return null;
   const Icon = QUALITY_ICON[summary.tone] || Info;
   const rows = technicalRows(summary.diagnostics);
   const pace = paceRows(summary.diagnostics);
+  // A failed clip already says what happened, in its own line above this
+  // block. Saying it again here would be a second status line for one fact,
+  // so the block starts at how long the attempt ran instead.
+  const repeats = errorShown && Boolean(summary.termination) && !summary.running;
   return (
     <div className={`erf-quality is-${summary.tone}`} data-testid="erf-quality">
-      <p className="erf-quality-head">
-        <Icon size={13} aria-hidden /> {summary.headline}
-        {summary.duration && <span className="erf-quality-time">took {summary.duration}</span>}
-      </p>
+      {summary.context && (
+        <p className="erf-quality-context" data-testid="erf-quality-context">{summary.context}</p>
+      )}
+      {repeats ? (
+        summary.duration && <p className="erf-quality-head is-quiet">It ran for {summary.duration}.</p>
+      ) : (
+        <p className="erf-quality-head">
+          <Icon size={13} aria-hidden /> {summary.headline}
+          {summary.duration && <span className="erf-quality-time">took {summary.duration}</span>}
+        </p>
+      )}
       {summary.notes.length > 0 && (
         <ul className="erf-quality-notes" data-testid="erf-quality-notes">
           {summary.notes.map((n) => (
@@ -302,7 +313,7 @@ function ClipCard({ clip, scenes, names, overlaps = [], onPlay, onChapters, onRe
           </div>
         )}
         {clip.key_status === 'failed' && clip.key_error && <p className="erf-error">{clip.key_error}</p>}
-        <ProcessingQuality clip={clip} />
+        <ProcessingQuality clip={clip} errorShown={Boolean(clip.key_error)} />
         {voice && voiceLane(clip.performer) && <VoiceLine clip={clip} job={voice[clip.id]} onPrepareVoice={onPrepareVoice} busy={busy} />}
         <div className="erf-clip-actions">
           {hasMarks && (

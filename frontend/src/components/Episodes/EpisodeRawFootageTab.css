@@ -173,17 +173,22 @@
 /* Not a flex row: a long headline is one anonymous flex item, so it wraps
    whole and leaves the icon alone on its own line. Inline flow keeps the
    icon beside the first word and wraps the text normally. */
+/* Which run the reading is about. Above the headline on purpose: it changes
+   what the headline means. */
+.erf-quality-context { margin: 0 0 3px; font-style: italic; opacity: 0.85; }
+
 .erf-quality-head {
   margin: 0;
   font-weight: 600;
   color: inherit;
 }
+.erf-quality-head.is-quiet { font-weight: 400; opacity: 0.8; }
 .erf-quality-head > svg { display: inline-block; vertical-align: -2px; margin-right: 4px; }
 /* Its own line: at card width most headlines wrap, and a trailing clause
    then starts a line with a stray separator. */
 .erf-quality-time { display: block; font-weight: 400; opacity: 0.75; }
 
-.erf-quality-notes { margin: 4px 0 0; padding-left: 16px; }
+.erf-quality-notes { margin: 4px 0 0; padding-left: 16px; list-style: disc; }
 .erf-quality-notes li { margin: 1px 0; }
 .erf-quality-notes li.is-warn { color: var(--warning-text); }
 .erf-quality-notes li.is-unknown { color: var(--text-secondary); }
