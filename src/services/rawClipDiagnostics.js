@@ -469,7 +469,7 @@ const DIAGNOSTICS_SCHEMA = 1;
 const KEEP_PRIOR_ATTEMPTS = 3;
 // The fields a kept prior attempt holds. Deliberately small: enough to see
 // that a retry changed something, not a second copy of the record.
-const PRIOR_FIELDS = Object.freeze(['attempt_id', 'finished_at', 'termination', 'key_color', 'key_color_source', 'elapsed_seconds', 'coverage_verdict']);
+const PRIOR_FIELDS = Object.freeze(['attempt_id', 'finished_at', 'termination', 'key_color', 'fallback_used', 'elapsed_seconds', 'coverage_verdict']);
 
 function summariseAttempt(d) {
   if (!d || typeof d !== 'object') return null;
