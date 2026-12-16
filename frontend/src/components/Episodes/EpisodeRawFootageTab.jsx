@@ -25,9 +25,10 @@
  * When the server can't keep the end beat yet (its database update hasn't
  * run), the clip is still saved and the lane says so.
  */
-import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { Fragment, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   Upload, Film, Trash2, Play, Square, WandSparkles, X, Loader, CircleCheck, CircleAlert, Clock, RefreshCw, UserRound, ListOrdered, Copy, Layers, MoveRight,
+  Info, TriangleAlert,
 } from 'lucide-react';
 import { rawClipsApi, abortUpload, PERFORMERS, STRENGTHS, clipLength, clipSize, anyKeying, keyingProgress, sceneChoices, uploadErrorMessage, uploadBeats, uploadEndChoices, endBeatNotKept } from '../../lib/rawClipsApi';
 import { isCancelled } from '../../lib/chunkedUpload';
@@ -38,6 +39,7 @@ import { clipRange, rangeText, rangeOverlaps, overlapText, beatNames } from '../
 import { youtubeChapters, draftDescription } from '../../lib/youtubeChapters';
 // The one browser-support policy in the frontend; no second detector.
 import { noVp9Alpha, isAppleMobile, savedButNotTransparent } from '../../lib/previewPlan';
+import { processingSummary, technicalRows, paceRows } from '../../lib/clipDiagnostics';
 import { copyText } from './ScriptReadActions';
 import { voiceFootageApi, voiceLane, voiceLine } from '../../lib/voiceFootageApi';
 import AuthContext from '../../contexts/AuthContext';
@@ -191,6 +193,76 @@ function VoiceLine({ clip, job, onPrepareVoice, busy }) {
   );
 }
 
+// The quality reading's icon by tone. As elsewhere on this card the words
+// carry the meaning; the icon only echoes it. 'unknown' gets the neutral
+// information icon, never the tick: nothing unmeasured may read as a pass.
+const QUALITY_ICON = { ok: CircleCheck, info: Info, warn: TriangleAlert, unknown: Info };
+
+/**
+ * A clip's processing and quality summary (Phase A; Evoni, 2026-12-16).
+ *
+ * Renders NOTHING when the clip has no diagnostics - every clip keyed before
+ * this existed, which is not a problem to report and must not look like one.
+ *
+ * One compact line plus a collapsed <details> for the measurements, so the
+ * editing view is not filled with engineering numbers. The wording never says
+ * the background was removed cleanly: every reading comes from a 16x16 border
+ * ring of one frame, which cannot see the frame interior, the rest of the
+ * recording, or small residue.
+ */
+// Exported so a development preview (and a future mount test) can render the
+// real component rather than a copy of it. ClipCard is its only caller.
+export function ProcessingQuality({ clip }) {
+  const summary = processingSummary(clip);
+  if (!summary) return null;
+  const Icon = QUALITY_ICON[summary.tone] || Info;
+  const rows = technicalRows(summary.diagnostics);
+  const pace = paceRows(summary.diagnostics);
+  return (
+    <div className={`erf-quality is-${summary.tone}`} data-testid="erf-quality">
+      <p className="erf-quality-head">
+        <Icon size={13} aria-hidden /> {summary.headline}
+        {summary.duration && <span className="erf-quality-time">took {summary.duration}</span>}
+      </p>
+      {summary.notes.length > 0 && (
+        <ul className="erf-quality-notes" data-testid="erf-quality-notes">
+          {summary.notes.map((n) => (
+            <li key={n.text} className={`is-${n.tone}`}>{n.text}</li>
+          ))}
+        </ul>
+      )}
+      {summary.reviewRecommended && (
+        <p className="erf-quality-review" data-testid="erf-quality-review">
+          Worth looking at the cut-out before using it.
+        </p>
+      )}
+      {(rows.length > 0 || pace.length > 0) && (
+        <details className="erf-quality-more">
+          <summary data-testid="erf-quality-toggle">Processing details</summary>
+          {pace.length > 0 && (
+            <>
+              <p className="erf-quality-sub">Why it was stopped</p>
+              <dl className="erf-quality-rows" data-testid="erf-quality-pace">
+                {pace.map((r) => (<Fragment key={r.label}><dt>{r.label}</dt><dd>{r.value}</dd></Fragment>))}
+              </dl>
+            </>
+          )}
+          {rows.length > 0 && (
+            <dl className="erf-quality-rows" data-testid="erf-quality-rows">
+              {rows.map((r) => (<Fragment key={r.label}><dt>{r.label}</dt><dd>{r.value}</dd></Fragment>))}
+            </dl>
+          )}
+          <p className="erf-quality-caveat">
+            Measured from a 16×16 sample of one frame’s edge. It does not show the middle of
+            the frame, the rest of the recording, or small patches, so it cannot say the
+            background came out clean.
+          </p>
+        </details>
+      )}
+    </div>
+  );
+}
+
 function ClipCard({ clip, scenes, names, overlaps = [], onPlay, onChapters, onRemoveGreen, onStopGreen, onMove, onLink, onEndBeat, onDelete, busy, voice = null, onPrepareVoice }) {
   const [strength, setStrength] = useState(clip.key_strength || 'medium');
   const st = STATUS[clip.key_status] || STATUS.none;
@@ -230,6 +302,7 @@ function ClipCard({ clip, scenes, names, overlaps = [], onPlay, onChapters, onRe
           </div>
         )}
         {clip.key_status === 'failed' && clip.key_error && <p className="erf-error">{clip.key_error}</p>}
+        <ProcessingQuality clip={clip} />
         {voice && voiceLane(clip.performer) && <VoiceLine clip={clip} job={voice[clip.id]} onPrepareVoice={onPrepareVoice} busy={busy} />}
         <div className="erf-clip-actions">
           {hasMarks && (

@@ -49,6 +49,21 @@ const END_BEAT_COLUMNS = `to_jsonb(episode_raw_clips) -> 'end_beat_number' AS en
 const END_BEAT_MISSING = "The beat a clip ends on can't be saved yet: the database update that adds it (20261028120000) hasn't run yet. Everything else about the clip still works.";
 const END_BEAT_RULE = 'end_beat_number must be a whole number from 1 to 14, no earlier than the beat the clip starts on, or null';
 
+// key_diagnostics (Phase A; Evoni, 2026-12-16): what one green-removal
+// attempt did - the key colour used, whether it was sampled or the fallback,
+// the similarity and blend in force, geometry, frame rate, timings,
+// report-only backdrop coverage and how the run ended. Arrives with
+// 20261216120000-add-episode-raw-clips-key-diagnostics.js and is read the
+// same way the three additive columns above are: the key is in
+// to_jsonb(row) only once the column exists, so has_key_diagnostics says so
+// and shapeRow leaves the field out until then.
+//
+// A clip with no diagnostics is a clip keyed before this existed - NOT a
+// clip with a problem, and nothing may read it as one.
+const DIAG_COLUMNS = `to_jsonb(episode_raw_clips) -> 'key_diagnostics' AS key_diagnostics,
+  (to_jsonb(episode_raw_clips) -> 'key_diagnostics') IS NOT NULL AS has_key_diagnostics`;
+const DIAGNOSTICS_MISSING = "Processing diagnostics can't be kept yet: the database update that adds them (20261216120000) hasn't run yet. The cut-out itself is saved.";
+
 // s3_key_raw, s3_key_cutout and thumbnail_key are read with every row because
 // a browser-facing URL is signed against the row's own key (playable), and the
 // media work has always needed them. playable takes all three off again before
@@ -59,7 +74,8 @@ const COLUMNS = `id, episode_id, show_id, performer, guest_name, label, beat_num
   key_status, key_strength, url_cutout, key_error, key_started_at, key_finished_at, created_at, updated_at,
   ${TAKE_COLUMNS},
   ${MARKS_COLUMNS},
-  ${END_BEAT_COLUMNS}`;
+  ${END_BEAT_COLUMNS},
+  ${DIAG_COLUMNS}`;
 
 // The browser-facing media on a clip row: the stored URL, the S3 key that URL
 // has to agree with, and the field that says why it could not be signed. Each
@@ -286,6 +302,13 @@ function shapeRow(row) {
     const { has_end_beat: hasEnd, end_beat_number: end, ...rest } = out;
     const n = end == null ? null : Number(end);
     out = hasEnd ? { ...rest, end_beat_number: Number.isInteger(n) ? n : null } : rest;
+  }
+  if ('has_key_diagnostics' in out) {
+    const { has_key_diagnostics: hasDiag, key_diagnostics: diag, ...rest } = out;
+    // A plain object or nothing. An array or a scalar in the column is data
+    // this code did not write, so it is dropped rather than passed on.
+    const ok = hasDiag && diag && typeof diag === 'object' && !Array.isArray(diag);
+    out = hasDiag ? { ...rest, key_diagnostics: ok ? diag : null } : rest;
   }
   return out;
 }
@@ -740,7 +763,35 @@ function readVideoSize(value) {
   return n;
 }
 
-/** Sets the green-removal state. extra: { strength, cutoutKey, cutoutUrl, error }. */
+/**
+ * Writes one attempt's diagnostics, best effort (Phase A). Returns true when
+ * the column took them, false when it is not there yet or the write failed.
+ *
+ * SEPARATE from the state write on purpose. A diagnostics problem - the
+ * column missing, a value the driver will not serialise, anything - must
+ * never turn a cut-out that was made and stored into a failed job, so this
+ * is its own statement, after the state is already committed, and it
+ * swallows its own errors. The job's own state is never at risk from it.
+ */
+async function setKeyDiagnostics(sequelize, clipId, diagnostics) {
+  if (!diagnostics || typeof diagnostics !== 'object' || Array.isArray(diagnostics)) return false;
+  try {
+    const [rows] = await sequelize.query(
+      'UPDATE episode_raw_clips SET key_diagnostics = CAST(:diag AS JSONB) WHERE id = :clipId AND deleted_at IS NULL RETURNING id',
+      { replacements: { clipId, diag: JSON.stringify(diagnostics) } });
+    return Array.isArray(rows) && rows.length > 0;
+  } catch (err) {
+    // Includes the column not existing yet (the migration has not run).
+    console.error('[rawClips] processing diagnostics were not stored:', err.message);
+    return false;
+  }
+}
+
+/**
+ * Sets the green-removal state. extra: { strength, cutoutKey, cutoutUrl,
+ * error, diagnostics }. diagnostics is written separately and best effort:
+ * see setKeyDiagnostics for why it can never fail the state write.
+ */
 async function setKeyState(sequelize, clipId, status, extra = {}) {
   if (!KEY_STATUSES.includes(status)) throw new RawClipError(400, `key_status must be one of ${KEY_STATUSES.join(', ')}`);
   const sets = ['key_status = :status', 'updated_at = NOW()'];
@@ -760,7 +811,12 @@ async function setKeyState(sequelize, clipId, status, extra = {}) {
   const [rows] = await sequelize.query(
     `UPDATE episode_raw_clips SET ${sets.join(', ')} WHERE id = :clipId AND deleted_at IS NULL RETURNING ${COLUMNS}`,
     { replacements });
-  return shapeRow((rows || [])[0]) || null;
+  const raw = (rows || [])[0];
+  const shaped = shapeRow(raw) || null;
+  if (!shaped || extra.diagnostics == null) return shaped;
+  const stored = await setKeyDiagnostics(sequelize, clipId, extra.diagnostics);
+  // Only reflect what the database actually took.
+  return stored && 'key_diagnostics' in shaped ? { ...shaped, key_diagnostics: extra.diagnostics } : shaped;
 }
 
 const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
@@ -1359,6 +1415,7 @@ module.exports = {
   cutoutAlphaVerdict,
   KEY_MAX_FPS, pickKeyColor, chromakeyArgs, progressSeconds, progressView, sampleFrameArgs,
   KEY_BLEND, KEY_SAFETY_MARGIN, CHROMA_LIMITED_RANGE, similarityFor, keyChromaDistance, keyColorIsSafe,
+  DIAGNOSTICS_MISSING, setKeyDiagnostics, ...require('./rawClipDiagnostics'),
   KEY_PACE_MIN_SECONDS, KEY_NO_PROGRESS_SECONDS, KEY_PACE_SHARE, keyPaceVerdict, KeyTooSlowError, thumbnailArgs, probeArgs, readProbe, readFrameRate,
   CLIP_EPISODE_DELETED, storedKeysReferenced,
 };

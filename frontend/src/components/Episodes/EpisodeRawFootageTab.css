@@ -148,3 +148,82 @@
 .erf-voice-text { display: inline-flex; align-items: center; gap: 4px; }
 .erf-voice.is-ok { color: var(--success-text); }
 .erf-voice.is-bad { color: var(--danger-text); }
+
+/* Processing and quality summary (Phase A; Evoni, 2026-12-16).
+   One compact line on the card, measurements behind a collapsed toggle, so
+   the editing view keeps its shape. Tone is colour only - the words carry
+   the meaning, and 'unknown' never borrows the done colour. */
+.erf-quality {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  border-left: 3px solid var(--border-medium);
+  border-radius: 3px;
+  background: var(--lala-parchment-2);
+  color: var(--text-primary);
+  font-size: 0.78rem;
+  line-height: 1.35;
+}
+.erf-quality.is-ok { border-left-color: var(--success-border); background: var(--success-bg); color: var(--success-text); }
+.erf-quality.is-info { border-left-color: var(--info-border); background: var(--info-bg); color: var(--info-text); }
+.erf-quality.is-warn { border-left-color: var(--warning-border); background: var(--warning-bg); color: var(--warning-text); }
+/* 'unknown' borrows neither the done nor the warning colour: nothing was
+   measured, and the card must not imply either answer. */
+.erf-quality.is-unknown { border-left-color: var(--border-medium); background: var(--lala-parchment-2); color: var(--text-primary); }
+
+/* Not a flex row: a long headline is one anonymous flex item, so it wraps
+   whole and leaves the icon alone on its own line. Inline flow keeps the
+   icon beside the first word and wraps the text normally. */
+.erf-quality-head {
+  margin: 0;
+  font-weight: 600;
+  color: inherit;
+}
+.erf-quality-head > svg { display: inline-block; vertical-align: -2px; margin-right: 4px; }
+/* Its own line: at card width most headlines wrap, and a trailing clause
+   then starts a line with a stray separator. */
+.erf-quality-time { display: block; font-weight: 400; opacity: 0.75; }
+
+.erf-quality-notes { margin: 4px 0 0; padding-left: 16px; }
+.erf-quality-notes li { margin: 1px 0; }
+.erf-quality-notes li.is-warn { color: var(--warning-text); }
+.erf-quality-notes li.is-unknown { color: var(--text-secondary); }
+
+.erf-quality-review {
+  margin: 4px 0 0;
+  font-weight: 600;
+  color: var(--warning-text);
+}
+
+.erf-quality-more { margin: 5px 0 0; }
+.erf-quality-more > summary {
+  cursor: pointer;
+  font-family: 'DM Mono', ui-monospace, monospace;
+  font-size: 0.72rem;
+  opacity: 0.8;
+}
+.erf-quality-sub {
+  margin: 6px 0 2px;
+  font-weight: 600;
+  font-size: 0.74rem;
+}
+.erf-quality-rows {
+  margin: 4px 0 0;
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+  gap: 1px 10px;
+  font-family: 'DM Mono', ui-monospace, monospace;
+  font-size: 0.72rem;
+}
+.erf-quality-rows dt { opacity: 0.7; }
+.erf-quality-rows dd { margin: 0; overflow-wrap: anywhere; }
+.erf-quality-caveat {
+  margin: 6px 0 0;
+  font-size: 0.7rem;
+  opacity: 0.75;
+}
+
+/* One column on a phone, tested at 375px. */
+@media (max-width: 420px) {
+  .erf-quality-rows { grid-template-columns: minmax(0, 1fr); gap: 0 0; }
+  .erf-quality-rows dt { margin-top: 4px; }
+}

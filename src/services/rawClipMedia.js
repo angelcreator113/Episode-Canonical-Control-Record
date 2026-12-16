@@ -37,6 +37,14 @@ const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const clips = require('./rawClipsService');
 const { openSource } = require('./rawClipSource');
 const { KeyNoRoomError, friendlyKeyError } = require('./rawClipErrors');
+const diag = require('./rawClipDiagnostics');
+
+// The build this ran as, IF the deploy puts one in the environment. It does
+// not today, so this is null in practice and the record says so rather than
+// inferring a version from a filename and git history (Phase A, 2026-12-16).
+// What is recorded instead is the recipe the run actually used: see
+// rawClipDiagnostics.recipeOf.
+const PIPELINE_VERSION = process.env.APP_GIT_SHA || process.env.GIT_COMMIT_SHA || null;
 
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
 const FFPROBE = process.env.FFPROBE_PATH || 'ffprobe';
@@ -501,7 +509,7 @@ function enqueueKey(sequelize, { clipId, episodeId, s3KeyRaw, strength = 'medium
   if (active.has(clipId)) return false;
   active.add(clipId);
   if (localPath) inUse.add(localPath);
-  queue.push({ sequelize, clipId, episodeId, s3KeyRaw, strength, localPath, durationSeconds, hadCutout, controls: { cancelled: false, child: null } });
+  queue.push({ sequelize, clipId, episodeId, s3KeyRaw, strength, localPath, durationSeconds, hadCutout, controls: { cancelled: false, child: null }, report: {} });
   setImmediate(drain);
   return true;
 }
@@ -518,9 +526,22 @@ async function drain() {
       } catch (err) {
         const stopped = job.controls.cancelled;
         console.error(`[rawClips] green removal ${stopped ? 'stopped' : 'failed'} for ${job.clipId}:`, err.code || err.name || '', err.message);
+        // What the run managed to learn before it failed. Built defensively:
+        // a diagnostics problem must not stop the failure itself being
+        // recorded, which is what the card shows.
+        let diagnostics = null;
+        try {
+          diagnostics = finishReport(job.report || {}, {
+            termination: diag.terminationReason(err, { cancelled: stopped }),
+            detail: err && err.message,
+            now: paceCheck.now(),
+          });
+        } catch (e) {
+          console.error('[rawClips] processing diagnostics could not be built:', e.message);
+        }
         try {
           const error = stopped ? clips.CANCELLED_MESSAGE : friendlyKeyError(err, { hadCutout: job.hadCutout });
-          await clips.setKeyState(job.sequelize, job.clipId, 'failed', { error });
+          await clips.setKeyState(job.sequelize, job.clipId, 'failed', { error, diagnostics });
         } catch (dbErr) {
           console.error('[rawClips] could not record the failure:', dbErr.message);
         }
@@ -534,6 +555,96 @@ async function drain() {
   } finally {
     running = false;
   }
+}
+
+/**
+ * Records what the 16x16 sample said, from the buffer the job already has.
+ * Report only (Phase A): the colour passed in is the one pickKeyColor
+ * already chose and nothing here can change it.
+ *
+ * The unguarded pickKeyColor call asks the existing function for the raw
+ * average - the same code path, with no similarity - so the record can say
+ * which of three things happened: the sample was accepted, the sample was
+ * refused as too close to neutral, or the border was not green enough to
+ * sample at all. The eligible count is recomputed here rather than inferred
+ * from the colour, because a sampled average could in principle equal the
+ * fallback.
+ */
+function recordSample(report, rgb, selected, strength) {
+  const similarity = clips.similarityFor(strength);
+  const size = 16;
+  const sampled = clips.pickKeyColor(rgb, size);
+  const ring = diag.borderRing(size);
+  let eligible = 0;
+  if (rgb && rgb.length >= size * size * 3) {
+    for (const [y, x] of ring) {
+      const i = (y * size + x) * 3;
+      if (diag.isGreenSample(rgb[i], rgb[i + 1], rgb[i + 2])) eligible += 1;
+    }
+  }
+  const enoughGreen = eligible >= (size * 4 - 4) / 4;
+  report.selectedKeyColor = selected;
+  report.sampledKeyColor = enoughGreen ? sampled : null;
+  report.sampleAccepted = enoughGreen && selected === sampled;
+  report.fallbackUsed = !report.sampleAccepted;
+  if (report.sampleAccepted) report.fallbackReason = null;
+  else if (!enoughGreen) report.fallbackReason = 'not_enough_green_in_border';
+  else report.fallbackReason = 'sampled_colour_too_close_to_neutral';
+  // The coverage of whichever colour will actually be used - the accepted
+  // sample or the fallback. The fallback is the case this exists for: it is
+  // chosen without any reference to the backdrop it is about to key.
+  report.coverage = diag.backgroundCoverage({
+    rgb, size, keyColor: selected, similarity, blend: clips.KEY_BLEND,
+  });
+}
+
+/**
+ * Turns the running report into the record stored on the clip. Pure apart
+ * from reading the clock, and every caller wraps it in its own try/catch.
+ */
+function finishReport(report, { termination, detail = null, now = Date.now() } = {}) {
+  const startedMs = report.startedAtIso ? Date.parse(report.startedAtIso) : null;
+  const elapsedSeconds = startedMs ? (now - startedMs) / 1000 : null;
+  const startupSeconds = (startedMs && report.firstProgressAt)
+    ? (report.firstProgressAt - startedMs) / 1000 : null;
+  // Only the span ffmpeg was actually reporting progress over. Elapsed time
+  // includes startup, the alpha check and the upload, so it is not throughput.
+  const activeSeconds = (report.firstProgressAt && report.lastProgressAt && report.lastProgressAt > report.firstProgressAt)
+    ? (report.lastProgressAt - report.firstProgressAt) / 1000 : null;
+  return diag.buildKeyDiagnostics({
+    attemptId: report.attemptId ?? null,
+    pipelineVersion: PIPELINE_VERSION,
+    strength: report.strength ?? null,
+    selectedKeyColor: report.selectedKeyColor ?? null,
+    sampledKeyColor: report.sampledKeyColor ?? null,
+    sampleAccepted: report.sampleAccepted ?? null,
+    fallbackUsed: report.fallbackUsed ?? null,
+    fallbackReason: report.fallbackReason ?? null,
+    similarity: report.similarity ?? null,
+    blend: report.blend ?? null,
+    sourceWidth: report.sourceWidth ?? null,
+    sourceHeight: report.sourceHeight ?? null,
+    outputWidth: (diag.processingDimensions(report.sourceWidth, report.sourceHeight) || [])[0] ?? null,
+    outputHeight: (diag.processingDimensions(report.sourceWidth, report.sourceHeight) || [])[1] ?? null,
+    sourceFps: report.sourceFps ?? null,
+    outputFps: report.outputFps ?? null,
+    recipe: report.recipe ?? null,
+    startedAt: report.startedAtIso ?? null,
+    finishedAt: new Date(now).toISOString(),
+    startupSeconds,
+    elapsedSeconds,
+    activeSeconds,
+    processedVideoSeconds: progressDone(report),
+    coverage: report.coverage ?? null,
+    termination,
+    pace: report.pace ?? null,
+    detail,
+  }, report.previous || null);
+}
+
+/** The video seconds the run got through, as the last progress line said. */
+function progressDone(report) {
+  return Number.isFinite(Number(report.doneSeconds)) ? Number(report.doneSeconds) : null;
 }
 
 /** Stops a job between its steps once it has been cancelled. */
@@ -563,8 +674,32 @@ async function storeCutout(output, cutoutKey, controls) {
   }
 }
 
-async function keyClip({ sequelize, clipId, episodeId, s3KeyRaw, strength, localPath, durationSeconds, hadCutout, source: open = openSource, controls = { cancelled: false, child: null } }) {
-  await clips.setKeyState(sequelize, clipId, 'processing');
+async function keyClip({ sequelize, clipId, episodeId, s3KeyRaw, strength, localPath, durationSeconds, hadCutout, source: open = openSource, controls = { cancelled: false, child: null }, report = {} }) {
+  // Phase A diagnostics. `report` is the caller's object, filled in place as
+  // the run goes, so drain() can store what was learned even when keyClip
+  // throws. Nothing here changes a single ffmpeg argument or any decision
+  // the run makes: it only records what the run already did.
+  const attemptStartedAt = paceCheck.now();
+  report.attemptId = `${attemptStartedAt.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  report.startedAtIso = new Date(attemptStartedAt).toISOString();
+  report.strength = strength;
+  report.similarity = clips.similarityFor(strength);
+  report.blend = clips.KEY_BLEND;
+  report.sourceWidth = null;
+  report.sourceHeight = null;
+  const processingRow = await clips.setKeyState(sequelize, clipId, 'processing');
+  // Whatever the column already held, so a retry keeps a bounded tail of
+  // earlier attempts instead of losing them (see buildKeyDiagnostics).
+  report.previous = processingRow && typeof processingRow.key_diagnostics === 'object'
+    ? processingRow.key_diagnostics : null;
+  // The stored dimensions, from the row that write already returned: no extra
+  // probe. These are the CODED dimensions ffprobe reported at upload. The
+  // DISPLAY dimensions and the rotation need the container's display matrix,
+  // which nothing in this job reads, so both stay null - a clip stored as
+  // 3840x2160 may well decode portrait, and guessing which would be worse
+  // than recording that it is unknown.
+  report.sourceWidth = processingRow ? (processingRow.width ?? null) : null;
+  report.sourceHeight = processingRow ? (processingRow.height ?? null) : null;
   // Before anything is written: is there room for the cut-out?
   const room = await roomToKey(durationSeconds);
   if (!room.ok) {
@@ -584,6 +719,8 @@ async function keyClip({ sequelize, clipId, episodeId, s3KeyRaw, strength, local
     // ffprobe can't say), and its frame rate (a 60 fps clip is keyed at 30).
     const original = await probeOf(input);
     const expected = original.seconds ?? (Number(durationSeconds) > 0 ? Number(durationSeconds) : null);
+    report.sourceFps = original.fps ?? null;
+    report.outputFps = Number(original.fps) > clips.KEY_MAX_FPS + 0.5 ? clips.KEY_MAX_FPS : (original.fps ?? null);
     let color = clips.DEFAULT_KEY_COLOR;
     try {
       const { stdout } = await run(FFMPEG, clips.sampleFrameArgs(input, 1), { timeoutMs: 60 * 1000 });
@@ -591,6 +728,16 @@ async function keyClip({ sequelize, clipId, episodeId, s3KeyRaw, strength, local
       // safely AT THIS similarity is refused in favour of chroma-key green
       // (Stage 2A, 2026-12-13).
       color = clips.pickKeyColor(stdout, { similarity: clips.similarityFor(strength) });
+      // Report only, from the SAME buffer: no second sample, no extra ffmpeg
+      // call, and pickKeyColor above is untouched. The unguarded call just
+      // below asks the existing function the question it already answers -
+      // what the average was - so the record can say whether the guard
+      // refused it, which is the case the coverage check exists for.
+      try {
+        recordSample(report, stdout, color, strength);
+      } catch (e) {
+        console.error('[rawClips] processing diagnostics could not read the sample:', e.message);
+      }
     } catch (err) {
       if (/not installed/.test(err.message)) throw err;
       console.error('[rawClips] could not sample the green; using chroma-key green:', err.message);
@@ -598,6 +745,13 @@ async function keyClip({ sequelize, clipId, episodeId, s3KeyRaw, strength, local
     stopIfCancelled(controls);
     const p = { startedAt: paceCheck.now(), doneSeconds: null, totalSeconds: expected };
     progress.set(clipId, p);
+    report.totalSeconds = expected;
+    // Startup is the span before ffmpeg reports any progress at all: process
+    // spawn, opening the input, the first seek, decoder init. It is charged
+    // to elapsed time but produces no video, so it is recorded separately -
+    // elapsed time is not throughput.
+    report.firstProgressAt = null;
+    report.lastProgressAt = null;
     // A run on pace to pass the time limit is stopped early (Evoni,
     // 2026-11-02), checked at most every paceCheck.everyMs: as ffmpeg
     // reports, and on a timer in case it reports nothing at all.
@@ -616,12 +770,24 @@ async function keyClip({ sequelize, clipId, episodeId, s3KeyRaw, strength, local
     const paceTimer = setInterval(checkPace, paceCheck.everyMs || 1000);
     if (typeof paceTimer.unref === 'function') paceTimer.unref();
     try {
-      await run(FFMPEG, ['-progress', 'pipe:1', '-nostats', ...clips.chromakeyArgs(input, output, { color, strength, sourceFps: original.fps })], {
+      const keyArgs = ['-progress', 'pipe:1', '-nostats', ...clips.chromakeyArgs(input, output, { color, strength, sourceFps: original.fps })];
+      // Exactly the arguments this run passed, with the input and output
+      // dropped by value. Recorded, not inferred.
+      try { report.recipe = diag.recipeOf(keyArgs, { input, output }); } catch (e) {
+        console.error('[rawClips] processing diagnostics could not read the recipe:', e.message);
+      }
+      await run(FFMPEG, keyArgs, {
         low: true,
         timeoutMs: JOB_TIMEOUT_MS,
         onLine: (line) => {
           const s = clips.progressSeconds(line);
-          if (s != null) p.doneSeconds = s;
+          if (s != null) {
+            p.doneSeconds = s;
+            report.doneSeconds = s;
+            const at = paceCheck.now();
+            if (report.firstProgressAt == null && s > 0) report.firstProgressAt = at;
+            if (s > 0) report.lastProgressAt = at;
+          }
           checkPace();
         },
         onSpawn: (child) => {
@@ -638,7 +804,17 @@ async function keyClip({ sequelize, clipId, episodeId, s3KeyRaw, strength, local
     controls.child = null;
     stopIfCancelled(controls);
     // Never stored, even if ffmpeg finished as it was being stopped.
-    if (tooSlow) throw new clips.KeyTooSlowError(tooSlow.projectedSeconds);
+    if (tooSlow) {
+      report.pace = diag.paceProjection({
+        projectedSeconds: tooSlow.projectedSeconds,
+        elapsedSeconds: (paceCheck.now() - p.startedAt) / 1000,
+        doneSeconds: p.doneSeconds,
+        totalSeconds: p.totalSeconds,
+        limitMs: JOB_TIMEOUT_MS,
+        share: clips.KEY_PACE_SHARE,
+      });
+      throw new clips.KeyTooSlowError(tooSlow.projectedSeconds);
+    }
     // ffmpeg can end "successfully" with only part of the clip when its read
     // of the original breaks for good (it did in testing, with a link that
     // had expired): such a cut-out is never stored.
@@ -675,7 +851,16 @@ async function keyClip({ sequelize, clipId, episodeId, s3KeyRaw, strength, local
     // A new file for this run; the clip moves to it only once it is stored.
     const cutoutKey = clips.cutoutKeyFor(clipPrefix(episodeId, clipId));
     const cutoutUrl = await storeCutout(output, cutoutKey, controls);
-    await clips.setKeyState(sequelize, clipId, 'done', { cutoutKey, cutoutUrl });
+    // Built here, written with the state. A diagnostics problem cannot fail
+    // this: buildKeyDiagnostics is pure, and setKeyState writes the column in
+    // its own statement that swallows its own errors.
+    let diagnostics = null;
+    try {
+      diagnostics = finishReport(report, { termination: diag.TERMINATION.COMPLETED, now: paceCheck.now() });
+    } catch (e) {
+      console.error('[rawClips] processing diagnostics could not be built:', e.message);
+    }
+    await clips.setKeyState(sequelize, clipId, 'done', { cutoutKey, cutoutUrl, diagnostics });
     if (source) console.log(`[rawClips] green removed for ${clipId}, original read from storage:`, JSON.stringify(source.stats));
   } finally {
     progress.delete(clipId);

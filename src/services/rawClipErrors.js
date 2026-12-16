@@ -86,6 +86,70 @@ function keyTooSlow(projectedSeconds, hadCutout) {
   return `At this pace removing the green would take about ${hours} hours, ${vsLimit} the four-hour limit, so it was stopped. ${kept(hadCutout)}`;
 }
 
+// ── How a run ended, in plain words (Phase A; Evoni, 2026-12-16) ───────────
+// One line per outcome, for the clip card. These SIT BESIDE friendlyKeyError,
+// which is unchanged: every message it produces today it still produces, so
+// anything matching on those strings keeps working. The codes come from
+// rawClipDiagnostics.terminationReason, which reads the same error shapes
+// friendlyKeyError reads, in the same order.
+//
+// Two rules these wordings exist to keep:
+//
+// 1. A PROJECTED timeout is not an actual timeout. A run stopped while on
+//    pace has NOT used four hours, and saying so would be false. The guard
+//    stops a run projected past 90% of the limit, so a run can be stopped
+//    while still projected to finish inside it; that case says so plainly
+//    rather than implying the limit was reached.
+// 2. Nothing here says the recording was lost. A failed run never touches
+//    the original and never replaces an earlier cut-out, so every line ends
+//    with what was kept - and none of them claims a file is missing unless
+//    storage actually said so.
+
+const TERMINATION_SUMMARY = Object.freeze({
+  completed: 'The green was removed.',
+  actual_timeout: 'Removing the green ran for the full four hours and was stopped.',
+  projected_timeout: 'Removing the green was going too slowly to finish in time, so it was stopped early.',
+  stalled: 'Removing the green stopped reporting progress, so it was stopped.',
+  resource_exhaustion: 'The server ran out of room while removing the green.',
+  source_access_failure: 'The server could not read the original video from storage.',
+  encoding_failure: 'The video tool failed while removing the green.',
+  upload_failure: 'The cut-out was made, but it could not be saved to storage.',
+  incomplete_output: 'The cut-out came out incomplete, so it was not kept.',
+  cancelled: 'Removing the green was stopped by request.',
+  unknown_failure: 'Removing the green failed.',
+});
+
+/**
+ * A one-line summary for a termination code. Unknown codes fall back to the
+ * neutral wording rather than inventing a cause.
+ */
+function terminationSummary(code) {
+  return TERMINATION_SUMMARY[code] || TERMINATION_SUMMARY.unknown_failure;
+}
+
+/**
+ * The detail line for a projected timeout, which must never read as though
+ * the four hours had elapsed. `pace` is rawClipDiagnostics.paceProjection's
+ * object; any field may be null.
+ */
+function projectedTimeoutDetail(pace = {}) {
+  const bits = [];
+  const h = (sec) => `${Math.round((Number(sec) / 3600) * 10) / 10} hours`;
+  if (Number(pace.elapsed_seconds) > 0) bits.push(`it had run ${Math.round(Number(pace.elapsed_seconds) / 60)} minutes`);
+  if (Number(pace.observed_video_seconds) > 0 && Number(pace.total_video_seconds) > 0) {
+    bits.push(`covering ${Math.round(Number(pace.observed_video_seconds) * 10) / 10} s of ${Math.round(Number(pace.total_video_seconds))} s of video`);
+  }
+  if (Number(pace.projected_seconds) > 0) bits.push(`on pace for about ${h(pace.projected_seconds)} in all`);
+  if (Number(pace.projection_budget_seconds) > 0 && Number(pace.absolute_limit_seconds) > 0) {
+    const hyph = (sec) => `${Math.round((Number(sec) / 3600) * 10) / 10}-hour`;
+    bits.push(`against a ${hyph(pace.projection_budget_seconds)} pace budget inside the ${hyph(pace.absolute_limit_seconds)} limit`);
+  }
+  if (!bits.length) return 'It was stopped on its projected pace, not because the time limit had been reached.';
+  return `${bits.join(', ')}. It was stopped on that projection, not because the time limit had been reached.`;
+}
+
+
+
 /**
  * The plain message stored on the clip when green removal fails. The raw
  * error is logged by the caller. hadCutout: an earlier cut-out exists.
@@ -112,4 +176,5 @@ module.exports = {
   NO_ROOM, STORAGE_REFUSED, STORAGE_UNREACHABLE, UPLOAD_GONE, SOMETHING_WRONG,
   isDiskFull, isS3Error, friendlyError,
   KeyNoRoomError, keyNoRoom, keyTooSlow, friendlyKeyError,
+  TERMINATION_SUMMARY, terminationSummary, projectedTimeoutDetail,
 };
