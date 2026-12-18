@@ -11,10 +11,28 @@ describe('CP12 — assets.js §5.21 12th 3-TIER architectural first', () => {
   test('§5.41 G6-EXTENDED: authenticate alias absent', () => {
     expect(SRC).not.toMatch(/[^A-Za-z]authenticate[^A-Za-z]/);
   });
-  test('optionalAuth present on the 9 Tier 4 catalog reads only, not on Tier 1/2 writes (FD-67 Option 1)', () => {
+  test('optionalAuth present on the 8 remaining Tier 4 catalog reads only, not on Tier 1/2 writes (FD-67 Option 1)', () => {
     const optionalAuthCount = (SRC.match(/\boptionalAuth\b/g) || []).length;
-    // 1 import + 9 route declarations (GET /config/check is admin only since SEC-2, 2026-10-29)
-    expect(optionalAuthCount).toBe(10);
+    // 1 import + 8 route declarations (GET /config/check is admin only since
+    // SEC-2, 2026-10-29). Was 1 + 9: GET /:id/download/:type gave up its
+    // optionalAuth to requireAuth + authorize(['ADMIN']) under Evoni's
+    // emergency asset-presigner ruling, 2026-12-18, because that one route
+    // mints a signed link to the original production file. The other eight
+    // reads are unchanged and are still FD-67 Option 1's business.
+    expect(optionalAuthCount).toBe(9);
+  });
+
+  // CHANGED 2026-12-18, Evoni's emergency asset-presigner ruling: the signed
+  // download link is an administrator's. This is the one route that ruling
+  // moves; the wider asset-authorization change is tracked separately.
+  test('GET /:id/download/:type names the sign-in guard and the ADMIN group check', () => {
+    expect(SRC).toMatch(
+      /router\.get\('\/:id\/download\/:type', requireAuth, authorize\(\['ADMIN'\]\), validateUUIDParam\('id'\),/
+    );
+  });
+
+  test('GET /:id/download/:type no longer carries the optional guard', () => {
+    expect(SRC).not.toMatch(/router\.get\('\/:id\/download\/:type', optionalAuth/);
   });
   test('Tier 4 PUBLIC marker present for 10 bare GET catalog reads (§5.21 12th)', () => {
     expect(SRC).toMatch(/PUBLIC: asset catalog reads are Tier 4/);
