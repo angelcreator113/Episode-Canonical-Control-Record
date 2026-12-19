@@ -37,6 +37,26 @@ const assetIdList = validateBodyAssetIds('assetIds');
 // Reading one through this API is an ADMIN's. Anyone else is answered as
 // for an id that is no asset, each route in its own words.
 const presentationHidden = (asIfMissing) => hideDocumentPresentations((req) => req.params.id, asIfMissing);
+// The download variants this API accepts. AssetService keeps its own copy and
+// checks again: the route says what the API offers, the service refuses
+// anything else whoever called it, and neither relies on the other (Evoni's
+// emergency asset-presigner ruling, 2026-12-18).
+const DOWNLOAD_VARIANTS = Object.freeze(['raw', 'processed']);
+// The only error classes this route will name when an unexpected failure
+// reaches it. An exception's own message is never logged: an SDK error carries
+// the request it was signing (a bucket, a key, sometimes a signed URL) and a
+// database error carries the statement and its parameters. Anything outside
+// this list is logged as UnknownError, so a new error type cannot widen what
+// the log holds. AssetService keeps the same list for the signer's own last
+// resort, and a test asserts the two agree.
+const DOWNLOAD_ERROR_CLASSES = Object.freeze([
+  'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'EvalError',
+  'URIError', 'AggregateError',
+]);
+const classifyDownloadError = (error) => {
+  const name = error && error.name;
+  return typeof name === 'string' && DOWNLOAD_ERROR_CLASSES.includes(name) ? name : 'UnknownError';
+};
 
 const router = express.Router();
 
@@ -1229,21 +1249,42 @@ router.get('/:id/usage', optionalAuth, validateUUIDParam('id'),
  * Generate pre-signed download URL for asset
  * @param {string} type - 'raw' or 'processed'
  */
-router.get('/:id/download/:type', optionalAuth, validateUUIDParam('id'),
-  presentationHidden((req, res) => (['raw', 'processed'].includes(req.params.type)
-    ? res.status(500).json({ error: 'Failed to generate download URL', message: `Asset ${req.params.id} not found` })
+// Evoni's emergency asset-presigner ruling, 2026-12-18. This route carried the
+// optional sign-in guard and refused nobody, and generateDownloadUrl checked
+// nothing either, so anyone at all could take an id from the listing and be
+// handed a signed GetObject for the original production file. A presigned link
+// delegates limited, time-bounded access under the signing principal's
+// permissions, so no bucket policy stood between that caller and the object.
+//
+// It now names the sign-in guard and the ADMIN group check, and the service
+// makes its own independent check, so no later caller reaches the signer
+// without a trusted administrator. raw and processed are separate
+// authorization decisions: both are an administrator's in this phase, and
+// separating them is what makes a later scoped permission a change of policy
+// rather than a rewrite.
+//
+// A missing asset answers exactly as the presentation rule does (404 "Asset
+// not found"), so a document presentation is still indistinguishable from an
+// id that is no asset. This replaces the former 500, which its sibling
+// GET /:id never used.
+router.get('/:id/download/:type', requireAuth, authorize(['ADMIN']), validateUUIDParam('id'),
+  presentationHidden((req, res) => (DOWNLOAD_VARIANTS.includes(req.params.type)
+    ? res.status(404).json({ error: 'Asset not found' })
     : res.status(400).json({ error: 'Invalid download type', message: 'Type must be "raw" or "processed"' }))), async (req, res) => {
   try {
     const { id, type } = req.params;
 
-    if (!['raw', 'processed'].includes(type)) {
+    if (!DOWNLOAD_VARIANTS.includes(type)) {
       return res.status(400).json({
         error: 'Invalid download type',
         message: 'Type must be "raw" or "processed"',
       });
     }
 
-    const downloadUrl = await AssetService.generateDownloadUrl(id, type);
+    // The actor is req.user, which requireAuth set from the verified token.
+    // Never a body, query or header field: a caller does not name its own
+    // identity or groups.
+    const downloadUrl = await AssetService.generateDownloadUrl(id, type, { actor: req.user });
 
     res.json({
       status: 'SUCCESS',
@@ -1253,11 +1294,20 @@ router.get('/:id/download/:type', optionalAuth, validateUUIDParam('id'),
       },
     });
   } catch (error) {
-    console.error('Failed to generate download URL:', error);
-    res.status(500).json({
-      error: 'Failed to generate download URL',
-      message: error.message,
-    });
+    // A refusal carries its own status and a stable code and says nothing
+    // else: no storage key, no stored URL, no signed link, no file name and
+    // no exception text, in the response or in the log. A missing asset keeps
+    // the bare shape its sibling read uses, so the presentation rule above
+    // stays indistinguishable from it. Anything unexpected is a sanitized 500.
+    if (error && error.downloadRefusal) {
+      console.error(`asset-download: refused id=${req.params.id} variant=${req.params.type} code=${error.code}`);
+      if (error.code === 'ASSET_NOT_FOUND') {
+        return res.status(404).json({ error: 'Asset not found' });
+      }
+      return res.status(error.status).json({ error: error.publicMessage, code: error.code });
+    }
+    console.error(`asset-download: unexpected id=${req.params.id} variant=${req.params.type} class=${classifyDownloadError(error)}`);
+    res.status(500).json({ error: 'Failed to generate download URL' });
   }
 });
 

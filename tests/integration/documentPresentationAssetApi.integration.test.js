@@ -10,6 +10,19 @@
  */
 jest.unmock('uuid');
 
+// The ONE external boundary this file stands in for: the presigner. Nothing
+// else is mocked -- the middleware, the route, AssetService, the Sequelize
+// model and PostgreSQL are all real. A presigned link delegates limited,
+// time-bounded access under the signing principal's permissions, so a test
+// must never mint one; this records the exact arguments instead and returns a
+// sentinel that is not a URL anyone could follow.
+const mockPresignedLink = 'presigned-link-withheld';
+const mockPresign = jest.fn(async () => mockPresignedLink);
+jest.mock('@aws-sdk/s3-request-presigner', () => ({
+  S3RequestPresigner: jest.requireActual('@aws-sdk/s3-request-presigner').S3RequestPresigner,
+  getSignedUrl: (...args) => mockPresign(...args),
+}));
+
 const request = require('supertest');
 const crypto = require('crypto');
 const app = require('../../src/app');
@@ -262,6 +275,263 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
       expect(res.status).toBe(200);
       expect(res.body.data.id).toBe(ordinary);
       expect((await as('editor', request(app).get(`/api/v1/assets/${ordinary}/processing-status`))).status).toBe(200);
+    });
+  });
+
+  // ───────────────────────────────────────────────────────────────────────
+  // The signed download link (Evoni's emergency asset-presigner ruling,
+  // 2026-12-18, and her 2026-12-19 correction that distinct original and
+  // processed identities are mandatory).
+  //
+  // GET /assets/:id/download/:type carried the optional sign-in guard and
+  // refused nobody, and generateDownloadUrl checked nothing either, so anyone
+  // could take an id from the listing and be handed a signed GetObject for the
+  // original production file. The three rows in READS above prove the refusals
+  // are indistinguishable from a missing asset; nothing proved the SUCCESS
+  // path, nor the variant isolation, against a real database.
+  //
+  // Real middleware, real route, real service, real model, real PostgreSQL.
+  // Only the presigner is stood in for.
+  // ───────────────────────────────────────────────────────────────────────
+  describe('the signed download link', () => {
+    // The bucket this service signs against: AssetService's own expression,
+    // so the fixtures name whatever it resolves to rather than assuming.
+    const BUCKET = process.env.AWS_S3_BUCKET || process.env.S3_ASSET_BUCKET || 'episode-metadata-assets-dev';
+    const at = (bucket, key) => `https://${bucket}.s3.amazonaws.com/${key}`;
+    const OTHER_BUCKET = 'someone-elses-bucket';
+
+    // Synthetic, and named so a leak is unmistakable in any output.
+    const RAW_KEY = `raw/2026/${show.slice(0, 8)}-unreleased.mp4`;
+    const PROCESSED_KEY = `processed/2026/${show.slice(0, 8)}-unreleased.mp4`;
+    const FILE_NAME = `${show.slice(0, 8)}-unreleased.mp4`;
+    const SENTINELS = [RAW_KEY, PROCESSED_KEY, FILE_NAME, mockPresignedLink];
+
+    // One row per shape. Every one is an ordinary asset, not a presentation,
+    // so the rule above is not what answers; the guard and the service are.
+    const ids = {
+      healthy: uuid(),
+      noProcessed: uuid(),
+      noOriginal: uuid(),
+      sameObject: uuid(),
+      processedConflict: uuid(),
+      originalConflict: uuid(),
+      softDeleted: uuid(),
+    };
+
+    const insertDownloadAsset = (id, cols) => run(
+      `INSERT INTO assets (id, name, file_name, asset_type, asset_role, asset_group, asset_scope, category, show_id,
+                           approval_status, s3_key_raw, s3_key_processed, s3_url_raw, s3_url_processed,
+                           metadata, created_at, updated_at)
+       VALUES (:id, :name, :file, 'PROMO_LALA', 'CHAR.HOST.LALA', 'EPISODE', 'SHOW', 'overlay', :show,
+               'approved', :keyRaw, :keyProcessed, :urlRaw, :urlProcessed,
+               CAST('{}' AS jsonb), NOW(), NOW())`,
+      {
+        id,
+        name: `Download fixture ${id.slice(0, 8)}`,
+        file: FILE_NAME,
+        show,
+        keyRaw: cols.keyRaw ?? null,
+        keyProcessed: cols.keyProcessed ?? null,
+        urlRaw: cols.urlRaw ?? null,
+        urlProcessed: cols.urlProcessed ?? null,
+      }
+    );
+
+    const download = (id, variant) => request(app).get(`/api/v1/assets/${id}/download/${variant}`);
+    const noLeak = (res) => {
+      const text = JSON.stringify(res.body) + String(res.text || '');
+      for (const sentinel of SENTINELS) expect(text).not.toContain(sentinel);
+    };
+    /** The single GetObject the signer was handed, or undefined. */
+    const signedCommand = () => (mockPresign.mock.calls[0] || [])[1];
+
+    beforeAll(async () => {
+      await insertDownloadAsset(ids.healthy, {
+        keyRaw: RAW_KEY, keyProcessed: PROCESSED_KEY,
+        urlRaw: at(BUCKET, RAW_KEY), urlProcessed: at(BUCKET, PROCESSED_KEY),
+      });
+      // An original, and no processed object at all.
+      await insertDownloadAsset(ids.noProcessed, { keyRaw: RAW_KEY, urlRaw: at(BUCKET, RAW_KEY) });
+      // A processed object whose original identity was never recorded.
+      await insertDownloadAsset(ids.noOriginal, { keyProcessed: PROCESSED_KEY });
+      // Both recorded, naming the same object.
+      await insertDownloadAsset(ids.sameObject, { keyRaw: RAW_KEY, keyProcessed: RAW_KEY });
+      // The processed key and the processed URL disagree.
+      await insertDownloadAsset(ids.processedConflict, {
+        keyProcessed: PROCESSED_KEY, urlProcessed: at(BUCKET, RAW_KEY),
+      });
+      // The original's own key and URL disagree (another bucket), so source
+      // separation cannot be established even though the derivative is sound.
+      await insertDownloadAsset(ids.originalConflict, {
+        keyRaw: RAW_KEY, urlRaw: at(OTHER_BUCKET, RAW_KEY), keyProcessed: PROCESSED_KEY,
+      });
+      await insertDownloadAsset(ids.softDeleted, {
+        keyRaw: RAW_KEY, keyProcessed: PROCESSED_KEY,
+        urlRaw: at(BUCKET, RAW_KEY), urlProcessed: at(BUCKET, PROCESSED_KEY),
+      });
+      await run('UPDATE assets SET deleted_at = NOW() WHERE id = :id', { id: ids.softDeleted });
+    });
+
+    beforeEach(() => { mockPresign.mockClear(); });
+
+    describe('who may ask', () => {
+      it('anonymous: 401, nothing signed', async () => {
+        for (const variant of ['raw', 'processed']) {
+          mockPresign.mockClear();
+          const res = await download(ids.healthy, variant);
+          expect(res.status).toBe(401);
+          expect(res.body.code).toBe('AUTH_REQUIRED');
+          expect(mockPresign).not.toHaveBeenCalled();
+          noLeak(res);
+        }
+      });
+
+      it('an authenticated non-admin: 403, nothing signed', async () => {
+        for (const who of ['editor', 'cognitoEditor']) {
+          for (const variant of ['raw', 'processed']) {
+            mockPresign.mockClear();
+            const res = await as(who, download(ids.healthy, variant));
+            expect(res.status).toBe(403);
+            expect(res.body.code).toBe('AUTH_GROUP_REQUIRED');
+            expect(mockPresign).not.toHaveBeenCalled();
+            noLeak(res);
+          }
+        }
+      });
+
+      it('a caller cannot name its own groups', async () => {
+        const res = await as('editor', download(ids.healthy, 'raw')).query({ groups: 'ADMIN', role: 'ADMIN' });
+        expect(res.status).toBe(403);
+        expect(mockPresign).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('an administrator is served, and gets the object asked for', () => {
+      it('raw: 200, and the signer is handed the raw key', async () => {
+        const res = await as('admin', download(ids.healthy, 'raw'));
+
+        expect(res.status).toBe(200);
+        expect(res.body).toEqual({ status: 'SUCCESS', data: { downloadUrl: mockPresignedLink, expiresIn: 3600 } });
+        expect(mockPresign).toHaveBeenCalledTimes(1);
+        expect(signedCommand().input).toMatchObject({
+          Bucket: BUCKET,
+          Key: RAW_KEY,
+          ResponseContentDisposition: `attachment; filename="${FILE_NAME}"`,
+        });
+        expect(mockPresign.mock.calls[0][2]).toEqual({ expiresIn: 3600 });
+      });
+
+      it('processed: 200, and the signer is handed the PROCESSED key, never the raw one', async () => {
+        const res = await as('admin', download(ids.healthy, 'processed'));
+
+        expect(res.status).toBe(200);
+        expect(mockPresign).toHaveBeenCalledTimes(1);
+        expect(signedCommand().input.Key).toBe(PROCESSED_KEY);
+        expect(signedCommand().input.Key).not.toBe(RAW_KEY);
+        expect(signedCommand().input.Bucket).toBe(BUCKET);
+      });
+
+      it('Cognito-style ADMIN claims are accepted for both variants', async () => {
+        for (const [variant, key] of [['raw', RAW_KEY], ['processed', PROCESSED_KEY]]) {
+          mockPresign.mockClear();
+          const res = await as('cognitoAdmin', download(ids.healthy, variant));
+          expect([variant, res.status]).toEqual([variant, 200]);
+          expect(mockPresign).toHaveBeenCalledTimes(1);
+          expect(signedCommand().input.Key).toBe(key);
+        }
+      });
+    });
+
+    describe('a reference that cannot be established safely is refused', () => {
+      // [name, id, variant, expected code]
+      const REFUSALS = [
+        ['the processed object is not recorded at all', 'noProcessed', 'processed', 'REFERENCE_MISSING'],
+        ['the original identity is not recorded at all', 'noOriginal', 'processed', 'REFERENCE_MISMATCH'],
+        ['the original and the processed object are the same', 'sameObject', 'processed', 'REFERENCE_MISMATCH'],
+        ['the processed key and URL conflict', 'processedConflict', 'processed', 'REFERENCE_MISMATCH'],
+        ['the original key and URL conflict', 'originalConflict', 'processed', 'REFERENCE_MISMATCH'],
+      ];
+
+      it.each(REFUSALS)('%s: 404, a stable code, nothing signed', async (_name, which, variant, code) => {
+        const res = await as('admin', download(ids[which], variant));
+
+        expect(res.status).toBe(404);
+        expect(res.body.code).toBe(code);
+        expect(res.body.error).toBe('That download is not available');
+        expect(mockPresign).not.toHaveBeenCalled();
+        noLeak(res);
+      });
+
+      it('the same rows still serve their raw download where one is recorded', async () => {
+        const res = await as('admin', download(ids.sameObject, 'raw'));
+        expect(res.status).toBe(200);
+        expect(signedCommand().input.Key).toBe(RAW_KEY);
+      });
+
+      it('a raw request never falls back to the processed object', async () => {
+        const res = await as('admin', download(ids.noOriginal, 'raw'));
+        expect(res.status).toBe(404);
+        expect(res.body.code).toBe('REFERENCE_MISSING');
+        expect(mockPresign).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('assets and variants that are not there', () => {
+      it('a soft-deleted asset: 404 "Asset not found", nothing signed', async () => {
+        // The row is present in the table; Asset is paranoid, so the model
+        // does not find it. Proven here against real SQL, not a stub.
+        expect((await rowOf(ids.softDeleted)).deleted_at).not.toBeNull();
+
+        for (const variant of ['raw', 'processed']) {
+          mockPresign.mockClear();
+          const res = await as('admin', download(ids.softDeleted, variant));
+          expect(res.status).toBe(404);
+          expect(res.body).toEqual({ error: 'Asset not found' });
+          expect(mockPresign).not.toHaveBeenCalled();
+          noLeak(res);
+        }
+      });
+
+      it('an id that is no asset: the same answer as the soft-deleted row', async () => {
+        const res = await as('admin', download(uuid(), 'raw'));
+        expect(res.status).toBe(404);
+        expect(res.body).toEqual({ error: 'Asset not found' });
+        expect(mockPresign).not.toHaveBeenCalled();
+      });
+
+      it('an unsupported variant: 400, nothing read and nothing signed', async () => {
+        const res = await as('admin', download(ids.healthy, 'thumbnail'));
+        expect(res.status).toBe(400);
+        expect(res.body).toEqual({ error: 'Invalid download type', message: 'Type must be "raw" or "processed"' });
+        expect(mockPresign).not.toHaveBeenCalled();
+      });
+
+      it('no variant at all is a route that does not exist, not a raw download', async () => {
+        const res = await as('admin', request(app).get(`/api/v1/assets/${ids.healthy}/download`));
+        expect(res.status).toBe(404);
+        expect(mockPresign).not.toHaveBeenCalled();
+      });
+    });
+
+    it('every refusal above signed nothing: the signer saw exactly the served calls', async () => {
+      // A whole-block ledger, independent of the per-case assertions: drive
+      // every refusal shape once more and count.
+      mockPresign.mockClear();
+      await download(ids.healthy, 'raw');                                   // 401
+      await as('editor', download(ids.healthy, 'processed'));               // 403
+      await as('admin', download(ids.noProcessed, 'processed'));            // 404 missing
+      await as('admin', download(ids.noOriginal, 'processed'));             // 404 mismatch
+      await as('admin', download(ids.sameObject, 'processed'));             // 404 mismatch
+      await as('admin', download(ids.processedConflict, 'processed'));      // 404 mismatch
+      await as('admin', download(ids.originalConflict, 'processed'));       // 404 mismatch
+      await as('admin', download(ids.softDeleted, 'raw'));                  // 404 not found
+      await as('admin', download(ids.healthy, 'thumbnail'));               // 400
+      expect(mockPresign).not.toHaveBeenCalled();
+
+      // And the one shape that is served still is.
+      const ok = await as('admin', download(ids.healthy, 'processed'));
+      expect(ok.status).toBe(200);
+      expect(mockPresign).toHaveBeenCalledTimes(1);
     });
   });
 
