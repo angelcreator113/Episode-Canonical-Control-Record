@@ -74,11 +74,24 @@ describe('the asset API: every route that changes something', () => {
 
   test('the reads of one asset by its id hide a presentation from anyone but an admin', () => {
     const source = read('src/routes/assets.js');
-    for (const path of ["'/:id'", "'/:id/usage'", "'/:id/download/:type'"]) {
+    for (const path of ["'/:id'", "'/:id/usage'"]) {
       const at = source.indexOf(`router.get(${path}, optionalAuth, validateUUIDParam('id'),`);
       expect(at).toBeGreaterThan(0);
       expect(source.slice(at, at + 400)).toMatch(/presentationHidden\(/);
     }
+    // CHANGED 2026-12-18 by Evoni's emergency asset-presigner ruling: this one
+    // read mints a signed link to the original production file, so it now
+    // names the sign-in guard and the ADMIN group check. The presentation rule
+    // still sits behind both, and still answers exactly as a missing asset
+    // does — now the same 404 its sibling GET /:id uses, where it used to be a
+    // 500 — so a presentation stays indistinguishable from an id that is no
+    // asset. The other two reads above are unchanged.
+    const signed = source.indexOf(
+      "router.get('/:id/download/:type', requireAuth, authorize(['ADMIN']), validateUUIDParam('id'),"
+    );
+    expect(signed).toBeGreaterThan(0);
+    expect(source.slice(signed, signed + 400)).toMatch(/presentationHidden\(/);
+    expect(source.slice(signed, signed + 400)).toMatch(/status\(404\)\.json\(\{ error: 'Asset not found' \}\)/);
     expect(read('src/routes/imageProcessing.js')).toMatch(/router\.get\('\/:id\/processing-status', requireAuth,\s*\/\/[^\n]*\n\s*hideDocumentPresentations\(/);
   });
 
