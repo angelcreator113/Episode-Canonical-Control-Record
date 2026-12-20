@@ -141,6 +141,69 @@ check_health() {
   echo "http status: $code"
   printf '%s\n' "$body" | sed '$d' | head -c 1500 | mask
   case "$code" in 2*) ;; *) RC=1 ;; esac
+
+  # Readiness: media executables, worker registration, disk headroom
+  # (scripts/diagnostics/readiness.js, Diagnostics C, D and E). Appended to
+  # this check, so there is no new check name: the workflow's option list,
+  # runner.sh's two case statements, the case statement above and the SSM
+  # document's allowedValues are all unchanged, and no application deployment,
+  # SSM document update or IAM change is involved.
+  #
+  # It never changes RC. The health verdict stays the verdict of the checks
+  # above: a readiness section that cannot be assembled reports itself as not
+  # established and nothing else moves.
+  #
+  # Its output goes through mask() as a second net. The first net is
+  # readiness.js's own output schema, which has no code path from an
+  # environment value to a printed line.
+  local readiness redis="not attempted"
+  local -a bound=() pm2_bound=()
+  if command -v timeout >/dev/null 2>&1; then
+    # Wall-clock ceilings for the whole block, outside readiness.js's own
+    # per-command bounds (2 version probes at 3s + 5 directory measurements at
+    # 5s = 31s worst case, all inside the 35s below). -k follows SIGTERM with
+    # SIGKILL after the grace, so a child that ignores SIGTERM cannot outlive
+    # the bound, and GNU timeout signals the whole process group, so a
+    # grandchild cannot be orphaned past it either.
+    #
+    # Conservative ceiling for this block, grace periods included: the Redis
+    # probe runs first at 2+1 = 3s, then the pipeline, whose three stages run
+    # concurrently, so it ends when node is killed at 35+5 = 40s (pm2's 5+2 = 7s
+    # runs inside that). 3 + 40 = 43s, against the SSM document's 120s.
+    #
+    # That is this block's ceiling, NOT the check's. check_health already runs
+    # commands with no bound of their own: the pm2 summary above, free, df,
+    # uptime, both systemctl reads, and mask itself (node redact.js). Only the
+    # curl is capped, at 10s. So 43 + 10 = 53s is the configured part of the
+    # 120s; the rest belongs to commands that were never bounded. One of those
+    # hanging exhausts the SSM limit whatever this block costs, and bounding
+    # them is a change to the existing checks, not to this one.
+    bound=(timeout -k 5 35)
+    pm2_bound=(timeout -k 2 5)
+    # TCP reachability only. This does NOT establish that Redis is healthy or
+    # answering the Bull protocol; the report says so.
+    if timeout -k 1 2 bash -c "exec 3<>/dev/tcp/127.0.0.1/${REDIS_PORT:-6379}" 2>/dev/null; then
+      redis="TCP reachable"
+    else
+      redis="TCP not reachable"
+    fi
+  fi
+  if [ "$HAVE_NODE" = 1 ]; then
+    # `null`, not `[]`, when pm2 does not answer: an empty list would say every
+    # process is absent, which is a different claim from "pm2 did not answer".
+    # readiness.js reports a non-list as unknown.
+    readiness="$({ "${pm2_bound[@]}" pm2 jlist 2>/dev/null || echo null; } \
+      | READINESS_HOME="$HOME" READINESS_APP_DIR="$APP_DIR" READINESS_REDIS="$redis" \
+        "${bound[@]}" node "$HERE/readiness.js" 2>/dev/null | mask)"
+  else
+    readiness=""
+  fi
+  if [ -n "$readiness" ]; then
+    printf '%s\n' "$readiness"
+  else
+    section "readiness"
+    echo "  observation: not established (node is not on PATH, or the readiness sections produced no output)"
+  fi
 }
 
 check_deploy_state() {
