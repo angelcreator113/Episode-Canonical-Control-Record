@@ -31,13 +31,17 @@ import {
   CircleCheck, Image as ImageIcon, Music, Film, ChevronRight, AlertTriangle, Coins, Star, Heart, BarChart3, Zap, UserRound, ImageOff, Pencil,
 } from 'lucide-react';
 import api from '../../services/api';
+import { readFailure, COULD_NOT_VERIFY } from '../../utils/authGroups';
+import AssetAccessNotice from '../Assets/AssetAccessNotice';
 import { thumbnailStudioHref } from '../../lib/thumbnailStudioHref';
 import { currentThumbnail } from '../../lib/youtubeThumbnailsApi';
 import { episodeCode, episodeName } from '../../lib/episodePipeline';
 import { computeEventPackageReadiness, computeEventState, describeMissing } from '../../utils/eventReadinessSections';
-import { checklistFixTarget, loadProductionChecks } from '../Episodes/EpisodeProductionChecklist';
+import { CHECKLIST_SECTIONS, checklistFixTarget, loadProductionChecks } from '../Episodes/EpisodeProductionChecklist';
+import { checklistReadability } from '../../lib/episodeShell';
 import { checklistSummary, primaryAction } from '../../lib/episodeNextAction';
 import useNextSlot from '../../hooks/useNextSlot';
+import { useCatalogReset } from '../../hooks/useCatalogIdentity';
 import { IN_PRODUCTION, episodesInProduction, resumeEpisode, rememberedEpisodeId } from '../../utils/activeEpisode';
 import './ShowOverview.css';
 import { packageHref } from '../../lib/eventFlow';
@@ -157,20 +161,44 @@ export function assetTabs({ clips = [], sceneSets = [], images = [], cues = [], 
   ];
 }
 
+/**
+ * The episode's production checks for the card. The loader's own `read`
+ * record is KEPT, not thrown away: it is what tells a check that is not done
+ * from a check whose answer could not be read — for a signed-in non-admin,
+ * the catalog-backed one (Evoni, 2026-12-20). The three-way split is
+ * lib/episodeShell's checklistReadability, the same function the episode's
+ * Production tab uses, so the card and the tab cannot disagree and nothing
+ * is recounted here.
+ *
+ * Part of that record comes from the private asset catalog, so it belongs to
+ * the account that read it: on an identity change the record goes and the
+ * checks are read again as whoever is signed in now (Phase 3's
+ * useCatalogReset, already used by this file). The episode and its saved
+ * production progress are untouched.
+ */
 function useProductionChecks(episode, showId) {
-  const [state, setState] = useState({ loading: Boolean(episode), checks: null, linkedEvent: null });
+  const EMPTY = { loading: false, checks: null, read: null, readability: null, linkedEvent: null };
+  const [state, setState] = useState({ ...EMPTY, loading: Boolean(episode) });
+  const catalogIdentity = useCatalogReset(() => { setState({ ...EMPTY, loading: Boolean(episode) }); });
   useEffect(() => {
-    if (!episode?.id) { setState({ loading: false, checks: null, linkedEvent: null }); return undefined; }
+    if (!episode?.id) { setState(EMPTY); return undefined; }
     let cancelled = false;
-    setState({ loading: true, checks: null, linkedEvent: null });
-    loadProductionChecks(episode, showId).then(({ checks, linkedEvent }) => {
-      if (!cancelled) setState({ loading: false, checks, linkedEvent });
+    setState({ ...EMPTY, loading: true });
+    loadProductionChecks(episode, showId).then(({ checks, read = null, linkedEvent }) => {
+      if (cancelled) return;
+      setState({
+        loading: false,
+        checks,
+        read,
+        readability: checklistReadability(checks, CHECKLIST_SECTIONS, read, { hasShow: !!showId }),
+        linkedEvent,
+      });
     }).catch((err) => {
       console.error('[ShowOverview] production checks failed:', err);
-      if (!cancelled) setState({ loading: false, checks: null, linkedEvent: null });
+      if (!cancelled) setState(EMPTY);
     });
     return () => { cancelled = true; };
-  }, [episode?.id, showId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [episode?.id, showId, catalogIdentity]); // eslint-disable-line react-hooks/exhaustive-deps
   return state;
 }
 
@@ -192,6 +220,17 @@ function useEventForecast(showId, eventId) {
   return { ...state, reload: load };
 }
 
+/**
+ * A GET that never throws and keeps its reason: its body, or
+ * `{ __error }` (logged). Used for the asset catalog read, whose refusal
+ * must be told apart from an episode that genuinely has no images
+ * (Evoni, 2026-12-19).
+ */
+const keptGet = (url, what) => Promise.resolve().then(() => api.get(url)).then((r) => r?.data ?? null).catch((err) => {
+  console.error(`[ShowOverview] ${what} load failed:`, err);
+  return { __error: err };
+});
+
 /** A GET that never throws: its body, or null (logged). */
 const quietGet = (url, what) => Promise.resolve().then(() => api.get(url)).then((r) => r?.data ?? null).catch((err) => {
   console.error(`[ShowOverview] ${what} load failed:`, err);
@@ -200,30 +239,41 @@ const quietGet = (url, what) => Promise.resolve().then(() => api.get(url)).then(
 
 /** The episode's assets for the Episode Assets tabs. */
 function useEpisodeAssets(episodeId, showId) {
-  const [state, setState] = useState({ loading: false, data: null });
+  const [state, setState] = useState({ loading: false, data: null, imagesFailure: null });
+  // The signed-in account. On a change the episode's images, read for the
+  // previous account, go with everything else this hook holds, and the reads
+  // run again for whoever is signed in now. The episode itself and its saved
+  // work are untouched (Phase 3, Evoni 2026-12-19).
+  const catalogIdentity = useCatalogReset(() => {
+    setState({ loading: false, data: null, imagesFailure: null });
+  });
   useEffect(() => {
-    if (!episodeId) { setState({ loading: false, data: null }); return undefined; }
+    if (!episodeId) { setState({ loading: false, data: null, imagesFailure: null }); return undefined; }
     let live = true;
-    setState({ loading: true, data: null });
+    setState({ loading: true, data: null, imagesFailure: null });
     Promise.all([
       quietGet(`/api/v1/episode-clips/${episodeId}`, 'raw clips'),
       quietGet(`/api/v1/episodes/${episodeId}/scene-sets`, 'scene sets'),
-      quietGet(`/api/v1/assets?episode_id=${episodeId}&limit=60`, 'images'),
+      keptGet(`/api/v1/assets?episode_id=${episodeId}&limit=60`, 'images'),
       quietGet(`/api/v1/episodes/${episodeId}/music-cues`, 'music cues'),
       showId ? quietGet(`/api/v1/ui-overlays/${showId}?episode_id=${episodeId}`, 'phone screens') : null,
       quietGet(`/api/v1/episodes/${episodeId}/timeline/placements`, 'overlays'),
     ]).then(([clips, sets, images, cues, phone, placements]) => {
       if (!live) return;
+      const imagesFailure = images?.__error
+        ? readFailure(images.__error, { sentence: 'Your files are for admins at the moment, so this episode\'s images cannot be listed here.' })
+        : null;
       setState({
         loading: false,
+        imagesFailure,
         data: {
-          clips: listOf(clips), sceneSets: listOf(sets), images: listOf(images?.data ?? images?.assets ?? images),
+          clips: listOf(clips), sceneSets: listOf(sets), images: imagesFailure ? [] : listOf(images?.data ?? images?.assets ?? images),
           cues: listOf(cues?.data ?? cues?.cues ?? cues), phone: listOf(phone), placements: listOf(placements),
         },
       });
     });
     return () => { live = false; };
-  }, [episodeId, showId]);
+  }, [episodeId, showId, catalogIdentity]);
   return state;
 }
 
@@ -285,13 +335,22 @@ function NowProducing({ showId, episodes, episode, onPick, checksState, producin
       </section>
     );
   }
-  const summary = checksState.checks ? checklistSummary(checksState.checks) : null;
+  // How many checks could not be read, from the loader's own record. Zero
+  // when every read answered, and zero when there is no record at all — in
+  // which case the card says exactly what it always said.
+  const unverified = checksState.readability?.unreadable || 0;
+  // The same items over the same denominator as before. The readability
+  // record only decides which open item a section may send you to, never a
+  // count (lib/episodeNextAction).
+  const summary = checksState.checks
+    ? checklistSummary(checksState.checks, { unreadableIds: checksState.readability?.unreadableIds || null })
+    : null;
   const pct = summary && summary.total ? Math.round((summary.done / summary.total) * 100) : 0;
   // "Now producing" is the show's episode in production (the one the header
   // names). Another episode picked in the switcher is only being viewed.
   const producing = producingId ? episode.id === producingId : IN_PRODUCTION.includes(episode.status);
   const status = String(episode.status || 'draft');
-  const action = primaryAction({ episode, showId, summary, producing });
+  const action = primaryAction({ episode, showId, summary, producing, checksRead: checksState.readability });
   const fix = (sec) => {
     const target = sec.first_missing ? checklistFixTarget(sec.first_missing, { episode, showId }) : null;
     return target?.href || `/episodes/${episode.id}?tab=checklist`;
@@ -358,11 +417,32 @@ function NowProducing({ showId, episodes, episode, onPick, checksState, producin
       <div className="pov-checklist" data-testid="sov-checklist">
         <div className="pov-checklist-head">
           <h3 className="pov-h3"><ClipboardList size={18} aria-hidden /> Production Checklist</h3>
-          <span className="pov-count">{summary ? `${summary.done} of ${summary.total} complete` : checksState.loading ? 'Checking…' : ''}</span>
+          {/* The count says what is VERIFIED complete, and names what could
+              not be verified, whenever the loader could not read something.
+              With everything read it is word for word what it always was. */}
+          <span className="pov-count" data-testid="sov-checklist-count">
+            {summary
+              ? (unverified > 0
+                ? `${summary.done} of ${summary.total} verified complete · ${unverified} unverified`
+                : `${summary.done} of ${summary.total} complete`)
+              : checksState.loading ? 'Checking…' : ''}
+          </span>
           <Link className="pov-pill-link" to={`/episodes/${episode.id}?tab=checklist`}>View All</Link>
         </div>
         <div className="pov-bar-row">
-          <div className="pov-bar" role="progressbar" aria-label="Production checklist" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}>
+          {/* The bar is checks VERIFIED complete over the same denominator,
+              so it is named as verified progress — a check whose answer
+              could not be read is not in it either way. */}
+          <div
+            className="pov-bar"
+            role="progressbar"
+            aria-label={unverified > 0
+              ? `Verified production progress; ${unverified} check${unverified === 1 ? '' : 's'} could not be verified`
+              : 'Verified production progress'}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={pct}
+          >
             <div className="pov-bar-fill" style={{ width: `${pct}%` }} />
           </div>
           {summary && <span className="pov-pct">{pct}%</span>}
@@ -392,7 +472,7 @@ function NowProducing({ showId, episodes, episode, onPick, checksState, producin
 }
 
 function EpisodeAssets({ episode, showId }) {
-  const { loading, data } = useEpisodeAssets(episode?.id, showId);
+  const { loading, data, imagesFailure } = useEpisodeAssets(episode?.id, showId);
   const [tab, setTab] = useState('clips');
   if (!episode) return null;
   const tabs = assetTabs(data || {});
@@ -406,11 +486,16 @@ function EpisodeAssets({ episode, showId }) {
       <div className="pov-tabs" role="tablist" aria-label="Episode assets">
         {tabs.map((t) => (
           <button key={t.key} type="button" role="tab" aria-selected={t.key === active.key} className={`pov-tab${t.key === active.key ? ' is-on' : ''}`} onClick={() => setTab(t.key)}>
-            {t.label} ({loading ? '…' : t.items.length})
+            {t.label} ({loading ? '…' : (t.key === 'images' && imagesFailure) ? '?' : t.items.length})
           </button>
         ))}
       </div>
-      {loading ? <p className="pov-empty">Loading the assets…</p> : active.items.length === 0 ? (
+      {loading ? <p className="pov-empty">Loading the assets…</p> : (active.key === 'images' && imagesFailure) ? (
+        <div data-testid="sov-images-failure">
+          <p className="pov-empty">{COULD_NOT_VERIFY}</p>
+          <AssetAccessNotice failure={imagesFailure} testId="sov-images-access-notice" compact />
+        </div>
+      ) : active.items.length === 0 ? (
         <p className="pov-empty">No {active.label.toLowerCase()} for this episode yet.</p>
       ) : (
         <ul className="pov-strip">

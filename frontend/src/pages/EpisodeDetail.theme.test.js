@@ -65,10 +65,18 @@ describe('Episode shell theme', () => {
     // phone hides. The badge now also says whether that count is current,
     // updating or out of date (Evoni, 2026-11-26), so the attributes around
     // it are asserted by name rather than as one fixed string.
-    expect(jsx).toMatch(/\{checksLeft\}<span className="ed-tab-badge-word"> left<\/span>/);
+    // Amended (V-1 badge, Evoni 2026-12-19): the count is now the work the
+    // loader could read (checksIncomplete), and checks it could NOT read are a
+    // second count in the badge itself rather than hover-only text, so the
+    // phone shows them too. The word " left" is still the only span the phone
+    // hides, and the spoken label is built from the same parts.
+    expect(jsx).toMatch(/\{checksIncomplete\}<span className="ed-tab-badge-word"> left<\/span>/);
+    expect(jsx).toMatch(/className="ed-tab-badge-unverified">\{checksIncomplete > 0 \? ' · ' : ''\}\{checksUnreadNote\} unverified</);
     expect(jsx).toMatch(/data-testid="ed-production-left"/);
     expect(jsx).toMatch(/data-currency=\{checksStale \? 'stale' : checksUpdating \? 'updating' : 'current'\}/);
-    expect(jsx).toMatch(/aria-label=\{`\$\{checksLeft\} left\$\{checksStale \? ', out of date' : checksUpdating \? ', updating' : ''\}/);
+    expect(jsx).toMatch(/data-unverified=\{checksUnreadNote \|\| undefined\}/);
+    expect(jsx).toMatch(/checksIncomplete > 0 \? `\$\{checksIncomplete\} left` : null/);
+    expect(jsx).toMatch(/checksUnreadNote \? `\$\{checksUnreadNote\} unverified` : null/);
     expect(jsx).toMatch(/className=\{`ed-tab-badge\$\{checksStale \? ' is-stale' : checksUpdating \? ' is-updating' : ''\}`\}/);
     expect(jsx).toMatch(/aria-current=\{activeTab === t\.key \? 'page' : undefined\}/);
     expect(redesign).toMatch(/\.ed-page\.ed-studio \.eds-show-pill \{[^}]*background: var\(--studio-purple-soft\); color: var\(--studio-purple\);/);

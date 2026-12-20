@@ -7,6 +7,18 @@
  * (The other routes that could reach one are in
  * documentPresentationProtections.integration.test.js: the app allows 60
  * writes a minute from one address, and each file is its own app.)
+ *
+ * AMENDED 2026-12-19 (Evoni, ADMIN-only across the asset catalog reads).
+ * The catalog reads this file exercised anonymously -- the list, the list by
+ * show, the pending list, one asset by its id and its usage -- now carry
+ * requireAuth and authorize(['ADMIN']), so an anonymous read is 401 and a
+ * non-admin's is 403 before any of them runs. Those reads are made here as an
+ * admin now; the hiding rule's own answers are unchanged, and are still
+ * asserted for an admin. For a non-admin the rule no longer decides the
+ * answer -- the guard does, ahead of it -- so the equivalence rows below hold
+ * through the guard, and the rule itself is covered directly at the
+ * middleware in tests/unit/routes/documentPresentationMutationInventory.js.
+ * The 2026-12-18 presigner block below is UNCHANGED.
  */
 jest.unmock('uuid');
 
@@ -168,15 +180,25 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
   describe('lists', () => {
     const listed = (res) => (res.body.data || res.body.assets || []).map((a) => a.id);
 
-    it('the open list leaves it out: plain, by show, by its category, and when searched for by its name or its type', async () => {
+    it("the admin's list leaves it out: plain, by show, by its category, and when searched for by its name or its type", async () => {
       for (const query of [{}, { show_id: show }, { show_id: show, category: 'overlay' }, { show_id: show, search: NAME }, { search: 'DOCUMENT_PRESENTATION' }, { show_id: show, asset_scope: 'SHOW' }, { show_id: show, include_global: 'true' }]) {
-        const res = await request(app).get('/api/v1/assets').query({ limit: 500, ...query });
+        const res = await as('cognitoAdmin', request(app).get('/api/v1/assets')).query({ limit: 500, ...query });
         expect(res.status).toBe(200);
         expect(listed(res)).not.toContain(presentation);
       }
       // The ordinary assets of the show are still listed.
-      const res = await request(app).get('/api/v1/assets').query({ show_id: show });
+      const res = await as('cognitoAdmin', request(app).get('/api/v1/assets')).query({ show_id: show });
       expect(listed(res).sort()).toEqual([ordinary, ordinary2].sort());
+    });
+
+    it('the list is nobody else\'s: not signed in is 401, signed in without the group is 403', async () => {
+      const open = await request(app).get('/api/v1/assets').query({ show_id: show });
+      expect([open.status, open.body.code]).toEqual([401, 'AUTH_REQUIRED']);
+      for (const who of ['editor', 'cognitoEditor']) {
+        const res = await as(who, request(app).get('/api/v1/assets')).query({ show_id: show });
+        expect([res.status, res.body.code]).toEqual([403, 'AUTH_GROUP_REQUIRED']);
+        expect(JSON.stringify(res.body)).not.toContain(ordinary);
+      }
     });
 
     it('asked for by its type: only an admin is given them', async () => {
@@ -210,7 +232,7 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
 
     it('the pending list leaves it out even when it is pending', async () => {
       await run(`UPDATE assets SET approval_status = 'PENDING' WHERE id IN (:ids)`, { ids: [presentation, ordinary] });
-      const res = await request(app).get('/api/v1/assets/pending');
+      const res = await as('cognitoAdmin', request(app).get('/api/v1/assets/pending'));
       const ids = (res.body.data || []).map((a) => a.id);
       await run(`UPDATE assets SET approval_status = 'approved' WHERE id IN (:ids)`, { ids: [presentation, ordinary] });
       expect(res.status).toBe(200);
@@ -237,7 +259,13 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
         const ask = (id) => (who ? as(who, read(id)) : read(id));
         const hidden = await ask(presentation);
         const missing = await ask(nobody);
-        if (_name.endsWith('/usage') && missing.status !== 200) {
+        // Since 2026-12-19 the two catalog reads are an admin's, so for these
+        // three callers the answer is the guard's and the two ids are
+        // indistinguishable through it. The issue 3891 exception below stays
+        // narrow: it covers only an answer that got past the guard.
+        const pastTheGuard = ![401, 403].includes(missing.status);
+        if (!pastTheGuard) expect(missing.status).toBe(hidden.status);
+        if (_name.endsWith('/usage') && pastTheGuard && missing.status !== 200) {
           // On a migrations-built database the usage read itself fails for
           // every id (episode_assets has another shape there, issue 3891);
           // where it works, an id that is no asset has no usages.
@@ -266,12 +294,12 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
       // Past the rule, to the route's own read (which fails for every id on
       // a migrations-built database, issue 3891): not the hidden answer.
       const usage = await as('cognitoAdmin', request(app).get(`/api/v1/assets/${presentation}/usage`));
-      const ordinaryUsage = await request(app).get(`/api/v1/assets/${ordinary}/usage`);
+      const ordinaryUsage = await as('cognitoAdmin', request(app).get(`/api/v1/assets/${ordinary}/usage`));
       expect(usage.status).toBe(ordinaryUsage.status);
     });
 
-    it('an ordinary asset is read by anyone, as before', async () => {
-      const res = await request(app).get(`/api/v1/assets/${ordinary}`);
+    it('an ordinary asset is read by an admin, as before (anyone at all could, until 2026-12-19)', async () => {
+      const res = await as('cognitoAdmin', request(app).get(`/api/v1/assets/${ordinary}`));
       expect(res.status).toBe(200);
       expect(res.body.data.id).toBe(ordinary);
       expect((await as('editor', request(app).get(`/api/v1/assets/${ordinary}/processing-status`))).status).toBe(200);

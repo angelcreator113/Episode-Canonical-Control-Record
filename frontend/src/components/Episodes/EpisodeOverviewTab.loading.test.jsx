@@ -391,7 +391,13 @@ describe('EpisodeOverviewTab: loading is not shown as "none"', () => {
     await waitFor(() => expect(screen.getByTestId('overview-next-step-meta').textContent).toBe(
       "Production checklist: 9 of 14 verified complete · 3 incomplete · 2 couldn't be checked. Open the Checklist tab to check again.",
     ));
-    expect(nextStepEl().textContent).toContain('5 production checks left.');
+    // Amended (V-1, Evoni 2026-12-19): this used to expect "5 production
+    // checks left." beside a line that said only 3 were incomplete — the
+    // next step folded the 2 it could not read into the work left. The two
+    // numbers now agree: 3 left, and the 2 unreadable ones said separately.
+    expect(nextStepEl().textContent).toContain('3 production checks left.');
+    expect(nextStepEl().textContent).toContain('2 checks could not be verified.');
+    expect(nextStepEl().textContent).not.toContain('5 production checks left.');
   });
 
   test('every check readable, or nothing said about what was read: the plain count, as before', async () => {

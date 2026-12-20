@@ -3631,8 +3631,27 @@ html:has(.ed-page), body:has(.ed-page) { overflow-anchor: none; }
 @media (max-width: 480px) {
   .ed-page.ed-studio .ed-tab { flex: 1 1 auto; justify-content: center; gap: 4px; padding: 0 8px; }
   .ed-page.ed-studio .ed-tab .ed-tab-icon { display: none; }
-  .ed-page.ed-studio .ed-tab-label { font-size: 13px; }
+  .ed-page.ed-studio .ed-tab-label { font-size: 13px; white-space: nowrap; }
   .ed-tab-badge-word { display: none; }
+  /* A Production badge that also carries an unverified count is too wide to sit
+     beside the label and still leave room for four tabs: measured 2026-12-19 in
+     Chromium, the Results tab's right edge was 415px at 320, 360, 375, 390 and
+     414px, so the strip had to be scrolled. The badge moves UNDER the label on
+     that tab, and only while it carries that count (the data-unverified hook the
+     badge already sets). Both counts stay on screen at their own size; nothing is
+     hidden, shrunk or truncated, and the taller tab only enlarges its own touch
+     target. Everything else — the icons rule above, the hidden " left" word, the
+     focus ring, the active pill and every wider layout — is untouched.
+     The tab keeps the minimum width its contents need (min-width: fit-content,
+     inherited from the 640px rule): below about 360px the four no longer fit and
+     the strip scrolls, as it already did for an admin at 320px, rather than the
+     badge spilling over the tabs beside it. */
+  .ed-page.ed-studio .ed-tab:has(.ed-tab-badge[data-unverified]) {
+    flex-direction: column;
+    justify-content: center;
+    gap: 2px;
+    padding: 4px 8px;
+  }
 }
 
 .ed-visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }

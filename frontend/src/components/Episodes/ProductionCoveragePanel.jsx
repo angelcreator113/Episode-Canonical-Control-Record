@@ -14,6 +14,9 @@
  */
 import { useCallback, useEffect, useState } from 'react';
 import api from '../../services/api';
+import { readFailure } from '../../utils/authGroups';
+import { useCatalogReset } from '../../hooks/useCatalogIdentity';
+import AssetAccessNotice from '../Assets/AssetAccessNotice';
 
 const INDICATORS = [
   { key: 'environment', short: 'Set' },
@@ -40,6 +43,12 @@ const buttonStyle = (bg) => ({ padding: '3px 10px', borderRadius: 6, border: 'no
  */
 function ClipForm({ episodeId, target, clip, onDone, onCancel }) {
   const [assets, setAssets] = useState(null);
+  // Why the episode's videos could not be read, or null when the read
+  // answered. "No episode videos uploaded" is only ever said when the read
+  // actually answered with nothing; a refusal or a failure says so instead,
+  // and the "Or a video URL" field, the label, Approved and Save all keep
+  // working so a clip can still be attached by URL (Evoni, 2026-12-19).
+  const [assetFailure, setAssetFailure] = useState(null);
   const [assetId, setAssetId] = useState(clip?.asset_id || '');
   const [videoUrl, setVideoUrl] = useState(clip?.video_url || '');
   const [label, setLabel] = useState(clip?.label || '');
@@ -47,16 +56,25 @@ function ClipForm({ episodeId, target, clip, onDone, onCancel }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
 
+  // The signed-in account. On a change the catalog rows read for the previous
+  // account go, and the read runs again for whoever is signed in now. Saved
+  // work -- the clip, the label, what is already placed -- is the episode's,
+  // not the catalog's, and stays (Phase 3, Evoni 2026-12-19).
+  const catalogIdentity = useCatalogReset(() => {
+    setAssets([]);
+    setAssetFailure(null);
+  });
+
   useEffect(() => {
     let cancelled = false;
     api.get(`/api/v1/assets?episode_id=${episodeId}&limit=100`)
-      .then((res) => { if (!cancelled) setAssets((res.data?.data || []).filter(isVideo)); })
+      .then((res) => { if (!cancelled) { setAssets((res.data?.data || []).filter(isVideo)); setAssetFailure(null); } })
       .catch((err) => {
         console.error('[ProductionCoverage] asset load failed:', err);
-        if (!cancelled) setAssets([]);
+        if (!cancelled) { setAssets([]); setAssetFailure(readFailure(err, { sentence: 'Your files are for admins at the moment, so there is nothing to choose from here.' })); }
       });
     return () => { cancelled = true; };
-  }, [episodeId]);
+  }, [episodeId, catalogIdentity]);
 
   const save = async () => {
     setBusy(true);
@@ -104,10 +122,11 @@ function ClipForm({ episodeId, target, clip, onDone, onCancel }) {
             data-testid="clip-asset" value={assetId} disabled={assets === null}
             onChange={(e) => setAssetId(e.target.value)} style={fieldStyle}
           >
-            <option value="">{assets === null ? 'Loading…' : (assets.length ? 'None (use a URL)' : 'No episode videos uploaded')}</option>
+            <option value="">{assets === null ? 'Loading…' : assetFailure ? 'Videos could not be read — use a URL' : (assets.length ? 'None (use a URL)' : 'No episode videos uploaded')}</option>
             {(assets || []).map((a) => <option key={a.id} value={a.id}>{a.name || a.file_name || a.id}</option>)}
           </select>
         </label>
+        {assetFailure && <AssetAccessNotice failure={assetFailure} testId="clip-asset-access-notice" compact />}
         {!assetId && (
           <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
             <span>Or a video URL</span>

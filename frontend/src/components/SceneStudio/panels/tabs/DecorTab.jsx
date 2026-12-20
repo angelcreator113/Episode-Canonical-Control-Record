@@ -1,6 +1,9 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Search, Image } from 'lucide-react';
 import api from '../../../../services/api';
+import { readFailure } from '../../../../utils/authGroups';
+import { useCatalogReset } from '../../../../hooks/useCatalogIdentity';
+import AssetAccessNotice from '../../../Assets/AssetAccessNotice';
 
 /**
  * DecorTab — Curated room-ready decor and overlay assets.
@@ -48,9 +51,23 @@ export default function DecorTab({ showId, episodeId, canvasWidth, canvasHeight,
   const [category, setCategory] = useState('all');
   const [assets, setAssets] = useState([]);
   const [loading, setLoading] = useState(false);
+  // Why the decor could not be read, or null when the read answered. An answer
+  // with no rows keeps saying "No decor assets found"; a refusal says why, and
+  // the canvas, the placed objects and the other tabs are untouched
+  // (Evoni, 2026-12-19).
+  const [failure, setFailure] = useState(null);
+
+  // The signed-in account. On a change the catalog rows read for the previous
+  // account go, and the read runs again for whoever is signed in now
+  // (Phase 3, Evoni 2026-12-19).
+  const catalogIdentity = useCatalogReset(() => {
+    setAssets([]);
+    setFailure(null);
+  });
 
   const fetchAssets = useCallback(async () => {
     setLoading(true);
+    setFailure(null);
     try {
       const params = { limit: 50, offset: 0, category: 'prop' };
       if (showId) params.show_id = showId;
@@ -64,13 +81,15 @@ export default function DecorTab({ showId, episodeId, canvasWidth, canvasHeight,
 
       const { data } = await api.get('/api/v1/assets', { params });
       setAssets(data.data || data.assets || []);
+      setFailure(null);
     } catch (err) {
       console.error('DecorTab fetch error:', err);
       setAssets([]);
+      setFailure(readFailure(err));
     } finally {
       setLoading(false);
     }
-  }, [showId, episodeId, search, category]);
+  }, [showId, episodeId, search, category, catalogIdentity]);
 
   useEffect(() => {
     const timer = setTimeout(fetchAssets, 300);
@@ -129,7 +148,11 @@ export default function DecorTab({ showId, episodeId, canvasWidth, canvasHeight,
       <div className="scene-studio-asset-grid">
         {loading && <div className="scene-studio-loading">Loading...</div>}
 
-        {!loading && assets.length === 0 && (
+        {!loading && failure && (
+          <AssetAccessNotice failure={failure} testId="decor-tab-access-notice" />
+        )}
+
+        {!loading && !failure && assets.length === 0 && (
           <div className="scene-studio-empty-state">
             {category === 'all'
               ? 'No decor assets found.'

@@ -1,6 +1,7 @@
 import axios from 'axios';
 import {
-  refreshAccessTokenOnce, refreshEndsSession, wipeSessionAndRedirect, PASS_THROUGH_CODES, SESSION_FAIL_CODES,
+  refreshAccessTokenOnce, refreshEndsSession, refreshWasStale, wipeSessionAndRedirect,
+  PASS_THROUGH_CODES, SESSION_FAIL_CODES, identityEpoch, isCurrentEpoch,
 } from '../utils/authSession';
 
 // Create axios instance with environment-aware base URL
@@ -15,6 +16,14 @@ const apiClient = axios.create({
 // ✅ REQUEST INTERCEPTOR - Add token to requests
 apiClient.interceptors.request.use(
   (config) => {
+    // Phase 3 (Evoni, 2026-12-19): stamp the request with the identity that
+    // asked, so an answer that lands after a sign-out or an account switch can
+    // be recognised as the previous account's and dropped. The stamp is a
+    // counter, never the token: a token changes on every ordinary refresh and
+    // is a secret besides. A retry goes through this interceptor again and so
+    // carries the identity in force when it is actually sent.
+    config.__identityEpoch = identityEpoch();
+
     // Attach auth token to all requests
     const token = localStorage.getItem('authToken') || localStorage.getItem('token');
     if (token) {
@@ -70,6 +79,23 @@ export { refreshAccessTokenOnce, wipeSessionAndRedirect };
 // marked `sessionExpired` (the sign-in is over: sign in in another tab, then
 // retry) or `authRefreshed` (it was renewed: retry now). Every other request
 // keeps the contract above unchanged.
+// A late answer belongs to a previous account when the epoch it was stamped
+// with is no longer the one in force. Unstamped requests (a bare axios call,
+// a test's hand-made config) are left alone.
+const isPreviousIdentity = (config) => (
+  typeof config?.__identityEpoch === 'number' && !isCurrentEpoch(config.__identityEpoch)
+);
+
+/** The rejection a late answer becomes. Never carries the answer's body. */
+export const identityChangedError = (config) => Object.assign(
+  new Error('The signed-in account changed while this request was in flight'),
+  {
+    code: 'IDENTITY_CHANGED',
+    identityChanged: true,
+    config: config ? { url: config.url, method: config.method } : undefined,
+  },
+);
+
 const keepsSession = (config) => !!config?.keepSession;
 const hasFile = (config) => typeof FormData !== 'undefined' && config?.data instanceof FormData;
 const markAuth = (error, flags) => Object.assign(error, flags);
@@ -83,21 +109,42 @@ async function keepSessionOn401(error, code) {
   try {
     await refreshAccessTokenOnce();
   } catch (refreshError) {
+    // P3A-1: the account changed while this refresh was open. The session
+    // signed in now is not this request's, and is left untouched.
+    if (refreshWasStale(refreshError)) return Promise.reject(identityChangedError(originalConfig));
     console.warn('apiClient: refresh failed on a keepSession request', refreshError?.status ?? null);
     if (refreshEndsSession(refreshError)) return Promise.reject(markAuth(error, { sessionExpired: true }));
     return Promise.reject(refreshError.cause || refreshError);
   }
+  // P3A-1: ownership is checked again before the retry — the refresh may have
+  // taken long enough for someone else to sign in.
+  if (isPreviousIdentity(originalConfig)) return Promise.reject(identityChangedError(originalConfig));
   if (hasFile(originalConfig)) return Promise.reject(markAuth(error, { authRefreshed: true }));
   originalConfig._retried = true;
   return apiClient(originalConfig);
 }
 
 apiClient.interceptors.response.use(
-  (response) => response,
+  (response) => {
+    // The account changed while this was in flight: the body belongs to
+    // whoever asked, not to whoever is signed in now, so the caller never
+    // sees it.
+    if (isPreviousIdentity(response.config)) {
+      return Promise.reject(identityChangedError(response.config));
+    }
+    return response;
+  },
   async (error) => {
     const status = error.response?.status;
     const code = error.response?.data?.code;
     const originalConfig = error.config;
+
+    // Same for a failure: a 401 meant for the previous account must not wipe
+    // the session the new account has just started, and must not be retried
+    // with the new account's token.
+    if (isPreviousIdentity(originalConfig)) {
+      return Promise.reject(identityChangedError(originalConfig));
+    }
 
     // LOCKED pass-through — permission/format failures never trigger session-redirect.
     if (code && PASS_THROUGH_CODES.has(code)) {
@@ -123,6 +170,13 @@ apiClient.interceptors.response.use(
       try {
         await refreshAccessTokenOnce();
       } catch (refreshError) {
+        // P3A-1 (release blocker, found in the Phase 3A browser run): a
+        // refusal aimed at a session that has already ended must not sign out
+        // the session that replaced it. Checked BEFORE refreshEndsSession,
+        // which is what used to send the new account to /login.
+        if (refreshWasStale(refreshError)) {
+          return Promise.reject(identityChangedError(originalConfig));
+        }
         // Signed out only when the refresh token itself was refused. A
         // restart (502/503/network) or a 429 keeps the session; the caller
         // gets the refresh's own error, a server problem, not a 401.
@@ -132,6 +186,12 @@ apiClient.interceptors.response.use(
         }
         console.warn('apiClient: session refresh unavailable; staying signed in', refreshError.status);
         return Promise.reject(refreshError.cause || refreshError);
+      }
+      // P3A-1: the refresh succeeded, but for whom? If the account changed
+      // while it was open, this request belongs to the previous session: it
+      // is not retried, and the new account's credential is not spent on it.
+      if (isPreviousIdentity(originalConfig)) {
+        return Promise.reject(identityChangedError(originalConfig));
       }
       originalConfig._retried = true;
       // Request interceptor re-reads localStorage and re-attaches the new token.

@@ -1000,16 +1000,27 @@ describe('both asset router mounts, and the order of the guards', () => {
   test('the guard runs before validation and before the presentation rule', () => {
     const src = require('fs').readFileSync(require('path').join(__dirname, '../../../src/routes/assets.js'), 'utf8');
     expect(src).toMatch(
-      /router\.get\('\/:id\/download\/:type', requireAuth, authorize\(\['ADMIN'\]\), validateUUIDParam\('id'\),\s*\n\s*presentationHidden\(/
+      /router\.get\('\/:id\/download\/:type', noStore, requireAuth, authorize\(\['ADMIN'\]\), validateUUIDParam\('id'\),\s*\n\s*presentationHidden\(/
     );
   });
 
-  test('the sibling reads this correction does not touch are left exactly as they were', () => {
+  // AMENDED 2026-12-19 (Evoni, ADMIN-only across the asset catalog reads).
+  // This test recorded that the 2026-12-18 presigner correction was narrow:
+  // it changed the download route and left the sibling reads on the optional
+  // guard. A later, separate ruling has since closed those reads -- the
+  // listing this correction's own note names ("anyone at all could take an id
+  // from the listing") -- so the siblings now carry requireAuth and
+  // authorize(['ADMIN']) too. The download route's own guard, and everything
+  // else this file pins, are UNCHANGED: the test above still pins its exact
+  // shape and order, so the two corrections stay distinguishable.
+  test('the sibling reads now carry their own admin guard, from the later ruling', () => {
     const src = require('fs').readFileSync(require('path').join(__dirname, '../../../src/routes/assets.js'), 'utf8');
-    expect(src).toMatch(/router\.get\('\/:id', optionalAuth, validateUUIDParam\('id'\),/);
-    expect(src).toMatch(/router\.get\('\/:id\/usage', optionalAuth, validateUUIDParam\('id'\),/);
-    expect(src).toMatch(/router\.get\('\/', optionalAuth, async/);
-    expect(src).toMatch(/router\.get\('\/pending', optionalAuth, async/);
+    expect(src).toMatch(/router\.get\('\/:id', noStore, requireAuth, authorize\(\['ADMIN'\]\), validateUUIDParam\('id'\),/);
+    expect(src).toMatch(/router\.get\('\/:id\/usage', noStore, requireAuth, authorize\(\['ADMIN'\]\), validateUUIDParam\('id'\),/);
+    expect(src).toMatch(/router\.get\('\/', noStore, requireAuth, authorize\(\['ADMIN'\]\), async/);
+    expect(src).toMatch(/router\.get\('\/pending', noStore, requireAuth, authorize\(\['ADMIN'\]\), async/);
+    // The optional guard is gone from the file: no read can fall back to it.
+    expect(src.match(/\boptionalAuth\b/g)).toBeNull();
   });
 });
 

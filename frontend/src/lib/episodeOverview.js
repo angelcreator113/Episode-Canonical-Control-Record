@@ -49,7 +49,10 @@ export function fromEventItems(plan) {
  * The banner's next step: generate the script while there is none, then
  * work through production; done when every check is. { title, why, action, tab }.
  */
-export function nextStep({ hasScript, brief = null, plan = null, checks = null, script = null, briefStatus = null, checksStatus = null }) {
+export function nextStep({
+  hasScript, brief = null, plan = null, checks = null, script = null, briefStatus = null,
+  checksStatus = null, checksRead = null,
+}) {
   // What is not known yet is not guessed (the Overview's loading states).
   // `script`, `briefStatus` and `checksStatus` are 'loading', 'failed' or
   // null (known, which is also what a caller that does not say gets). A
@@ -76,14 +79,39 @@ export function nextStep({ hasScript, brief = null, plan = null, checks = null, 
   if (!checks && checksStatus === 'failed') {
     return { key: 'production', title: 'Work through production', why: `The production checklist couldn't be checked. Open the Checklist tab to check again.${lookLater}`, action: 'Open Checklist', tab: 'checklist' };
   }
-  if (checks && checks.total > 0 && checks.done >= checks.total) {
+  // V-1 (Evoni, 2026-12-19): a check that could not be READ is not work LEFT.
+  // The split is the loader's own (lib/episodeShell's checklistReadability:
+  // done, incomplete, unreadable), handed in by the caller that already
+  // worked it out — nothing is recounted here and no read is made. A caller
+  // that has no such record (primaryAction, the Show Overview card) passes
+  // none and keeps the plain count, exactly as before.
+  const unverified = checksRead?.unreadable > 0 ? checksRead.unreadable : 0;
+  const pending = unverified === 1 ? '1 check could not be verified.' : `${unverified} checks could not be verified.`;
+  if (checks && checks.total > 0 && checks.done >= checks.total && !unverified) {
     return { key: 'results', title: 'Complete the episode', why: 'Every production check is done.', action: 'Open Results', tab: 'results' };
   }
-  const left = checks ? checks.total - checks.done : null;
+  // The work left is what the loader could read and found unticked; without
+  // that record it is everything unticked, as it always was.
+  const left = checksRead ? checksRead.incomplete : (checks ? checks.total - checks.done : null);
+  // Nothing readable is open, but something could not be read: verification
+  // is pending. Never "Complete the episode", and never Results — an episode
+  // is complete only when every check has actually been verified complete.
+  if (left === 0 && unverified > 0) {
+    return {
+      key: 'production',
+      title: 'Finish verifying production',
+      why: `Every production check that could be read is done. ${pending} Open the Checklist tab to check again.${lookLater}`,
+      action: 'Open Checklist',
+      tab: 'checklist',
+    };
+  }
+  const leftSentence = left != null
+    ? `${left} production check${left === 1 ? '' : 's'} left.`
+    : 'The script is written.';
   return {
     key: 'production',
     title: 'Work through production',
-    why: left != null ? `${left} production check${left === 1 ? '' : 's'} left.${lookLater}` : `The script is written.${lookLater}`,
+    why: `${leftSentence}${unverified > 0 ? ` ${pending}` : ''}${lookLater}`,
     // The button names where it goes: Production › Checklist (2026-11-12; it said "Open Production").
     action: 'Open Checklist',
     tab: 'checklist',

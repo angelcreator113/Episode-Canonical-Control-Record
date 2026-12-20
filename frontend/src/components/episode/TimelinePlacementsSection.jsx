@@ -18,35 +18,61 @@
 import { useEffect, useState, useCallback } from 'react';
 import { Clapperboard } from 'lucide-react';
 import api from '../../services/api';
+import { readFailure } from '../../utils/authGroups';
+import { useCatalogReset } from '../../hooks/useCatalogIdentity';
+import AssetAccessNotice from '../Assets/AssetAccessNotice';
 
 export default function TimelinePlacementsSection({ episodeId }) {
   const [placements, setPlacements] = useState([]);
   const [availableAssets, setAvailableAssets] = useState([]);
+  // Why the overlay catalog could not be read, or null when it answered.
+  // The placements themselves are a separate read and keep rendering, so a
+  // refused catalog never hides placed overlays or reads as "nothing to add"
+  // when there may be plenty to add (Evoni, 2026-12-19).
+  const [assetFailure, setAssetFailure] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [busyId, setBusyId] = useState(null);
+
+  // The signed-in account. On a change the catalog rows read for the previous
+  // account go, and the read runs again for whoever is signed in now. Saved
+  // work -- the clip, the label, what is already placed -- is the episode's,
+  // not the catalog's, and stays (Phase 3, Evoni 2026-12-19).
+  const catalogIdentity = useCatalogReset(() => {
+    setAvailableAssets([]);
+    setAssetFailure(null);
+  });
 
   const load = useCallback(async () => {
     if (!episodeId) return;
     setLoading(true);
     setError(null);
+    setAssetFailure(null);
     try {
       const [placeRes, assetRes] = await Promise.all([
         api.get(`/api/v1/episodes/${episodeId}/timeline/placements`),
-        // Asset list filtered to UI overlay rows on this episode. Errors
-        // here are non-fatal — the section still works without an "Add"
-        // dropdown if the asset endpoint doesn't exist yet.
-        api.get(`/api/v1/assets?episode_id=${episodeId}&asset_type=UI_OVERLAY`).catch(() => ({ data: { data: [] } })),
+        // Asset list filtered to UI overlay rows on this episode. A failure
+        // here is non-fatal — the section still lists what is already placed
+        // without an "Add" dropdown — but it is no longer swallowed: the
+        // reason is shown so a refusal is not read as an empty catalog.
+        api.get(`/api/v1/assets?episode_id=${episodeId}&asset_type=UI_OVERLAY`)
+          .catch((err) => ({ __assetError: err })),
       ]);
       setPlacements(placeRes.data?.data || []);
-      const assets = assetRes.data?.data || assetRes.data?.assets || [];
-      setAvailableAssets(assets);
+      if (assetRes.__assetError) {
+        console.error('[TimelinePlacements] overlay catalog read failed:', assetRes.__assetError);
+        setAvailableAssets([]);
+        setAssetFailure(readFailure(assetRes.__assetError, { sentence: 'Your files are for admins at the moment, so there is nothing to add from here.' }));
+      } else {
+        const assets = assetRes.data?.data || assetRes.data?.assets || [];
+        setAvailableAssets(assets);
+      }
     } catch (err) {
       setError(err?.response?.data?.error || err.message || 'Failed to load placements');
     } finally {
       setLoading(false);
     }
-  }, [episodeId]);
+  }, [episodeId, catalogIdentity]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -141,6 +167,10 @@ export default function TimelinePlacementsSection({ episodeId }) {
           </select>
         )}
       </div>
+
+      {!loading && assetFailure && (
+        <AssetAccessNotice failure={assetFailure} testId="timeline-overlay-access-notice" compact />
+      )}
 
       {loading ? (
         <p className="eov-empty">Loading…</p>

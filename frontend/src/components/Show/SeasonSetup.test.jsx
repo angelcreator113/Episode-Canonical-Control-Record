@@ -204,11 +204,30 @@ describe("Edit season: the Season page's fields (2026-10-25)", () => {
     await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ cover_url: null, ends_on: null })));
   });
 
-  test('Files that could not be read say so', async () => {
+  // AMENDED 2026-12-19 (Evoni): the asset catalog reads are ADMIN-only, so the
+  // picker no longer repeats the server's own words — it says in its own words
+  // that the files could not be read, and a refusal is announced.
+  test('Files that could not be read say so, in the picker\'s own words', async () => {
     vi.mocked(api.get).mockReset().mockRejectedValue(Object.assign(new Error('x'), { response: { data: { error: 'Assets are down' } } }));
     renderEdit(vi.fn());
     fireEvent.click(screen.getByTestId('sst-picture-open-Cover'));
-    expect((await screen.findByRole('alert')).textContent).toBe('Assets are down');
+    const notice = await screen.findByTestId('sst-picture-access-Cover');
+    expect(notice.textContent).toBe('Your files could not be read just now. Try again in a moment.');
+    expect(notice.textContent).not.toContain('Assets are down');
+    // And no endless "Loading your files…" behind it.
+    expect(screen.queryByText(/Loading your files/)).toBeNull();
+  });
+
+  test('a refused read is announced as a refusal, and says what to do about it', async () => {
+    vi.mocked(api.get).mockReset().mockRejectedValue(Object.assign(new Error('x'), {
+      response: { status: 403, data: { error: 'Admin access required', code: 'AUTH_GROUP_REQUIRED' } },
+    }));
+    renderEdit(vi.fn());
+    fireEvent.click(screen.getByTestId('sst-picture-open-Cover'));
+    const notice = await screen.findByRole('alert');
+    expect(notice.getAttribute('data-kind')).toBe('restricted');
+    expect(notice.textContent).toContain('admin');
+    expect(notice.textContent).not.toContain('Admin access required');
   });
 });
 

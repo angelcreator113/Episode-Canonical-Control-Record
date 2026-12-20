@@ -1,4 +1,4 @@
-import { adminOnlyMessage } from '../../utils/authGroups';
+import { adminOnlyMessage, readFailure, COULD_NOT_VERIFY } from '../../utils/authGroups';
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import api from '../../services/api';
@@ -21,6 +21,7 @@ import { hasScript } from '../../lib/episodeScriptFacts';
 import { closetBeat } from '../../lib/scriptMoments';
 import { styleReadiness } from '../../lib/styleReadiness';
 import { seasonPageHref } from '../../lib/seasonPage';
+import { useCatalogReset } from '../../hooks/useCatalogIdentity';
 
 /**
  * EpisodeProductionChecklist
@@ -151,6 +152,19 @@ export async function venueImageGenerated(event) {
     console.error('[EpisodeProductionChecklist] venue set read failed:', err.response?.status || err.message);
     return false;
   }
+}
+
+/**
+ * What to put under a check whose files could not be read (Evoni,
+ * 2026-12-19): the exact words "Could not verify." and then why, in this
+ * app's own sentence. The server's own message is never shown -- issue 3891
+ * answers this episode's usage read with `column EpisodeAsset.usage_type does
+ * not exist`, and the missing asset_labels table with `relation
+ * "asset_labels" does not exist`; neither is for anyone to read.
+ */
+export function assetReadNote(err) {
+  const failure = readFailure(err);
+  return failure ? `${COULD_NOT_VERIFY} ${failure.message}` : COULD_NOT_VERIFY;
 }
 
 export function computeSectionState(section, checks) {
@@ -563,11 +577,24 @@ export async function loadProductionChecks(episode, showId, options) {
       } else {
         console.error('[EpisodeProductionChecklist] social checklist asset read failed:', got.socialAssets.error.response?.status || got.socialAssets.error.message);
         assets = [];
+        // A refused or failed read of the files is not an answer about this
+        // episode's work. `read.socialAssets` is deliberately left unset, so
+        // checklistReadability counts this check among the ones that couldn't
+        // be checked rather than among the incomplete ones -- the progress
+        // totals never turn a closed file list into work not done -- and the
+        // note says so in as many words (Evoni, 2026-12-19).
+        checkNotes.social_checklist = assetReadNote(got.socialAssets.error);
       }
       results.social_checklist = tasks.length > 0 || assets.length > 0;
+      // Independently verified completion stands: the to-do list answered and
+      // found tasks, so a closed file list takes nothing away.
+      if (results.social_checklist) delete checkNotes.social_checklist;
     } catch (err) {
       console.error('[EpisodeProductionChecklist] social checklist check failed:', err.message);
       results.social_checklist = false;
+      // Same rule on this path: nothing was established either way, so say so
+      // rather than let it read as work not done.
+      checkNotes.social_checklist = assetReadNote(err);
       if (tasksLineAfter) console.error('[EpisodeProductionChecklist] social tasks read failed:', got.socialTasks.error.response?.status || got.socialTasks.error.message);
     }
 
@@ -686,6 +713,15 @@ export default function EpisodeProductionChecklist({ episode, showId, onScriptGe
   versionNow.current = checksVersion;
   // The episode and generation already shown, so the same pair is not read twice.
   const shownFor = useRef(null);
+  // The signed-in account. The readiness read includes one catalog read (the
+  // social checklist image), so what it concluded belongs to the account that
+  // asked: on a change the checks are dropped and read again rather than left
+  // standing. A refusal is never read as work not done -- that is Phase 2's
+  // job, and it stays as it is (Phase 3, Evoni 2026-12-19).
+  const catalogIdentity = useCatalogReset(() => {
+    shownFor.current = null;
+    setChecks({});
+  });
   // Which sections the operator has opened or closed by hand, and the episode
   // those choices belong to. A choice survives every re-check: the default is
   // worked out once, from the first readiness that is usable, and after that
@@ -753,7 +789,7 @@ export default function EpisodeProductionChecklist({ episode, showId, onScriptGe
   // checkReadiness itself, which always reads afresh.
   useEffect(() => {
     if (!episode?.id) return;
-    const key = `${episode.id}:${checksVersion}`;
+    const key = `${episode.id}:${checksVersion}:${catalogIdentity}`;
     if (shownFor.current === key) return;
     shownFor.current = key;
     const usable = initial
@@ -764,7 +800,7 @@ export default function EpisodeProductionChecklist({ episode, showId, onScriptGe
     if (usable) showRecord(initial);
     else checkReadiness();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [episode?.id, checksVersion, initial]);
+  }, [episode?.id, checksVersion, initial, catalogIdentity]);
 
   const handleGenerateScript = async () => {
     setGenerating(true);
@@ -907,9 +943,13 @@ export default function EpisodeProductionChecklist({ episode, showId, onScriptGe
       brief: briefRead ? read.brief : null,
       briefStatus: briefRead ? null : 'failed',
       checks: progress ? { done: progress.done, total: progress.total } : null,
+      // The same three-way split this tab prints beside every check, so the
+      // recommended action here and the next-step line on the Overview say
+      // the same thing about a check that could not be read (V-1, 2026-12-19).
+      checksRead: readability,
       checksStatus: null,
     });
-  }, [episode, read, progress, hasChecked]);
+  }, [episode, read, progress, readability, hasChecked]);
 
   // An accepted episode refuses the setup writes this page can start: the
   // server answers 409 EPISODE_FROZEN before anything is written (S1-B).

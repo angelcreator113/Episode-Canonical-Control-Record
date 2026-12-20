@@ -334,8 +334,20 @@ const EpisodeDetail = () => {
     () => (checksLast ? checklistReadability(checksLast.checks, checksLast.sections, checksLast.read, { hasShow: hasShowForChecks }) : null),
     [checksLast, hasShowForChecks],
   );
-  // The badge keeps "N left"; how many of those could not be read goes in its hover and spoken label.
+  // V-1 badge (Evoni, 2026-12-19): a check that could not be READ is not work
+  // LEFT. The badge used to show total − done, which added the unreadable ones
+  // to the work and mentioned them only in its hover and its spoken label — so
+  // on a touch screen the difference was invisible, and the number disagreed
+  // with the Overview line and the next step beside it. Both counts below are
+  // the loader's own (checklistReadability: incomplete, unreadable); nothing
+  // is recounted here and no read is made. With no such record (the loader
+  // said nothing about what it read) the plain count stands, as it always did.
   const checksUnreadNote = checksRead?.unreadable || 0;
+  const checksIncomplete = checksRead ? checksRead.incomplete : checksLeft;
+  // What the badge says, in the same words as its hover and its spoken label.
+  const unverifiedWord = checksUnreadNote > 0
+    ? `${checksUnreadNote} check${checksUnreadNote === 1 ? '' : 's'} could not be verified`
+    : null;
   // The Checklist tab's re-checks ({ read, episodeId, version } with them):
   // one for another episode is dropped, and so is one read from a version
   // that has since been written over — a slow answer cannot replace a newer
@@ -1305,20 +1317,32 @@ const EpisodeDetail = () => {
               >
                 {Icon && <Icon size={16} className="ed-tab-icon" aria-hidden="true" />}
                 <span className="ed-tab-label">{t.label}</span>
-                {t.key === 'production' && checksLeft > 0 && (
+                {t.key === 'production' && (checksIncomplete > 0 || checksUnreadNote > 0) && (
                   // The count stays up while a re-read is in flight, and says
                   // it is updating; if that read failed it says the number is
                   // out of date. It is never shown plain unless it was read
-                  // from the episode as it is now.
+                  // from the episode as it is now. Checks that could not be
+                  // verified are counted apart and named in the badge itself
+                  // (V-1), so nothing about them needs a hover; with none
+                  // readable still open the badge is only that count, which
+                  // keeps the tab from reading as finished work.
                   <span className={`ed-tab-badge${checksStale ? ' is-stale' : checksUpdating ? ' is-updating' : ''}`}
                     title={[
                       checksStale ? "This count is out of date: the last check couldn't be read" : checksUpdating ? 'Checking again…' : null,
-                      checksUnreadNote ? `${checksUnreadNote} of these couldn't be checked` : null,
+                      unverifiedWord,
                     ].filter(Boolean).join(' · ') || undefined}
                     data-testid="ed-production-left"
                     data-currency={checksStale ? 'stale' : checksUpdating ? 'updating' : 'current'}
-                    aria-label={`${checksLeft} left${checksStale ? ', out of date' : checksUpdating ? ', updating' : ''}${checksUnreadNote ? `, ${checksUnreadNote} couldn't be checked` : ''}`}>
-                    {checksLeft}<span className="ed-tab-badge-word"> left</span>
+                    data-unverified={checksUnreadNote || undefined}
+                    aria-label={[
+                      checksIncomplete > 0 ? `${checksIncomplete} left` : null,
+                      checksStale ? 'out of date' : checksUpdating ? 'updating' : null,
+                      checksUnreadNote ? `${checksUnreadNote} unverified` : null,
+                    ].filter(Boolean).join(', ')}>
+                    {checksIncomplete > 0 && <>{checksIncomplete}<span className="ed-tab-badge-word"> left</span></>}
+                    {checksUnreadNote > 0 && (
+                      <span className="ed-tab-badge-unverified">{checksIncomplete > 0 ? ' · ' : ''}{checksUnreadNote} unverified</span>
+                    )}
                   </span>
                 )}
               </button>

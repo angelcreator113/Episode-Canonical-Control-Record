@@ -72,13 +72,27 @@ describe('the asset API: every route that changes something', () => {
     }
   });
 
-  test('the reads of one asset by its id hide a presentation from anyone but an admin', () => {
+  // CHANGED 2026-12-19 (Evoni's ADMIN-only amendment to CP12 §5.21): the two
+  // reads below were behind the optional guard, so the hiding rule was what kept
+  // a presentation from a non-admin there. They now carry requireAuth and
+  // authorize(['ADMIN']), which refuse a non-admin before the rule runs. The rule
+  // is KEPT behind the guard, unchanged: it is what still holds if the guard is
+  // later relaxed to a scoped permission, and the behaviour it gives a non-admin
+  // is covered directly against hideDocumentPresentations (the middleware section
+  // at the end of this file), not only through these routes.
+  test('the reads of one asset by its id are an admin\'s, and still carry the hiding rule behind the guard', () => {
     const source = read('src/routes/assets.js');
     for (const path of ["'/:id'", "'/:id/usage'"]) {
-      const at = source.indexOf(`router.get(${path}, optionalAuth, validateUUIDParam('id'),`);
+      // AMENDED 2026-12-19 (Evoni, cache protection): noStore leads each
+      // protected GET; the guard pair and its position are unchanged.
+      const at = source.indexOf(`router.get(${path}, noStore, requireAuth, authorize(['ADMIN']), validateUUIDParam('id'),`);
       expect(at).toBeGreaterThan(0);
       expect(source.slice(at, at + 400)).toMatch(/presentationHidden\(/);
+      // The guard comes first: the rule never decides who may call these.
+      expect(source.slice(at, at + 400).indexOf('presentationHidden('))
+        .toBeGreaterThan(source.slice(at, at + 400).indexOf("authorize(['ADMIN'])"));
     }
+    expect(source).not.toMatch(/router\.get\('\/:id(\/usage)?', optionalAuth/);
     // CHANGED 2026-12-18 by Evoni's emergency asset-presigner ruling: this one
     // read mints a signed link to the original production file, so it now
     // names the sign-in guard and the ADMIN group check. The presentation rule
@@ -87,7 +101,7 @@ describe('the asset API: every route that changes something', () => {
     // 500 — so a presentation stays indistinguishable from an id that is no
     // asset. The other two reads above are unchanged.
     const signed = source.indexOf(
-      "router.get('/:id/download/:type', requireAuth, authorize(['ADMIN']), validateUUIDParam('id'),"
+      "router.get('/:id/download/:type', noStore, requireAuth, authorize(['ADMIN']), validateUUIDParam('id'),"
     );
     expect(signed).toBeGreaterThan(0);
     expect(source.slice(signed, signed + 400)).toMatch(/presentationHidden\(/);
