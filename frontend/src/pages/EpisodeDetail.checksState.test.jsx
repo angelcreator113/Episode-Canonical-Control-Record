@@ -117,9 +117,14 @@ describe('Episode page: the production checklist is loading, failed, partly unre
     const [done, total, incomplete, unreadable] = m.slice(1).map(Number);
     expect(unreadable).toBe(3);
     expect(done + incomplete + unreadable).toBe(total);
-    expect(badge().textContent).toBe(`${incomplete + unreadable} left`);
-    expect(badge().getAttribute('aria-label')).toBe(`${incomplete + unreadable} left, 3 couldn't be checked`);
-    expect(badge().getAttribute('title')).toBe("3 of these couldn't be checked");
+    // Amended (V-1 badge, Evoni 2026-12-19): the badge used to show
+    // incomplete + unreadable as one "N left" number, which counted three
+    // checks it could not read as work and disagreed with the line above it.
+    // The two counts are now separate, and both are in the badge itself.
+    expect(badge().textContent).toBe(`${incomplete} left · 3 unverified`);
+    expect(badge().textContent).not.toBe(`${incomplete + unreadable} left`);
+    expect(badge().getAttribute('aria-label')).toBe(`${incomplete} left, 3 unverified`);
+    expect(badge().getAttribute('title')).toBe('3 checks could not be verified');
     // The loader's own count is what it always was.
     const { checks } = await loadProductionChecks.mock.results[0].value;
     expect(Object.values(checks).filter(Boolean).length).toBe(done);
@@ -197,7 +202,10 @@ describe('Episode page: the production checklist is loading, failed, partly unre
     await ledger.settle();
     instead = (key) => (key === planOf(EP_FULL) ? Promise.reject(new Error('Network Error')) : undefined);
     fireEvent.click(again);
-    await waitFor(() => expect(badge().getAttribute('aria-label')).toMatch(/^\d+ left, 2 couldn't be checked$/));
+    // Amended with the line above (V-1 badge, 2026-12-19): "N unverified" in
+    // the badge's own words, the same words it now shows on screen.
+    await waitFor(() => expect(badge().getAttribute('aria-label')).toMatch(/^\d+ left, 2 unverified$/));
+    expect(badge().textContent).toMatch(/^\d+ left · 2 unverified$/);
     expect(loadProductionChecks).toHaveBeenCalledTimes(1); // the page's own run, once
     await act(async () => { go(`/episodes/${EP_FULL}`); });
     await waitFor(() => expect(meta()).toMatch(/2 couldn't be checked\. Open the Checklist tab to check again\.$/));

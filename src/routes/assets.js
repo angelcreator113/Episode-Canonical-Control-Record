@@ -14,7 +14,7 @@ const multer = require('multer');
 const AssetService = require('../services/AssetService');
 const { models } = require('../models');
 const { isBudgetError } = require('../services/imageCostService');
-const { requireAuth, authorize, optionalAuth } = require('../middleware/auth');
+const { requireAuth, authorize } = require('../middleware/auth');
 const { validateAssetUpload, validateUUIDParam, validateBodyAssetIds, validateBodyAssetId } = require('../middleware/requestValidation');
 const {
   protectDocumentPresentations, refuseDocumentPresentationType, isDocumentPresentationType, exceptDocumentPresentations,
@@ -37,6 +37,24 @@ const assetIdList = validateBodyAssetIds('assetIds');
 // Reading one through this API is an ADMIN's. Anyone else is answered as
 // for an id that is no asset, each route in its own words.
 const presentationHidden = (asIfMissing) => hideDocumentPresentations((req) => req.params.id, asIfMissing);
+
+// Cache-Control for the private catalog (Evoni, 2026-12-19; count corrected
+// 2026-12-20). TEN GET routes below carry `noStore`: the eight catalog reads
+// that gained ADMIN enforcement in this phase, plus `/:id/download/:type` and
+// `/config/check`, which already required ADMIN before it and changed only by
+// gaining this header. Each answers with someone's private catalog or a signed
+// storage address, so no shared cache, no browser cache and no service worker
+// may keep or replay it. It is the FIRST middleware on each of those routes,
+// ahead of requireAuth and authorize, so the header is on the refusal
+// (401/403) exactly as it is on the answer: a refusal that could be cached and
+// replayed is as much of a leak as an answer that could be. `private` keeps
+// any shared cache out; `no-store` forbids writing it down at all. Same
+// spelling as the episode reads already use (src/routes/episodes.js).
+const CATALOG_CACHE_CONTROL = 'private, no-store';
+const noStore = (req, res, next) => {
+  res.set('Cache-Control', CATALOG_CACHE_CONTROL);
+  next();
+};
 // The download variants this API accepts. AssetService keeps its own copy and
 // checks again: the route says what the API offers, the service refuses
 // anything else whoever called it, and neither relies on the other (Evoni's
@@ -110,12 +128,24 @@ const VALID_ASSET_TYPES = [
   // backgrounds come from Scene Sets (locations), not assets
 ];
 
-// PUBLIC: asset catalog reads are Tier 4 (no req.user consumption); 10 bare GETs below per CP12 §5.21 12th instance (3-TIER architectural first)
+// ADMIN-ONLY, TEMPORARILY (Evoni, 2026-12-19). The eight catalog reads below
+// were Tier 4 open reads under CP12 §5.21's 12th instance: they consumed no
+// req.user and refused nobody, so any anonymous caller could enumerate the whole
+// catalog and the stored storage addresses in it — the very listing that supplied
+// the ids the 2026-12-18 asset-presigner ruling closed at the signer (see
+// GET /:id/download/:type below). Each read now carries requireAuth and then
+// authorize(['ADMIN']), ahead of its own validation and before anything is read.
+//
+// This is a holding position, not the end state: it is coarser than the scoped
+// creator and collaborator permissions meant to replace it, and it refuses the
+// pool's viewer and editor groups, which a later scoped rule may admit. No new
+// middleware, flag, role or authorization system is introduced here — requireAuth
+// and authorize are the pair every other admin route in this app already uses.
 /**
  * GET /api/v1/assets
  * List all assets (with optional filters)
  */
-router.get('/', optionalAuth, async (req, res) => {
+router.get('/', noStore, requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const {
       limit = 500,
@@ -153,7 +183,10 @@ router.get('/', optionalAuth, async (req, res) => {
     }
     // Document presentations are left out of this list (every picker reads
     // it) unless they are asked for by their type, and then only for an
-    // ADMIN: this route is otherwise open.
+    // ADMIN. The route guard above refuses anyone else before this runs, so
+    // these two refusals are unreachable while it stands. They are kept
+    // exactly as they were, so the rule still holds on its own if the guard is
+    // later relaxed to a scoped permission (V2-2a-1; Evoni, 2026-12-19).
     if (isDocumentPresentationType(asset_type)) {
       if (!req.user) return res.status(401).json({ error: 'Authentication required', message: 'Sign in to list document presentations.' });
       if (!isAdmin(req)) return res.status(403).json({ error: 'Forbidden', message: 'Only an admin can list document presentations.' });
@@ -294,7 +327,7 @@ router.get('/', optionalAuth, async (req, res) => {
  *  - episodeId: Episode UUID (optional, includes episode-scoped assets)
  *  - approvalStatus: Filter by approval status (default: APPROVED)
  */
-router.get('/eligible', optionalAuth, async (req, res) => {
+router.get('/eligible', noStore, requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const { role, showId, episodeId, approvalStatus = 'APPROVED' } = req.query;
 
@@ -398,7 +431,7 @@ router.get('/eligible', optionalAuth, async (req, res) => {
  *  - episodeId: Episode UUID (optional)
  *  - approvalStatus: Filter by approval status (default: APPROVED)
  */
-router.get('/by-folder', optionalAuth, async (req, res) => {
+router.get('/by-folder', noStore, requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const { folders, showId, episodeId, approvalStatus = 'APPROVED' } = req.query;
 
@@ -508,7 +541,7 @@ router.get('/by-folder', optionalAuth, async (req, res) => {
  * GET /api/v1/assets/approved/:type
  * Get approved assets by type
  */
-router.get('/approved/:type', optionalAuth, async (req, res) => {
+router.get('/approved/:type', noStore, requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const { type } = req.params;
 
@@ -546,7 +579,7 @@ router.get('/approved/:type', optionalAuth, async (req, res) => {
  * GET /api/v1/assets/pending
  * List pending assets
  */
-router.get('/pending', optionalAuth, async (req, res) => {
+router.get('/pending', noStore, requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const assets = await AssetService.getPendingAssets();
 
@@ -570,7 +603,7 @@ router.get('/pending', optionalAuth, async (req, res) => {
  * GET /api/v1/assets/labels
  * Get all available labels
  */
-router.get('/labels', optionalAuth, async (req, res) => {
+router.get('/labels', noStore, requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const labels = await AssetService.getAllLabels();
 
@@ -793,7 +826,7 @@ router.post('/search', requireAuth, async (req, res) => {
  * GET /api/v1/assets/:id
  * Get asset by ID
  */
-router.get('/:id', optionalAuth, validateUUIDParam('id'),
+router.get('/:id', noStore, requireAuth, authorize(['ADMIN']), validateUUIDParam('id'),
   presentationHidden((req, res) => res.status(404).json({ error: 'Asset not found' })), async (req, res) => {
   try {
     const { id } = req.params;
@@ -1223,7 +1256,7 @@ router.delete('/:id/labels/:labelId', validateUUIDParam('id'), requireAuth, pres
  * GET /api/v1/assets/:id/usage
  * Get asset usage information
  */
-router.get('/:id/usage', optionalAuth, validateUUIDParam('id'),
+router.get('/:id/usage', noStore, requireAuth, authorize(['ADMIN']), validateUUIDParam('id'),
   // An id that is no asset has no usages.
   presentationHidden((req, res) => res.json({ status: 'SUCCESS', data: [], count: 0 })), async (req, res) => {
   try {
@@ -1267,7 +1300,7 @@ router.get('/:id/usage', optionalAuth, validateUUIDParam('id'),
 // not found"), so a document presentation is still indistinguishable from an
 // id that is no asset. This replaces the former 500, which its sibling
 // GET /:id never used.
-router.get('/:id/download/:type', requireAuth, authorize(['ADMIN']), validateUUIDParam('id'),
+router.get('/:id/download/:type', noStore, requireAuth, authorize(['ADMIN']), validateUUIDParam('id'),
   presentationHidden((req, res) => (DOWNLOAD_VARIANTS.includes(req.params.type)
     ? res.status(404).json({ error: 'Asset not found' })
     : res.status(400).json({ error: 'Invalid download type', message: 'Type must be "raw" or "processed"' }))), async (req, res) => {
@@ -1424,7 +1457,7 @@ router.post('/process', requireAuth, authorize(['ADMIN']), validateBodyAssetId('
  * only whether each setting is there (SEC-2, 2026-10-29): it was open to
  * anyone and returned the first 8 characters of the AWS access key ID.
  */
-router.get('/config/check', requireAuth, authorize(['ADMIN']), async (req, res) => {
+router.get('/config/check', noStore, requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const hasRemoveBgProvider = !!(
       process.env.REMOVEBG_API_KEY

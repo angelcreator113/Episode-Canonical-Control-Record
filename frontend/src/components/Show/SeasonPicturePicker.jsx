@@ -13,6 +13,9 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ImagePlus, Loader2, X } from 'lucide-react';
 import { assetService } from '../../services/assetService';
+import { readFailure } from '../../utils/authGroups';
+import AssetAccessNotice from '../Assets/AssetAccessNotice';
+import { useCatalogReset } from '../../hooks/useCatalogIdentity';
 
 /** An asset's picture address and thumbnail, or null for one that is not an image. */
 export function assetPicture(asset) {
@@ -25,22 +28,41 @@ export function assetPicture(asset) {
 export default function SeasonPicturePicker({ showId, label, value, onChange, disabled = false }) {
   const [open, setOpen] = useState(false);
   const [pictures, setPictures] = useState(null);
-  const [error, setError] = useState(null);
+  // Why Files could not be read, or null when the read answered. The picture
+  // already chosen (`value`) is this season's own saved selection and is never
+  // touched by a failed read: it keeps showing, and Remove keeps working
+  // (Evoni, 2026-12-19). The server's own words are never shown.
+  const [failure, setFailure] = useState(null);
+
+  // The signed-in account. On a change the pictures read from Files go, so
+  // the previous account's images are no longer there to choose from; the
+  // season's own saved picture (`value`) is this show's work and stays
+  // (Phase 3, Evoni 2026-12-19).
+  const catalogIdentity = useCatalogReset(() => {
+    setPictures(null);
+    setFailure(null);
+  });
 
   useEffect(() => {
     if (!open || pictures) return undefined;
     let cancelled = false;
+    setFailure(null);
     assetService.getAssets(showId ? { show_id: showId } : {})
       .then((res) => {
         const rows = res?.data?.data || res?.data || [];
-        if (!cancelled) setPictures((Array.isArray(rows) ? rows : []).map(assetPicture).filter(Boolean));
+        if (!cancelled) {
+          setPictures((Array.isArray(rows) ? rows : []).map(assetPicture).filter(Boolean));
+          setFailure(null);
+        }
       })
       .catch((err) => {
         console.error('[SeasonPicturePicker] Files could not be read:', err);
-        if (!cancelled) setError(err?.response?.data?.error || err?.message || 'Your files could not be read.');
+        // `pictures` stays null, so opening the picker again tries the read
+        // again once access is sorted out.
+        if (!cancelled) setFailure(readFailure(err, { sentence: 'Your files are for admins at the moment, so there is nothing to choose from here.' }));
       });
     return () => { cancelled = true; };
-  }, [open, pictures, showId]);
+  }, [open, pictures, showId, catalogIdentity]);
 
   return (
     <div className="sst-picture" data-testid={`sst-picture-${label}`}>
@@ -58,8 +80,8 @@ export default function SeasonPicturePicker({ showId, label, value, onChange, di
       </div>
       {open && (
         <div className="sst-picture-body" data-testid={`sst-picture-list-${label}`}>
-          {error && <p className="sst-note is-error" role="alert">{error}</p>}
-          {!pictures && !error && <p className="sst-note" role="status"><Loader2 size={14} aria-hidden="true" /> Loading your files…</p>}
+          {failure && <AssetAccessNotice failure={failure} testId={`sst-picture-access-${label}`} compact />}
+          {!pictures && !failure && <p className="sst-note" role="status"><Loader2 size={14} aria-hidden="true" /> Loading your files…</p>}
           {pictures && pictures.length === 0 && (
             <p className="sst-note">No pictures in Files yet. Upload them in <Link to="/assets">Assets</Link>.</p>
           )}

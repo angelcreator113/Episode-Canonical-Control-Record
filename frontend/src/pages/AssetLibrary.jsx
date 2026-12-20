@@ -8,6 +8,9 @@ import {
 } from 'lucide-react';
 import { activeShowId } from '../utils/activeShow';
 import { assetService } from '../services/assetService';
+import { readFailure } from '../utils/authGroups';
+import { useCatalogReset } from '../hooks/useCatalogIdentity';
+import AssetAccessNotice from '../components/Assets/AssetAccessNotice';
 import showService from '../services/showService';
 import AssetUploader from '../components/Assets/AssetUploader';
 import './AssetLibrary.css';
@@ -124,11 +127,25 @@ function AssetLibrary({ embedded = false }) {
   const [browseAll, setBrowseAll] = useState(false);
   const [showUploader, setShowUploader] = useState(false);
   const [loading, setLoading] = useState(true);
+  // Why the files could not be read, when they could not: a refusal, an ended
+  // sign-in, a server failure or no connection. Null when the read answered —
+  // including when it answered with nothing, which is a real empty library and
+  // must keep saying so (Evoni, 2026-12-19).
+  const [failure, setFailure] = useState(null);
   const [openDropdownId, setOpenDropdownId] = useState(null);
+
+  // The signed-in account. On a change the catalog rows read for the previous
+  // account go, and the read runs again for whoever is signed in now
+  // (Phase 3, Evoni 2026-12-19).
+  const catalogIdentity = useCatalogReset(() => {
+    setAssets([]);
+    setFailure(null);
+  });
 
   useEffect(() => {
     fetchData();
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalogIdentity]);
 
   useEffect(() => {
     const handleClickOutside = () => setOpenDropdownId(null);
@@ -140,12 +157,33 @@ function AssetLibrary({ embedded = false }) {
 
   const fetchData = async () => {
     setLoading(true);
+    setFailure(null);
     try {
-      const [assetsResponse, showsResponse] = await Promise.all([
+      // Settled, not all-or-nothing: a shows failure is not an asset-access
+      // failure and must not be reported as one.
+      const [assetsSettled, showsSettled] = await Promise.allSettled([
         assetService.getAssets({}),
         showService.getAllShows()
       ]);
 
+      if (showsSettled.status === 'fulfilled') {
+        const showsResponse = showsSettled.value;
+        setShows(showsResponse.data || showsResponse || []);
+      } else {
+        console.error('Error fetching shows:', showsSettled.reason);
+      }
+
+      if (assetsSettled.status === 'rejected') {
+        const err = assetsSettled.reason;
+        console.error('Error fetching assets:', err);
+        // Nothing read, so nothing stays on screen: rows from an earlier read
+        // are never left visible behind a refusal.
+        setAssets([]);
+        setFailure(readFailure(err));
+        return;
+      }
+
+      const assetsResponse = assetsSettled.value;
       const assetsArray = assetsResponse.data?.data || assetsResponse.data || [];
       const mappedAssets = assetsArray.map(asset => {
         const ct = asset.content_type || '';
@@ -171,12 +209,12 @@ function AssetLibrary({ embedded = false }) {
       });
 
       setAssets(mappedAssets);
-
-      const showsArray = showsResponse.data || showsResponse || [];
-      setShows(showsArray);
+      setFailure(null);
     } catch (error) {
-      console.error('Error fetching assets:', error);
+      // A failure in the mapping above, not in the read.
+      console.error('Error preparing assets:', error);
       setAssets([]);
+      setFailure(readFailure(error) || { kind: 'unknown', message: 'Your files could not be read just now. Try again in a moment.', restricted: false });
     } finally {
       setLoading(false);
     }
@@ -350,7 +388,9 @@ function AssetLibrary({ embedded = false }) {
         </header>
       ) : (
         <div className="al-embedded-bar">
-          <span className="al-embedded-count">{assets.length} asset{assets.length !== 1 ? 's' : ''}</span>
+          {failure
+            ? <span className="al-embedded-count" data-testid="al-count-unknown">files not read</span>
+            : <span className="al-embedded-count">{assets.length} asset{assets.length !== 1 ? 's' : ''}</span>}
           {searchBox}
           {uploadBtn}
         </div>
@@ -430,7 +470,16 @@ function AssetLibrary({ embedded = false }) {
             </div>
           </div>
 
-          {assets.length === 0 ? (
+          {failure ? (
+            <div className="asset-library-empty" data-testid="al-failure">
+              <div className="empty-icon"><ImageIcon size={40} aria-hidden /></div>
+              <h3>{failure.restricted ? 'Your files are not open to this account' : 'Your files could not be read'}</h3>
+              <AssetAccessNotice failure={failure} testId="al-access-notice" />
+              <div className="empty-actions">
+                <button type="button" className="al-clear" onClick={fetchData}>Try again</button>
+              </div>
+            </div>
+          ) : assets.length === 0 ? (
             <div className="asset-library-empty">
               <div className="empty-icon"><ImageIcon size={40} aria-hidden /></div>
               <h3>No Assets Yet</h3>

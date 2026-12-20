@@ -314,8 +314,14 @@ const run = (sql, replacements = {}) => sequelize.query(sql, { replacements });
       expect((await as('editor', request(app).delete(`/api/v1/assets/${panel.id}`))).status).toBe(409);
       expect((await as('editor', request(app).put(`/api/v1/assets/${panel.id}`)).send({ name: 'Mine now' })).status).toBe(409);
       expect((await as('admin', request(app).post('/api/v1/assets/bulk/delete')).send({ assetIds: [panel.id] })).status).toBe(409);
-      expect((await request(app).get(`/api/v1/assets/${panel.id}`)).status).toBe(404);
-      const listed = (await request(app).get('/api/v1/assets').query({ show_id: ids.show, limit: 500 })).body.data.map((a) => a.id);
+      // AMENDED 2026-12-19 (Evoni, ADMIN-only across the asset catalog reads).
+      // The generic read used to answer 404 for a panel -- the hiding rule's
+      // "as if it were no asset". The read is an admin's now, so the guard
+      // answers an anonymous caller first; the rule's own answers are proved
+      // in documentPresentationAssetApi.integration.test.js. Either way the
+      // panel is not handed out, and the list is read as an admin.
+      expect((await request(app).get(`/api/v1/assets/${panel.id}`)).status).toBe(401);
+      const listed = (await as('admin', request(app).get('/api/v1/assets')).query({ show_id: ids.show, limit: 500 })).body.data.map((a) => a.id);
       expect(listed).toContain(doc.overlay.asset_id);
       for (const row of await panels(ids)) expect(listed).not.toContain(row.id);
       expect((await panels(ids)).every((r) => r.deleted_at === null)).toBe(true);

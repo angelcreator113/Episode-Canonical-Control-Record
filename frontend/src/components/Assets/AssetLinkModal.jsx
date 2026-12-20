@@ -1,6 +1,9 @@
 // frontend/src/components/Assets/AssetLinkModal.jsx
 import React, { useState, useEffect } from 'react';
 import { assetService } from '../../services/assetService';
+import { readFailure } from '../../utils/authGroups';
+import { useCatalogReset } from '../../hooks/useCatalogIdentity';
+import AssetAccessNotice from './AssetAccessNotice';
 import './AssetLinkModal.css';
 
 /**
@@ -48,15 +51,30 @@ function AssetLinkModal({ show, episode, onLink, onClose }) {
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [loading, setLoading] = useState(false);
-  
+  // Why the show's files could not be read, or null when the read answered.
+  // Assets already linked to the show are kept by the server and are not
+  // touched by a failed read here (Evoni, 2026-12-19).
+  const [failure, setFailure] = useState(null);
+
+  // The signed-in account. On a change the catalog rows read for the previous
+  // account go, and the read runs again for whoever is signed in now
+  // (Phase 3, Evoni 2026-12-19).
+  const catalogIdentity = useCatalogReset(() => {
+    setShowAssets([]);
+    setSelectedAssets([]);
+    setFailure(null);
+  });
+
   useEffect(() => {
     if (show?.id) {
       fetchShowAssets();
     }
-  }, [show?.id]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [show?.id, catalogIdentity]);
   
   const fetchShowAssets = async () => {
     setLoading(true);
+    setFailure(null);
     try {
       // Fetch real show assets from API
       const response = await assetService.getAssets({
@@ -80,10 +98,14 @@ function AssetLinkModal({ show, episode, onLink, onClose }) {
       });
       
       setShowAssets(mappedAssets);
+      setFailure(null);
       console.log(`✅ AssetLinkModal: Loaded ${mappedAssets.length} show assets for show ${show.id}`);
     } catch (error) {
       console.error('Error fetching show assets:', error);
+      // Nothing read, so nothing is offered to link: rows from an earlier read
+      // are never left visible behind a refusal.
       setShowAssets([]);
+      setFailure(readFailure(error, { sentence: 'Your files are for admins at the moment, so there is nothing to link from here.' }));
     } finally {
       setLoading(false);
     }
@@ -169,6 +191,8 @@ function AssetLinkModal({ show, episode, onLink, onClose }) {
         <div className="modal-assets-grid">
           {loading ? (
             <div className="loading-state">Loading assets...</div>
+          ) : failure ? (
+            <AssetAccessNotice failure={failure} testId="asset-link-access-notice" />
           ) : filteredAssets.length === 0 ? (
             <div className="empty-state">
               <p>No assets found</p>

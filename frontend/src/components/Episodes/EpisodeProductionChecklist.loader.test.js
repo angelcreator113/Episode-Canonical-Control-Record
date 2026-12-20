@@ -12,6 +12,15 @@
  * Then: that the reads really are made together, that the answers' order of
  * arrival changes nothing, what `loaded` does for an absent, undefined, null,
  * empty and filled value, and what `read` holds.
+ *
+ * AMENDED 2026-12-19 (Evoni): the asset catalog reads are ADMIN-only, so a
+ * failed `socialAssets` read can be a refusal. The loader now writes
+ * `notes.social_checklist` ("Could not verify. …") in that case and leaves
+ * `read.socialAssets` unset, so the check is counted as one that couldn't be
+ * checked rather than as work not done. The frozen copy is NOT edited: that
+ * one note is set aside by `noteless` in the comparison and pinned on its own
+ * in `sameAsBefore` and in
+ * components/Episodes/productionWorkflowsAccess.test.jsx.
  */
 import { vi, describe, beforeEach, afterEach, test, expect } from 'vitest';
 
@@ -362,16 +371,38 @@ async function run(loader, { bodies = DONE, fail = {}, sync = {}, episode = EPIS
   return { result, asked: asked.slice().sort(), logs };
 }
 /** The five things every caller reads, without `read`. */
-const five = ({ checks, notes, coverage, sceneStep, linkedEvent }) => ({ checks, notes, coverage, sceneStep, linkedEvent });
+/**
+ * AMENDED 2026-12-19 (Evoni): `notes.social_checklist` is set aside here.
+ * The frozen copy never wrote it; the loader writes it when the catalog read
+ * could not establish the check, which is a deliberate difference. It is
+ * pinned on its own in `sameAsBefore` and in
+ * components/Episodes/productionWorkflowsAccess.test.jsx.
+ */
+const noteless = (notes) => {
+  const { social_checklist: _setAside, ...rest } = notes || {};
+  return rest;
+};
+const five = ({ checks, notes, coverage, sceneStep, linkedEvent }) => ({ checks, notes: noteless(notes), coverage, sceneStep, linkedEvent });
+
+const withoutTheNewNote = (result) => five(result);
+const theNewNote = (result) => result.notes.social_checklist;
 
 /** The loader equals the frozen copy for these answers: result, addresses, console lines. */
 async function sameAsBefore(scenario) {
   const before = await run(sequentialLoader, scenario);
   const now = await run(loadProductionChecks, scenario);
-  expect(five(now.result)).toEqual(five(before.result));
+  expect(withoutTheNewNote(now.result)).toEqual(withoutTheNewNote(before.result));
   expect(Object.keys(now.result.checks)).toEqual(Object.keys(before.result.checks));
   expect(now.asked).toEqual(before.asked);
   expect(now.logs).toEqual(before.logs);
+  // The frozen copy never wrote the note; the loader writes it exactly when
+  // the check could not be established, and never when it was established.
+  expect(theNewNote(before.result)).toBeUndefined();
+  if (now.result.checks.social_checklist === true) {
+    expect(theNewNote(now.result)).toBeUndefined();
+  } else if (theNewNote(now.result) !== undefined) {
+    expect(theNewNote(now.result)).toMatch(/^Could not verify\. /);
+  }
   return { before, now };
 }
 

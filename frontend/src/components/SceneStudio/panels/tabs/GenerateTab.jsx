@@ -1,7 +1,9 @@
 import React, { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { Sparkles, Loader, Image, History, Wand2, Trash2, AlertCircle, CheckCircle, Scissors, RotateCcw, Info, Upload, RefreshCw, Frame, Palette, Crop, Layers } from 'lucide-react';
 import api from '../../../../services/api';
-import { adminOnlyMessage, SCENE_ADMIN_ONLY_MESSAGE } from '../../../../utils/authGroups';
+import { adminOnlyMessage, SCENE_ADMIN_ONLY_MESSAGE, readFailure } from '../../../../utils/authGroups';
+import { useCatalogReset } from '../../../../hooks/useCatalogIdentity';
+import AssetAccessNotice from '../../../Assets/AssetAccessNotice';
 
 // A source image uploaded for Transform is a scene frame: one of the types
 // POST /api/v1/assets accepts (routes/assets.js VALID_ASSET_TYPES).
@@ -74,13 +76,29 @@ export default function GenerateTab({ sceneId, contextType, canvasWidth, canvasH
   const [showLibraryPicker, setShowLibraryPicker] = useState(false);
   const [libraryAssets, setLibraryAssets] = useState([]);
   const [libraryLoading, setLibraryLoading] = useState(false);
+  // Why the library could not be read for the transform picker, or null when
+  // the read answered. Generating and transforming an uploaded image are
+  // untouched: only the "choose from the library" list is closed
+  // (Evoni, 2026-12-19).
+  const [libraryFailure, setLibraryFailure] = useState(null);
   const libraryFetchedRef = useRef(false);
+
+  // The signed-in account. On a change the catalog rows read for the previous
+  // account go, and the read runs again for whoever is signed in now
+  // (Phase 3, Evoni 2026-12-19).
+  const catalogIdentity = useCatalogReset(() => {
+    libraryFetchedRef.current = false;
+    setLibraryAssets([]);
+    setLibraryFailure(null);
+    setLibraryLoading(false);
+  });
 
   // Fetch library assets when picker is opened
   useEffect(() => {
     if (!showLibraryPicker || libraryFetchedRef.current) return;
     libraryFetchedRef.current = true;
     setLibraryLoading(true);
+    setLibraryFailure(null);
     const params = { limit: 200 };
     if (showId) params.show_id = showId;
     if (episodeId) params.episode_id = episodeId;
@@ -95,10 +113,17 @@ export default function GenerateTab({ sceneId, contextType, canvasWidth, canvasH
           return !!url;
         });
         setLibraryAssets(images);
+        setLibraryFailure(null);
       })
-      .catch((err) => console.error('Failed to load library:', err))
+      .catch((err) => {
+        console.error('Failed to load library:', err);
+        setLibraryAssets([]);
+        setLibraryFailure(readFailure(err));
+        // The picker may be opened again once access is sorted out.
+        libraryFetchedRef.current = false;
+      })
       .finally(() => setLibraryLoading(false));
-  }, [showLibraryPicker, showId, episodeId]);
+  }, [showLibraryPicker, showId, episodeId, catalogIdentity]);
 
   const getAssetUrl = (asset) => asset.s3_url_processed || asset.s3_url_raw || asset.url || null;
   const getAssetThumb = (asset) => asset.s3_url_processed || asset.s3_url_raw || asset.url || null;
@@ -500,6 +525,8 @@ export default function GenerateTab({ sceneId, contextType, canvasWidth, canvasH
                   <div className="scene-studio-transform-library-loading">
                     <Loader size={14} className="scene-studio-spin-icon" /> Loading...
                   </div>
+                ) : libraryFailure ? (
+                  <AssetAccessNotice failure={libraryFailure} testId="generate-tab-access-notice" compact />
                 ) : libraryAssets.length === 0 ? (
                   <div className="scene-studio-transform-library-loading">No images found</div>
                 ) : (

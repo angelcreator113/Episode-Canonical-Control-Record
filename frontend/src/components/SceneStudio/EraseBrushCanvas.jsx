@@ -1,5 +1,8 @@
 import React, { useRef, useState, useEffect, useCallback, useMemo, useImperativeHandle, forwardRef } from 'react';
 import api from '../../services/api';
+import { readFailure } from '../../utils/authGroups';
+import { useCatalogReset } from '../../hooks/useCatalogIdentity';
+import AssetAccessNotice from '../Assets/AssetAccessNotice';
 import {
   Eraser, Check, X, Loader, Minus, Plus,
   Undo2, Redo2, Circle, Hexagon, Eye, EyeOff,
@@ -55,6 +58,11 @@ const EraseBrushCanvas = forwardRef(function EraseBrushCanvas({
   const [showImageMenu, setShowImageMenu] = useState(false);
   const [libraryImages, setLibraryImages] = useState([]);
   const [libraryLoading, setLibraryLoading] = useState(false);
+  // Why the library could not be read for the replacement-image menu, or null
+  // when the read answered. Erasing, the brush, Upload File and everything
+  // else on this canvas are untouched: only "From Library" is closed
+  // (Evoni, 2026-12-19).
+  const [libraryFailure, setLibraryFailure] = useState(null);
 
   const normalizeLibraryAsset = useCallback((asset) => {
     const thumbnailUrl = asset?.thumbnail_url
@@ -935,30 +943,79 @@ const EraseBrushCanvas = forwardRef(function EraseBrushCanvas({
     setShowImageMenu(false);
   }, [hasStrokes, isProcessing, onReplaceWithImage, removeBg, exportMaskDataUrl]);
 
-  // Fetch library images when menu opens
+  // Fetch library images when the menu opens.
+  //
+  // CORRECTED 2026-12-19 (Evoni). This effect used to depend on
+  // `libraryLoading` and on `libraryImages.length` -- two pieces of state it
+  // sets itself -- so it re-ran on its own work:
+  //   * setLibraryLoading(true) changed a dependency, so the effect ran again
+  //     and asked for the files a second time; the flip back to false asked a
+  //     third. Measured: three requests for every open, on an empty answer, a
+  //     refusal and a server failure alike.
+  //   * on an answer that held at least one image, setLibraryImages changed
+  //     `libraryImages.length`, so React ran the cleanup -- setting
+  //     `cancelled = true` -- before the promise's `.finally`, and
+  //     `if (!cancelled) setLibraryLoading(false)` never ran. The menu then
+  //     said "Loading..." for ever and the images were never shown.
+  // The fix keeps the same one loader and the same states; it only stops the
+  // effect from watching its own results. What it already holds is remembered
+  // in a ref, keyed by the show and episode it was read for, so:
+  //   * one request per open, never a loop;
+  //   * loading is cleared in the answer itself, on every path;
+  //   * an answer that held images is reused when the menu is reopened, and is
+  //     dropped when the show or episode changes, so nothing goes stale;
+  //   * an empty answer or a failure is not remembered, so reopening asks
+  //     again -- which is how a refusal recovers once access is sorted out;
+  //   * `cancelled` still drops an answer that lands after the menu closed,
+  //     after the show or episode changed, or after unmount.
+  const libraryReadKeyRef = useRef(null);
+  // The signed-in account. When it changes, every picture read from the
+  // library belongs to the previous account and goes, in state and in the ref,
+  // so the next open reads afresh and nothing private stays selectable. The
+  // canvas, its strokes and the picture being edited are the user's own work
+  // and are left exactly as they are (Phase 3, Evoni 2026-12-19).
+  const catalogIdentity = useCatalogReset(() => {
+    libraryReadKeyRef.current = null;
+    setLibraryImages([]);
+    setLibraryFailure(null);
+    setLibraryLoading(false);
+  });
   useEffect(() => {
-    if (!showImageMenu || libraryImages.length > 0) return;
+    if (!showImageMenu) return undefined;
+    const readKey = `${catalogIdentity}|${showId || ''}|${episodeId || ''}`;
+    // Already held for this show and episode: show it, ask for nothing.
+    if (libraryReadKeyRef.current === readKey) return undefined;
     let cancelled = false;
     setLibraryLoading(true);
+    setLibraryFailure(null);
     const params = { limit: 20 };
     if (showId) params.show_id = showId;
     if (episodeId) params.episode_id = episodeId;
     api.get('/api/v1/assets', { params })
       .then(({ data }) => {
-        if (!cancelled) {
-          const assets = (data.data || data.assets || [])
-            .map(normalizeLibraryAsset)
-            .filter((asset) => asset.url || asset.thumbnail_url);
-          setLibraryImages(assets);
-        }
+        if (cancelled) return;
+        const assets = (data.data || data.assets || [])
+          .map(normalizeLibraryAsset)
+          .filter((asset) => asset.url || asset.thumbnail_url);
+        // Only an answer that holds something is worth remembering; an empty
+        // one is asked again next time, as it always was.
+        libraryReadKeyRef.current = assets.length > 0 ? readKey : null;
+        setLibraryImages(assets);
+        setLibraryFailure(null);
+        setLibraryLoading(false);
       })
       .catch((err) => {
         console.warn('Library fetch failed:', err.message);
-        if (!cancelled) setLibraryImages([]);
-      })
-      .finally(() => { if (!cancelled) setLibraryLoading(false); });
+        if (cancelled) return;
+        // Nothing was read, so nothing is kept and nothing is remembered: the
+        // next open asks again.
+        libraryReadKeyRef.current = null;
+        setLibraryImages([]);
+        setLibraryFailure(readFailure(err));
+        setLibraryLoading(false);
+      });
     return () => { cancelled = true; };
-  }, [showImageMenu, libraryImages.length, libraryLoading, showId, episodeId]);
+  }, [showImageMenu, showId, episodeId, catalogIdentity, normalizeLibraryAsset]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -1369,6 +1426,8 @@ const EraseBrushCanvas = forwardRef(function EraseBrushCanvas({
                   <div className="erase-image-menu-label">From Library</div>
                   {libraryLoading ? (
                     <div className="erase-image-menu-loading">Loading...</div>
+                  ) : libraryFailure ? (
+                    <AssetAccessNotice failure={libraryFailure} testId="erase-brush-access-notice" compact />
                   ) : libraryImages.length > 0 ? (
                     <div className="erase-image-menu-grid">
                       {libraryImages.filter((a) => a.url || a.thumbnail_url).slice(0, 12).map((asset) => (

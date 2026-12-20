@@ -5,6 +5,7 @@
 
 import React, { createContext, useState, useEffect, useCallback, useContext } from 'react';
 import authService from '../services/authService';
+import { syncIdentity } from '../utils/authSession';
 
 const AuthContext = createContext(null);
 
@@ -52,15 +53,34 @@ export const AuthProvider = ({ children }) => {
     const handleUnauthorized = () => {
       setUser(null);
       setIsAuthenticated(false);
+      syncIdentity();
     };
 
-    // Listen for storage changes (logout in other tabs or manual localStorage changes)
+    // Listen for storage changes (another tab signing in or out, replacing the
+    // account, or a manual localStorage change).
+    //
+    // Phase 3 (Evoni, 2026-12-19): this used to watch only authToken being
+    // REMOVED, so a tab that swapped one account for another — a sign-in over
+    // a live session — left this tab showing the previous account's name and,
+    // worse, its private catalog rows. A replacement and a change of account
+    // are now both acted on. syncIdentity() decides whether anything actually
+    // changed, so an ordinary token refresh in another tab still does nothing.
     const handleStorageChange = (e) => {
-      if (e.key === 'authToken' && !e.newValue) {
-        // Token was removed, user logged out
+      const key = e?.key;
+      if (key && key !== 'authToken' && key !== 'token' && key !== 'user') return;
+      syncIdentity();
+      if (!localStorage.getItem('authToken') && !localStorage.getItem('token')) {
         setUser(null);
         setIsAuthenticated(false);
+        return;
       }
+      try {
+        const stored = localStorage.getItem('user');
+        setUser(stored ? JSON.parse(stored) : null);
+      } catch {
+        setUser(null);
+      }
+      setIsAuthenticated(true);
     };
 
     window.addEventListener('unauthorized', handleUnauthorized);

@@ -1,6 +1,9 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Search, Image, Video, User, Palette } from 'lucide-react';
 import api from '../../../../services/api';
+import { readFailure } from '../../../../utils/authGroups';
+import { useCatalogReset } from '../../../../hooks/useCatalogIdentity';
+import AssetAccessNotice from '../../../Assets/AssetAccessNotice';
 import { computeInsertionRect } from './insertionUtils';
 
 /**
@@ -20,8 +23,22 @@ export default function LibraryTab({ showId, episodeId, canvasWidth, canvasHeigh
   const [search, setSearch] = useState('');
   const [assets, setAssets] = useState([]);
   const [loading, setLoading] = useState(false);
+  // Why the files could not be read (a refusal, an ended sign-in, a server
+  // failure, no connection), or null when the read answered. An answer with
+  // no rows is a real empty library and still says "No assets found".
+  // Everything else in the Studio -- the canvas, the placed objects, the other
+  // tabs -- is untouched by this (Evoni, 2026-12-19).
+  const [failure, setFailure] = useState(null);
   const debounceRef = useRef(null);
   const searchInputRef = useRef(null);
+
+  // The signed-in account. On a change the catalog rows read for the previous
+  // account go, and the read runs again for whoever is signed in now
+  // (Phase 3, Evoni 2026-12-19).
+  const catalogIdentity = useCatalogReset(() => {
+    setAssets([]);
+    setFailure(null);
+  });
 
   // Focus search input when requested
   useEffect(() => {
@@ -33,6 +50,7 @@ export default function LibraryTab({ showId, episodeId, canvasWidth, canvasHeigh
 
   const fetchAssets = useCallback(async (searchTerm) => {
     setLoading(true);
+    setFailure(null);
     try {
       const params = { limit: 50, offset: 0 };
       if (showId) params.show_id = showId;
@@ -45,13 +63,17 @@ export default function LibraryTab({ showId, episodeId, canvasWidth, canvasHeigh
 
       const { data } = await api.get('/api/v1/assets', { params });
       setAssets(data.data || data.assets || []);
+      setFailure(null);
     } catch (err) {
       console.error('LibraryTab fetch error:', err);
+      // Nothing read, so nothing is shown: rows from an earlier read are never
+      // left behind a refusal.
       setAssets([]);
+      setFailure(readFailure(err));
     } finally {
       setLoading(false);
     }
-  }, [showId, episodeId, activeFilter]);
+  }, [showId, episodeId, activeFilter, catalogIdentity]);
 
   // Debounced search
   useEffect(() => {
@@ -135,7 +157,11 @@ export default function LibraryTab({ showId, episodeId, canvasWidth, canvasHeigh
       <div className="scene-studio-asset-grid">
         {loading && <div className="scene-studio-loading">Loading...</div>}
 
-        {!loading && assets.length === 0 && (
+        {!loading && failure && (
+          <AssetAccessNotice failure={failure} testId="library-tab-access-notice" />
+        )}
+
+        {!loading && !failure && assets.length === 0 && (
           <div className="scene-studio-empty-state">No assets found.</div>
         )}
 

@@ -30,8 +30,17 @@
  */
 import { readAuthToken } from './authToken';
 import {
-  refreshAccessTokenOnce, refreshEndsSession, wipeSessionAndRedirect, PASS_THROUGH_CODES,
+  refreshAccessTokenOnce, refreshEndsSession, refreshWasStale, wipeSessionAndRedirect,
+  PASS_THROUGH_CODES, identityEpoch, isCurrentEpoch,
 } from './authSession';
+
+// P3A-1 (Evoni, 2026-12-19): the answer a stream request gets when the
+// account changed while it was in the air. Same shape and code as
+// apiClient's, so a caller handles both the same way.
+const identityChanged = () => new Response(JSON.stringify({
+  error: 'The signed-in account changed while this request was in flight',
+  code: 'IDENTITY_CHANGED',
+}), { status: 409, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' } });
 
 const withToken = (init, token) => ({
   ...init,
@@ -55,7 +64,11 @@ async function authCode(res) {
 
 export async function authedFetch(url, init = {}, { fetchImpl } = {}) {
   const doFetch = fetchImpl || fetch;
+  // P3A-1: the session this request belongs to. Everything below — the
+  // refresh, the retry, the sign-out — is only done on behalf of this one.
+  const owner = identityEpoch();
   const res = await doFetch(url, withToken(init, readAuthToken()));
+  if (!isCurrentEpoch(owner)) return identityChanged();
   if (res.status !== 401 && res.status !== 403) return res;
 
   const code = await authCode(res);
@@ -67,6 +80,9 @@ export async function authedFetch(url, init = {}, { fetchImpl } = {}) {
     try {
       token = await refreshAccessTokenOnce();
     } catch (refreshErr) {
+      // P3A-1: a refusal meant for a session that has already ended signs
+      // nobody out.
+      if (refreshWasStale(refreshErr)) return identityChanged();
       if (refreshEndsSession(refreshErr)) {
         console.error('authedFetch: token refresh refused; signing out', refreshErr);
         wipeSessionAndRedirect();
@@ -81,9 +97,13 @@ export async function authedFetch(url, init = {}, { fetchImpl } = {}) {
         message: 'The server is busy or restarting. Try again in a moment.',
       }), { status: 503, headers: { 'Content-Type': 'application/json' } });
     }
+    // P3A-1: not retried for a session that is no longer signed in, and the
+    // token the refresh produced is not sent on its behalf.
+    if (!isCurrentEpoch(owner)) return identityChanged();
     // The one retry. requireAuth refused the first request before any
     // handler ran, so repeating a POST starts its work only once.
     const retried = await doFetch(url, withToken(init, token));
+    if (!isCurrentEpoch(owner)) return identityChanged();
     if (retried.status === 401) {
       const again = await authCode(retried);
       if (!again || !PASS_THROUGH_CODES.has(again)) wipeSessionAndRedirect();
@@ -92,7 +112,9 @@ export async function authedFetch(url, init = {}, { fetchImpl } = {}) {
   }
 
   // AUTH_REQUIRED, AUTH_MISSING_TOKEN (SESSION_FAIL_CODES), no code or an
-  // unknown code: the session is over (ruling (a)).
+  // unknown code: the session is over (ruling (a)) — unless it is not this
+  // session any more, in which case there is nothing of ours to end (P3A-1).
+  if (!isCurrentEpoch(owner)) return identityChanged();
   wipeSessionAndRedirect();
   return res;
 }

@@ -594,7 +594,11 @@ function EpisodeOverviewTab({ episode, show, onUpdate, onOpenTab, checks = null,
   const briefStatus = brief ? null : pending('brief');
   // The episode's own script text settles it at once; else the script check does.
   const scriptStatus = hasScript ? null : pending('script');
-  const step = nextStep({ hasScript, brief: brief ? { ...brief, ...draft } : null, plan, checks, script: scriptStatus, briefStatus, checksStatus });
+  // checksRead is the loader's three-way split (done, incomplete, unreadable);
+  // the next step takes it so a check that could not be read is named rather
+  // than counted as work left (V-1, Evoni 2026-12-19). It is the same record
+  // the checklist line below prints, so the two cannot disagree.
+  const step = nextStep({ hasScript, brief: brief ? { ...brief, ...draft } : null, plan, checks, script: scriptStatus, briefStatus, checksStatus, checksRead });
   // The checklist line under the next step. Three ways only when the
   // loader said which checks it could not read (checksRead); else the count.
   const checksMeta = checks

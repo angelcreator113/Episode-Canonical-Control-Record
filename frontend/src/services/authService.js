@@ -4,6 +4,7 @@
  */
 
 import api from './api';
+import { clearStoredSession, syncIdentity } from '../utils/authSession';
 
 export const authService = {
   /**
@@ -26,6 +27,9 @@ export const authService = {
         localStorage.setItem('authToken', accessToken);
         localStorage.setItem('refreshToken', refreshToken);
         localStorage.setItem('user', JSON.stringify(user));
+        // A new account in the same tab is an identity transition, even when
+        // nobody signed out first.
+        syncIdentity();
         
         return {
           accessToken,
@@ -103,9 +107,14 @@ export const authService = {
       }
     } finally {
       // Always clear local storage regardless of backend response
-      localStorage.removeItem('authToken');
-      localStorage.removeItem('refreshToken');
-      localStorage.removeItem('user');
+      // Phase 3 (Evoni, 2026-12-19): one place clears the session now, so the
+      // legacy 'token' key goes with the rest. It was still read as a
+      // fallback in five places (api.js, authToken.js, PhoneRecorder,
+      // AudiencePoll, youtubeThumbnailsApi), so leaving it behind left a
+      // signed-out tab able to keep reading the private catalog. Clearing it
+      // also tells the pickers and the service worker that the account is
+      // gone, so private catalog rows and cached asset answers go with it.
+      clearStoredSession();
     }
   },
 

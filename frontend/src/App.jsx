@@ -392,8 +392,12 @@ function AppContent() {
           <Route path="/episodes/:episodeId/voice" element={<VoiceStudioRedirect />} />
           <Route path="/episodes/:episodeId" element={<EpisodeDetail />} />
           
-          {/* Assets */}
-          <Route path="/assets" element={<AssetLibrary />} />
+          {/* Assets (Evoni, 2026-12-19): the eight asset catalog reads are an
+              admin's while scoped creator and collaborator permissions do not
+              exist, so this whole page is an admin's. AdminOnly explains it to
+              anyone else instead of showing a page of refused requests; the
+              server decides what each request may do. */}
+          <Route path="/assets" element={<AdminOnly><AssetLibrary /></AdminOnly>} />
           
           {/* Shows */}
           <Route path="/shows" element={<ShowManagement />} />
