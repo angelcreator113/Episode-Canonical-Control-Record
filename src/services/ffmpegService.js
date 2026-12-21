@@ -2,13 +2,15 @@ const ffmpeg = require('fluent-ffmpeg');
 const path = require('path');
 const fs = require('fs').promises;
 const { S3Client, PutObjectCommand } = require('@aws-sdk/client-s3');
+const { configureFluentFfmpeg } = require('./ffmpegPaths');
 
-// Configure FFmpeg paths
-const ffmpegPath = process.env.FFMPEG_PATH || 'C:\\ffmpeg\\bin\\ffmpeg.exe';
-const ffprobePath = process.env.FFPROBE_PATH || 'C:\\ffmpeg\\bin\\ffprobe.exe';
-
-ffmpeg.setFfmpegPath(ffmpegPath);
-ffmpeg.setFfprobePath(ffprobePath);
+// Configure FFmpeg paths through the shared policy. This module used to set a
+// hardcoded Windows executable path on every platform, and because
+// fluent-ffmpeg's path cache is shared by every FfmpegCommand in the process,
+// loading this module last overwrote postProcessingService's correct Linux
+// configuration for every consumer. ffmpegPaths is now the only writer; see
+// its header.
+configureFluentFfmpeg(ffmpeg);
 
 const s3Client = new S3Client({ 
   region: process.env.AWS_REGION || 'us-east-1',
