@@ -348,7 +348,8 @@ describe('the API process environment is a STARTUP environment, with limits', ()
       'the process environment could not be read',
       'the process identity changed during inspection',
       'the process disappeared during inspection',
-      'no worker process observed',
+      'no generation worker process observed',
+      'no voice worker process observed',
     ];
     const src = fs.readFileSync(path.join(DIAG, 'readiness.js'), 'utf8');
     for (const reason of reasons) {
@@ -404,11 +405,11 @@ describe('Diagnostic C - media executable readiness', () => {
     const present = R.renderMedia(build(LEAKS.FFMPEG_PATH, true)).join('\n');
     expect(statted).toContain(LEAKS.FFMPEG_PATH);          // examined
     expect(ran).not.toContain(LEAKS.FFMPEG_PATH);          // but never executed
-    expect(present).toContain('rawClipMedia resolution: configured, not executable');
+    expect(present).toContain('rawClipMedia ffmpeg resolution: configured, not executable');
     expectNoLeak(present);
 
     const missing = R.renderMedia(build(LEAKS.FFMPEG_PATH, false)).join('\n');
-    expect(missing).toContain('rawClipMedia resolution: configured, missing');
+    expect(missing).toContain('rawClipMedia ffmpeg resolution: configured, missing');
     expectNoLeak(missing);
   });
 
@@ -466,7 +467,7 @@ describe('Diagnostic C - media executable readiness', () => {
       onPath: () => ({ path: null, certain: true }),
     });
     expect(out).toBe('windows default on this platform, cannot resolve');
-    expect(R.line('ffmpegService resolution', out)).not.toContain('withheld');
+    expect(R.line('ffmpegService ffmpeg resolution', out)).not.toContain('withheld');
   });
 
   test('a probe that times out becomes unknown, never a version', () => {
@@ -502,16 +503,16 @@ describe('Diagnostic C - media executable readiness', () => {
     // The API has FFMPEG_PATH and no FFPROBE_PATH; the worker is the reverse.
     expect(out).toContain('FFMPEG_PATH (API process startup environment): set');
     expect(out).toContain('FFPROBE_PATH (API process startup environment): absent');
-    expect(out).toContain('FFMPEG_PATH (worker process startup environment): absent');
-    expect(out).toContain('FFPROBE_PATH (worker process startup environment): set');
+    expect(out).toContain('FFMPEG_PATH (generation worker process startup environment): absent');
+    expect(out).toContain('FFPROBE_PATH (generation worker process startup environment): set');
     expectNoLeak(out);
   });
 
   test('with no worker process the worker environment is not established, not empty', () => {
     const facts = R.gather(pm2Json([apiApp()]), { io: trustedIo() });
     const out = R.renderMedia(facts).join('\n');
-    expect(out).toContain('worker process environment: not established (no worker process observed)');
-    expect(out).not.toContain('(worker process startup environment)');
+    expect(out).toContain('generation worker process environment: not established (no generation worker process observed)');
+    expect(out).not.toContain('(generation worker process startup environment)');
   });
 
   test('the ecosystem declaration is read from the deployed file, not assumed', () => {
@@ -532,6 +533,1100 @@ describe('Diagnostic C - media executable readiness', () => {
     expectSchemaClean(lines);
     expect(lines.join('\n')).toContain('ffmpeg on PATH (diagnostic shell): no');
     expect(lines.join('\n')).toContain('ffmpeg probe trust: not applicable, nothing resolved');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Diagnostic C, policy recognition (D5-3B).
+//
+// The question these cases exist for: WHICH application is being described?
+// The box may be running the pre-correction application long after main carries
+// the shared resolver, so the diagnostic must recognize the deployed source
+// rather than assume, and must never turn "I could not tell" into a verdict.
+//
+// Recognition is by EXACT SOURCE IDENTITY, not by markers. A consumer file can
+// keep every marker while the resolver underneath changes, and markers also
+// occur in comments and in code that never runs: the cases below plant exactly
+// those shapes and require "unsupported".
+//
+// None of this establishes what a RUNNING process has loaded. That limit is
+// asserted too, because it is the one a reader is most likely to forget.
+// ---------------------------------------------------------------------------
+
+const APP = '/home/ubuntu/episode-metadata';
+const SRC = 'src/services';
+const PATHS = Object.freeze({
+  shared: `${SRC}/ffmpegPaths.js`,
+  ffmpegService: `${SRC}/ffmpegService.js`,
+  postProcessingService: `${SRC}/postProcessingService.js`,
+  VideoProcessingService: `${SRC}/VideoProcessingService.js`,
+});
+
+/** The registered digest for one (file, policy) pair, read from the table. */
+function digestFor(source, policy) {
+  const hit = Object.entries(R.POLICY_IDENTITIES)
+    .find(([, v]) => v.source === source && v.policy === policy);
+  expect(hit).toBeDefined();
+  return hit[0];
+}
+
+const PRE = Object.freeze({
+  ffmpegService: digestFor(PATHS.ffmpegService, 'pre-correction'),
+  postProcessingService: digestFor(PATHS.postProcessingService, 'pre-correction'),
+  VideoProcessingService: digestFor(PATHS.VideoProcessingService, 'pre-correction'),
+});
+const NEW = Object.freeze({
+  shared: digestFor(PATHS.shared, 'shared policy'),
+  ffmpegService: digestFor(PATHS.ffmpegService, 'shared policy'),
+  postProcessingService: digestFor(PATHS.postProcessingService, 'shared policy'),
+  VideoProcessingService: digestFor(PATHS.VideoProcessingService, 'shared policy'),
+});
+
+/**
+ * An io whose policy-source reads are scripted per relative path. The real io
+ * anchors its walk to descriptors, which a double cannot simulate - those
+ * properties are asserted against the REAL filesystem further down. This double
+ * exists to drive the recognition LOGIC deterministically.
+ *
+ *   a string          the file's bytes
+ *   a digest value    shorthand: the bytes are opaque, the hash is this digest
+ *   'absent'          ENOENT from openReadAt
+ *   an Error          thrown by openReadAt
+ *   { kind: ... }     returned by openReadAt verbatim (nonregular/oversize/...)
+ *
+ * `openedWith` records every (path, ceiling) pair so a case can assert that an
+ * oversized file was rejected without its contents being read, and that a
+ * refused relative path never reached openReadAt at all.
+ *
+ * By default statAt agrees with the identity openReadAt reported, so the
+ * whole-observation consistency pass is satisfied; a case that wants an
+ * inconsistency overrides statAt or rootId.
+ */
+function policyIo(script, over = {}) {
+  const openedWith = [];
+  const idsSeen = new Map();
+  const idFor = (rel, buf) => ({
+    dev: 1,
+    ino: 1000 + R.POLICY_SOURCES.indexOf(rel),
+    size: buf.length,
+    mtimeMs: 1700000000000,
+  });
+  const base = io({
+    rootId: () => ({ dev: 1, ino: 7 }),
+    statAt: (appDir, rel) => {
+      const id = idsSeen.get(rel);
+      if (!id) return fail('ENOENT');
+      return { kind: 'file', id };
+    },
+    openReadAt: (appDir, rel, maxBytes) => {
+      openedWith.push({ path: `${appDir}/${rel}`, maxBytes });
+      const entry = Object.prototype.hasOwnProperty.call(script, rel) ? script[rel] : 'absent';
+      if (entry === 'absent') return fail('ENOENT');
+      if (entry instanceof Error) throw entry;
+      if (entry && typeof entry === 'object' && entry.kind) return entry;
+      const buf = Buffer.from(String(entry));
+      const id = idFor(rel, buf);
+      idsSeen.set(rel, id);
+      return { kind: 'file', bytes: buf, id };
+    },
+    hash: (buf) => {
+      if (over.hash) return over.hash(buf);
+      const text = buf.toString();
+      // A scripted case may name its digest directly as the file's content.
+      if (/^[0-9a-f]{64}$/.test(text)) return text;
+      return require('crypto').createHash('sha256').update(buf).digest('hex');
+    },
+    ...over,
+  });
+  base.openedWith = openedWith;
+  base.idsSeen = idsSeen;
+  return base;
+}
+
+const recognize = (script, over) => R.recognizeMediaPolicy(APP, policyIo(script, over));
+
+describe('Diagnostic C - which application policy is deployed', () => {
+  test('a recognized pre-correction checkout is established from its consumers, not from a missing file', () => {
+    const got = recognize({
+      [PATHS.ffmpegService]: PRE.ffmpegService,
+      [PATHS.postProcessingService]: PRE.postProcessingService,
+      [PATHS.VideoProcessingService]: PRE.VideoProcessingService,
+      // ffmpegPaths.js is absent, and that absence is corroboration only: the
+      // three identities above are what establish the verdict.
+    });
+    expect(got.policy).toBe('established, pre-correction');
+    expect(got.files[PATHS.shared]).toBe('absent');
+  });
+
+  test('absence of ffmpegPaths.js ALONE never establishes the old policy', () => {
+    const eacces = () => Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    // ffmpegPaths.js is DEFINITELY absent (ENOENT, not a refusal), and every
+    // consumer is unreadable. The absence is the only evidence there is, and
+    // it must not be enough: the three consumer identities are what establish
+    // the old policy, and none of them was obtained.
+    const unreadable = recognize({
+      [PATHS.ffmpegService]: eacces(),
+      [PATHS.postProcessingService]: eacces(),
+      [PATHS.VideoProcessingService]: eacces(),
+    });
+    expect(unreadable.files[PATHS.shared]).toBe('absent');
+    expect(unreadable.files[PATHS.ffmpegService]).toBe('unknown');
+    expect(unreadable.policy).toBe('unknown');
+
+    // Same absence, consumers READ but not recognized: unsupported, not old.
+    const unknownSource = recognize({
+      [PATHS.ffmpegService]: 'something else entirely',
+      [PATHS.postProcessingService]: 'something else entirely too',
+      [PATHS.VideoProcessingService]: 'and a third',
+    });
+    expect(unknownSource.files[PATHS.shared]).toBe('absent');
+    expect(unknownSource.policy).toBe('unsupported');
+
+    // And with the whole file set definitely absent, there is nothing to go on.
+    const empty = recognize({});
+    expect(empty.policy).toBe('unknown');
+    for (const rel of R.POLICY_SOURCES) expect(empty.files[rel]).toBe('absent');
+  });
+
+  test('a recognized corrected checkout is established from all four identities', () => {
+    const got = recognize({
+      [PATHS.shared]: NEW.shared,
+      [PATHS.ffmpegService]: NEW.ffmpegService,
+      [PATHS.postProcessingService]: NEW.postProcessingService,
+      [PATHS.VideoProcessingService]: NEW.VideoProcessingService,
+    });
+    expect(got.policy).toBe('established, shared policy');
+  });
+
+  describe('markers are not evidence', () => {
+    const MARKERS = [
+      "const { configureFluentFfmpeg } = require('./ffmpegPaths');\nconfigureFluentFfmpeg(ffmpeg);\n",
+      "// require('./ffmpegPaths') - configureFluentFfmpeg(ffmpeg) - resolveFfmpegPath()\n",
+      "if (false) { const { resolveFfmpegPath } = require('./ffmpegPaths'); resolveFfmpegPath(); }\n",
+      "function unrelated() { return configureFluentFfmpeg(ffmpeg); }\nmodule.exports = {};\n",
+    ];
+    test.each(MARKERS.map((m, i) => [i, m]))(
+      'consumer source carrying the shared markers (%i) is unsupported, not shared policy',
+      (_i, body) => {
+        const got = recognize({
+          [PATHS.shared]: NEW.shared,
+          [PATHS.ffmpegService]: body,
+          [PATHS.postProcessingService]: NEW.postProcessingService,
+          [PATHS.VideoProcessingService]: NEW.VideoProcessingService,
+        });
+        expect(got.policy).toBe('unsupported');
+        expect(got.files[PATHS.ffmpegService]).toBe('unsupported');
+      },
+    );
+
+    test('a changed resolver with every consumer marker intact is unsupported', () => {
+      // The exact failure markers cannot catch: consumers untouched, resolver
+      // rewritten. Identity catches it; a marker scan would call this shared.
+      const got = recognize({
+        [PATHS.shared]: "module.exports = { resolveFfmpegPath: () => '/somewhere/else/ffmpeg' };\n",
+        [PATHS.ffmpegService]: NEW.ffmpegService,
+        [PATHS.postProcessingService]: NEW.postProcessingService,
+        [PATHS.VideoProcessingService]: NEW.VideoProcessingService,
+      });
+      expect(got.policy).toBe('unsupported');
+      expect(got.files[PATHS.shared]).toBe('unsupported');
+    });
+  });
+
+  describe('inconsistent evidence is never an established verdict', () => {
+    test('old and new consumers together are mixed or inconsistent', () => {
+      expect(recognize({
+        [PATHS.shared]: NEW.shared,
+        [PATHS.ffmpegService]: PRE.ffmpegService,
+        [PATHS.postProcessingService]: NEW.postProcessingService,
+        [PATHS.VideoProcessingService]: NEW.VideoProcessingService,
+      }).policy).toBe('mixed or inconsistent');
+    });
+
+    test('shared consumers with no resolver file are mixed or inconsistent', () => {
+      expect(recognize({
+        [PATHS.ffmpegService]: NEW.ffmpegService,
+        [PATHS.postProcessingService]: NEW.postProcessingService,
+        [PATHS.VideoProcessingService]: NEW.VideoProcessingService,
+      }).policy).toBe('mixed or inconsistent');
+    });
+
+    test('pre-correction consumers with a resolver file present are mixed or inconsistent', () => {
+      expect(recognize({
+        [PATHS.shared]: NEW.shared,
+        [PATHS.ffmpegService]: PRE.ffmpegService,
+        [PATHS.postProcessingService]: PRE.postProcessingService,
+        [PATHS.VideoProcessingService]: PRE.VideoProcessingService,
+      }).policy).toBe('mixed or inconsistent');
+    });
+
+    test("one file's known bytes under another file's name is not a policy", () => {
+      const got = recognize({
+        [PATHS.shared]: NEW.shared,
+        [PATHS.ffmpegService]: NEW.postProcessingService,   // right bytes, wrong name
+        [PATHS.postProcessingService]: NEW.postProcessingService,
+        [PATHS.VideoProcessingService]: NEW.VideoProcessingService,
+      });
+      expect(got.policy).toBe('mixed or inconsistent');
+      expect(got.files[PATHS.ffmpegService]).toBe('inconsistent');
+    });
+
+    test('one unreadable consumer keeps an otherwise recognized checkout off "established"', () => {
+      const got = recognize({
+        [PATHS.shared]: NEW.shared,
+        [PATHS.ffmpegService]: Object.assign(new Error('EACCES'), { code: 'EACCES' }),
+        [PATHS.postProcessingService]: NEW.postProcessingService,
+        [PATHS.VideoProcessingService]: NEW.VideoProcessingService,
+      });
+      expect(got.policy).toBe('unknown');
+      expect(got.files[PATHS.ffmpegService]).toBe('unknown');
+    });
+  });
+
+  describe('the read is bounded, and bounded before it reads', () => {
+    test('an oversized file is rejected without its contents being read', () => {
+      const scriptIo = policyIo({
+        [PATHS.shared]: { kind: 'oversize' },
+        [PATHS.ffmpegService]: NEW.ffmpegService,
+        [PATHS.postProcessingService]: NEW.postProcessingService,
+        [PATHS.VideoProcessingService]: NEW.VideoProcessingService,
+      });
+      const got = R.recognizeMediaPolicy(APP, scriptIo);
+      expect(got.files[PATHS.shared]).toBe('unknown');
+      expect(got.policy).toBe('unknown');
+      // Every open carried a ceiling, and never one above the per-file limit.
+      for (const o of scriptIo.openedWith) {
+        expect(typeof o.maxBytes).toBe('number');
+        expect(o.maxBytes).toBeLessThanOrEqual(R.POLICY_LIMITS.perFileBytes);
+        expect(o.maxBytes).toBeGreaterThan(0);
+      }
+    });
+
+    test.each([['nonregular'], ['changed'], ['truncated'], ['symlink']])(
+      'a %s target is unknown, never bytes',
+      (kind) => {
+        const got = recognize({
+          [PATHS.shared]: { kind },
+          [PATHS.ffmpegService]: NEW.ffmpegService,
+          [PATHS.postProcessingService]: NEW.postProcessingService,
+          [PATHS.VideoProcessingService]: NEW.VideoProcessingService,
+        });
+        expect(got.files[PATHS.shared]).toBe('unknown');
+        expect(got.policy).toBe('unknown');
+      },
+    );
+
+    test('a relative path that climbs out of the tree is refused before any open', () => {
+      const scriptIo = policyIo({});
+      for (const bad of ['../../etc/passwd', '/etc/passwd', 'src/../../etc/passwd',
+        'src//services/x.js', 'src/./x.js', '']) {
+        expect(R.readPolicySource(APP, bad, scriptIo, 1024)).toEqual({ state: 'unknown' });
+        expect(R.statPolicySource(APP, bad, scriptIo)).toEqual({ state: 'unknown' });
+        expect(R.safeRelative(bad)).toBe(false);
+      }
+      expect(R.readPolicySource('relative/dir', PATHS.shared, scriptIo, 1024))
+        .toEqual({ state: 'unknown' });
+      expect(scriptIo.openedWith).toEqual([]);
+    });
+
+    test('an io that cannot do an anchored read, or cannot hash, answers unknown', () => {
+      expect(R.recognizeMediaPolicy(APP, io()).policy).toBe('unknown');
+      expect(R.readPolicySource(APP, PATHS.shared, io(), 1024)).toEqual({ state: 'unknown' });
+      expect(R.statPolicySource(APP, PATHS.shared, io())).toEqual({ state: 'unknown' });
+    });
+
+    test('the aggregate ceiling is enforced across the file set', () => {
+      const big = 'x'.repeat(R.POLICY_LIMITS.perFileBytes - 1);
+      const scriptIo = policyIo({
+        [PATHS.shared]: big,
+        [PATHS.ffmpegService]: big,
+        [PATHS.postProcessingService]: big,
+        [PATHS.VideoProcessingService]: big,
+      });
+      R.recognizeMediaPolicy(APP, scriptIo);
+      const asked = scriptIo.openedWith.reduce((a, o) => a + o.maxBytes, 0);
+      expect(asked).toBeLessThanOrEqual(
+        R.POLICY_LIMITS.aggregateBytes + R.POLICY_LIMITS.perFileBytes,
+      );
+    });
+  });
+
+  describe('the real checkout, and the identities that pin it', () => {
+    test('this working tree is recognized as the shared policy', () => {
+      expect(R.recognizeMediaPolicy(ROOT, R.defaultIo()).policy)
+        .toBe('established, shared policy');
+    });
+
+    test('the shared-policy identities still match the real files, byte for byte', () => {
+      const crypto = require('crypto');
+      for (const [key, rel] of Object.entries(PATHS)) {
+        const bytes = fs.readFileSync(path.join(ROOT, rel));
+        const digest = crypto.createHash('sha256').update(bytes).digest('hex');
+        expect(R.POLICY_IDENTITIES[digest]).toEqual({ source: rel, policy: 'shared policy' });
+        expect(digest).toBe(NEW[key === 'shared' ? 'shared' : key]);
+      }
+    });
+
+    test('the pre-correction identities are registered, distinct, and not the current files', () => {
+      const pre = Object.values(PRE);
+      expect(new Set(pre).size).toBe(3);
+      for (const d of pre) expect(Object.values(NEW)).not.toContain(d);
+      // A short, explicit list - not a registry of every commit.
+      expect(Object.keys(R.POLICY_IDENTITIES).length).toBe(7);
+      expect(R.POLICY_SOURCES).toHaveLength(4);
+    });
+  });
+
+  test('policy recognition does not go through the unbounded ecosystem reader', () => {
+    // readEcosystemDeclarations still uses the plain readFile - a pre-existing,
+    // separately recorded limitation. Recognition must not depend on it: an io
+    // whose readFile always throws still produces a full verdict.
+    const noReadFile = policyIo({
+      [PATHS.shared]: NEW.shared,
+      [PATHS.ffmpegService]: NEW.ffmpegService,
+      [PATHS.postProcessingService]: NEW.postProcessingService,
+      [PATHS.VideoProcessingService]: NEW.VideoProcessingService,
+    }, { readFile: () => fail('EACCES') });
+    expect(R.recognizeMediaPolicy(APP, noReadFile).policy).toBe('established, shared policy');
+    // ... and the reverse: a readable ecosystem file does not make a policy.
+    const onlyEcosystem = policyIo({}, {
+      readFile: () => "module.exports = { apps: [{ env: { FFMPEG_PATH: '/x' } }] }",
+    });
+    expect(R.recognizeMediaPolicy(APP, onlyEcosystem).policy).toBe('unknown');
+    expect(R.readEcosystemDeclarations('/app', onlyEcosystem)).toEqual({ ffmpeg: 'set', voiceWorker: 'no' });
+  });
+
+  test('a recognized source policy still leaves the running process unknown', () => {
+    const lines = R.renderMedia({
+      ...R.gather('null', { io: io(), appDir: APP }),
+      mediaPolicy: 'established, shared policy',
+    });
+    const text = lines.join('\n');
+    expectSchemaClean(lines);
+    expect(text).toContain('deployed media policy: established, shared policy');
+    expect(text).toContain(
+      "media policy scope: recognized application source files, not the running process's loaded modules",
+    );
+    // Nothing anywhere claims the loaded modules were established.
+    expect(text).not.toMatch(/loaded module[^s]/);
+    expect(text).not.toContain('running process: ');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Diagnostic C, the declared policy table (D5-3B).
+//
+// The table in readiness.js DESCRIBES the application's behaviour so the report
+// can speak about a deployed tree it must not load. It is not a second place
+// that configures anything. These cases drive the REAL resolver and require the
+// table to agree with it - the same discipline the storage THRESHOLDS are held
+// to, and the reason drift surfaces here rather than on the box.
+// ---------------------------------------------------------------------------
+
+describe('Diagnostic C - the declared policy still describes the application', () => {
+  // The real application resolver. Loaded HERE, offline, in the test process.
+  // The diagnostic itself never loads it, from this tree or any other.
+  const resolver = require('../../../src/services/ffmpegPaths');
+  const SHARED = R.MEDIA_POLICY['shared policy'];
+  const OLD = R.MEDIA_POLICY['pre-correction'];
+  const PLATFORMS = [['win32', 'win32'], ['linux', 'linux'], ['darwin', 'other'], ['freebsd', 'other']];
+
+  test.each(PLATFORMS)('the shared table matches the real resolver on %s', (platform, key) => {
+    for (const service of ['ffmpegService', 'postProcessingService', 'VideoProcessingService']) {
+      expect(SHARED[service].ffmpeg[key]).toBe(resolver.resolveFfmpegPath({}, platform));
+      expect(SHARED[service].ffprobe[key]).toBe(resolver.resolveFfprobePath({}, platform));
+    }
+  });
+
+  test('the shared table carries the real Linux, Windows and bare-name defaults', () => {
+    expect(SHARED.ffmpegService.ffmpeg.linux).toBe(resolver.LINUX_FFMPEG);
+    expect(SHARED.ffmpegService.ffprobe.linux).toBe(resolver.LINUX_FFPROBE);
+    expect(SHARED.ffmpegService.ffmpeg.win32).toBe(resolver.WINDOWS_FFMPEG);
+    expect(SHARED.ffmpegService.ffprobe.win32).toBe(resolver.WINDOWS_FFPROBE);
+    expect(SHARED.ffmpegService.ffmpeg.other).toBe(resolver.BARE_FFMPEG);
+    expect(SHARED.ffmpegService.ffprobe.other).toBe(resolver.BARE_FFPROBE);
+  });
+
+  test('FFmpeg and FFprobe overrides are independent in the resolver and in the table', () => {
+    const onlyFfmpeg = { FFMPEG_PATH: '/x/ffmpeg' };
+    expect(resolver.resolveFfmpegPath(onlyFfmpeg, 'linux')).toBe('/x/ffmpeg');
+    expect(resolver.resolveFfprobePath(onlyFfmpeg, 'linux')).toBe(resolver.LINUX_FFPROBE);
+    const onlyFfprobe = { FFPROBE_PATH: '/x/ffprobe' };
+    expect(resolver.resolveFfmpegPath(onlyFfprobe, 'linux')).toBe(resolver.LINUX_FFMPEG);
+    expect(resolver.resolveFfprobePath(onlyFfprobe, 'linux')).toBe('/x/ffprobe');
+    // Each site in the report names the variable it actually reads.
+    const byLabel = Object.fromEntries(R.MEDIA_SITES.map((m) => [m.label, m]));
+    expect(byLabel['episodeEditService ffprobe resolution'].variable).toBe('FFPROBE_PATH');
+    expect(byLabel['rawClipMedia ffprobe resolution'].variable).toBe('FFPROBE_PATH');
+    expect(byLabel['rawClipMedia ffmpeg resolution'].variable).toBe('FFMPEG_PATH');
+  });
+
+  test('an empty or unset override falls through exactly as the resolver does', () => {
+    expect(resolver.resolveFfmpegPath({ FFMPEG_PATH: '' }, 'linux')).toBe(resolver.LINUX_FFMPEG);
+    expect(resolver.resolveFfmpegPath({}, 'linux')).toBe(resolver.LINUX_FFMPEG);
+    // 'empty' and 'absent' both take the default branch; only 'set' does not.
+    for (const envValue of ['empty', 'absent']) {
+      expect(R.mediaTarget({
+        policy: 'established, shared policy', service: 'ffmpegService', program: 'ffmpeg', envValue, platform: 'linux',
+      })).toEqual({ kind: 'absolute', path: resolver.LINUX_FFMPEG });
+    }
+    expect(R.mediaTarget({
+      policy: 'established, shared policy', service: 'ffmpegService', program: 'ffmpeg', envValue: 'set', platform: 'linux',
+    })).toEqual({ kind: 'override' });
+  });
+
+  test('an explicit invalid override is never replaced with another executable', () => {
+    expect(resolver.resolveFfmpegPath({ FFMPEG_PATH: '/no/such/ffmpeg' }, 'linux')).toBe('/no/such/ffmpeg');
+    const probed = [];
+    const word = R.classifyMediaTarget({ kind: 'override' }, {
+      platform: 'linux',
+      stat: (q) => { probed.push(q); return 'absent'; },
+      // A PATH search here would BE the substitution this forbids.
+      search: () => { throw new Error('the override must not fall back to a PATH search'); },
+      appDir: APP,
+    });
+    expect(word).toBe('configured, missing');
+    expect(probed).toEqual(['<configured>']);
+  });
+
+  test('the pre-correction table keeps the per-service differences the old code had', () => {
+    // ffmpegService: one unconditional Windows default, on every platform.
+    for (const key of ['win32', 'linux', 'other']) {
+      expect(OLD.ffmpegService.ffmpeg[key]).toBe('C:\\ffmpeg\\bin\\ffmpeg.exe');
+      expect(OLD.ffmpegService.ffprobe[key]).toBe('C:\\ffmpeg\\bin\\ffprobe.exe');
+    }
+    // postProcessingService: a two-way test, so every non-Windows platform
+    // took /usr/bin - including the ones the shared policy gives a bare name.
+    expect(OLD.postProcessingService.ffmpeg.win32).toBe('C:\\ffmpeg\\bin\\ffmpeg.exe');
+    expect(OLD.postProcessingService.ffmpeg.linux).toBe('/usr/bin/ffmpeg');
+    expect(OLD.postProcessingService.ffmpeg.other).toBe('/usr/bin/ffmpeg');
+    expect(SHARED.postProcessingService.ffmpeg.other).not.toBe(OLD.postProcessingService.ffmpeg.other);
+    // VideoProcessingService: a path in the application tree, no override read.
+    expect(OLD.VideoProcessingService.honoursOverride).toBe(false);
+    expect(OLD.VideoProcessingService.projectLocal).toBe(true);
+    expect(OLD.VideoProcessingService.ffmpeg.linux).toBe('bin/ffmpeg.exe');
+    // ... and the shared policy reads the override for all three.
+    for (const service of Object.keys(SHARED)) {
+      expect(SHARED[service].honoursOverride).toBe(true);
+      expect(SHARED[service].projectLocal).toBe(false);
+    }
+  });
+
+  test('the old VideoProcessingService implemented NO fallback, and the table says so', () => {
+    // An override is present and names a real executable. The pre-correction
+    // service never reads it, so the report must still describe the project
+    // path - and must not invent a system fallback for the missing file.
+    const word = (state) => R.classifyMediaTarget(
+      R.mediaTarget({
+        policy: 'established, pre-correction',
+        service: 'VideoProcessingService',
+        program: 'ffmpeg',
+        envValue: 'set',
+        platform: 'linux',
+      }),
+      {
+        platform: 'linux',
+        stat: () => state,
+        search: () => { throw new Error('no PATH search: the old code had no fallback'); },
+        appDir: APP,
+      },
+    );
+    expect(word('executable')).toBe('project-local path selected, executable');
+    expect(word('present')).toBe('project-local path selected, not executable');
+    expect(word('absent')).toBe('project-local path selected, missing');
+    expect(word('unknown')).toBe('unknown');
+    // The word that used to be printed here is gone from the vocabulary, so
+    // restoring the old block would be withheld by the schema itself.
+    expect(R.LABELS['VideoProcessingService ffmpeg resolution'].test('system fallback')).toBe(false);
+    expect(R.LABELS['VideoProcessingService ffmpeg resolution'].test('project-local executable')).toBe(false);
+  });
+
+  test('the shared VideoProcessingService goes through the policy, not the project tree', () => {
+    const target = R.mediaTarget({
+      policy: 'established, shared policy', service: 'VideoProcessingService', program: 'ffmpeg',
+      envValue: 'absent', platform: 'linux',
+    });
+    expect(target).toEqual({ kind: 'absolute', path: '/usr/bin/ffmpeg' });
+    expect(target.kind).not.toBe('project-local');
+  });
+
+  test('ffmpegService is unresolvable on Linux before T1 and resolvable after', () => {
+    const classify = (policy) => R.classifyMediaTarget(
+      R.mediaTarget({ policy, service: 'ffmpegService', program: 'ffmpeg', envValue: 'absent', platform: 'linux' }),
+      { platform: 'linux', stat: () => 'executable', search: () => ({ path: null, certain: true }), appDir: APP },
+    );
+    expect(classify('established, pre-correction')).toBe('windows default on this platform, cannot resolve');
+    expect(classify('established, shared policy')).toBe('trusted executable');
+  });
+
+  test('with no recognized policy every policy-driven site is unknown', () => {
+    for (const policy of ['unknown', 'unsupported', 'mixed or inconsistent']) {
+      for (const service of ['ffmpegService', 'postProcessingService', 'VideoProcessingService']) {
+        expect(R.mediaTarget({ policy, service, program: 'ffmpeg', envValue: 'absent', platform: 'linux' }))
+          .toEqual({ kind: 'unknown' });
+      }
+    }
+    // An unrecognized platform is unknown too, never a guessed default.
+    expect(R.mediaTarget({
+      policy: 'established, shared policy', service: 'ffmpegService', program: 'ffmpeg',
+      envValue: 'absent', platform: 'unknown',
+    })).toEqual({ kind: 'unknown' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Diagnostic C, whose PATH is whose (D5-3B).
+//
+// The defect these cases close: a bare program name was searched for on the
+// DIAGNOSTIC SHELL's PATH and reported as the application's answer. They are
+// different searches in different environments, and when the application's is
+// not observable the only honest answer is unknown.
+// ---------------------------------------------------------------------------
+
+describe('Diagnostic C - the application searches its own PATH, not the diagnostic shell\'s', () => {
+  /** gather() with a scripted API (and optional worker) startup environment. */
+  function withProcesses({ api = null, worker = null, shellPath = '/usr/bin:/bin', bins = [] } = {}) {
+    const apps = [apiApp()];
+    if (worker) apps.push(workerApp());
+    const envOf = (pid) => (String(pid) === '4243' ? worker : api);
+    return R.gather(pm2Json(apps), {
+      appDir: APP,
+      io: io({
+        env: () => ({ PATH: shellPath }),
+        realpath: (q) => q,
+        statOf: (q) => (bins.includes(q) ? FILE : DIR),
+        isExecutable: (q) => bins.includes(q),
+        readFile: (q) => {
+          const pid = (/\/(\d+)\//.exec(q) || [])[1];
+          if (/\/stat$/.test(q)) return statLine('1');
+          if (/\/cmdline$/.test(q)) return Buffer.from('node\0x\0');
+          if (/\/environ$/.test(q)) {
+            const env = envOf(pid);
+            if (!env) return fail('ESRCH');
+            return environBuffer(env);
+          }
+          return fail('ENOENT');
+        },
+      }),
+    });
+  }
+
+  const SITE = 'rawClipMedia ffmpeg resolution';
+
+  test('a bare name is resolved on the API startup PATH when that is observable', () => {
+    const lines = R.renderMedia({
+      ...withProcesses({ api: { PATH: '/opt/media/bin' }, bins: ['/opt/media/bin/ffmpeg'] }),
+      mediaPolicy: 'established, shared policy',
+    });
+    const text = lines.join('\n');
+    expectSchemaClean(lines);
+    expect(text).toContain('application executable search scope: API process startup environment');
+    expect(text).toContain(`${SITE}: executable outside a trusted directory`);
+    expectNoLeak(text);
+  });
+
+  test('the diagnostic shell PATH is never substituted when the API PATH is unknown', () => {
+    // ffmpeg IS on the diagnostic shell's PATH, in a trusted directory. The
+    // application's PATH is not observable, so the site is unknown - the
+    // tempting "trusted executable" here would be an answer about the wrong
+    // process.
+    const lines = R.renderMedia({
+      ...withProcesses({ api: { FFMPEG_PATH: '' }, shellPath: '/usr/bin', bins: ['/usr/bin/ffmpeg'] }),
+      mediaPolicy: 'established, shared policy',
+    });
+    const text = lines.join('\n');
+    expectSchemaClean(lines);
+    expect(text).toContain('ffmpeg on PATH (diagnostic shell): yes');
+    expect(text).toContain('PATH (API process startup environment): absent');
+    expect(text).toContain('application executable search scope: unknown');
+    expect(text).toContain(`${SITE}: unknown`);
+  });
+
+  test('different API and diagnostic PATHs give the API answer, not the shell one', () => {
+    const lines = R.renderMedia({
+      ...withProcesses({
+        api: { PATH: '/opt/a/bin' },
+        shellPath: '/usr/bin',
+        bins: ['/usr/bin/ffmpeg'],   // only the SHELL's path has it
+      }),
+      mediaPolicy: 'established, shared policy',
+    });
+    const text = lines.join('\n');
+    expect(text).toContain('ffmpeg on PATH (diagnostic shell): yes');
+    expect(text).toContain(`${SITE}: not found`);
+  });
+
+  test('ffmpeg and ffprobe availability stay independent', () => {
+    const lines = R.renderMedia({
+      ...withProcesses({ api: { PATH: '/opt/a/bin' }, bins: ['/opt/a/bin/ffmpeg'] }),
+      mediaPolicy: 'established, shared policy',
+    });
+    const text = lines.join('\n');
+    expectSchemaClean(lines);
+    expect(text).toContain('rawClipMedia ffmpeg resolution: executable outside a trusted directory');
+    expect(text).toContain('rawClipMedia ffprobe resolution: not found');
+    expect(text).toContain('rawClipMultipart ffprobe resolution: not found');
+    expect(text).toContain('episodeEditService ffprobe resolution: not found');
+  });
+
+  test("the worker's PATH is reported from the worker, and an absent worker borrows nothing", () => {
+    const both = R.renderMedia({
+      ...withProcesses({ api: { PATH: '/opt/a/bin' }, worker: { PATH: '/opt/w/bin' } }),
+      mediaPolicy: 'established, shared policy',
+    });
+    const text = both.join('\n');
+    expectSchemaClean(both);
+    expect(text).toContain('PATH (API process startup environment): set');
+    expect(text).toContain('PATH (generation worker process startup environment): set');
+    expectNoLeak(text);
+
+    const alone = R.renderMedia({
+      ...withProcesses({ api: { PATH: '/opt/a/bin' } }),
+      mediaPolicy: 'established, shared policy',
+    }).join('\n');
+    expect(alone).toContain('generation worker process environment: not established (no generation worker process observed)');
+    expect(alone).not.toContain('PATH (generation worker process startup environment)');
+  });
+
+  test('a worker with no PATH of its own is reported as absent, not as the API\'s', () => {
+    const text = R.renderMedia({
+      ...withProcesses({ api: { PATH: '/opt/a/bin' }, worker: { FFMPEG_PATH: '/w/ffmpeg' } }),
+      mediaPolicy: 'established, shared policy',
+    }).join('\n');
+    expect(text).toContain('PATH (generation worker process startup environment): absent');
+    expect(text).toContain('PATH (API process startup environment): set');
+  });
+
+  test('FFPROBE_PATH is answered with FFPROBE_PATH\'s file, never FFMPEG_PATH\'s', () => {
+    const seen = [];
+    const facts = withProcesses({ api: { FFMPEG_PATH: '/a/ffmpeg', FFPROBE_PATH: '/b/ffprobe', PATH: '/opt/a/bin' } });
+    const text = R.renderMedia({
+      ...facts,
+      mediaPolicy: 'established, shared policy',
+      stat: (q, variable) => {
+        if (q === '<configured>') { seen.push(variable); return variable === 'FFPROBE_PATH' ? 'executable' : 'absent'; }
+        return 'absent';
+      },
+    }).join('\n');
+    expect(seen).toContain('FFMPEG_PATH');
+    expect(seen).toContain('FFPROBE_PATH');
+    expect(text).toContain('rawClipMedia ffmpeg resolution: configured, missing');
+    expect(text).toContain('rawClipMedia ffprobe resolution: configured, executable');
+    expect(text).toContain('episodeEditService ffprobe resolution: configured, executable');
+  });
+
+  test('the two workers are separate processes, and neither borrows from the other', () => {
+    const apps = [apiApp(), workerApp(), { name: 'episode-voice-worker', pid: 4244, pm2_env: { status: 'online' } }];
+    const envs = {
+      4242: { PATH: '/opt/api/bin', FFMPEG_PATH: '/a/ffmpeg' },
+      4243: { PATH: '/opt/gen/bin' },                              // generation: no overrides
+      4244: { FFPROBE_PATH: '/v/ffprobe' },                        // voice: no PATH of its own
+    };
+    const facts = R.gather(pm2Json(apps), {
+      appDir: APP,
+      io: io({
+        env: () => ({ PATH: '/usr/bin' }),
+        realpath: (q) => q,
+        readFile: (q) => {
+          const pid = (/\/(\d+)\//.exec(q) || [])[1];
+          if (/\/stat$/.test(q)) return statLine('1');
+          if (/\/cmdline$/.test(q)) return Buffer.from('node\0x\0');
+          if (/\/environ$/.test(q)) return environBuffer(envs[pid] || {});
+          return fail('ENOENT');
+        },
+      }),
+    });
+    const lines = R.renderMedia({ ...facts, mediaPolicy: 'established, shared policy' });
+    const text = lines.join('\n');
+    expectSchemaClean(lines);
+    // Each process answers for itself, and for nothing else.
+    expect(text).toContain('FFMPEG_PATH (API process startup environment): set');
+    expect(text).toContain('PATH (generation worker process startup environment): set');
+    expect(text).toContain('FFMPEG_PATH (generation worker process startup environment): absent');
+    expect(text).toContain('FFPROBE_PATH (voice worker process startup environment): set');
+    expect(text).toContain('PATH (voice worker process startup environment): absent');
+    expect(text).toContain('FFMPEG_PATH (voice worker process startup environment): absent');
+    expectNoLeak(text);
+  });
+
+  test('an absent voice worker is reported as absent, not filled in from the others', () => {
+    const apps = [apiApp(), workerApp()];
+    const facts = R.gather(pm2Json(apps), {
+      appDir: APP,
+      io: io({
+        env: () => ({ PATH: '/usr/bin' }),
+        realpath: (q) => q,
+        readFile: (q) => {
+          if (/\/stat$/.test(q)) return statLine('1');
+          if (/\/cmdline$/.test(q)) return Buffer.from('node\0x\0');
+          if (/\/environ$/.test(q)) return environBuffer({ PATH: '/opt/x/bin', FFMPEG_PATH: '/a/ffmpeg' });
+          return fail('ENOENT');
+        },
+      }),
+    });
+    const lines = R.renderMedia({ ...facts, mediaPolicy: 'established, shared policy' });
+    const text = lines.join('\n');
+    expectSchemaClean(lines);
+    expect(text).toContain('voice worker process environment: not established (no voice worker process observed)');
+    expect(text).not.toContain('(voice worker process startup environment)');
+    // Voice Studio starts manually and deliberately; its absence is ordinary.
+    expect(text).toContain('PATH (generation worker process startup environment): set');
+  });
+
+  test('all three policy services classify ffmpeg and ffprobe independently', () => {
+    const facts = withProcesses({ api: { FFPROBE_PATH: '/b/ffprobe', PATH: '/opt/a/bin' }, bins: ['/opt/a/bin/ffmpeg'] });
+    const lines = R.renderMedia({
+      ...facts,
+      mediaPolicy: 'established, shared policy',
+      stat: (q, variable) => {
+        if (q === '<configured>') return variable === 'FFPROBE_PATH' ? 'executable' : 'unknown';
+        return q === '/usr/bin/ffmpeg' ? 'executable' : 'absent';
+      },
+    });
+    const text = lines.join('\n');
+    expectSchemaClean(lines);
+    // ffmpeg takes the policy default; ffprobe takes the override. Separately,
+    // for every one of the three services.
+    for (const service of ['postProcessingService', 'ffmpegService', 'VideoProcessingService']) {
+      expect(text).toContain(`${service} ffmpeg resolution: trusted executable`);
+      expect(text).toContain(`${service} ffprobe resolution: configured, executable`);
+    }
+    expectNoLeak(text);
+  });
+
+  test('the pre-correction policy differs per service for BOTH programs', () => {
+    const lines = R.renderMedia({
+      ...withProcesses({ api: { PATH: '/opt/a/bin' } }),
+      mediaPolicy: 'established, pre-correction',
+      stat: (q) => (q === '/usr/bin/ffmpeg' || q === '/usr/bin/ffprobe' ? 'executable' : 'absent'),
+    });
+    const text = lines.join('\n');
+    expectSchemaClean(lines);
+    // ffmpegService took a Windows path for both programs, on every platform.
+    expect(text).toContain('ffmpegService ffmpeg resolution: windows default on this platform, cannot resolve');
+    expect(text).toContain('ffmpegService ffprobe resolution: windows default on this platform, cannot resolve');
+    // postProcessingService took /usr/bin for both.
+    expect(text).toContain('postProcessingService ffmpeg resolution: trusted executable');
+    expect(text).toContain('postProcessingService ffprobe resolution: trusted executable');
+    // VideoProcessingService selected a path in the application tree for both,
+    // and consulted no override for either.
+    expect(text).toContain('VideoProcessingService ffmpeg resolution: project-local path selected, missing');
+    expect(text).toContain('VideoProcessingService ffprobe resolution: project-local path selected, missing');
+  });
+
+  test('both recognized policies render a complete, schema-clean section', () => {
+    for (const policy of ['established, pre-correction', 'established, shared policy',
+      'mixed or inconsistent', 'unsupported', 'unknown']) {
+      const lines = R.renderMedia({
+        ...withProcesses({ api: { PATH: '/opt/a/bin' }, worker: { PATH: '/opt/w/bin' } }),
+        mediaPolicy: policy,
+      });
+      expectSchemaClean(lines);
+      expect(lines.join('\n')).toContain(`deployed media policy: ${policy}`);
+      for (const site of R.MEDIA_SITES) {
+        expect(lines.join('\n')).toContain(`${site.label}: `);
+      }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Diagnostic C, the real bounded read, and proof that nothing is executed.
+// ---------------------------------------------------------------------------
+
+describe('Diagnostic C - the real read is bounded, and application source never runs', () => {
+  let dir;
+  beforeEach(() => { dir = tmpdir(); fs.mkdirSync(path.join(dir, 'src', 'services'), { recursive: true }); });
+  afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+
+  const write = (rel, body) => {
+    const q = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(q), { recursive: true });
+    fs.writeFileSync(q, body);
+    return q;
+  };
+
+  test('an oversized file is rejected BEFORE a byte of it is read, with no descriptor left open', () => {
+    write(PATHS.shared, 'y'.repeat(4096));
+    const realIo = R.defaultIo();
+    const before = fs.readdirSync('/proc/self/fd').length;
+    // Rejected by fstat, not after reading: readSync must never be reached.
+    const readSpy = jest.spyOn(fs, 'readSync');
+    expect(R.readPolicySource(dir, PATHS.shared, realIo, 1024)).toEqual({ state: 'unknown' });
+    expect(readSpy).not.toHaveBeenCalled();
+    readSpy.mockRestore();
+    // Under a ceiling that admits it, the same file reads cleanly.
+    expect(R.readPolicySource(dir, PATHS.shared, realIo, 8192).state).toBe('bytes');
+    const after = fs.readdirSync('/proc/self/fd').length;
+    expect(after).toBeLessThanOrEqual(before);
+  });
+
+  test('a symlinked final component is refused, whatever it points at', () => {
+    const real = write(`${SRC}/real.js`, 'module.exports = 1;\n');
+    fs.symlinkSync(real, path.join(dir, PATHS.shared));
+    expect(R.readPolicySource(dir, PATHS.shared, R.defaultIo(), 8192)).toEqual({ state: 'unknown' });
+  });
+
+  test('a non-regular target is refused', () => {
+    fs.mkdirSync(path.join(dir, PATHS.shared));
+    expect(R.readPolicySource(dir, PATHS.shared, R.defaultIo(), 8192)).toEqual({ state: 'unknown' });
+  });
+
+  test('a missing file is a definite absence, an unreadable one is not', () => {
+    expect(R.readPolicySource(dir, PATHS.shared, R.defaultIo(), 8192)).toEqual({ state: 'absent' });
+    const q = write(PATHS.shared, 'x');
+    fs.chmodSync(q, 0o000);
+    const out = R.readPolicySource(dir, PATHS.shared, R.defaultIo(), 8192);
+    fs.chmodSync(q, 0o644);
+    // Running as root can read a 000 file; either answer is acceptable, but it
+    // must never be reported as an absence.
+    expect(['bytes', 'unknown']).toContain(out.state);
+    expect(out.state).not.toBe('absent');
+  });
+
+  test('a file replaced between inspection and reading is not hashed as evidence', () => {
+    write(PATHS.shared, 'original');
+    const realIo = R.defaultIo();
+    const target = path.join(dir, PATHS.shared);
+    const swapping = {
+      ...realIo,
+      openReadAt: (appDir, rel, maxBytes) => {
+        // Replace the path's file after the descriptor is taken; the read must
+        // still come from the descriptor, and the identity check must notice a
+        // changed file if it did not.
+        const out = realIo.openReadAt(appDir, rel, maxBytes);
+        fs.writeFileSync(target, 'replaced-with-something-longer');
+        return out;
+      },
+    };
+    const out = R.readPolicySource(dir, PATHS.shared, swapping, 8192);
+    expect(out.state).toBe('bytes');
+    expect(out.bytes.toString()).toBe('original');
+  });
+
+  test('a changed identity during the read is reported, never read as bytes', () => {
+    write(PATHS.shared, 'original');
+    const realIo = R.defaultIo();
+    expect(R.readPolicySource(dir, PATHS.shared, {
+      ...realIo, openReadAt: () => ({ kind: 'changed' }),
+    }, 8192)).toEqual({ state: 'unknown' });
+  });
+
+  // -- parent-directory containment, against the REAL filesystem ----------
+  //
+  // MEASURED, and the correction this phase exists for: with realpath(dirname)
+  // checked first and only the final component opened O_NOFOLLOW, an ancestor
+  // swapped for a symlink is followed and the attacker's bytes are read. The
+  // anchored walk refuses a symlinked component outright, so the planted file
+  // is never opened at all. Negative control 9 restores the path-based read and
+  // shows this very case reading EVIL.
+
+  test('a symlinked parent component is refused, and the planted file never read', () => {
+    const outside = path.join(dir, 'outside', 'services');
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(outside, 'ffmpegPaths.js'), 'EVIL');
+    fs.mkdirSync(path.join(dir, 'src', 'real'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'real', 'ffmpegPaths.js'), 'GOOD');
+    fs.rmSync(path.join(dir, 'src', 'services'), { recursive: true, force: true });
+    fs.symlinkSync(outside, path.join(dir, 'src', 'services'));
+
+    const out = R.readPolicySource(dir, PATHS.shared, R.defaultIo(), 8192);
+    expect(out).toEqual({ state: 'unknown' });
+    expect(out.bytes).toBeUndefined();
+    // Reachable only through the symlink, so the recognition is unknown too -
+    // never 'absent', and never the attacker's identity.
+    expect(R.recognizeMediaPolicy(dir, R.defaultIo()).files[PATHS.shared]).toBe('unknown');
+    expect(R.statPolicySource(dir, PATHS.shared, R.defaultIo())).toEqual({ state: 'unknown' });
+  });
+
+  test('a FIFO in the file\'s place returns at once and is refused, never read', () => {
+    const target = path.join(dir, PATHS.shared);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    // A read-only open of a FIFO blocks until a writer appears; O_NONBLOCK in
+    // openWalk is what keeps this from hanging the health check. No writer is
+    // ever attached here, so a blocking open would never return.
+    require('child_process').execFileSync('mkfifo', [target]);
+    const started = Date.now();
+    const out = R.readPolicySource(dir, PATHS.shared, R.defaultIo(), 8192);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(out).toEqual({ state: 'unknown' });
+    expect(R.statPolicySource(dir, PATHS.shared, R.defaultIo())).toEqual({ state: 'unknown' });
+  });
+
+  test('the anchored read still reads the real file when nothing is tampered with', () => {
+    write(PATHS.shared, 'plain contents');
+    const out = R.readPolicySource(dir, PATHS.shared, R.defaultIo(), 8192);
+    expect(out.state).toBe('bytes');
+    expect(out.bytes.toString()).toBe('plain contents');
+    expect(out.id).toEqual(expect.objectContaining({ dev: expect.any(Number), ino: expect.any(Number) }));
+  });
+
+  // -- whole-observation consistency -------------------------------------
+
+  test('a source modified in place AT THE SAME SIZE after it was read is caught', () => {
+    // Same size, so a size check alone would miss it: the identity comparison
+    // (ino, dev, size, mtimeMs) is what notices.
+    const real = R.defaultIo();
+    let reads = 0;
+    const mutating = {
+      ...real,
+      openReadAt: (appDir, rel, max) => {
+        const out = real.openReadAt(appDir, rel, max);
+        reads += 1;
+        if (rel === PATHS.ffmpegService) {
+          // Rewrite a DIFFERENT, already-inspected source, same byte length.
+          const q = path.join(dir, PATHS.shared);
+          const was = fs.readFileSync(q);
+          fs.writeFileSync(q, Buffer.alloc(was.length, 0x7a));
+        }
+        return out;
+      },
+    };
+    for (const rel of Object.values(PATHS)) write(rel, `x${'y'.repeat(40)}`);
+    const got = R.recognizeMediaPolicy(dir, mutating);
+    expect(reads).toBeGreaterThan(1);
+    expect(got.policy).toBe('unknown');
+    expect(got.files[PATHS.shared]).toBe('unknown');
+  });
+
+  test('a policy source whose identity no longer matches degrades the whole verdict', () => {
+    const changed = policyIo({
+      [PATHS.shared]: NEW.shared,
+      [PATHS.ffmpegService]: NEW.ffmpegService,
+      [PATHS.postProcessingService]: NEW.postProcessingService,
+      [PATHS.VideoProcessingService]: NEW.VideoProcessingService,
+    }, {
+      // Everything read cleanly and every identity was recognized; the
+      // re-check then disagrees about one of them.
+      statAt: (appDir, rel) => ({
+        kind: 'file',
+        id: { dev: 1, ino: rel === PATHS.ffmpegService ? 999 : 1000 + R.POLICY_SOURCES.indexOf(rel), size: 64, mtimeMs: 1 },
+      }),
+    });
+    const got = R.recognizeMediaPolicy(APP, changed);
+    expect(got.policy).toBe('unknown');
+  });
+
+  test('an application root replaced during inspection degrades the whole verdict', () => {
+    let calls = 0;
+    const movingRoot = policyIo({
+      [PATHS.shared]: NEW.shared,
+      [PATHS.ffmpegService]: NEW.ffmpegService,
+      [PATHS.postProcessingService]: NEW.postProcessingService,
+      [PATHS.VideoProcessingService]: NEW.VideoProcessingService,
+    }, {
+      rootId: () => { calls += 1; return { dev: 1, ino: calls === 1 ? 7 : 8 }; },
+    });
+    const got = R.recognizeMediaPolicy(APP, movingRoot);
+    expect(calls).toBe(2);               // taken before AND after
+    expect(got.policy).toBe('unknown');
+  });
+
+  test('a root whose identity cannot be taken at all is unknown, not established', () => {
+    const noRoot = policyIo({
+      [PATHS.shared]: NEW.shared,
+      [PATHS.ffmpegService]: NEW.ffmpegService,
+      [PATHS.postProcessingService]: NEW.postProcessingService,
+      [PATHS.VideoProcessingService]: NEW.VideoProcessingService,
+    }, { rootId: () => fail('EACCES') });
+    expect(R.recognizeMediaPolicy(APP, noRoot).policy).toBe('unknown');
+  });
+
+  test('the consistency pass re-checks identity WITHOUT reading bytes again', () => {
+    const statted = [];
+    const counting = policyIo({
+      [PATHS.shared]: NEW.shared,
+      [PATHS.ffmpegService]: NEW.ffmpegService,
+      [PATHS.postProcessingService]: NEW.postProcessingService,
+      [PATHS.VideoProcessingService]: NEW.VideoProcessingService,
+    });
+    const base = counting.statAt;
+    counting.statAt = (appDir, rel) => { statted.push(rel); return base(appDir, rel); };
+    expect(R.recognizeMediaPolicy(APP, counting).policy).toBe('established, shared policy');
+    expect(statted.sort()).toEqual([...R.POLICY_SOURCES].sort());
+    // Four reads, four stats: the second pass adds no read and no hash.
+    expect(counting.openedWith).toHaveLength(4);
+  });
+
+  test('hostile application source is read as bytes and never executed', () => {
+    const sentinel = path.join(dir, 'HOSTILE-RAN');
+    const spawned = path.join(dir, 'HOSTILE-SPAWNED');
+    const marker = 'HOSTILE_SOURCE_DID_RUN';
+    // Every observable thing a module can do at load time, with no imports of
+    // its own beyond Node builtins - which is exactly why an empty import graph
+    // proves nothing.
+    write(PATHS.shared, `
+      require('fs').writeFileSync(${JSON.stringify(sentinel)}, 'ran');
+      process.env.${marker} = '1';
+      require('child_process').execFileSync('touch', [${JSON.stringify(spawned)}]);
+      module.exports = { resolveFfmpegPath: () => '/attacker/ffmpeg' };
+    `);
+    write(PATHS.ffmpegService, 'whatever');
+
+    const before = new Set(Object.keys(require.cache));
+    const spawnSpy = jest.spyOn(require('child_process'), 'execFileSync');
+    const got = R.recognizeMediaPolicy(dir, R.defaultIo());
+    const target = path.join(dir, PATHS.shared);
+
+    // 1. The verdict is the honest one.
+    expect(got.policy).toBe('unsupported');
+    expect(got.files[PATHS.shared]).toBe('unsupported');
+    // 2. Nothing it would have done, happened.
+    expect(fs.existsSync(sentinel)).toBe(false);
+    expect(fs.existsSync(spawned)).toBe(false);
+    expect(process.env[marker]).toBeUndefined();
+    // 3. The module was never loaded: not by require, not by a VM.
+    expect(Object.keys(require.cache)).not.toContain(target);
+    for (const k of Object.keys(require.cache)) expect(before.has(k) || !k.startsWith(dir)).toBe(true);
+    // 4. Recognition ran NO subprocess at all. The diagnostic's own legitimate
+    //    children - du, and the two --version probes - belong to other code
+    //    paths and are not reached here, so zero is the right number and this
+    //    assertion does not have to excuse any of them.
+    expect(spawnSpy).not.toHaveBeenCalled();
+    spawnSpy.mockRestore();
+  });
+
+  test('secret-shaped policy source is hashed and discarded, never reported', () => {
+    write(PATHS.shared, `const KEY = '${LEAKS.ANTHROPIC_API_KEY}';\nconst V = '${TOKEN_SHAPED_SECRET}';\n`);
+    write(PATHS.ffmpegService, `process.env.FFMPEG_PATH = '${LEAKS.FFMPEG_PATH}';\n`);
+    const got = R.recognizeMediaPolicy(dir, R.defaultIo());
+    expect(got.policy).toBe('unsupported');
+    // The verdict and the per-file words are the ONLY things that come back:
+    // no bytes, no digest, no path, no filename.
+    const serialized = JSON.stringify(got);
+    for (const v of LEAK_VALUES) expect(serialized).not.toContain(v);
+    expect(serialized).not.toContain(TOKEN_SHAPED_SECRET);
+    expect(serialized).not.toContain(dir);
+    const lines = R.renderMedia({
+      ...R.gather('null', { io: io(), appDir: APP }),
+      mediaPolicy: got.policy,
+    });
+    expectSchemaClean(lines);
+    expectNoLeak(lines.join('\n'));
+  });
+
+  test('a recognition that throws cannot take the readiness report down', () => {
+    const hostile = {
+      ...R.defaultIo(),
+      realpath: () => { throw Object.assign(new Error('boom'), { code: undefined }); },
+      openReadAt: () => { throw new Error('boom'); },
+      statAt: () => { throw new Error('boom'); },
+      rootId: () => { throw new Error('boom'); },
+      hash: () => { throw new Error('boom'); },
+    };
+    // gather() runs outside the per-section isolate(), so this must not throw.
+    const facts = R.gather('null', { io: hostile, appDir: APP });
+    expect(facts.mediaPolicy).toBe('unknown');
+    const text = R.report('null', { io: hostile, appDir: APP });
+    expect(text).toContain('deployed media policy: unknown');
+    expect(text).not.toContain('the readiness sections failed');
+  });
+
+  test('the recognition path spawns nothing even for a recognized checkout', () => {
+    const spy = jest.spyOn(require('child_process'), 'execFileSync');
+    expect(R.recognizeMediaPolicy(ROOT, R.defaultIo()).policy).toBe('established, shared policy');
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
   });
 });
 
@@ -949,7 +2044,11 @@ describe('failure isolation and leak control across every path', () => {
       sizes: { backups: 0, currentBundle: MB, staging: 0, clipTmp: 0, exportTmp: 0 },
     };
     const emitted = new Set();
-    for (const facts of [base, { ...base, workerEnv: { A: '1' } }]) {
+    for (const facts of [
+      base,
+      { ...base, workerEnv: { A: '1' } },
+      { ...base, voiceWorkerEnv: { A: '1' } },
+    ]) {
       for (const render of [R.renderMedia, R.renderWorker, R.renderDisk]) {
         for (const l of render(facts)) {
           const m = /^ {2}([^:]+):/.exec(l);
