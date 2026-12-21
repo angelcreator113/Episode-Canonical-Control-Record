@@ -18,17 +18,17 @@ const fs = require('fs').promises;
 const path = require('path');
 const os = require('os');
 const { S3Client, PutObjectCommand } = require('@aws-sdk/client-s3');
+const { configureFluentFfmpeg } = require('./ffmpegPaths');
 
 const S3_BUCKET  = process.env.S3_PRIMARY_BUCKET || process.env.AWS_S3_BUCKET || process.env.S3_BUCKET_NAME;
 const AWS_REGION = process.env.AWS_REGION || 'us-east-1';
 
 const s3 = new S3Client({ region: AWS_REGION });
 
-// Configure FFmpeg paths (cross-platform)
-const ffmpegPath = process.env.FFMPEG_PATH || (process.platform === 'win32' ? 'C:\\ffmpeg\\bin\\ffmpeg.exe' : '/usr/bin/ffmpeg');
-const ffprobePath = process.env.FFPROBE_PATH || (process.platform === 'win32' ? 'C:\\ffmpeg\\bin\\ffprobe.exe' : '/usr/bin/ffprobe');
-ffmpeg.setFfmpegPath(ffmpegPath);
-ffmpeg.setFfprobePath(ffprobePath);
+// Configure FFmpeg paths (cross-platform). The platform-aware rule that used to
+// live here is now in ffmpegPaths, which is the only module allowed to write
+// fluent-ffmpeg's shared path cache; the values applied here are unchanged.
+configureFluentFfmpeg(ffmpeg);
 
 // ─── SHARP: UPSCALE & SHARPEN STILLS ─────────────────────────────────────────
 

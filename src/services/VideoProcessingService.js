@@ -10,19 +10,25 @@ const { execFile } = require('child_process');
 const fs = require('fs').promises;
 const path = require('path');
 const logger = require('../utils/logger');
+const { resolveFfmpegPath, resolveFfprobePath } = require('./ffmpegPaths');
 
 const execFileAsync = promisify(execFile);
 
 class VideoProcessingService {
   constructor() {
-    // Use project-local ffmpeg if available, fallback to system ffmpeg
-    this.ffmpegPath = path.join(__dirname, '..', '..', 'bin', 'ffmpeg.exe');
-    this.ffprobePath = path.join(__dirname, '..', '..', 'bin', 'ffprobe.exe');
+    // Resolve through the shared policy: FFMPEG_PATH / FFPROBE_PATH when the
+    // operator sets them, else the platform default. This used to point at
+    // a Windows executable under a repository-local bin directory that is not
+    // in the repository and is gitignored, so on Linux extractMetadata
+    // swallowed the ENOENT and reported a zero duration while generateThumbnail
+    // threw.
+    this.ffmpegPath = resolveFfmpegPath();
+    this.ffprobePath = resolveFfprobePath();
   }
 
   /**
    * Get ffmpeg command
-   * @returns {string} Full path to ffmpeg or 'ffmpeg' for system install
+   * @returns {string} Full path to the configured ffmpeg executable
    */
   getFfmpegCommand() {
     return this.ffmpegPath;
