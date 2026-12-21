@@ -17,6 +17,7 @@
  * synthetic-media test is in ffmpegPaths.media.test.js.
  */
 
+const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
@@ -71,6 +72,43 @@ function probe(order, extraEnv = {}) {
 
 const POST = 'src/services/postProcessingService';
 const FFSVC = 'src/services/ffmpegService';
+
+// Dependency availability is MEASURED, never taken from an environment flag: a
+// CI flag says nothing about what is installed. ffmpeg and ffprobe are measured
+// separately, because the presence of one does not establish the presence of
+// the other and fluent-ffmpeg resolves them through different code paths
+// (_getFfprobePath has a third stage that looks beside the ffmpeg it found).
+// Same approach as ffmpegPaths.media.test.js: a real check of the real file.
+const isExecutable = (p) => {
+  if (typeof p !== 'string' || p === '') return false;
+  try {
+    fs.accessSync(p, fs.constants.X_OK);
+    return fs.statSync(p).isFile();
+  } catch (err) {
+    return false;   // ENOENT or EACCES; either way it is not usable here
+  }
+};
+const onPath = (name) => (process.env.PATH || '')
+  .split(path.delimiter)
+  .filter(Boolean)
+  .some((dir) => isExecutable(path.join(dir, name)));
+
+const FFMPEG_AT_DEFAULT = isExecutable(resolveFfmpegPath());
+const FFPROBE_AT_DEFAULT = isExecutable(resolveFfprobePath());
+const FFMPEG_ON_PATH = onPath(BARE_FFMPEG);
+const FFPROBE_ON_PATH = onPath(BARE_FFPROBE);
+// Two different availabilities, deliberately not conflated: existence at the
+// resolved path is what the policy's value points at, while discoverability on
+// PATH is what fluent-ffmpeg's own search needs. A file can exist at
+// /usr/bin/ffmpeg while PATH does not include /usr/bin, and vice versa.
+const testWithFfmpegAtDefault = FFMPEG_AT_DEFAULT ? test : test.skip;
+const testWithFfprobeAtDefault = FFPROBE_AT_DEFAULT ? test : test.skip;
+const testWithBothOnPath = (FFMPEG_ON_PATH && FFPROBE_ON_PATH) ? test : test.skip;
+
+// A directory that does not exist, used as a child's PATH to reproduce an
+// environment with no ffmpeg discoverable. Nothing on the machine is renamed,
+// removed or modified, and node itself is launched by absolute path.
+const NO_BIN_DIR = path.join(REPO, 'tests', '.ffmpeg-absent-no-such-dir');
 
 describe('ffmpegPaths — pure resolution policy', () => {
   test('Linux with no override keeps postProcessingService\'s existing absolute default', () => {
@@ -347,8 +385,40 @@ describe('ffmpegPaths — only one module may write fluent-ffmpeg paths', () => 
 describe('ffmpegPaths — real load order inside one process', () => {
   jest.setTimeout(180000);
 
-  test('fluent-ffmpeg resolves to the system executable with nothing loaded', () => {
-    expect(probe([])).toEqual({ ffmpeg: LINUX_FFMPEG, ffprobe: LINUX_FFPROBE });
+  test('with nothing loaded, fluent-ffmpeg uses its own PATH search', () => {
+    // Category B: actual executable discovery. Asserted in both environments
+    // and separately per executable, rather than skipped. Where the executable
+    // is on PATH, fluent finds a real one; where it is not, fluent's which()
+    // caches the empty string — which is exactly why ffmpegService's old
+    // Windows default was fatal on Linux, and why the shared policy supplies an
+    // absolute default instead of relying on this search.
+    const native = probe([]);
+
+    if (FFMPEG_ON_PATH) {
+      expect(isExecutable(native.ffmpeg)).toBe(true);
+      expect(path.basename(native.ffmpeg)).toBe(BARE_FFMPEG);
+    } else {
+      expect(native.ffmpeg).toBe('');
+    }
+
+    if (FFPROBE_ON_PATH) {
+      expect(isExecutable(native.ffprobe)).toBe(true);
+      expect(path.basename(native.ffprobe)).toBe(BARE_FFPROBE);
+    } else {
+      // Off PATH, fluent's third stage looks beside the ffmpeg it found: the
+      // answer is that neighbour if it is real, and the empty string otherwise.
+      const beside = native.ffmpeg
+        ? path.join(path.dirname(native.ffmpeg), BARE_FFPROBE) : null;
+      expect([isExecutable(beside) ? beside : '']).toContain(native.ffprobe);
+    }
+  });
+
+  testWithBothOnPath('with both discoverable on PATH, the search finds real executables', () => {
+    // The stronger claim, and it needs discoverability on PATH rather than mere
+    // existence at the resolved path: this is fluent-ffmpeg's own which() search.
+    const native = probe([]);
+    expect(isExecutable(native.ffmpeg)).toBe(true);
+    expect(isExecutable(native.ffprobe)).toBe(true);
   });
 
   test('loading postProcessingService alone configures the system executable', () => {
@@ -427,17 +497,19 @@ describe('ffmpegPaths — separate processes initialize independently', () => {
     expect(without).toEqual({ ffmpeg: LINUX_FFMPEG, ffprobe: LINUX_FFPROBE });
   });
 
-  test('a worker-shaped process still resolves natively, and the helper agrees with it', () => {
-    // videoRenderer requires fluent-ffmpeg but calls no setter, and nothing
-    // calls sceneRefinementQueue.registerWorker, so the worker resolves by
-    // fluent-ffmpeg's own PATH search. videoRenderer itself is NOT loaded here:
-    // it requires videoQueue, which opens a Bull/Redis connection at module
-    // load, and with no Redis the rejection is uncaught and kills the process.
-    // Requiring fluent-ffmpeg alone models exactly the worker's fluent state —
-    // a consumer that sets nothing — and the byte-identity assertion above is
-    // what pins videoRenderer itself. This then measures what happens when
-    // postProcessingService loads in the same process, which is what T2 would
-    // cause. With no override the two agree.
+  // videoRenderer requires fluent-ffmpeg but calls no setter, and nothing calls
+  // sceneRefinementQueue.registerWorker, so the worker resolves by
+  // fluent-ffmpeg's own PATH search. videoRenderer itself is NOT loaded here: it
+  // requires videoQueue, which opens a Bull/Redis connection at module load, and
+  // with no Redis the rejection is uncaught and kills the process. Requiring
+  // fluent-ffmpeg alone models exactly the worker's fluent state — a consumer
+  // that sets nothing — and the structural assertion above is what pins
+  // videoRenderer itself. The reads below then measure what happens when
+  // postProcessingService loads in the same process, which is what T2 would
+  // cause. Native discovery and the configured policy are reported separately,
+  // because they are two different things and only coincide where the
+  // executables are discoverable on PATH.
+  function workerShaped(extraEnv = {}) {
     const script = `
 const path = require('path');
 const REPO = ${JSON.stringify(REPO)};
@@ -458,12 +530,39 @@ const read = () => new Promise(function (res) {
     const out = execFileSync(process.execPath, ['-e', script], {
       cwd: REPO, encoding: 'utf8', timeout: 170000, maxBuffer: 8 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
-      env: { ...process.env, FFMPEG_PATH: '', FFPROBE_PATH: '' },
+      env: { ...process.env, FFMPEG_PATH: '', FFPROBE_PATH: '', ...extraEnv },
     });
     const marker = out.lastIndexOf('RESULT');
-    expect(marker).toBeGreaterThan(-1);
-    const { native, afterLoad } = JSON.parse(out.slice(marker + 'RESULT'.length));
-    expect(native).toEqual({ ffmpeg: LINUX_FFMPEG, ffprobe: LINUX_FFPROBE });
+    if (marker === -1) throw new Error(`worker probe produced no result: ${out.slice(-400)}`);
+    return JSON.parse(out.slice(marker + 'RESULT'.length));
+  }
+
+  test('once postProcessingService loads, the worker takes the shared policy', () => {
+    // Category A: deterministic policy, true with or without an installed
+    // executable, because the helper writes its value into fluent's cache
+    // unconditionally. This is the T2-relevant fact.
+    const { afterLoad } = workerShaped();
+    expect(afterLoad).toEqual({ ffmpeg: resolveFfmpegPath(), ffprobe: resolveFfprobePath() });
+  });
+
+  test('with nothing discoverable on PATH, the policy still applies and native discovery does not', () => {
+    // The dependency-absent case, reproduced in a bounded child given a PATH
+    // that contains no ffmpeg. Nothing on the machine is renamed or removed.
+    // Native discovery and the policy are deliberately NOT asserted to be equal
+    // here: that is the whole point of supplying an absolute default.
+    const { native, afterLoad } = workerShaped({ PATH: NO_BIN_DIR });
+    expect(native).toEqual({ ffmpeg: '', ffprobe: '' });
+    expect(afterLoad).toEqual({ ffmpeg: resolveFfmpegPath(), ffprobe: resolveFfprobePath() });
+  });
+
+  testWithBothOnPath('where both are discoverable on PATH, the policy matches native discovery', () => {
+    // Category B: only meaningful where fluent's own search can find them. A
+    // worker that relied on native discovery sees no change when
+    // postProcessingService joins its process. Gated on PATH discoverability,
+    // not on existence at the resolved path: those are different facts.
+    const { native, afterLoad } = workerShaped();
+    expect(isExecutable(native.ffmpeg)).toBe(true);
+    expect(isExecutable(native.ffprobe)).toBe(true);
     expect(afterLoad).toEqual(native);
   });
 });
@@ -489,10 +588,14 @@ describe('VideoProcessingService — executable resolution', () => {
     expect(svc.getFfmpegCommand()).toBe(resolveFfmpegPath());
   });
 
-  test('on this Linux container the resolved executable actually exists', () => {
-    const svc = load();
-    expect(require('fs').existsSync(svc.ffmpegPath)).toBe(true);
-    expect(require('fs').existsSync(svc.ffprobePath)).toBe(true);
+  testWithFfmpegAtDefault('where ffmpeg is installed at the resolved path, it is a real executable', () => {
+    // Category B. Gated on ffmpeg alone: the presence of ffprobe is a separate
+    // fact and is asserted separately below.
+    expect(isExecutable(load().ffmpegPath)).toBe(true);
+  });
+
+  testWithFfprobeAtDefault('where ffprobe is installed at the resolved path, it is a real executable', () => {
+    expect(isExecutable(load().ffprobePath)).toBe(true);
   });
 
   test('an operator override reaches it', () => {
