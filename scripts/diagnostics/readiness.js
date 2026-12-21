@@ -96,10 +96,51 @@ const RESOLUTION = new RegExp(`^(${[
   'configured, missing',
   'not found',
   'windows default on this platform, cannot resolve',
-  'project-local executable',
-  'system fallback',
+  // The application SELECTS a path inside its own tree. Selecting is not
+  // finding: the three words below keep the choice and the file apart, and
+  // none of them implies a fallback the application does not implement.
+  'project-local path selected, executable',
+  'project-local path selected, not executable',
+  'project-local path selected, missing',
   'unknown',
 ].join('|')})$`);
+
+/**
+ * Which media resolution policy the DEPLOYED application files implement.
+ *
+ *   established, pre-correction   every policy-defining file read matched a
+ *                                 known pre-correction identity
+ *   established, shared policy    ... a known shared-policy identity
+ *   mixed or inconsistent         two recognized files claim different
+ *                                 policies, or the file set does not match
+ *                                 the policy they claim
+ *   unsupported                   a file was read in full and hashed, and its
+ *                                 identity is not one this diagnostic knows
+ *   unknown                       the evidence could not be read
+ *
+ * "unsupported" and "unknown" are deliberately different: the first says the
+ * evidence was obtained and is not recognized, the second says it was never
+ * obtained. Neither is ever softened into an "established" verdict.
+ */
+const POLICY = new RegExp(`^(${[
+  'established, pre-correction',
+  'established, shared policy',
+  'mixed or inconsistent',
+  'unsupported',
+  'unknown',
+].join('|')})$`);
+
+// Says, in the report itself, what the policy verdict rests on - and what it
+// does not. Recognizing source bytes does NOT establish the code a running
+// process has already loaded.
+const POLICY_SCOPE = new RegExp(
+  "^recognized application source files, not the running process's loaded modules$",
+);
+
+// Where a bare program name would be searched for. The application searches
+// its OWN startup PATH; the diagnostic shell's PATH is a different thing and
+// is never substituted for it.
+const SEARCH_SCOPE = /^(API process startup environment|unknown)$/;
 
 const TRUST = new RegExp(`^(${[
   'trusted',
@@ -148,18 +189,37 @@ const LABELS = Object.freeze({
   'version probe scope': SCOPE,
   'FFMPEG_PATH (API process startup environment)': PRESENCE,
   'FFPROBE_PATH (API process startup environment)': PRESENCE,
-  'FFMPEG_PATH (worker process startup environment)': PRESENCE,
-  'FFPROBE_PATH (worker process startup environment)': PRESENCE,
+  // The two workers are DIFFERENT processes with different startup
+  // environments. Neither is ever inferred from the API's, or from the other's.
+  'FFMPEG_PATH (generation worker process startup environment)': PRESENCE,
+  'FFPROBE_PATH (generation worker process startup environment)': PRESENCE,
+  'PATH (generation worker process startup environment)': PRESENCE,
+  'FFMPEG_PATH (voice worker process startup environment)': PRESENCE,
+  'FFPROBE_PATH (voice worker process startup environment)': PRESENCE,
+  'PATH (voice worker process startup environment)': PRESENCE,
+  'generation worker process environment': NOT_ESTABLISHED,
+  'voice worker process environment': NOT_ESTABLISHED,
   'FFMPEG_PATH (diagnostic shell)': PRESENCE,
   'FFPROBE_PATH (diagnostic shell)': PRESENCE,
   'FFMPEG_PATH (declared in ecosystem.config.js)': PRESENCE,
-  'worker process environment': NOT_ESTABLISHED,
-  'rawClipMedia resolution': RESOLUTION,
-  'rawClipMultipart resolution': RESOLUTION,
-  'postProcessingService resolution': RESOLUTION,
-  'episodeEditService resolution': RESOLUTION,
-  'ffmpegService resolution': RESOLUTION,
-  'VideoProcessingService resolution': RESOLUTION,
+  'PATH (API process startup environment)': PRESENCE,
+  'PATH (diagnostic shell)': PRESENCE,
+  'deployed media policy': POLICY,
+  'media policy scope': POLICY_SCOPE,
+  'application executable search scope': SEARCH_SCOPE,
+  // One line per program per call site: each site resolves ffmpeg and ffprobe
+  // from their own variables, so one line cannot speak for both.
+  'rawClipMedia ffmpeg resolution': RESOLUTION,
+  'rawClipMedia ffprobe resolution': RESOLUTION,
+  'rawClipMultipart ffmpeg resolution': RESOLUTION,
+  'rawClipMultipart ffprobe resolution': RESOLUTION,
+  'episodeEditService ffprobe resolution': RESOLUTION,
+  'postProcessingService ffmpeg resolution': RESOLUTION,
+  'postProcessingService ffprobe resolution': RESOLUTION,
+  'ffmpegService ffmpeg resolution': RESOLUTION,
+  'ffmpegService ffprobe resolution': RESOLUTION,
+  'VideoProcessingService ffmpeg resolution': RESOLUTION,
+  'VideoProcessingService ffprobe resolution': RESOLUTION,
 
   // --- D: worker readiness
   'episode-api-prod-hotfix': PROCESS_STATE,
@@ -448,13 +508,409 @@ function isolate(fn, what) {
   }
 }
 
-/** The ffmpeg call sites, and how each one resolves its executable. */
+// ---------------------------------------------------------------------------
+// Which media resolution policy the deployed application implements.
+//
+// THE BOUNDARY. This diagnostic never requires, imports, evaluates or runs
+// anything from the application checkout. It reads a fixed, small list of
+// policy-defining files as BYTES, inside a byte ceiling, and compares their
+// SHA-256 against a short list of identities it knows. Bytes are hashed and
+// discarded; nothing read is ever parsed as code, matched for markers in
+// comments, or printed.
+//
+// Why identity and not markers: a consumer file can keep `configureFluentFfmpeg`
+// or `resolveFfmpegPath` while the resolver underneath changes completely, and
+// those names also occur in comments and in code that never runs. An exact
+// identity cannot be satisfied by a comment. The cost is that a future change
+// to any of these four files makes the policy "unsupported" until an identity
+// is added here - which is the honest answer, and the offline drift test
+// (diagnostics-readiness.test.js) fails loudly so it is never a surprise in
+// production.
+//
+// What this does NOT establish, ever: the code a running process has already
+// loaded. A checkout can change after a process started, and pm2 does not
+// reload a module on a file change. The report says so in its own scope line.
+// ---------------------------------------------------------------------------
+
+/** The only files whose bytes decide the verdict, relative to the app dir. */
+const POLICY_SOURCES = Object.freeze([
+  'src/services/ffmpegPaths.js',
+  'src/services/ffmpegService.js',
+  'src/services/postProcessingService.js',
+  'src/services/VideoProcessingService.js',
+]);
+
+/** Byte ceilings. A file past its ceiling is never read, only rejected. */
+const POLICY_LIMITS = Object.freeze({
+  perFileBytes: 64 * 1024,
+  aggregateBytes: 256 * 1024,
+});
+
+/**
+ * sha256(file bytes) -> { source, policy }.
+ *
+ *   pre-correction  src/services/{ffmpegService,postProcessingService,
+ *                   VideoProcessingService}.js as they stood from
+ *                   04577ef8 (2026-10-16) to the T1 merge, which is the range
+ *                   containing the revision last measured as deployed. All
+ *                   three files are byte-identical across that range.
+ *   shared policy   the same three files, plus ffmpegPaths.js, as merged by
+ *                   PR #4050 (a71c37b0f).
+ *
+ * Kept short on purpose: this is a handful of known identities, not a registry
+ * of every commit. An identity absent from here is "unsupported".
+ */
+const POLICY_IDENTITIES = Object.freeze({
+  // pre-correction
+  '0806f50d268ba6223e7e35962ccc90d86ed2a7fa98475d681f2e170b402a26cb':
+    Object.freeze({ source: 'src/services/ffmpegService.js', policy: 'pre-correction' }),
+  '7711aa02889295356a590e4fe85b90ea19964f995b38a4cdad69f3c0423fea06':
+    Object.freeze({ source: 'src/services/postProcessingService.js', policy: 'pre-correction' }),
+  '970e92c3598e012b886e7b0528c0f75806b0a7bff905f81a0f64d04be56ae2d1':
+    Object.freeze({ source: 'src/services/VideoProcessingService.js', policy: 'pre-correction' }),
+  // shared policy
+  '119bb6cf404fff3ddc45cd2df8687bbb7d8767b1e0fe8ef4a33ee4a8cca9fe1c':
+    Object.freeze({ source: 'src/services/ffmpegPaths.js', policy: 'shared policy' }),
+  'ae5c8ef5ca485e674c9cc8216df68b4e1271b986e9b27391dbbb2e78a04f3f84':
+    Object.freeze({ source: 'src/services/ffmpegService.js', policy: 'shared policy' }),
+  '212a035da7f8d0b96a59569e27c3a7ab9ffb646291d35dc989a47f6c6a04899f':
+    Object.freeze({ source: 'src/services/postProcessingService.js', policy: 'shared policy' }),
+  'f1f0c8cc9e799cca6c116c089b2c66a5f8b8b8366dea2fdeada14865b3108d89':
+    Object.freeze({ source: 'src/services/VideoProcessingService.js', policy: 'shared policy' }),
+});
+
+/**
+ * Which of POLICY_SOURCES each policy expects to be PRESENT. Presence alone
+ * never establishes a policy - the three consumer identities do that - but a
+ * file set that contradicts the identities is "mixed or inconsistent" rather
+ * than an established verdict. In particular, pre-correction is NOT inferred
+ * from ffmpegPaths.js being absent.
+ */
+const POLICY_FILE_SETS = Object.freeze({
+  'pre-correction': Object.freeze({ 'src/services/ffmpegPaths.js': false }),
+  'shared policy': Object.freeze({ 'src/services/ffmpegPaths.js': true }),
+});
+
+/**
+ * The media executable policy, DECLARED here as data so the report can describe
+ * a deployed application it must not load.
+ *
+ * This is a diagnostic-only description, not a second configuration authority:
+ * nothing here configures, initializes or influences application media
+ * processing, and the application remains the only thing that chooses an
+ * executable. The offline drift test drives the REAL resolver
+ * (src/services/ffmpegPaths.js) and the real pre-correction source and asserts
+ * this table still describes their behaviour, exactly as the storage
+ * THRESHOLDS above are asserted against their own source files.
+ *
+ * Per service:
+ *   honoursOverride  does the service consult FFMPEG_PATH / FFPROBE_PATH
+ *   projectLocal     is the default a path inside the application tree
+ *   ffmpeg/ffprobe   the default for win32, linux and every other platform
+ */
+const POLICY_WINDOWS_FFMPEG = 'C:\\ffmpeg\\bin\\ffmpeg.exe';
+const POLICY_WINDOWS_FFPROBE = 'C:\\ffmpeg\\bin\\ffprobe.exe';
+const POLICY_LINUX_FFMPEG = '/usr/bin/ffmpeg';
+const POLICY_LINUX_FFPROBE = '/usr/bin/ffprobe';
+
+const SHARED_RULE = Object.freeze({
+  honoursOverride: true,
+  projectLocal: false,
+  ffmpeg: Object.freeze({
+    win32: POLICY_WINDOWS_FFMPEG, linux: POLICY_LINUX_FFMPEG, other: 'ffmpeg',
+  }),
+  ffprobe: Object.freeze({
+    win32: POLICY_WINDOWS_FFPROBE, linux: POLICY_LINUX_FFPROBE, other: 'ffprobe',
+  }),
+});
+
+const MEDIA_POLICY = Object.freeze({
+  'pre-correction': Object.freeze({
+    // One unconditional Windows default, on every platform.
+    ffmpegService: Object.freeze({
+      honoursOverride: true,
+      projectLocal: false,
+      ffmpeg: Object.freeze({
+        win32: POLICY_WINDOWS_FFMPEG, linux: POLICY_WINDOWS_FFMPEG, other: POLICY_WINDOWS_FFMPEG,
+      }),
+      ffprobe: Object.freeze({
+        win32: POLICY_WINDOWS_FFPROBE, linux: POLICY_WINDOWS_FFPROBE, other: POLICY_WINDOWS_FFPROBE,
+      }),
+    }),
+    // A two-way platform test, so every non-Windows platform gets /usr/bin.
+    postProcessingService: Object.freeze({
+      honoursOverride: true,
+      projectLocal: false,
+      ffmpeg: Object.freeze({
+        win32: POLICY_WINDOWS_FFMPEG, linux: POLICY_LINUX_FFMPEG, other: POLICY_LINUX_FFMPEG,
+      }),
+      ffprobe: Object.freeze({
+        win32: POLICY_WINDOWS_FFPROBE, linux: POLICY_LINUX_FFPROBE, other: POLICY_LINUX_FFPROBE,
+      }),
+    }),
+    // A path inside the application tree, chosen unconditionally: the override
+    // is NOT consulted, and no fallback is implemented. The source comment
+    // claims one; the code does not. The diagnostic follows the code.
+    VideoProcessingService: Object.freeze({
+      honoursOverride: false,
+      projectLocal: true,
+      ffmpeg: Object.freeze({ win32: 'bin/ffmpeg.exe', linux: 'bin/ffmpeg.exe', other: 'bin/ffmpeg.exe' }),
+      ffprobe: Object.freeze({ win32: 'bin/ffprobe.exe', linux: 'bin/ffprobe.exe', other: 'bin/ffprobe.exe' }),
+    }),
+  }),
+  'shared policy': Object.freeze({
+    ffmpegService: SHARED_RULE,
+    postProcessingService: SHARED_RULE,
+    VideoProcessingService: SHARED_RULE,
+  }),
+});
+
+/** A relative path this diagnostic is willing to anchor a walk through. */
+function safeRelative(relative) {
+  if (typeof relative !== 'string' || relative === '' || relative.startsWith('/')) return false;
+  const parts = relative.split('/');
+  return parts.every((part) => part !== '' && part !== '.' && part !== '..');
+}
+
+/**
+ * The guard both anchored readers share: an absolute application directory, a
+ * relative path with no symlink-bait component, an io that can do the anchored
+ * call at all, and one mapping from its answer to a state. Only a definite
+ * missing path is an absence; a refused symlink, a non-regular file and an io
+ * that throws are all "could not tell".
+ */
+function anchored(appDir, relative, io, method, args, use) {
+  if (typeof appDir !== 'string' || !appDir.startsWith('/')) return { state: 'unknown' };
+  if (!safeRelative(relative)) return { state: 'unknown' };
+  if (typeof io[method] !== 'function') return { state: 'unknown' };
+  let out;
+  try {
+    out = io[method](appDir.replace(/\/+$/, ''), relative, ...args);
+  } catch (err) {
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) return { state: 'absent' };
+    return { state: 'unknown' };
+  }
+  if (!out) return { state: 'unknown' };
+  if (out.kind === 'absent') return { state: 'absent' };
+  if (out.kind !== 'file') return { state: 'unknown' };
+  return use(out);
+}
+
+/**
+ * One policy-source file, as bytes, within its ceiling - or a reason it is not
+ * available. The walk is anchored to the application directory's descriptor
+ * (see openWalk), so no component below the root may be a symlink and no later
+ * swap of one can redirect it. Nothing is read from a non-regular file, nothing
+ * past the ceiling, and every descriptor is closed on every path.
+ *
+ *   { state: 'bytes', bytes, id }  read in full, identity unchanged while read
+ *   { state: 'absent' }            definitely not there (ENOENT / ENOTDIR)
+ *   { state: 'unknown' }           anything else: a symlinked component, a
+ *                                  non-regular file, over the ceiling, changed
+ *                                  or truncated during the read, unreadable, or
+ *                                  an io that cannot do an anchored read
+ */
+function readPolicySource(appDir, relative, io, maxBytes) {
+  return anchored(appDir, relative, io, 'openReadAt', [maxBytes], (out) => (
+    out.bytes ? { state: 'bytes', bytes: out.bytes, id: out.id || null } : { state: 'unknown' }
+  ));
+}
+
+/** The same identity, taken again without reading. */
+function statPolicySource(appDir, relative, io) {
+  return anchored(appDir, relative, io, 'statAt', [], (out) => (
+    out.id ? { state: 'id', id: out.id } : { state: 'unknown' }
+  ));
+}
+
+/** Two file identities refer to the same bytes, as far as the kernel says. */
+function sameId(a, b) {
+  return !!a && !!b && a.dev === b.dev && a.ino === b.ino
+    && a.size === b.size && a.mtimeMs === b.mtimeMs;
+}
+
+/**
+ * The verdict, and the per-file evidence behind it. Nothing read is printed:
+ * the caller gets a word from POLICY and nothing else reaches the report.
+ */
+function recognizeMediaPolicy(appDir, io, limits = POLICY_LIMITS) {
+  if (typeof io.hash !== 'function') return { policy: 'unknown', files: {} };
+  const files = {};
+  const ids = {};
+  let budget = limits.aggregateBytes;
+  let unreadable = false;
+  let unsupported = false;
+  const claimed = new Set();
+  const present = {};
+
+  // The application root's own identity, taken before and compared after. A
+  // root re-pointed mid-inspection does not move a descriptor already held, but
+  // it does mean the four files no longer describe one checkout, so the whole
+  // observation degrades rather than any part of it being reported.
+  let rootBefore = null;
+  if (typeof io.rootId === 'function') {
+    try { rootBefore = io.rootId(appDir); } catch { rootBefore = null; }
+  }
+
+  for (const relative of POLICY_SOURCES) {
+    const allowance = Math.min(limits.perFileBytes, Math.max(budget, 0));
+    if (allowance <= 0) { files[relative] = 'unknown'; unreadable = true; present[relative] = null; continue; }
+    const read = readPolicySource(appDir, relative, io, allowance);
+    if (read.state === 'absent') { files[relative] = 'absent'; present[relative] = false; continue; }
+    if (read.state !== 'bytes') { files[relative] = 'unknown'; unreadable = true; present[relative] = null; continue; }
+    present[relative] = true;
+    ids[relative] = read.id;
+    budget -= read.bytes.length;
+    let digest;
+    try { digest = io.hash(read.bytes); } catch { digest = null; }
+    const known = digest && Object.prototype.hasOwnProperty.call(POLICY_IDENTITIES, digest)
+      ? POLICY_IDENTITIES[digest] : null;
+    if (!known) { files[relative] = 'unsupported'; unsupported = true; continue; }
+    if (known.source !== relative) {
+      // A known file's bytes under another file's name is not a policy.
+      files[relative] = 'inconsistent';
+      claimed.add('__inconsistent__');
+      continue;
+    }
+    files[relative] = known.policy;
+    claimed.add(known.policy);
+  }
+
+  // WHOLE-OBSERVATION CONSISTENCY. A descriptor read is stable in itself, and
+  // that is all the per-file check establishes: it does not say the four files
+  // still describe one checkout once the last of them has been read. A second
+  // identity-only pass (no bytes, no hashing) catches a source replaced, or
+  // modified in place at the same size, after it was inspected and before the
+  // rest were - the exact shape a deploy mid-inspection would produce.
+  //
+  // This is NOT an atomic snapshot. Nothing here freezes the tree; a change is
+  // DETECTED after the fact and the verdict degrades to unknown. A change that
+  // begins and completes between the two observations of the same file, with
+  // the identity restored, would not be seen.
+  let inconsistentDuringRead = false;
+  for (const relative of Object.keys(ids)) {
+    const again = statPolicySource(appDir, relative, io);
+    if (again.state !== 'id' || !sameId(ids[relative], again.id)) {
+      files[relative] = 'unknown';
+      inconsistentDuringRead = true;
+    }
+  }
+  if (typeof io.rootId === 'function') {
+    let rootAfter = null;
+    try { rootAfter = io.rootId(appDir); } catch { rootAfter = null; }
+    const rootSame = !!rootBefore && !!rootAfter
+      && rootBefore.dev === rootAfter.dev && rootBefore.ino === rootAfter.ino;
+    if (!rootSame) inconsistentDuringRead = true;
+  }
+  if (inconsistentDuringRead) return { policy: 'unknown', files };
+
+  if (claimed.has('__inconsistent__') || claimed.size > 1) return { policy: 'mixed or inconsistent', files };
+  if (claimed.size === 1) {
+    const [policy] = [...claimed];
+    const expected = POLICY_FILE_SETS[policy] || {};
+    for (const [relative, shouldExist] of Object.entries(expected)) {
+      if (present[relative] === null) return { policy: 'unknown', files };
+      if (present[relative] !== shouldExist) return { policy: 'mixed or inconsistent', files };
+    }
+    // Every consumer must agree before a policy is established; one that could
+    // not be read, or is not recognized, keeps the verdict off "established".
+    if (unsupported) return { policy: 'unsupported', files };
+    if (unreadable) return { policy: 'unknown', files };
+    return { policy: `established, ${policy}`, files };
+  }
+  if (unsupported) return { policy: 'unsupported', files };
+  return { policy: 'unknown', files };
+}
+
+/**
+ * What the recognized policy makes one service resolve for one program, BEFORE
+ * anything is examined on disk.
+ *
+ *   { kind: 'override' }                   the variable names the executable
+ *   { kind: 'absolute', path }             a fixed absolute path
+ *   { kind: 'windows', path }              a Windows path
+ *   { kind: 'bare', name }                 searched for on the process's PATH
+ *   { kind: 'project-local', relative }    a path inside the application tree
+ *   { kind: 'unknown' }                    no recognized policy to speak from
+ */
+function mediaTarget({ policy, service, program, envValue, platform }) {
+  const table = MEDIA_POLICY[String(policy || '').replace(/^established, /, '')];
+  const rule = table ? table[service] : null;
+  if (!rule || !rule[program]) return { kind: 'unknown' };
+  if (rule.honoursOverride) {
+    if (envValue === 'set') return { kind: 'override' };
+    if (envValue === 'unknown') return { kind: 'unknown' };
+  }
+  const key = platform === 'win32' ? 'win32' : (platform === 'linux' ? 'linux' : 'other');
+  if (platform !== 'win32' && platform !== 'linux' && platform !== 'darwin'
+    && platform !== 'freebsd' && platform !== 'openbsd' && platform !== 'sunos'
+    && platform !== 'aix' && platform !== 'android') {
+    return { kind: 'unknown' };
+  }
+  const value = rule[program][key];
+  if (rule.projectLocal) return { kind: 'project-local', relative: value };
+  if (/^[A-Za-z]:\\/.test(value)) return { kind: 'windows', path: value };
+  if (value.startsWith('/')) return { kind: 'absolute', path: value };
+  return { kind: 'bare', name: value };
+}
+
+/**
+ * One RESOLUTION word for one target. Stats and PATH searches only; nothing is
+ * ever run, and an override is never quietly replaced by something else.
+ */
+function classifyMediaTarget(target, { platform, stat, search, appDir }) {
+  if (!target || target.kind === 'unknown') return 'unknown';
+  if (target.kind === 'project-local') {
+    if (typeof appDir !== 'string' || !appDir.startsWith('/')) return 'unknown';
+    const state = stat(`${appDir.replace(/\/+$/, '')}/${target.relative}`);
+    if (state === 'executable') return 'project-local path selected, executable';
+    if (state === 'present') return 'project-local path selected, not executable';
+    if (state === 'absent') return 'project-local path selected, missing';
+    return 'unknown';
+  }
+  if (target.kind === 'override') {
+    return classifyMediaResolution({ envValue: 'set', platform, stat, onPath: search });
+  }
+  if (target.kind === 'windows') {
+    return classifyMediaResolution({
+      envValue: 'absent', fallback: target.path, platform, stat, onPath: search,
+    });
+  }
+  if (target.kind === 'bare') {
+    return classifyMediaResolution({
+      envValue: 'absent', fallback: target.name, platform, stat, onPath: search, fallbackIsBareName: true,
+    });
+  }
+  return classifyMediaResolution({
+    envValue: 'absent', fallback: target.path, platform, stat, onPath: search,
+  });
+}
+
+/**
+ * The ffmpeg call sites, one line per PROGRAM per site.
+ *
+ * `variable` is the one the site actually reads - episodeEditService reads
+ * FFPROBE_PATH and resolves ffprobe, which a single ffmpeg line cannot say -
+ * and `program` is what it resolves. `service` names an entry in MEDIA_POLICY
+ * for the three sites whose default changed with T1; the four direct-spawn
+ * sites take a bare name in both policies, so they need no policy entry.
+ */
 const MEDIA_SITES = Object.freeze([
-  { label: 'rawClipMedia resolution', bare: 'ffmpeg' },
-  { label: 'rawClipMultipart resolution', bare: 'ffmpeg' },
-  { label: 'postProcessingService resolution', platformFallback: true },
-  { label: 'episodeEditService resolution', bare: 'ffmpeg' },
-  { label: 'ffmpegService resolution', fallback: 'C:\\ffmpeg\\bin\\ffmpeg.exe' },
+  { label: 'rawClipMedia ffmpeg resolution', program: 'ffmpeg', variable: 'FFMPEG_PATH', bare: 'ffmpeg' },
+  { label: 'rawClipMedia ffprobe resolution', program: 'ffprobe', variable: 'FFPROBE_PATH', bare: 'ffprobe' },
+  { label: 'rawClipMultipart ffmpeg resolution', program: 'ffmpeg', variable: 'FFMPEG_PATH', bare: 'ffmpeg' },
+  { label: 'rawClipMultipart ffprobe resolution', program: 'ffprobe', variable: 'FFPROBE_PATH', bare: 'ffprobe' },
+  { label: 'episodeEditService ffprobe resolution', program: 'ffprobe', variable: 'FFPROBE_PATH', bare: 'ffprobe' },
+  { label: 'postProcessingService ffmpeg resolution', program: 'ffmpeg', variable: 'FFMPEG_PATH', service: 'postProcessingService' },
+  { label: 'postProcessingService ffprobe resolution', program: 'ffprobe', variable: 'FFPROBE_PATH', service: 'postProcessingService' },
+  { label: 'ffmpegService ffmpeg resolution', program: 'ffmpeg', variable: 'FFMPEG_PATH', service: 'ffmpegService' },
+  { label: 'ffmpegService ffprobe resolution', program: 'ffprobe', variable: 'FFPROBE_PATH', service: 'ffmpegService' },
+  { label: 'VideoProcessingService ffmpeg resolution', program: 'ffmpeg', variable: 'FFMPEG_PATH', service: 'VideoProcessingService' },
+  // MEASURED: both recognized policies ASSIGN an ffprobe path here and neither
+  // EXECUTES it - every call site runs this.ffmpegPath. The line describes a
+  // resolved path, which is what "resolution" means throughout this section;
+  // it is not a claim that the service runs ffprobe.
+  { label: 'VideoProcessingService ffprobe resolution', program: 'ffprobe', variable: 'FFPROBE_PATH', service: 'VideoProcessingService' },
 ]);
 
 /** Classifies one call site's executable resolution WITHOUT running anything. */
@@ -493,25 +949,26 @@ function renderMedia(facts) {
     const shellEnv = f.shellEnv || {};
     const apiPresence = (n) => (apiEnv ? classifyEnvValue(apiEnv, n) : 'unknown');
     const stat = f.stat || (() => 'unknown');
-    const onPath = f.onPath || (() => ({ path: null, certain: false }));
+    const shellOnPath = f.onPath || (() => ({ path: null, certain: false }));
     const platform = f.platform || 'unknown';
-    const ffmpegEnv = apiPresence('FFMPEG_PATH');
-    const site = ({ bare, fallback, platformFallback }) => classifyMediaResolution({
-      envValue: ffmpegEnv,
-      fallback: bare || (platformFallback
-        ? (platform === 'win32' ? 'C:\\ffmpeg\\bin\\ffmpeg.exe' : '/usr/bin/ffmpeg')
-        : fallback),
-      platform,
-      stat,
-      onPath,
-      fallbackIsBareName: !!bare,
-    });
+    const policy = f.mediaPolicy || 'unknown';
+
+    // THE PATH DISTINCTION. A bare name is resolved against the APPLICATION's
+    // own startup PATH. When that is not observable the answer is unknown: the
+    // diagnostic shell's PATH is a different search and is never put in its
+    // place. f.appOnPath is null exactly when the API startup PATH is unknown.
+    const appOnPath = f.appOnPath || null;
+    const search = appOnPath || (() => ({ path: null, certain: false }));
+    const searchScope = appOnPath ? 'API process startup environment' : 'unknown';
+
     const onPathWord = (name) => {
-      const r = onPath(name);
+      const r = shellOnPath(name);
       if (r.path) return 'yes';
       return r.certain ? 'no' : 'unknown';
     };
     const out = [
+      // What the DIAGNOSTIC SHELL can see. This is the diagnostic's own reach,
+      // not the application's, and the labels say so.
       line('ffmpeg on PATH (diagnostic shell)', onPathWord('ffmpeg')),
       line('ffmpeg probe trust', f.ffmpegTrust || 'unknown'),
       line('ffmpeg version', f.ffmpegVersion || 'unknown'),
@@ -519,35 +976,59 @@ function renderMedia(facts) {
       line('ffprobe probe trust', f.ffprobeTrust || 'unknown'),
       line('ffprobe version', f.ffprobeVersion || 'unknown'),
       line('version probe scope', 'diagnostic shell'),
-      line('FFMPEG_PATH (API process startup environment)', ffmpegEnv),
+      line('FFMPEG_PATH (API process startup environment)', apiPresence('FFMPEG_PATH')),
       line('FFPROBE_PATH (API process startup environment)', apiPresence('FFPROBE_PATH')),
+      line('PATH (API process startup environment)', apiPresence('PATH')),
     ];
-    // The worker's OWN startup environment, when a worker process was
-    // observable. It is never inferred from the API's.
-    if (workerEnv) {
-      out.push(
-        line('FFMPEG_PATH (worker process startup environment)', classifyEnvValue(workerEnv, 'FFMPEG_PATH')),
-        line('FFPROBE_PATH (worker process startup environment)', classifyEnvValue(workerEnv, 'FFPROBE_PATH')),
-      );
-    } else {
-      out.push(line('worker process environment',
-        `not established (${f.workerEnvWhy || 'no worker process observed'})`));
-    }
+    // Each worker's OWN startup environment, read from that worker's own
+    // process. Never inferred from the API's, and never from the other
+    // worker's: they are separate processes started on separate decisions.
+    const workerBlock = (env, which, why, fallbackWhy) => {
+      if (env) {
+        return [
+          line(`FFMPEG_PATH (${which} worker process startup environment)`, classifyEnvValue(env, 'FFMPEG_PATH')),
+          line(`FFPROBE_PATH (${which} worker process startup environment)`, classifyEnvValue(env, 'FFPROBE_PATH')),
+          line(`PATH (${which} worker process startup environment)`, classifyEnvValue(env, 'PATH')),
+        ];
+      }
+      return [line(`${which} worker process environment`, `not established (${why || fallbackWhy})`)];
+    };
+    out.push(
+      ...workerBlock(workerEnv, 'generation', f.workerEnvWhy, 'no generation worker process observed'),
+      ...workerBlock(f.voiceWorkerEnv || null, 'voice', f.voiceWorkerEnvWhy, 'no voice worker process observed'),
+    );
     out.push(
       line('FFMPEG_PATH (diagnostic shell)', classifyEnvValue(shellEnv, 'FFMPEG_PATH')),
       line('FFPROBE_PATH (diagnostic shell)', classifyEnvValue(shellEnv, 'FFPROBE_PATH')),
+      line('PATH (diagnostic shell)', classifyEnvValue(shellEnv, 'PATH')),
       line('FFMPEG_PATH (declared in ecosystem.config.js)', f.ecosystemFfmpeg || 'unknown'),
+      line('deployed media policy', policy),
+      line('media policy scope',
+        "recognized application source files, not the running process's loaded modules"),
+      line('application executable search scope', searchScope),
     );
-    for (const s of MEDIA_SITES) out.push(line(s.label, site(s)));
-    out.push(line('VideoProcessingService resolution', (() => {
-      if (f.projectLocalFfmpeg === 'executable') return 'project-local executable';
-      if (f.projectLocalFfmpeg === 'unknown') return 'unknown';
-      const r = onPath('ffmpeg');
-      if (r.path) return 'system fallback';
-      return r.certain ? 'not found' : 'unknown';
-    })()));
+    for (const site of MEDIA_SITES) {
+      const envValue = apiPresence(site.variable);
+      const target = site.service
+        ? mediaTarget({ policy, service: site.service, program: site.program, envValue, platform })
+        : bareTarget(envValue, site.bare);
+      out.push(line(site.label, classifyMediaTarget(target, {
+        platform, stat: (pth) => stat(pth, site.variable), search, appDir: f.appDir,
+      })));
+    }
     return out;
   }, 'the media section could not be assembled');
+}
+
+/**
+ * The four direct-spawn sites: `process.env.<VAR> || '<bare name>'`, the same
+ * in both recognized policies, so they are described without consulting the
+ * policy table at all.
+ */
+function bareTarget(envValue, name) {
+  if (envValue === 'set') return { kind: 'override' };
+  if (envValue === 'unknown') return { kind: 'unknown' };
+  return { kind: 'bare', name };
 }
 
 function renderWorker(facts) {
@@ -620,7 +1101,7 @@ function renderDisk(facts) {
 function defaultIo() {
   const fs = require('fs');
   const { execFileSync } = require('child_process');
-  return {
+  const self = {
     readFile: (p) => fs.readFileSync(p),
     statMode: (p) => fs.statSync(p).mode,
     statOf: (p) => {
@@ -647,7 +1128,124 @@ function defaultIo() {
     }),
     platform: () => process.platform,
     env: () => process.env,
+    // sha256 of a buffer. Hashing is pure computation on bytes already read;
+    // nothing is executed, and the bytes are discarded straight afterwards.
+    hash: (buf) => require('crypto').createHash('sha256').update(buf).digest('hex'),
+    // ---- the policy-source read, anchored to the application directory ----
+    //
+    // MEASURED, and the reason this is not a path-based read: with
+    // realpath(dirname) checked first and the final component opened with
+    // O_NOFOLLOW, swapping an ANCESTOR directory for a symlink between the
+    // check and the open still reads the attacker's file. O_NOFOLLOW protects
+    // the last component only, and a pre-open realpath proves nothing about
+    // the path at open time. Repeating the realpath would not close it either.
+    //
+    // So the walk is anchored to descriptors instead of re-resolved from the
+    // path. Linux exposes an fd's directory as /proc/self/fd/<fd>, which makes
+    // "open <name> relative to THIS directory" expressible without openat():
+    //
+    //   1. open the configured root by path, O_DIRECTORY. The root itself is
+    //      taken on trust, as configuration (see the assumption below).
+    //   2. open every intermediate component as /proc/self/fd/<parent>/<name>
+    //      with O_DIRECTORY | O_NOFOLLOW, so a symlinked component fails
+    //      (ELOOP or ENOTDIR) rather than redirecting the walk, and a later
+    //      swap of that component cannot move a descriptor already held.
+    //   3. open the final component the same way, plus O_NONBLOCK, so a FIFO
+    //      in the file's place returns at once instead of blocking until a
+    //      writer appears; fstat then rejects it as non-regular.
+    //
+    // ASSUMPTION, not a guarantee: the configured root path is trusted as
+    // given, and /proc must be mounted. Everything below the root is anchored.
+    openWalk: (appDir, relative, final) => {
+      const fds = [];
+      const take = (fd) => { fds.push(fd); return fd; };
+      const definitelyGone = (err) => !!err && (err.code === 'ENOENT' || err.code === 'ENOTDIR');
+      // O_NOFOLLOW reports a symlinked component as ELOOP or ENOTDIR, the same
+      // codes a MISSING component gives. They are different answers - "I will
+      // not follow this" versus "it is not there" - so the component is lstat'd
+      // (through the parent's own descriptor, not the path) to tell them apart.
+      // A symlink is never softened into an absence.
+      const whyRefused = (parentFd, name) => {
+        try {
+          const st = fs.lstatSync(`/proc/self/fd/${parentFd}/${name}`);
+          return st.isSymbolicLink() ? { kind: 'symlink' } : { kind: 'unreadable' };
+        } catch (err) {
+          return definitelyGone(err) ? { kind: 'absent' } : { kind: 'unreadable' };
+        }
+      };
+      try {
+        let parent;
+        try {
+          parent = take(fs.openSync(appDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY));
+        } catch (err) {
+          return definitelyGone(err) ? { kind: 'absent' } : { kind: 'unreadable' };
+        }
+        const parts = relative.split('/');
+        const name = parts.pop();
+        for (const part of parts) {
+          try {
+            parent = take(fs.openSync(`/proc/self/fd/${parent}/${part}`,
+              fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW));
+          } catch (err) {
+            return whyRefused(parent, part);
+          }
+        }
+        const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+        let fd;
+        try {
+          fd = take(fs.openSync(`/proc/self/fd/${parent}/${name}`, flags));
+        } catch (err) {
+          return whyRefused(parent, name);
+        }
+        return final(fd, fs);
+      } finally {
+        // Every descriptor, on success and on failure alike.
+        for (const fd of fds.reverse()) { try { fs.closeSync(fd); } catch { /* already gone */ } }
+      }
+    },
+    /** The root's own identity, so a root swapped mid-inspection is noticed. */
+    rootId: (appDir) => {
+      const st = fs.statSync(appDir);
+      return { dev: st.dev, ino: st.ino };
+    },
+    /** Identity only - no read, no bytes. Used for the consistency re-check. */
+    statAt: (appDir, relative) => self.openWalk(appDir, relative, (fd) => {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile()) return { kind: 'nonregular' };
+      return { kind: 'file', id: { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs } };
+    }),
+    /**
+     * Bounded bytes, with the identity they were read at.
+     *   fstat first   a non-regular file, or one past the ceiling, is REJECTED
+     *                 before a byte of it is read
+     *   fstat again   size and identity re-checked on the SAME descriptor, so
+     *                 a file appended to or truncated mid-read is reported
+     */
+    openReadAt: (appDir, relative, maxBytes) => self.openWalk(appDir, relative, (fd) => {
+      const before = fs.fstatSync(fd);
+      if (!before.isFile()) return { kind: 'nonregular' };
+      if (before.size > maxBytes) return { kind: 'oversize' };
+      const buf = Buffer.alloc(before.size);
+      let read = 0;
+      while (read < before.size) {
+        const n = fs.readSync(fd, buf, read, before.size - read, read);
+        if (n === 0) break;
+        read += n;
+      }
+      const after = fs.fstatSync(fd);
+      if (after.size !== before.size || after.ino !== before.ino
+        || after.dev !== before.dev || after.mtimeMs !== before.mtimeMs) {
+        return { kind: 'changed' };
+      }
+      if (read !== before.size) return { kind: 'truncated' };
+      return {
+        kind: 'file',
+        bytes: buf,
+        id: { dev: before.dev, ino: before.ino, size: before.size, mtimeMs: before.mtimeMs },
+      };
+    }),
   };
+  return self;
 }
 
 /**
@@ -836,8 +1434,14 @@ function gather(pm2Text, opts = {}) {
   const pm2 = classifyPm2List(pm2List);
   const api = readProcEnviron(pm2.pids['episode-api-prod-hotfix'], io);
   const worker = pm2.pids['episode-worker'] === undefined
-    ? { env: null, why: 'no worker process observed' }
+    ? { env: null, why: 'no generation worker process observed' }
     : readProcEnviron(pm2.pids['episode-worker'], io);
+  // The voice worker is a SEPARATE process, read from its own pid. Voice Studio
+  // starts manually and deliberately, so its absence is ordinary and is
+  // reported as such - never filled in from the API or the generation worker.
+  const voiceWorker = pm2.pids['episode-voice-worker'] === undefined
+    ? { env: null, why: 'no voice worker process observed' }
+    : readProcEnviron(pm2.pids['episode-voice-worker'], io);
 
   const shellEnv = io.env();
 
@@ -857,14 +1461,25 @@ function gather(pm2Text, opts = {}) {
     ? exportFrom : `${appDir}/exports-temp`;
 
   const onPath = (name) => resolveOnPath(name, shellEnv.PATH, io);
+  // The APPLICATION's own search path, from the API process's startup
+  // environment. null when that environment, or PATH inside it, is not
+  // observable: the diagnostic shell's PATH is never substituted for it.
+  const appPath = api.env && typeof api.env.PATH === 'string' && api.env.PATH !== ''
+    ? api.env.PATH : null;
+  const appOnPath = appPath === null ? null : (name) => resolveOnPath(name, appPath, io);
   // A configured executable IS examined - stat only, never run. Item 2 of the
   // brief draws exactly this line: an environment variable must not cause an
   // execution, but whether what it names is there and executable is the point
-  // of Diagnostic C. The path itself never leaves this function.
-  const configuredFfmpeg = api.env && typeof api.env.FFMPEG_PATH === 'string' && api.env.FFMPEG_PATH !== ''
-    ? api.env.FFMPEG_PATH : null;
-  const stat = (p) => {
-    if (p === '<configured>') return configuredFfmpeg ? statExecutable(configuredFfmpeg, io) : 'unknown';
+  // of Diagnostic C. The path itself never leaves this function. Each call
+  // site names the variable it actually reads, so FFPROBE_PATH is never
+  // answered with FFMPEG_PATH's file.
+  const configured = (name) => (api.env && typeof api.env[name] === 'string' && api.env[name] !== ''
+    ? api.env[name] : null);
+  const stat = (p, variable = 'FFMPEG_PATH') => {
+    if (p === '<configured>') {
+      const value = configured(variable);
+      return value ? statExecutable(value, io) : 'unknown';
+    }
     return statExecutable(p, io);
   };
 
@@ -900,10 +1515,21 @@ function gather(pm2Text, opts = {}) {
     apiEnvWhy: api.why,
     workerEnv: worker.env,
     workerEnvWhy: worker.why,
+    voiceWorkerEnv: voiceWorker.env,
+    voiceWorkerEnvWhy: voiceWorker.why,
     shellEnv,
     platform: io.platform(),
     stat,
     onPath,
+    appOnPath,
+    appDir,
+    // Guarded here, not only inside recognizeMediaPolicy: gather() runs OUTSIDE
+    // the per-section isolate(), so a throw from an unexpected io would take
+    // the whole readiness report down rather than one line. Unknown is the
+    // right answer for a recognition that could not be completed.
+    mediaPolicy: (() => {
+      try { return recognizeMediaPolicy(appDir, io).policy; } catch (_err) { return 'unknown'; }
+    })(),
     ffmpegTrust: trustOf(ffmpegResolved),
     ffprobeTrust: trustOf(ffprobeResolved),
     ffmpegVersion: ffmpegResolved.path ? probeVersion(ffmpegResolved.path, io, 'ffmpeg') : 'unknown',
@@ -996,6 +1622,20 @@ module.exports = {
   classifyPm2List,
   isTrustedBin,
   classifyMediaResolution,
+  classifyMediaTarget,
+  mediaTarget,
+  bareTarget,
+  recognizeMediaPolicy,
+  readPolicySource,
+  statPolicySource,
+  safeRelative,
+  sameId,
+  MEDIA_POLICY,
+  MEDIA_SITES,
+  POLICY_SOURCES,
+  POLICY_IDENTITIES,
+  POLICY_LIMITS,
+  POLICY_FILE_SETS,
   classifyCredentialFile,
   sanitizeVersion,
   combineDiskConsumers,
