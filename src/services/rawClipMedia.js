@@ -37,6 +37,10 @@ const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const clips = require('./rawClipsService');
 const { openSource } = require('./rawClipSource');
 const { KeyNoRoomError, friendlyKeyError } = require('./rawClipErrors');
+// The stored-URL readers, moved verbatim into a module that reads no
+// configuration and imports nothing. They are re-exported below under their
+// existing names, so this module's callers are unchanged.
+const { bucketFromStoredUrl, keyFromStoredUrl } = require('./assetReference');
 
 const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
 const FFPROBE = process.env.FFPROBE_PATH || 'ffprobe';
@@ -126,39 +130,6 @@ function unapprovedBucket() {
 }
 
 /**
- * The bucket named inside a stored asset URL, or null when the string is not
- * one this reader recognises.
- *
- * It recognises exactly what publicUrl writes, and nothing else: an https
- * URL whose host is `<bucket>.s3.amazonaws.com` or
- * `<bucket>.s3.<region>.amazonaws.com`, with no port, no userinfo, and no
- * query or fragment. Path-style URLs (`s3.<region>.amazonaws.com/<bucket>/`),
- * CloudFront hosts and anything else are not recognised -- not because they
- * could not be parsed, but because a stored value this reader does not
- * already write is a value nobody has checked.
- *
- * A stored URL carrying a query string is refused rather than read: the
- * footage contract stores unsigned URLs, so a signature in a row would mean
- * a credential had been persisted, and reading it as data would hide that.
- *
- * This answers what the host says. It does not say the bucket may be signed
- * for; bucketForStoredUrl does.
- */
-const S3_VIRTUAL_HOST = /^([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])\.s3(?:\.([a-z0-9-]{1,32}))?\.amazonaws\.com$/;
-
-function bucketFromStoredUrl(stored) {
-  if (typeof stored !== 'string' || stored === '') return null;
-  let parsed;
-  try { parsed = new URL(stored); } catch { return null; }
-  if (parsed.protocol !== 'https:') return null;
-  if (parsed.username || parsed.password) return null;
-  if (parsed.port) return null;
-  if (parsed.search || parsed.hash) return null;
-  const match = S3_VIRTUAL_HOST.exec(parsed.hostname);
-  return match ? match[1] : null;
-}
-
-/**
  * The bucket to sign one stored object against, or null to sign nothing.
  *
  * - A recognised URL naming an approved bucket: that bucket, so a clip
@@ -179,26 +150,6 @@ function bucketForStoredUrl(stored) {
   const named = bucketFromStoredUrl(stored);
   if (named === null) return null;
   return isApprovedBucket(named) ? named : null;
-}
-
-/**
- * The object key a stored asset URL names, or null when the string is not one
- * this reader recognises.
- *
- * publicUrl writes the key into the path verbatim, so the path IS the key. The
- * URL parser percent-encodes some characters as it parses, so the path is
- * decoded back before it is returned; a malformed escape is refused rather
- * than guessed at. Only a URL bucketFromStoredUrl already recognises is read,
- * so the host has been checked before the path is.
- *
- * This answers what the URL says. It does not say the key is the row's own:
- * the caller compares it with the key it holds (rawClipsService.playable).
- */
-function keyFromStoredUrl(stored) {
-  if (bucketFromStoredUrl(stored) === null) return null;
-  let parsed;
-  try { parsed = new URL(stored); } catch { return null; }
-  try { return decodeURIComponent(parsed.pathname.replace(/^\//, '')); } catch { return null; }
 }
 
 async function tmpPath(name) {

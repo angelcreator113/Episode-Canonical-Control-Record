@@ -17,6 +17,14 @@ const { runImageCall, isBudgetError } = require('./imageCostService');
 // (scriptVoiceClipsService, episodeReadFields), so this is the established
 // idiom and not a new permission framework.
 const { userInGroup } = require('../middleware/auth');
+// The stored-reference rules, moved out of this file unchanged so a reader
+// that only classifies a reference does not have to load this service. This
+// module reads no configuration: the bucket below is passed in explicitly.
+const {
+  DOWNLOAD_REFUSALS,
+  downloadRefusal,
+  resolveVariantReference,
+} = require('./assetReference');
 
 // Configure AWS SDK v3 with credential chain
 let s3Client = null;
@@ -58,42 +66,6 @@ const BUCKET_NAME =
 /** The variants this service will resolve. There is no default. */
 const DOWNLOAD_VARIANTS = Object.freeze(['raw', 'processed']);
 
-/** Stable refusal codes. The names match rawClipsService's MEDIA_REFUSALS
- *  vocabulary where they mean the same thing, so one reference problem has
- *  one name across the app. */
-const DOWNLOAD_REFUSALS = Object.freeze({
-  NOT_AUTHORIZED: 'DOWNLOAD_NOT_AUTHORIZED',
-  UNKNOWN_VARIANT: 'DOWNLOAD_VARIANT_NOT_SUPPORTED',
-  ASSET_NOT_FOUND: 'ASSET_NOT_FOUND',
-  REFERENCE_MISSING: 'REFERENCE_MISSING',
-  NOT_RECOGNISED: 'REFERENCE_NOT_RECOGNISED',
-  MISMATCH: 'REFERENCE_MISMATCH',
-});
-
-/** What each refusal is allowed to say out loud. No code below ever puts a
- *  storage key, a stored URL, a signed link or a file name in a message. */
-const REFUSAL_MESSAGES = Object.freeze({
-  [DOWNLOAD_REFUSALS.NOT_AUTHORIZED]: 'Forbidden',
-  [DOWNLOAD_REFUSALS.UNKNOWN_VARIANT]: 'Invalid download type',
-  [DOWNLOAD_REFUSALS.ASSET_NOT_FOUND]: 'Asset not found',
-  [DOWNLOAD_REFUSALS.REFERENCE_MISSING]: 'That download is not available',
-  [DOWNLOAD_REFUSALS.NOT_RECOGNISED]: 'That download is not available',
-  [DOWNLOAD_REFUSALS.MISMATCH]: 'That download is not available',
-});
-
-const REFUSAL_STATUS = Object.freeze({
-  [DOWNLOAD_REFUSALS.NOT_AUTHORIZED]: 403,
-  [DOWNLOAD_REFUSALS.UNKNOWN_VARIANT]: 400,
-  [DOWNLOAD_REFUSALS.ASSET_NOT_FOUND]: 404,
-  // The asset is there; this variant of it cannot be addressed. That is a
-  // missing sub-resource, not a server fault, and answering 404 keeps the
-  // response from saying which of the three reference faults it was. The code
-  // says that, to an administrator, and the log says it to the box.
-  [DOWNLOAD_REFUSALS.REFERENCE_MISSING]: 404,
-  [DOWNLOAD_REFUSALS.NOT_RECOGNISED]: 404,
-  [DOWNLOAD_REFUSALS.MISMATCH]: 404,
-});
-
 /**
  * The only error classes the download path will name in a log line. An
  * exception's own message is never logged: an SDK error carries the request it
@@ -112,158 +84,6 @@ const DOWNLOAD_ERROR_CLASSES = Object.freeze([
 function classifyDownloadError(error) {
   const name = error && error.name;
   return typeof name === 'string' && DOWNLOAD_ERROR_CLASSES.includes(name) ? name : 'UnknownError';
-}
-
-/**
- * A refusal the route can answer verbatim: a status, a stable code and a
- * sentence that holds nothing private. Tagged rather than classed, the way
- * rawClipMedia.unapprovedBucket already tags its own.
- */
-function downloadRefusal(code) {
-  const err = new Error(REFUSAL_MESSAGES[code]);
-  err.downloadRefusal = true;
-  err.code = code;
-  err.status = REFUSAL_STATUS[code];
-  err.publicMessage = REFUSAL_MESSAGES[code];
-  return err;
-}
-
-/** Which columns hold one variant's stored key and stored URL. */
-const VARIANT_COLUMNS = Object.freeze({
-  raw: Object.freeze({ key: 's3_key_raw', url: 's3_url_raw' }),
-  processed: Object.freeze({ key: 's3_key_processed', url: 's3_url_processed' }),
-});
-
-/**
- * What one variant's stored reference names: { bucket, key }, or a refusal.
- *
- * This is the ONE reference parser in this service. Both variants go through
- * it, and the original's identity below is established with it too, so there
- * is no second copy of these rules anywhere.
- *
- * The rules, in order:
- *
- *  1. With both a key and a URL, they must agree exactly: the URL must be one
- *     the app itself writes, its decoded key must equal the stored key, and
- *     its host must name the very bucket this service signs against. Any
- *     disagreement is a refusal, not a choice between them.
- *  2. With only a URL, the key is reconstructed only when that URL validates
- *     unambiguously by the same rules. The former `split('.com/')[1]` is gone:
- *     it read the segment between the first and second `.com/`, so a path
- *     containing `.com/` yielded a silently truncated key, and it never
- *     checked that the host named this bucket at all.
- *  3. With neither, there is nothing to name.
- *
- * The parsing itself is rawClipMedia's — two pure functions, imported, never
- * reimplemented. The bucket answered is always BUCKET_NAME: a URL naming a
- * different bucket is refused, never followed, so this function selects no
- * bucket and consolidates no signer.
- */
-function variantReference(asset, variant) {
-  // Required lazily: these are pure parsers, and the module that owns them
-  // also owns the clip pipeline. Reading them must not pull that in at load.
-  const { keyFromStoredUrl, bucketFromStoredUrl } = require('./rawClipMedia');
-
-  const columns = VARIANT_COLUMNS[variant];
-  const storedKey = asset[columns.key];
-  const storedUrl = asset[columns.url];
-
-  const hasKey = typeof storedKey === 'string' && storedKey !== '';
-  const hasUrl = typeof storedUrl === 'string' && storedUrl !== '';
-
-  if (!hasKey && !hasUrl) throw downloadRefusal(DOWNLOAD_REFUSALS.REFERENCE_MISSING);
-
-  let fromUrl = null;
-  if (hasUrl) {
-    fromUrl = keyFromStoredUrl(storedUrl);
-    if (fromUrl === null) throw downloadRefusal(DOWNLOAD_REFUSALS.NOT_RECOGNISED);
-    if (bucketFromStoredUrl(storedUrl) !== BUCKET_NAME) {
-      throw downloadRefusal(DOWNLOAD_REFUSALS.MISMATCH);
-    }
-  }
-
-  // Rule 1.
-  if (hasKey && hasUrl && fromUrl !== storedKey) {
-    throw downloadRefusal(DOWNLOAD_REFUSALS.MISMATCH);
-  }
-
-  return { bucket: BUCKET_NAME, key: hasKey ? storedKey : fromUrl };
-}
-
-/** No original is recorded at all, so no original identity exists to separate
- *  a derivative from. A processed download is refused. */
-const NO_ORIGINAL = Symbol('no original');
-/** An original IS recorded, but what it names cannot be established. */
-const ORIGINAL_UNESTABLISHED = Symbol('original unestablished');
-
-/**
- * What the ORIGINAL source names, for the sole purpose of telling a derivative
- * apart from it. Nothing here is signed, and nothing here is returned to a
- * caller: it is read so that a processed download can be refused when it would
- * deliver the original.
- *
- * Three answers:
- *
- *  - NO_ORIGINAL: neither s3_key_raw nor s3_url_raw holds anything, so the row
- *    records no original at all. Separation is not established by absence:
- *    there is no distinct original identity to tell the derivative apart from,
- *    so a processed download is refused (Evoni, 2026-12-18 — establishing
- *    distinct original and processed identities is mandatory).
- *  - ORIGINAL_UNESTABLISHED: an original IS recorded, but its key and URL
- *    disagree, its URL is not one this reader recognises, or its URL names
- *    another bucket. What the original is cannot be said, so whether the
- *    derivative is the same object cannot be said either, and the processed
- *    download is refused rather than guessed at.
- *  - { bucket, key }: the original, established through the same parser the
- *    requested variant went through.
- */
-function originalReference(asset) {
-  const hasKey = typeof asset.s3_key_raw === 'string' && asset.s3_key_raw !== '';
-  const hasUrl = typeof asset.s3_url_raw === 'string' && asset.s3_url_raw !== '';
-  if (!hasKey && !hasUrl) return NO_ORIGINAL;
-  try {
-    return variantReference(asset, 'raw');
-  } catch (error) {
-    if (error && error.downloadRefusal) return ORIGINAL_UNESTABLISHED;
-    throw error;
-  }
-}
-
-/**
- * The object key to sign for one variant, or a refusal.
- *
- * A processed request additionally has to clear the source-separation rule: a
- * reader of a published derivative must never be handed the original. The
- * requested reference and the original are each resolved through
- * variantReference, and the processed download is refused when
- *
- *  - they name the same bucket and the same key, however each was recorded —
- *    two keys, two URLs, or one of each, so a historical row that carries only
- *    a raw URL is compared on what that URL names and not skipped;
- *  - the original is recorded but cannot be established, so separation cannot
- *    be shown; or
- *  - no original is recorded at all, so there is no distinct original identity
- *    to separate the derivative from.
- *
- * In other words a processed download is served only when BOTH identities are
- * established and they differ. Absence, ambiguity and sameness are all
- * refusals, with the one code REFERENCE_MISMATCH.
- */
-function resolveVariantReference(asset, variant) {
-  const wanted = variantReference(asset, variant);
-  if (variant !== 'processed') return wanted.key;
-
-  const original = originalReference(asset);
-  // No original identity at all, or one that cannot be established: either way
-  // the derivative cannot be shown to be a distinct object, so it is refused.
-  if (original === NO_ORIGINAL || original === ORIGINAL_UNESTABLISHED) {
-    throw downloadRefusal(DOWNLOAD_REFUSALS.MISMATCH);
-  }
-  // Both identities are established. They must differ.
-  if (original.bucket === wanted.bucket && original.key === wanted.key) {
-    throw downloadRefusal(DOWNLOAD_REFUSALS.MISMATCH);
-  }
-  return wanted.key;
 }
 
 /**
@@ -1612,7 +1432,7 @@ class AssetService {
     if (!asset) throw downloadRefusal(DOWNLOAD_REFUSALS.ASSET_NOT_FOUND);
 
     // 4. The storage reference for THIS variant, validated, or a refusal.
-    const s3Key = resolveVariantReference(asset, type);
+    const s3Key = resolveVariantReference(asset, type, BUCKET_NAME);
 
     // 5. Sign. The bucket is BUCKET_NAME, exactly as it has always been.
     //    Nothing below logs the key, the stored URL or the signed link: a

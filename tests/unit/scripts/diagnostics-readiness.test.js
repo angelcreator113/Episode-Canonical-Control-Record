@@ -1779,18 +1779,20 @@ const GEN = 'generation worker process startup environment';
 const VOICE = 'voice worker process startup environment';
 
 describe('Diagnostic A - which storage resolver source is deployed', () => {
-  test('the registered table holds four source identities and three policies', () => {
+  test('the registered table holds five source identities and three policies', () => {
     const entries = Object.entries(R.STORAGE_IDENTITIES);
-    expect(entries).toHaveLength(4);
-    // MEASURED, and the point of the table: the asset catalog's two revisions
-    // are two SOURCE identities carrying ONE policy. Source-file identity and
-    // policy identity are not the same thing.
-    expect(CATALOG_IDS).toHaveLength(2);
+    expect(entries).toHaveLength(5);
+    // MEASURED, and the point of the table: the asset catalog's three revisions
+    // are three SOURCE identities carrying ONE policy. Source-file identity and
+    // policy identity are not the same thing. The count grows when an
+    // authorized phase changes a recognized file; the POLICY count does not,
+    // and a new policy name here would be a different kind of change.
+    expect(CATALOG_IDS).toHaveLength(3);
     expect(storageDigests(SPATHS.shared, 'pre-legacy')).toHaveLength(1);
     expect(storageDigests(SPATHS.shared, 'legacy-capable')).toHaveLength(1);
     const policies = new Set(entries.map(([, v]) => v.policy));
     expect([...policies].sort()).toEqual(['asset catalog', 'legacy-capable', 'pre-legacy']);
-    expect(new Set(entries.map(([k]) => k)).size).toBe(4);
+    expect(new Set(entries.map(([k]) => k)).size).toBe(5);
     for (const [digest] of entries) expect(digest).toMatch(/^[0-9a-f]{64}$/);
   });
 
@@ -2620,11 +2622,122 @@ describe('Diagnostic A - offline drift against the real application source', () 
     expect(catalog).not.toContain('S3_PRIMARY_BUCKET');
   });
 
-  test('neither resolver is changed by this phase', () => {
-    // Diagnostic A is observational: the application remains the authority.
-    const diff = spawnSync('git', ['diff', '--name-only', 'origin/main', '--',
-      'src/services/assetBucket.js', 'src/services/AssetService.js'], { cwd: ROOT, encoding: 'utf8' });
-    if (diff.status === 0) expect(diff.stdout.trim()).toBe('');
+  // -------------------------------------------------------------------------
+  // The checks below replace an earlier assertion that neither resolver file
+  // had changed since origin/main. That was true of the phase that introduced
+  // Diagnostic A, but it was never a durable invariant: a later authorized
+  // phase extracted the stored-reference validators out of AssetService.js, so
+  // the file legitimately changes while the SELECTION policy this diagnostic
+  // reports does not. A git-diff emptiness check cannot tell those apart, and
+  // would have to be re-satisfied by every future edit to either file.
+  //
+  // What actually matters is kept, and checked against source instead: the real
+  // files are recognized by the real recognizer, their selection expressions are
+  // unchanged, the catalog still selects from its own two variables alone, the
+  // extracted module holds no selection authority, an UNREGISTERED edit is still
+  // refused, and the historical identities still resolve.
+  // -------------------------------------------------------------------------
+
+  test('this checkout\u2019s real resolvers are recognized by the real recognizer', () => {
+    // A + C, through recognizeStoragePolicy itself rather than the table alone.
+    const real = Object.freeze({
+      [SPATHS.shared]: sha256(readReal('src/services/assetBucket.js')),
+      [SPATHS.catalog]: sha256(readReal('src/services/AssetService.js')),
+    });
+    const got = recognizeStorage(real);
+    expect(got.shared).toBe('recognized, legacy-capable');
+    expect(got.catalog).toBe('recognized');
+    expect(got.catalogRecognized).toBe(true);
+    expect(got.scope).toBe('both resolvers recognized');
+    // C, stated as identity: the shared resolver is at its registered digest.
+    expect(sha256(readReal('src/services/assetBucket.js'))).toBe(SHARED_NEW);
+  });
+
+  test('the catalog\u2019s bucket-selection expression is byte-for-byte the approved policy', () => {
+    // B. Not "a familiar expression appears somewhere": the exact declaration.
+    const src = readReal('src/services/AssetService.js');
+    const m = /const BUCKET_NAME =\s*([^;]+);/.exec(src);
+    expect(m).not.toBeNull();
+    const expr = m[1].replace(/\s+/g, ' ').trim();
+    expect(expr).toBe(
+      "process.env.AWS_S3_BUCKET || process.env.S3_ASSET_BUCKET || 'episode-metadata-assets-dev'",
+    );
+    // And exactly one such declaration, so a second selector cannot hide below.
+    expect(src.match(/const BUCKET_NAME =/g)).toHaveLength(1);
+  });
+
+  test('the catalog still selects from its own two variables and nothing shared', () => {
+    // D. The disagreement finding, re-derived, now also covering the legacy
+    // configuration and the shared approved-bucket set.
+    const src = readReal('src/services/AssetService.js');
+    const expr = /const BUCKET_NAME =\s*([^;]+);/.exec(src)[1];
+    for (const name of ['S3_PRIMARY_BUCKET', 'S3_LEGACY_ASSET_BUCKETS']) {
+      expect(expr).not.toContain(name);
+      expect(src).not.toContain(name);
+    }
+    // It reaches the shared resolver for nothing at all, approval included.
+    expect(src).not.toMatch(/require\((?:'|")[^'"]*assetBucket(?:'|")\)/);
+    for (const sym of ['APPROVED_BUCKETS', 'isApprovedBucket', 'requireAssetBucket']) {
+      expect(src).not.toContain(sym);
+    }
+  });
+
+  test('the extracted reference validator holds no configuration-selection authority', () => {
+    // E. assetReference.js now carries reference CLASSIFICATION. If selection
+    // ever moved there too, Diagnostic A would be reading the wrong file, so
+    // this is asserted rather than assumed - and it is why STORAGE_SOURCES is
+    // deliberately NOT extended to include it.
+    const ref = readReal('src/services/assetReference.js');
+    const code = ref.split('\n').filter((l) => !/^\s*(\*|\/\*|\/\/)/.test(l)).join('\n');
+    expect(code).not.toContain('process.env');
+    expect(code).not.toContain('BUCKET_NAME');
+    for (const sym of ['APPROVED_BUCKETS', 'isApprovedBucket', 'requireAssetBucket',
+      'AWS_S3_BUCKET', 'S3_ASSET_BUCKET', 'S3_PRIMARY_BUCKET']) {
+      expect(code).not.toContain(sym);
+    }
+    expect(R.STORAGE_SOURCES).toEqual([
+      'src/services/assetBucket.js', 'src/services/AssetService.js',
+    ]);
+    expect(R.STORAGE_SOURCES).not.toContain('src/services/assetReference.js');
+    expect(Object.values(R.STORAGE_IDENTITIES).map((v) => v.source))
+      .not.toContain('src/services/assetReference.js');
+  });
+
+  test('an unregistered edit to a recognized resolver is still unsupported', () => {
+    // F. Registering the extraction must not have made recognition permissive.
+    const edited = sha256(`${readReal('src/services/AssetService.js')}\n// unregistered\n`);
+    expect(Object.prototype.hasOwnProperty.call(R.STORAGE_IDENTITIES, edited)).toBe(false);
+    const got = recognizeStorage(Object.freeze({
+      [SPATHS.shared]: SHARED_NEW, [SPATHS.catalog]: edited,
+    }));
+    expect(got.catalog).toBe('unsupported');
+    expect(got.catalogRecognized).toBe(false);
+    expect(got.scope).toBe('one resolver recognized');
+  });
+
+  test('every historical identity stays recognized alongside the new one', () => {
+    // G. Adding a digest must not displace one. All three catalog revisions
+    // and both shared revisions still resolve to their recorded policies.
+    expect(CATALOG_IDS).toHaveLength(3);
+    expect(CATALOG_IDS).toContain(sha256(readReal('src/services/AssetService.js')));
+    expect(new Set(CATALOG_IDS).size).toBe(3);
+    for (const id of CATALOG_IDS) {
+      expect(R.STORAGE_IDENTITIES[id]).toEqual({
+        source: 'src/services/AssetService.js', policy: 'asset catalog',
+      });
+      const got = recognizeStorage(Object.freeze({
+        [SPATHS.shared]: SHARED_NEW, [SPATHS.catalog]: id,
+      }));
+      expect(got.catalog).toBe('recognized');
+    }
+    // The revision last measured as deployed still reads as it did.
+    const hist = recognizeStorage(HISTORICAL);
+    expect(hist.shared).toBe('recognized, pre-legacy');
+    expect(hist.catalog).toBe('recognized');
+    // And the shared table is untouched: exactly its two revisions.
+    expect(storageDigests(SPATHS.shared, 'pre-legacy')).toEqual([SHARED_PRE]);
+    expect(storageDigests(SPATHS.shared, 'legacy-capable')).toEqual([SHARED_NEW]);
+    expect(Object.keys(R.STORAGE_IDENTITIES)).toHaveLength(5);
   });
 });
 

@@ -758,11 +758,11 @@ const COMBINED_SOURCE_LIMITS = Object.freeze({
 /**
  * sha256(file bytes) -> { source, policy }.
  *
- * FOUR source identities, THREE policies. The asset catalog's two recognized
- * revisions carry the SAME resolution semantics, so both map to one policy:
- * recognized source from different revisions is not a policy conflict when the
- * measured semantics are identical. Source-file identity and policy identity
- * are deliberately separate here.
+ * FIVE source identities, THREE policies. The asset catalog's three recognized
+ * revisions carry the SAME resolution semantics, so all three map to one
+ * policy: recognized source from different revisions is not a policy conflict
+ * when the measured semantics are identical. Source-file identity and policy
+ * identity are deliberately separate here.
  *
  *   assetBucket.js
  *     pre-legacy       b12526fe8 (26 lines) - the revision last measured as
@@ -771,8 +771,13 @@ const COMBINED_SOURCE_LIMITS = Object.freeze({
  *     legacy-capable   4d300ccd8 (58 lines) - the candidate. Same precedence;
  *                      adds legacy configuration and bucket approval.
  *   AssetService.js
- *     asset catalog    b12526fe8 (1,482 lines) and 4d300ccd8 (1,717 lines).
- *                      The files differ; the bucket expression does not.
+ *     asset catalog    b12526fe8 (1,482 lines), 4d300ccd8 (1,717 lines) and the
+ *                      reference-validator extraction (1,537 lines), which moved
+ *                      stored-reference classification out to assetReference.js.
+ *                      The files differ; the bucket expression does not. The
+ *                      extraction moved no selection logic, so assetReference.js
+ *                      is deliberately NOT in STORAGE_SOURCES: this diagnostic
+ *                      recognizes bucket SELECTION, and selection stayed here.
  *
  * An identity absent from here is "unsupported", never "absent" and never a
  * guessed policy.
@@ -785,6 +790,8 @@ const STORAGE_IDENTITIES = Object.freeze({
   '2f5fee9ccaf79c0015ee827ff01ac42731290d462a93e60532bacbbe14bd42a7':
     Object.freeze({ source: 'src/services/AssetService.js', policy: 'asset catalog' }),
   'ff8f79775cae077eed8bdde237c7864b1b891662f2e97acd8002df775cf28b8c':
+    Object.freeze({ source: 'src/services/AssetService.js', policy: 'asset catalog' }),
+  'd65685f6d0dbd7b50140d6ebaa78a4dcedeb92f892588e1ff59a5ee54d228b74':
     Object.freeze({ source: 'src/services/AssetService.js', policy: 'asset catalog' }),
 });
 
