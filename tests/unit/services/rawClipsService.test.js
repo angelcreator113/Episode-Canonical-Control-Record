@@ -4,6 +4,7 @@
  * arguments, ffprobe reading). No database: sequelize.query is mocked.
  */
 
+const crypto = require('crypto');
 const clips = require('../../../src/services/rawClipsService');
 // A1.3-0 (C1): the attach reads the upload's own row first (none here), then
 // the episode's deleted_at (live here), then inserts.
@@ -450,9 +451,78 @@ describe('green removal safety, pure pieces (P0, 2026-10-30)', () => {
   test('cutoutKeyFor: a new file per run, under the clip, never the old fixed cutout.webm', () => {
     const at = new Date('2026-10-30T12:34:56.789Z');
     expect(clips.cutoutKeyFor('episodes/e/raw-clips/c', at, 'ab12')).toBe('episodes/e/raw-clips/c/cutout-20261030T123456789Z-ab12.webm');
-    const keys = new Set(Array.from({ length: 50 }, () => clips.cutoutKeyFor('p', at)));
-    expect(keys.size).toBe(50); // the same millisecond still gives different files
-    expect([...keys].every((k) => /^p\/cutout-20261030T123456789Z-[0-9a-z]{1,4}\.webm$/.test(k))).toBe(true);
+  });
+
+  // The suffix used to be four base-36 characters from Math.random, and the
+  // test for it drew 50 keys and asked for 50 distinct ones: about one run in
+  // 1,372 saw a duplicate, and one did on main (run 51087230487). The draws
+  // below are controlled instead, so what is asserted is the mechanism and the
+  // whole key, not the luck of a sample.
+  describe('cutoutKeyFor: the run identifier', () => {
+    const at = new Date('2026-10-30T12:34:56.789Z');
+    const STAMP = '20261030T123456789Z';
+    const U1 = '11111111-2222-4333-8444-555555555555';
+    const U2 = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    let uuid;
+
+    beforeEach(() => { uuid = jest.spyOn(crypto, 'randomUUID'); });
+    afterEach(() => { uuid.mockRestore(); });
+
+    test('with no suffix given, the key carries the complete UUID the generator returned', () => {
+      uuid.mockReturnValue(U1);
+      const key = clips.cutoutKeyFor('episodes/e/raw-clips/c', at);
+      expect(key).toBe(`episodes/e/raw-clips/c/cutout-${STAMP}-${U1}.webm`);
+      expect(uuid).toHaveBeenCalledTimes(1);
+      // The whole identifier, not a slice of it.
+      expect(key).toContain(U1);
+      expect(key.split(`cutout-${STAMP}-`)[1]).toBe(`${U1}.webm`);
+    });
+
+    test('one generated key, one call to the generator', () => {
+      uuid.mockReturnValueOnce(U1).mockReturnValueOnce(U2);
+      clips.cutoutKeyFor('p', at);
+      clips.cutoutKeyFor('p', at);
+      expect(uuid).toHaveBeenCalledTimes(2);
+    });
+
+    test('two different identifiers, same prefix and millisecond, give two different whole keys', () => {
+      uuid.mockReturnValueOnce(U1).mockReturnValueOnce(U2);
+      const a = clips.cutoutKeyFor('p', at);
+      const b = clips.cutoutKeyFor('p', at);
+      expect(a).toBe(`p/cutout-${STAMP}-${U1}.webm`);
+      expect(b).toBe(`p/cutout-${STAMP}-${U2}.webm`);
+      expect(a).not.toBe(b);
+    });
+
+    test('a suffix given by the caller is used as it is, and the generator is never asked', () => {
+      expect(clips.cutoutKeyFor('p', at, 'ab12')).toBe(`p/cutout-${STAMP}-ab12.webm`);
+      expect(uuid).not.toHaveBeenCalled();
+    });
+
+    test('the key is prefix, cutout-, the millisecond stamp, the identifier and .webm', () => {
+      uuid.mockReturnValue(U1);
+      const key = clips.cutoutKeyFor('episodes/ep1/raw-clips/c1', at);
+      expect(key.startsWith('episodes/ep1/raw-clips/c1/cutout-')).toBe(true);
+      expect(key.endsWith('.webm')).toBe(true);
+      expect(key).toMatch(/^episodes\/ep1\/raw-clips\/c1\/cutout-\d{8}T\d{9}Z-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.webm$/);
+      expect(key).toBe(`episodes/ep1/raw-clips/c1/cutout-${STAMP}-${U1}.webm`);
+    });
+
+    test('the same inputs give the same key: the function mints a name, it does not detect a duplicate', () => {
+      // Deliberate: distinct controlled identifiers above are evidence that two
+      // runs are named apart, not that a collision is impossible. Nothing here
+      // checks the destination, and no conditional write guards it.
+      expect(clips.cutoutKeyFor('p', at, U1)).toBe(clips.cutoutKeyFor('p', at, U1));
+      expect(uuid).not.toHaveBeenCalled();
+    });
+
+    test('a key stored with the earlier short suffix is still read as it is', () => {
+      const stored = `p/cutout-${STAMP}-ab12.webm`;
+      // Nothing parses the suffix: the stored key round-trips through the
+      // explicit argument unchanged, so old rows need no migration.
+      expect(clips.cutoutKeyFor('p', at, 'ab12')).toBe(stored);
+      expect(stored.endsWith('.webm')).toBe(true);
+    });
   });
 
   test('netInputArgs: reconnect and a read timeout for a link, nothing for a file; used by the key and the frame sample', () => {

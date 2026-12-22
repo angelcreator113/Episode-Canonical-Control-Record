@@ -92,6 +92,7 @@ const MEDIA_REFUSALS = Object.freeze({
   FAILED: 'LINK_NOT_SIGNED',
 });
 
+const crypto = require('crypto');
 const { NO_BUCKET_MESSAGE } = require('./assetBucket');
 // The one recognised "this server cannot serve media at all" failure, by its
 // exact shape, as voiceStudioService and episodeEditService already read it.
@@ -1017,11 +1018,20 @@ function keyRoomNeeded(durationSeconds) {
 }
 
 /**
- * The S3 key of one green-removal run's cut-out. Each run writes its own
- * file, so a run that fails, or a re-key, never replaces a cut-out that
- * worked; the clip points at the new one only once it is stored.
+ * The S3 key of one green-removal run's cut-out. Each run mints its own key,
+ * so an ordinary run does not write over a cut-out that worked; the clip
+ * points at the new one only once it is stored, and the store retry reuses
+ * that one run's key on purpose.
+ *
+ * The suffix is a complete UUID v4 (122 random bits), which makes two runs
+ * of the same clip in the same millisecond colliding vanishingly unlikely.
+ * It is not a proof of uniqueness, and it is not an overwrite guard: the
+ * upload is an ordinary PutObject with no conditional write, so if two runs
+ * ever did mint the same key, the second would replace the first's object
+ * (or add a version where the bucket is versioned). Earlier keys carry a
+ * short base-36 suffix and are still read as they are.
  */
-function cutoutKeyFor(prefix, now = new Date(), rand = Math.random().toString(36).slice(2, 6)) {
+function cutoutKeyFor(prefix, now = new Date(), rand = crypto.randomUUID()) {
   const stamp = now.toISOString().replace(/[-:.]/g, '');
   return `${prefix}/cutout-${stamp}-${rand}.webm`;
 }
