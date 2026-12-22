@@ -109,8 +109,11 @@ describe('BrainUpdate', () => {
   test('a page with two sources names each button', async () => {
     vi.mocked(api.post).mockResolvedValue({ data: { data: UP_TO_DATE } });
     render(<><BrainUpdate source="cultural_calendar" name="Calendar" data={DATA} /><BrainUpdate source="cultural_memory" name="Memory" data={DATA} /></>);
+    // Each card previews on its own: two independent requests, two independent
+    // state commits. Awaiting one says nothing about the other, so both are
+    // awaited rather than reading the second the moment the first settles.
     await waitFor(() => expect(screen.getByTestId('brain-update-button-calendar').textContent).toBe('🧠 Calendar: Brain Up to Date ✓'));
-    expect(screen.getByTestId('brain-update-button-memory').textContent).toBe('🧠 Memory: Brain Up to Date ✓');
+    await waitFor(() => expect(screen.getByTestId('brain-update-button-memory').textContent).toBe('🧠 Memory: Brain Up to Date ✓'));
     expect(api.post).toHaveBeenCalledWith('/api/v1/franchise-brain/sync/cultural_memory/preview', { page_data: DATA });
   });
 
