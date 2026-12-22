@@ -513,3 +513,63 @@ describe('#4034 PR 2a: nothing leaks and nothing is mutated', () => {
     expect(errors).not.toHaveBeenCalled();
   });
 });
+
+// ── D7-2: per-field refusal behaviour survives the parser extraction ────────
+describe('the clip path still decides per field, through the moved parsers', () => {
+  test('each field is judged on its own, and nothing is substituted', async () => {
+    const { clips } = load();
+    const out = await clips.playable(row({
+      url_raw: publicUrl(CURRENT, RAW_KEY),                 // agrees
+      url_cutout: publicUrl(UNAPPROVED, CUT_KEY),           // bucket not approved
+      thumbnail_url: 'https://cdn.example.com/t.jpg',       // not recognised
+    }));
+    expect(out.url_raw).toContain('signed');
+    expect(out.url_cutout).toBeNull();
+    expect(out.thumbnail_url).toBeNull();
+    expect(out.cutout_unavailable).toBe('BUCKET_NOT_APPROVED');
+    expect(out.thumbnail_unavailable).toBe('REFERENCE_NOT_RECOGNISED');
+    // The raw link was not reused for either failed field.
+    expect(out.url_cutout).not.toBe(out.url_raw);
+    expect(out.thumbnail_url).not.toBe(out.url_raw);
+  });
+
+  test('a key/URL disagreement is still a mismatch on that field alone', async () => {
+    const { clips } = load();
+    const out = await clips.playable(row({ url_cutout: publicUrl(CURRENT, THUMB_KEY) }));
+    expect(out.cutout_unavailable).toBe('REFERENCE_MISMATCH');
+    expect(out.url_cutout).toBeNull();
+    expect(out.url_raw).toContain('signed');
+  });
+
+  test('legacy buckets are still found where they are', async () => {
+    const { clips } = load();
+    calls.length = 0;
+    const out = await clips.playable(row({ url_raw: publicUrl(HISTORICAL, RAW_KEY) }));
+    expect(out.url_raw).toContain('signed');
+    expect(calls.map((c) => c.bucket)).toContain(HISTORICAL);
+  });
+
+  test('a key with no URL still takes the configured-bucket fallback', async () => {
+    const { clips } = load();
+    calls.length = 0;
+    const out = await clips.playable(row({ url_raw: null }));
+    expect(out.url_raw).toContain('signed');
+    expect(calls[0].bucket).toBe(CURRENT);
+  });
+
+  test('no stored key leaves the row\u2019s own null, not a refusal', async () => {
+    const { clips } = load();
+    const out = await clips.playable(row({ s3_key_cutout: null, url_cutout: null }));
+    expect(out.url_cutout).toBeNull();
+    expect(out.cutout_unavailable).toBeUndefined();
+  });
+
+  test('stored keys are still stripped from everything returned', async () => {
+    const { clips } = load();
+    const out = await clips.playable(row());
+    for (const col of ['s3_key_raw', 's3_key_cutout', 'thumbnail_key']) {
+      expect(out).not.toHaveProperty(col);
+    }
+    expect(out.cutout_stored).toBe(true);
+  });
+});

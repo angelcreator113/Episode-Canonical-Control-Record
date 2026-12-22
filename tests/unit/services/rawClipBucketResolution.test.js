@@ -307,3 +307,71 @@ describe('nothing stored is changed, and nothing sensitive is written out', () =
     expect(media.publicUrl(KEY)).not.toMatch(/X-Amz-/);
   });
 });
+
+// ── D7-2: the parsers moved out of this module, and its surface did not ────
+describe('the stored-URL readers still arrive through this module', () => {
+  test('both parsers are still exported, and still work, under every env', () => {
+    const signedShape = `https://${CURRENT}.s3.amazonaws.com/${KEY}` + '?X-Amz-Signature=x';
+    for (const env of [
+      { AWS_S3_BUCKET: CURRENT, S3_LEGACY_ASSET_BUCKETS: HISTORICAL },
+      { AWS_S3_BUCKET: CURRENT },
+      {},
+    ]) {
+      const { media } = load(env);
+      expect(typeof media.bucketFromStoredUrl).toBe('function');
+      expect(typeof media.keyFromStoredUrl).toBe('function');
+      expect(typeof media.bucketForStoredUrl).toBe('function');
+      // Parsing does not depend on configuration, and never did.
+      expect(media.bucketFromStoredUrl(`https://${HISTORICAL}.s3.amazonaws.com/${KEY}`)).toBe(HISTORICAL);
+      expect(media.keyFromStoredUrl(`https://${HISTORICAL}.s3.amazonaws.com/${KEY}`)).toBe(KEY);
+      expect(media.bucketFromStoredUrl('https://cdn.example.com/x')).toBeNull();
+      expect(media.keyFromStoredUrl('https://cdn.example.com/x')).toBeNull();
+      // A stored value carrying a signature is still refused, not read.
+      expect(media.bucketFromStoredUrl(signedShape)).toBeNull();
+    }
+  });
+
+  test('they are the very functions the extracted module defines, not copies', () => {
+    // Both must be taken from the SAME module registry: load() isolates, so
+    // comparing across isolations compares two instances of the same source.
+    let media; let ref;
+    jest.isolateModules(() => {
+      media = require('../../../src/services/rawClipMedia');
+      ref = require('../../../src/services/assetReference');
+    });
+    expect(media.bucketFromStoredUrl).toBe(ref.bucketFromStoredUrl);
+    expect(media.keyFromStoredUrl).toBe(ref.keyFromStoredUrl);
+  });
+
+  test('this module holds no second copy of the host pattern or the parsers', () => {
+    const src = require('fs').readFileSync(
+      require('path').join(__dirname, '../../../src/services/rawClipMedia.js'), 'utf8');
+    const code = src.split('\n').filter((l) => !/^\s*(\*|\/\*|\/\/)/.test(l)).join('\n');
+    expect(code).not.toMatch(/S3_VIRTUAL_HOST\s*=/);
+    expect(code).not.toMatch(/function bucketFromStoredUrl/);
+    expect(code).not.toMatch(/function keyFromStoredUrl/);
+    // bucketForStoredUrl stays here: it is the one that asks about approval.
+    expect(code).toMatch(/function bucketForStoredUrl/);
+  });
+
+  test('approval and legacy behaviour are unchanged, and still answered here', () => {
+    const { media } = load({ AWS_S3_BUCKET: CURRENT, S3_LEGACY_ASSET_BUCKETS: HISTORICAL });
+    expect(media.bucketForStoredUrl(`https://${CURRENT}.s3.amazonaws.com/${KEY}`)).toBe(CURRENT);
+    expect(media.bucketForStoredUrl(`https://${HISTORICAL}.s3.amazonaws.com/${KEY}`)).toBe(HISTORICAL);
+    expect(media.bucketForStoredUrl(`https://${UNAPPROVED}.s3.amazonaws.com/${KEY}`)).toBeNull();
+    expect(media.bucketForStoredUrl('https://cdn.example.com/x')).toBeNull();
+    expect(media.bucketForStoredUrl(null)).toBe(CURRENT);
+    expect(media.bucketForStoredUrl('')).toBe(CURRENT);
+  });
+
+  test('the signing-time approval check is still in place', async () => {
+    const { media, bucket } = load({ AWS_S3_BUCKET: CURRENT, S3_LEGACY_ASSET_BUCKETS: HISTORICAL });
+    calls.length = 0;
+    // signedUrl throws synchronously, before any promise exists, exactly as the
+    // suite above already pins it.
+    expect(() => media.signedUrl(KEY, 60, UNAPPROVED)).toThrow(bucket.UNAPPROVED_BUCKET_MESSAGE);
+    expect(calls).toHaveLength(0);
+    await expect(media.signedUrl(KEY, 60, HISTORICAL)).resolves.toContain('signed.example');
+    expect(calls.pop()).toMatchObject({ bucket: HISTORICAL, key: KEY, expiresIn: 60 });
+  });
+});

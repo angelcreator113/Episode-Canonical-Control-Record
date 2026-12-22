@@ -424,14 +424,19 @@ describe('the original is established however it was recorded', () => {
   });
 
   test('the service refuses absence as well as ambiguity and sameness', () => {
-    const SRC = require('fs').readFileSync(
-      require('path').join(__dirname, '../../../src/services/AssetService.js'), 'utf8'
-    );
+    // resolveVariantReference moved to assetReference.js, unchanged. The rule
+    // is asserted where the code now is, and AssetService is asserted to hold
+    // no second copy of it.
+    const read = (rel) => require('fs').readFileSync(
+      require('path').join(__dirname, '../../../src/services', rel), 'utf8');
+    const REF = read('assetReference.js');
+    const at = REF.indexOf('function resolveVariantReference');
+    expect(at).toBeGreaterThan(0);
+    const body = REF.slice(at, REF.indexOf('\n}', at));
     // NO_ORIGINAL is refused in resolveVariantReference, not passed over.
-    const at = SRC.indexOf('function resolveVariantReference');
-    const body = SRC.slice(at, SRC.indexOf('\n}', at));
     expect(body).toMatch(/original === NO_ORIGINAL \|\| original === ORIGINAL_UNESTABLISHED/);
     expect(body).not.toMatch(/original !== NO_ORIGINAL/);
+    expect(read('AssetService.js')).not.toMatch(/function resolveVariantReference/);
   });
 
   // A raw request is unaffected by any of the above: the original IS what it
@@ -446,14 +451,20 @@ describe('the original is established however it was recorded', () => {
   });
 
   test('the original is resolved by the one parser, not a second copy of it', () => {
-    const SRC = require('fs').readFileSync(
-      require('path').join(__dirname, '../../../src/services/AssetService.js'), 'utf8'
-    );
-    // rawClipMedia's parsers are imported exactly once, and originalReference
-    // goes through variantReference rather than reading the columns itself.
-    expect((SRC.match(/keyFromStoredUrl/g) || []).length).toBe(2); // the import, then its one use
-    expect((SRC.match(/bucketFromStoredUrl/g) || []).length).toBe(2);
-    expect(SRC).toMatch(/function originalReference\(asset\) \{[\s\S]{0,400}?variantReference\(asset, 'raw'\)/);
+    const read = (rel) => require('fs').readFileSync(
+      require('path').join(__dirname, '../../../src/services', rel), 'utf8');
+    const REF = read('assetReference.js');
+    const code = REF.split('\n').filter((l) => !/^\s*(\*|\/\*|\/\/)/.test(l)).join('\n');
+    // The parsers are DEFINED here now, each exactly once, and used once by
+    // variantReference; the export list names each once more.
+    expect((code.match(/function keyFromStoredUrl/g) || []).length).toBe(1);
+    expect((code.match(/function bucketFromStoredUrl/g) || []).length).toBe(1);
+    // originalReference still goes through variantReference, not the columns.
+    expect(REF).toMatch(/function originalReference\(asset, bucket\) \{[\s\S]{0,400}?variantReference\(asset, 'raw', bucket\)/);
+    // And AssetService holds no copy of any of it.
+    const SRC = read('AssetService.js');
+    expect(SRC).not.toMatch(/function (variantReference|originalReference|keyFromStoredUrl|bucketFromStoredUrl)/);
+    expect(SRC).not.toMatch(/S3_VIRTUAL_HOST/);
   });
 });
 
@@ -645,14 +656,25 @@ describe('storage references are validated, never guessed at', () => {
   // behind different routes, and this emergency correction deliberately leaves
   // it alone. It is tracked with the rest of the remaining asset work.
   const downloadChain = () => {
-    const SRC = require('fs').readFileSync(
-      require('path').join(__dirname, '../../../src/services/AssetService.js'), 'utf8'
-    );
-    const from = SRC.indexOf('function resolveVariantReference');
-    const to = SRC.indexOf('_formatAssetForFrontend');
+    const read = (rel) => require('fs').readFileSync(
+      require('path').join(__dirname, '../../../src/services', rel), 'utf8');
+    // The chain is now two files: the moved reference rules, plus the part of
+    // AssetService that still presigns. Both halves are checked, so moving the
+    // code cannot move a fallback out of this test's reach.
+    const REF = read('assetReference.js');
+    const SRC = read('AssetService.js');
+    const from = REF.indexOf('function variantReference');
     expect(from).toBeGreaterThan(0);
-    expect(to).toBeGreaterThan(from);
-    return SRC.slice(from, to);
+    const at = SRC.indexOf('async generateDownloadUrl');
+    // _formatAssetForFrontend is CALLED several times earlier in the file, so
+    // the method's own declaration is the boundary, taken after generateDownloadUrl.
+    const to = SRC.indexOf('_formatAssetForFrontend(asset) {', at);
+    expect(at).toBeGreaterThan(0);
+    expect(to).toBeGreaterThan(at);
+    // Comments are stripped: this test is about code, and the moved doc comment
+    // names the removed `split('.com/')` in prose precisely to record its removal.
+    const strip = (t) => t.split('\n').filter((l) => !/^\s*(\*|\/\*|\/\/)/.test(l)).join('\n');
+    return strip(REF.slice(from)) + '\n' + strip(SRC.slice(at, to));
   };
 
   test("the download chain no longer splits a stored URL on '.com/'", () => {
@@ -1047,5 +1069,94 @@ describe('no external network call was made by this suite', () => {
     for (const key of Object.keys(before.hooks)) {
       expect(now[key]).toEqual(before.hooks[key]);
     }
+  });
+});
+
+// ───────────────────────────────────────────────────────────────────────────
+// 7. The extracted reference module, as this service actually calls it
+//    (D7-2: the move is behaviour-preserving only if the real call site still
+//    supplies the same bucket, the same variant, in the same order, and still
+//    signs nothing on a refusal.)
+// ───────────────────────────────────────────────────────────────────────────
+
+describe('the service calls the extracted reference rules correctly', () => {
+  const readSvc = () => require('fs').readFileSync(
+    require('path').join(__dirname, '../../../src/services/AssetService.js'), 'utf8');
+
+  test('it passes its own selected bucket explicitly, not a literal or a re-read', () => {
+    const SRC = readSvc();
+    expect(SRC).toMatch(/resolveVariantReference\(asset, type, BUCKET_NAME\)/);
+    // One call site, and the bucket it passes is this service's own constant.
+    expect((SRC.match(/resolveVariantReference\(/g) || []).length).toBe(1);
+    expect(SRC).toMatch(/const BUCKET_NAME =\s*\n?\s*process\.env\.AWS_S3_BUCKET \|\| process\.env\.S3_ASSET_BUCKET \|\| 'episode-metadata-assets-dev'/);
+    // It does not reach for the shared resolver's approved set.
+    expect(SRC).not.toMatch(/assetBucket|APPROVED_BUCKETS|isApprovedBucket|S3_PRIMARY_BUCKET|S3_LEGACY/);
+  });
+
+  test('it passes the requested variant through, and nothing else', () => {
+    const SRC = readSvc();
+    const at = SRC.indexOf('async generateDownloadUrl');
+    const body = SRC.slice(at, SRC.indexOf('_formatAssetForFrontend(asset) {', at));
+    expect(body).toMatch(/resolveVariantReference\(asset, type, BUCKET_NAME\)/);
+    expect(body).not.toMatch(/resolveVariantReference\(asset, '(raw|processed)'/);
+  });
+
+  test('authorization still comes before retrieval, resolution and signing', () => {
+    const SRC = readSvc();
+    const at = SRC.indexOf('async generateDownloadUrl');
+    const body = SRC.slice(at, SRC.indexOf('_formatAssetForFrontend(asset) {', at));
+    const order = [
+      body.indexOf("userInGroup(actor, 'admin')"),
+      body.indexOf('DOWNLOAD_VARIANTS.includes(type)'),
+      body.indexOf('Asset.findByPk(assetId)'),
+      body.indexOf('resolveVariantReference('),
+      body.indexOf('getSignedUrl('),
+    ];
+    for (const i of order) expect(i).toBeGreaterThan(-1);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+  });
+
+  test('the signed command and its expiry are unchanged', () => {
+    const SRC = readSvc();
+    expect(SRC).toMatch(/Bucket: BUCKET_NAME,\n\s*Key: s3Key,/);
+    expect(SRC).toMatch(/ResponseContentDisposition: `attachment; filename="\$\{asset\.file_name \|\| asset\.name\}"`/);
+    expect(SRC).toMatch(/expiresIn: 3600, \/\/ 1 hour/);
+  });
+
+  test('a refused reference signs nothing, for every refusal the module can raise', async () => {
+    const rows = [
+      ['nothing stored', {}],
+      ['an unrecognised URL', { s3_url_raw: 'https://cdn.example.com/x.mp4' }],
+      ['a URL naming another bucket', { s3_url_raw: url(OTHER_BUCKET, RAW_KEY) }],
+      ['a key and URL that disagree', { s3_key_raw: RAW_KEY, s3_url_raw: url(BUCKET, PROCESSED_KEY) }],
+    ];
+    for (const [, stored] of rows) {
+      mockSign.mockClear();
+      mockFindByPk.mockClear();
+      mockFindByPk.mockResolvedValue(row(stored));
+      const res = await get('raw', 'admin');
+      expect(res.status).toBe(404);
+      expect(mockSign).not.toHaveBeenCalled();
+      const seen = JSON.stringify(res.body);
+      for (const secret of [RAW_KEY, PROCESSED_KEY, SECRET_SIGNED, SECRET_FILE, OTHER_BUCKET]) {
+        expect(seen).not.toContain(secret);
+      }
+    }
+  });
+
+  test('a processed request with no original signs nothing', async () => {
+    mockSign.mockClear();
+    mockFindByPk.mockResolvedValue(row({ s3_key_processed: PROCESSED_KEY }));
+    const res = await get('processed', 'admin');
+    expect(res.status).toBe(404);
+    expect(res.body.code).toBe('REFERENCE_MISMATCH');
+    expect(mockSign).not.toHaveBeenCalled();
+  });
+
+  test('the extracted module is the only reference authority the service loads', () => {
+    const SRC = readSvc();
+    expect((SRC.match(/require\('\.\/assetReference'\)/g) || []).length).toBe(1);
+    // The old lazy require of the clip pipeline is gone from this service.
+    expect(SRC).not.toMatch(/require\('\.\/rawClipMedia'\)/);
   });
 });
