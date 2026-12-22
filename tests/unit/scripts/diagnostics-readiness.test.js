@@ -1630,6 +1630,1004 @@ describe('Diagnostic C - the real read is bounded, and application source never 
   });
 });
 
+/**
+ * src/services/assetBucket.js at b12526fe8586c3cb6b75dad9de7aacca133a0803,
+ * the revision last measured as deployed, embedded byte-exactly so the drift
+ * test below does not depend on git history being present in the checkout
+ * (CI clones shallow). Its sha256 is the registered 'pre-legacy' identity.
+ */
+const HISTORICAL_ASSET_BUCKET = [
+  "/**",
+  " * The S3 bucket the episode uploads use: character poses, raw clips, the",
+  " * YouTube Thumbnail Studio's saved thumbnails and the scene library.",
+  " *",
+  " * AWS_S3_BUCKET first, so a server that sets it keeps writing where it did;",
+  " * then S3_PRIMARY_BUCKET, the one .env.example and docs/ENV_VARIABLES.md name",
+  " * and the rest of the app reads; then S3_ASSET_BUCKET. There is no made-up",
+  " * default: these used to fall back to 'primepisodes-assets', a bucket that",
+  " * does not exist, so on a server that sets only S3_PRIMARY_BUCKET every",
+  " * upload failed with \"The specified bucket does not exist\" (Evoni,",
+  " * 2026-10-20).",
+  " */",
+  "",
+  "const ASSET_BUCKET = process.env.AWS_S3_BUCKET || process.env.S3_PRIMARY_BUCKET || process.env.S3_ASSET_BUCKET || null;",
+  "",
+  "const NO_BUCKET_MESSAGE = 'No S3 bucket is set on the server (S3_PRIMARY_BUCKET)';",
+  "",
+  "/** The bucket, or a 503 error that says which setting is missing. */",
+  "function requireAssetBucket() {",
+  "  if (ASSET_BUCKET) return ASSET_BUCKET;",
+  "  const err = new Error(NO_BUCKET_MESSAGE);",
+  "  err.status = 503;",
+  "  throw err;",
+  "}",
+  "",
+  "module.exports = { ASSET_BUCKET, NO_BUCKET_MESSAGE, requireAssetBucket };",
+  "",
+].join('\n');
+
+// ---------------------------------------------------------------------------
+// Diagnostic A - effective storage configuration
+//
+// Scope, held down by these tests: TWO resolvers, assetBucket.js and
+// AssetService.js. Nothing here establishes that the tree's other storage
+// consumers agree, and nothing here is a second storage authority.
+//
+// Four things these tests exist to hold down, beyond the two the file already
+// holds down:
+//
+//   SOURCE IDENTITY IS NOT POLICY IDENTITY. The asset catalog's two recognized
+//   revisions carry the same resolution semantics. Pairing one of them with
+//   either shared-resolver revision is a revision difference, never a policy
+//   conflict - and a partial observation is never dressed up as an established
+//   revision.
+//
+//   THE DIMENSIONS ARE INDEPENDENT. Equality, configuration presence, default
+//   selection and source recognition answer different questions. A true answer
+//   to one must never conceal a false answer to another.
+//
+//   SELECTION IS THE APPLICATION'S, NOT THE DIAGNOSTIC'S. No trim, no
+//   lowercase, no validation: whitespace is truthy in the application and
+//   truthy here.
+//
+//   NOTHING SENSITIVE IS RETAINED. Not in the rendered report and not in the
+//   returned facts, and no hash stands in for a withheld value.
+// ---------------------------------------------------------------------------
+
+const SPATHS = Object.freeze({
+  shared: `${SRC}/assetBucket.js`,
+  catalog: `${SRC}/AssetService.js`,
+});
+
+/** The registered digest for one (file, policy) pair, read from the table. */
+function storageDigests(source, policy) {
+  return Object.entries(R.STORAGE_IDENTITIES)
+    .filter(([, v]) => v.source === source && v.policy === policy)
+    .map(([k]) => k);
+}
+const SHARED_PRE = storageDigests(SPATHS.shared, 'pre-legacy')[0];
+const SHARED_NEW = storageDigests(SPATHS.shared, 'legacy-capable')[0];
+const CATALOG_IDS = storageDigests(SPATHS.catalog, 'asset catalog');
+
+/** policyIo's shape, anchored to STORAGE_SOURCES so the two files get distinct inodes. */
+function storageIo(script, over = {}) {
+  const openedWith = [];
+  const statted = [];
+  const idsSeen = new Map();
+  const base = io({
+    rootId: () => ({ dev: 1, ino: 9 }),
+    statAt: (appDir, rel) => {
+      statted.push(rel);
+      const id = idsSeen.get(rel);
+      if (!id) return fail('ENOENT');
+      return { kind: 'file', id };
+    },
+    openReadAt: (appDir, rel, maxBytes) => {
+      openedWith.push({ path: `${appDir}/${rel}`, maxBytes });
+      const entry = Object.prototype.hasOwnProperty.call(script, rel) ? script[rel] : 'absent';
+      if (entry === 'absent') return fail('ENOENT');
+      if (entry instanceof Error) throw entry;
+      if (entry && typeof entry === 'object' && entry.kind) return entry;
+      const buf = Buffer.from(String(entry));
+      const id = {
+        dev: 1,
+        ino: 2000 + R.STORAGE_SOURCES.indexOf(rel),
+        size: buf.length,
+        mtimeMs: 1700000000000,
+      };
+      idsSeen.set(rel, id);
+      return { kind: 'file', bytes: buf, id };
+    },
+    hash: (buf) => {
+      const text = buf.toString();
+      if (/^[0-9a-f]{64}$/.test(text)) return text;
+      return require('crypto').createHash('sha256').update(buf).digest('hex');
+    },
+    ...over,
+  });
+  base.openedWith = openedWith;
+  base.statted = statted;
+  base.idsSeen = idsSeen;
+  return base;
+}
+
+const recognizeStorage = (script, over) => R.recognizeStoragePolicy(APP, storageIo(script, over));
+
+/** The candidate checkout, as a script for storageIo. */
+const CANDIDATE = Object.freeze({ [SPATHS.shared]: SHARED_NEW, [SPATHS.catalog]: CATALOG_IDS[1] });
+/** The revision last measured as deployed. */
+const HISTORICAL = Object.freeze({ [SPATHS.shared]: SHARED_PRE, [SPATHS.catalog]: CATALOG_IDS[0] });
+
+/** Renders the storage section for one set of process environments. */
+function storageLines({ policy = CANDIDATE, api = {}, worker = null, voice = null, over, facts = {} } = {}) {
+  const sp = recognizeStorage(policy, over);
+  return R.renderStorage({
+    storagePolicy: sp,
+    apiEnv: api,
+    workerEnv: worker,
+    voiceWorkerEnv: voice,
+    ...facts,
+  });
+}
+const lineValue = (lines, label) => {
+  const hit = lines.find((l) => l.startsWith(`  ${label}: `));
+  return hit === undefined ? undefined : hit.slice(`  ${label}: `.length);
+};
+const classifyEnvValueOf = (e, n) => R.classifyEnvValue(e, n);
+const API = 'API process startup environment';
+const GEN = 'generation worker process startup environment';
+const VOICE = 'voice worker process startup environment';
+
+describe('Diagnostic A - which storage resolver source is deployed', () => {
+  test('the registered table holds four source identities and three policies', () => {
+    const entries = Object.entries(R.STORAGE_IDENTITIES);
+    expect(entries).toHaveLength(4);
+    // MEASURED, and the point of the table: the asset catalog's two revisions
+    // are two SOURCE identities carrying ONE policy. Source-file identity and
+    // policy identity are not the same thing.
+    expect(CATALOG_IDS).toHaveLength(2);
+    expect(storageDigests(SPATHS.shared, 'pre-legacy')).toHaveLength(1);
+    expect(storageDigests(SPATHS.shared, 'legacy-capable')).toHaveLength(1);
+    const policies = new Set(entries.map(([, v]) => v.policy));
+    expect([...policies].sort()).toEqual(['asset catalog', 'legacy-capable', 'pre-legacy']);
+    expect(new Set(entries.map(([k]) => k)).size).toBe(4);
+    for (const [digest] of entries) expect(digest).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  test('the candidate checkout is recognized as legacy-capable, with the catalog recognized', () => {
+    const got = recognizeStorage(CANDIDATE);
+    expect(got.shared).toBe('recognized, legacy-capable');
+    expect(got.catalog).toBe('recognized');
+    expect(got.scope).toBe('both resolvers recognized');
+    expect(got.sharedPolicy).toBe('legacy-capable');
+    expect(got.catalogRecognized).toBe(true);
+  });
+
+  test('the revision last measured as deployed is recognized as pre-legacy', () => {
+    const got = recognizeStorage(HISTORICAL);
+    expect(got.shared).toBe('recognized, pre-legacy');
+    expect(got.catalog).toBe('recognized');
+    expect(got.scope).toBe('both resolvers recognized');
+    expect(got.sharedPolicy).toBe('pre-legacy');
+  });
+
+  test.each([
+    ['candidate shared with historical catalog', SHARED_NEW, CATALOG_IDS[0], 'recognized, legacy-capable'],
+    ['historical shared with candidate catalog', SHARED_PRE, CATALOG_IDS[1], 'recognized, pre-legacy'],
+  ])('a mixed REVISION pair is not a policy conflict: %s', (_name, shared, catalog, expected) => {
+    // The semantics of the catalog are identical across its two revisions, so
+    // this is a revision difference. A single claimed-policy set would have
+    // called it "mixed"; this one must not.
+    const got = recognizeStorage({ [SPATHS.shared]: shared, [SPATHS.catalog]: catalog });
+    expect(got.shared).toBe(expected);
+    expect(got.catalog).toBe('recognized');
+    expect(got.scope).toBe('both resolvers recognized');
+  });
+
+  test('an unrecognized source is unsupported, never absent and never a guessed policy', () => {
+    const got = recognizeStorage({
+      [SPATHS.shared]: 'some other revision entirely',
+      [SPATHS.catalog]: CATALOG_IDS[0],
+    });
+    expect(got.shared).toBe('unsupported');
+    expect(got.sharedPolicy).toBeNull();
+    expect(got.scope).toBe('one resolver recognized');
+    expect(got.shared).not.toBe('absent');
+  });
+
+  test('an unreadable source is unknown, never absent', () => {
+    const eacces = () => Object.assign(new Error('EACCES'), { code: 'EACCES' });
+    const got = recognizeStorage({ [SPATHS.shared]: eacces(), [SPATHS.catalog]: eacces() });
+    expect(got.shared).toBe('unknown');
+    expect(got.catalog).toBe('unknown');
+    expect(got.scope).toBe('unknown');
+    expect(got.shared).not.toBe('absent');
+    expect(got.catalog).not.toBe('absent');
+  });
+
+  test('a definitely absent source is absent, and that is distinct from unknown', () => {
+    const got = recognizeStorage({});
+    expect(got.shared).toBe('absent');
+    expect(got.catalog).toBe('absent');
+    expect(got.scope).toBe('no resolver recognized');
+    expect(got.sharedPolicy).toBeNull();
+    expect(got.catalogRecognized).toBe(false);
+  });
+
+  test('one recognized resolver never reads as an established revision', () => {
+    const only = recognizeStorage({ [SPATHS.shared]: SHARED_NEW });
+    expect(only.shared).toBe('recognized, legacy-capable');
+    expect(only.catalog).toBe('absent');
+    expect(only.scope).toBe('one resolver recognized');
+    expect(only.scope).not.toBe('both resolvers recognized');
+  });
+
+  test('recognized bytes under the other file\u2019s name is unsupported, not a policy', () => {
+    const got = recognizeStorage({
+      [SPATHS.shared]: CATALOG_IDS[0],
+      [SPATHS.catalog]: SHARED_NEW,
+    });
+    expect(got.shared).toBe('unsupported');
+    expect(got.catalog).toBe('unsupported');
+    expect(got.sharedPolicy).toBeNull();
+    expect(got.scope).toBe('no resolver recognized');
+  });
+
+  test('a source identity that changed during the observation degrades the WHOLE observation', () => {
+    const got = recognizeStorage(CANDIDATE, {
+      statAt: () => ({ kind: 'file', id: { dev: 1, ino: 99999, size: 1, mtimeMs: 1 } }),
+    });
+    expect(got.scope).toBe('inconsistent during observation');
+    expect(got.shared).toBe('unknown');
+    expect(got.catalog).toBe('unknown');
+    expect(got.sharedPolicy).toBeNull();
+  });
+
+  test('an application root replaced mid-observation degrades the whole observation', () => {
+    let n = 0;
+    const got = recognizeStorage(CANDIDATE, {
+      rootId: () => { n += 1; return { dev: 1, ino: n === 1 ? 9 : 10 }; },
+    });
+    expect(got.scope).toBe('inconsistent during observation');
+    expect(got.shared).toBe('unknown');
+  });
+
+  test('a root identity that cannot be taken at all degrades the observation', () => {
+    const got = recognizeStorage(CANDIDATE, { rootId: () => fail('EACCES') });
+    expect(got.scope).toBe('inconsistent during observation');
+  });
+
+  test('the consistency pass re-checks identity WITHOUT reading bytes again', () => {
+    const scripted = storageIo(CANDIDATE);
+    const got = R.recognizeStoragePolicy(APP, scripted);
+    expect(got.scope).toBe('both resolvers recognized');
+    // Two reads, and a stat for each file that was read.
+    expect(scripted.openedWith).toHaveLength(2);
+    expect(scripted.statted.sort()).toEqual([...R.STORAGE_SOURCES].sort());
+    expect(got.reads).toBe(2);
+  });
+
+  test('an io with no hash cannot recognize anything, and says unknown', () => {
+    const noHash = storageIo(CANDIDATE);
+    delete noHash.hash;
+    const got = R.recognizeStoragePolicy(APP, noHash);
+    expect(got).toEqual({
+      shared: 'unknown',
+      catalog: 'unknown',
+      scope: 'unknown',
+      sharedPolicy: null,
+      catalogRecognized: false,
+      bytes: 0,
+      reads: 0,
+    });
+  });
+
+  test('a hash that throws leaves the file unsupported, never recognized', () => {
+    const got = recognizeStorage(CANDIDATE, { hash: () => { throw new Error('no'); } });
+    expect(got.shared).toBe('unsupported');
+    expect(got.catalog).toBe('unsupported');
+  });
+
+  test('unsupported and unknown remain distinct verdicts', () => {
+    const unsupported = recognizeStorage({ [SPATHS.shared]: 'x', [SPATHS.catalog]: 'y' });
+    const unknown = recognizeStorage(
+      { [SPATHS.shared]: { kind: 'oversize' }, [SPATHS.catalog]: { kind: 'oversize' } },
+    );
+    expect(unsupported.shared).toBe('unsupported');
+    expect(unknown.shared).toBe('unknown');
+    expect(unsupported.shared).not.toBe(unknown.shared);
+  });
+
+  test('a file past the per-file ceiling is unknown, and the aggregate budget is honoured', () => {
+    const scripted = storageIo(CANDIDATE);
+    R.recognizeStoragePolicy(APP, scripted);
+    for (const { maxBytes } of scripted.openedWith) {
+      expect(maxBytes).toBeLessThanOrEqual(R.STORAGE_LIMITS.perFileBytes);
+      expect(maxBytes).toBeLessThanOrEqual(R.STORAGE_LIMITS.aggregateBytes);
+    }
+    const tiny = R.recognizeStoragePolicy(APP, storageIo(CANDIDATE), { perFileBytes: 0, aggregateBytes: 0 });
+    expect(tiny.shared).toBe('unknown');
+    expect(tiny.catalog).toBe('unknown');
+    expect(tiny.reads).toBe(0);
+  });
+});
+
+describe('Diagnostic A - the recognized resolvers\u2019 exact selection semantics', () => {
+  const shared = R.STORAGE_POLICY['legacy-capable'];
+  const catalog = R.STORAGE_POLICY['asset catalog'];
+
+  test('the declared precedence chains are the application\u2019s own, in order', () => {
+    expect(shared.sharedOrder).toEqual(['AWS_S3_BUCKET', 'S3_PRIMARY_BUCKET', 'S3_ASSET_BUCKET']);
+    expect(R.STORAGE_POLICY['pre-legacy'].sharedOrder).toEqual(shared.sharedOrder);
+    expect(shared.sharedDefault).toBeNull();
+    expect(catalog.catalogOrder).toEqual(['AWS_S3_BUCKET', 'S3_ASSET_BUCKET']);
+    expect(typeof catalog.catalogDefault).toBe('string');
+    expect(catalog.catalogDefault).not.toBe('');
+    // The catalog does NOT read S3_PRIMARY_BUCKET. That is the discrepancy.
+    expect(catalog.catalogOrder).not.toContain('S3_PRIMARY_BUCKET');
+  });
+
+  test.each([
+    ['AWS_S3_BUCKET wins over both', { AWS_S3_BUCKET: 'a', S3_PRIMARY_BUCKET: 'b', S3_ASSET_BUCKET: 'c' }, 'a'],
+    ['S3_PRIMARY_BUCKET is second', { S3_PRIMARY_BUCKET: 'b', S3_ASSET_BUCKET: 'c' }, 'b'],
+    ['S3_ASSET_BUCKET is last', { S3_ASSET_BUCKET: 'c' }, 'c'],
+    ['an empty first value falls through exactly as an unset one does', { AWS_S3_BUCKET: '', S3_PRIMARY_BUCKET: 'b' }, 'b'],
+    ['nothing configured selects nothing', {}, null],
+  ])('the shared resolver: %s', (_n, env, expected) => {
+    const got = R.selectBucket(shared.sharedOrder, env, shared.sharedDefault);
+    expect(got.value).toBe(expected);
+    expect(got.from).toBe(expected === null ? null : 'variable');
+  });
+
+  test.each([
+    ['AWS_S3_BUCKET wins', { AWS_S3_BUCKET: 'a', S3_ASSET_BUCKET: 'c' }, 'a', 'variable'],
+    ['S3_ASSET_BUCKET is second', { S3_ASSET_BUCKET: 'c' }, 'c', 'variable'],
+    ['S3_PRIMARY_BUCKET is ignored entirely', { S3_PRIMARY_BUCKET: 'b' }, null, 'default'],
+    ['nothing configured reaches the built-in default', {}, null, 'default'],
+  ])('the asset catalog: %s', (_n, env, expectedVariable, from) => {
+    const got = R.selectBucket(catalog.catalogOrder, env, catalog.catalogDefault);
+    expect(got.from).toBe(from);
+    if (from === 'variable') expect(got.value).toBe(expectedVariable);
+    else expect(got.value).toBe(catalog.catalogDefault);
+  });
+
+  test('truthy whitespace is selected and never trimmed', () => {
+    const got = R.selectBucket(shared.sharedOrder, { AWS_S3_BUCKET: '  ' }, null);
+    expect(got.value).toBe('  ');
+    expect(got.from).toBe('variable');
+    // A value of " " and a value of "" are different in the application: one is
+    // truthy. The diagnostic must not normalize the difference away.
+    expect(R.selectBucket(shared.sharedOrder, { AWS_S3_BUCKET: '', S3_PRIMARY_BUCKET: 'b' }, null).value).toBe('b');
+  });
+
+  test('a selection is never lowercased, normalized or validated', () => {
+    expect(R.selectBucket(shared.sharedOrder, { AWS_S3_BUCKET: 'MiXeD-Case' }, null).value).toBe('MiXeD-Case');
+    // Not a valid S3 bucket name at all: a configured value is not proof of a
+    // valid bucket, and the diagnostic does not pretend to check.
+    expect(R.selectBucket(shared.sharedOrder, { AWS_S3_BUCKET: 'not a bucket!!' }, null).value).toBe('not a bucket!!');
+  });
+
+  test('a non-object environment selects nothing rather than falling to a default', () => {
+    for (const bad of [null, undefined, 'env', 7]) {
+      expect(R.selectBucket(catalog.catalogOrder, bad, catalog.catalogDefault))
+        .toEqual({ value: null, from: null });
+    }
+  });
+
+  test('an own-property check is used, so a prototype key is not a configured value', () => {
+    const env = Object.create({ AWS_S3_BUCKET: 'inherited' });
+    expect(R.selectBucket(shared.sharedOrder, env, null).value).toBeNull();
+  });
+
+  test('the comparison never emits an impossible both-unset outcome', () => {
+    expect(R.classifyStorageComparison({ value: null, from: null }, { value: null, from: null }))
+      .toBe('unknown');
+    // And the vocabulary itself has no such value.
+    const matcher = R.LABELS[`storage selection comparison (${API})`];
+    expect(matcher.test('both unset')).toBe(false);
+    expect(matcher.test('same selected value')).toBe(true);
+  });
+
+  test('a missing side of the comparison is unknown, never an equality claim', () => {
+    expect(R.classifyStorageComparison(null, { value: 'a', from: 'variable' })).toBe('unknown');
+    expect(R.classifyStorageComparison({ value: 'a', from: 'variable' }, null)).toBe('unknown');
+  });
+});
+
+describe('Diagnostic A - the output dimensions stay independent', () => {
+  test('S3_PRIMARY_BUCKET alone: the shared resolver selects it and the catalog takes its default', () => {
+    const lines = storageLines({ api: { S3_PRIMARY_BUCKET: 'alpha' } });
+    expect(lineValue(lines, `S3_PRIMARY_BUCKET (${API})`)).toBe('set');
+    expect(lineValue(lines, `AWS_S3_BUCKET (${API})`)).toBe('absent');
+    expect(lineValue(lines, `shared resolver selection (${API})`)).toBe('a configured value');
+    expect(lineValue(lines, `asset catalog selection (${API})`)).toBe('its built-in default');
+    expect(lineValue(lines, `asset catalog built-in default (${API})`)).toBe('would be selected');
+    expect(lineValue(lines, `storage selection comparison (${API})`)).toBe('different selected values');
+  });
+
+  test('equality NEVER conceals default selection', () => {
+    // The only way both land on the same value while the catalog uses its
+    // default: S3_PRIMARY_BUCKET set to exactly that default. Equality is true
+    // here, and the separate default line still says so.
+    const lines = storageLines({
+      api: { S3_PRIMARY_BUCKET: R.STORAGE_POLICY['asset catalog'].catalogDefault },
+    });
+    expect(lineValue(lines, `storage selection comparison (${API})`)).toBe('same selected value');
+    expect(lineValue(lines, `asset catalog built-in default (${API})`)).toBe('would be selected');
+    expect(lineValue(lines, `asset catalog selection (${API})`)).toBe('its built-in default');
+  });
+
+  test('a different-selection verdict NEVER conceals missing configuration', () => {
+    const lines = storageLines({ api: { S3_PRIMARY_BUCKET: 'alpha' } });
+    expect(lineValue(lines, `storage selection comparison (${API})`)).toBe('different selected values');
+    // Every variable the catalog reads is reported absent on its own line.
+    expect(lineValue(lines, `AWS_S3_BUCKET (${API})`)).toBe('absent');
+    expect(lineValue(lines, `S3_ASSET_BUCKET (${API})`)).toBe('absent');
+  });
+
+  test('nothing configured: no shared selection while the catalog still selects', () => {
+    const lines = storageLines({ api: {} });
+    expect(lineValue(lines, `shared resolver selection (${API})`)).toBe('no selection');
+    expect(lineValue(lines, `asset catalog selection (${API})`)).toBe('its built-in default');
+    expect(lineValue(lines, `storage selection comparison (${API})`))
+      .toBe('shared resolver has no selection while the catalog selects a value');
+  });
+
+  test('a shared value agreed by both: same selection, default not reached', () => {
+    const lines = storageLines({ api: { AWS_S3_BUCKET: 'alpha' } });
+    expect(lineValue(lines, `storage selection comparison (${API})`)).toBe('same selected value');
+    expect(lineValue(lines, `asset catalog built-in default (${API})`)).toBe('not reached');
+    expect(lineValue(lines, `asset catalog selection (${API})`)).toBe('a configured value');
+  });
+
+  test('conflicting variables with different values: both read AWS_S3_BUCKET first, so they agree', () => {
+    const lines = storageLines({ api: { AWS_S3_BUCKET: 'alpha', S3_PRIMARY_BUCKET: 'beta', S3_ASSET_BUCKET: 'gamma' } });
+    expect(lineValue(lines, `storage selection comparison (${API})`)).toBe('same selected value');
+    expect(lineValue(lines, `asset catalog built-in default (${API})`)).toBe('not reached');
+  });
+
+  test('conflicting variables that split the two resolvers', () => {
+    // S3_PRIMARY_BUCKET wins for the shared resolver; S3_ASSET_BUCKET for the
+    // catalog. Both are configured, and they disagree.
+    const lines = storageLines({ api: { S3_PRIMARY_BUCKET: 'alpha', S3_ASSET_BUCKET: 'gamma' } });
+    expect(lineValue(lines, `shared resolver selection (${API})`)).toBe('a configured value');
+    expect(lineValue(lines, `asset catalog selection (${API})`)).toBe('a configured value');
+    expect(lineValue(lines, `asset catalog built-in default (${API})`)).toBe('not reached');
+    expect(lineValue(lines, `storage selection comparison (${API})`)).toBe('different selected values');
+  });
+
+  test('an empty value is reported as empty, not absent, and still falls through', () => {
+    const lines = storageLines({ api: { AWS_S3_BUCKET: '', S3_PRIMARY_BUCKET: 'alpha' } });
+    expect(lineValue(lines, `AWS_S3_BUCKET (${API})`)).toBe('empty');
+    expect(lineValue(lines, `shared resolver selection (${API})`)).toBe('a configured value');
+    expect(lineValue(lines, `asset catalog selection (${API})`)).toBe('its built-in default');
+  });
+
+  test('an unrecognized source leaves every selection unknown, with presence still reported', () => {
+    const lines = storageLines({
+      policy: { [SPATHS.shared]: 'other', [SPATHS.catalog]: 'other too' },
+      api: { AWS_S3_BUCKET: 'alpha' },
+    });
+    expect(lineValue(lines, 'shared resolver source')).toBe('unsupported');
+    expect(lineValue(lines, `shared resolver selection (${API})`)).toBe('unknown');
+    expect(lineValue(lines, `asset catalog selection (${API})`)).toBe('unknown');
+    expect(lineValue(lines, `asset catalog built-in default (${API})`)).toBe('unknown');
+    expect(lineValue(lines, `storage selection comparison (${API})`)).toBe('unknown');
+    // Presence is an environment fact and does not depend on recognition.
+    expect(lineValue(lines, `AWS_S3_BUCKET (${API})`)).toBe('set');
+  });
+
+  test('one recognized resolver gives one selection and an unknown comparison', () => {
+    const lines = storageLines({
+      policy: { [SPATHS.shared]: SHARED_NEW },
+      api: { AWS_S3_BUCKET: 'alpha' },
+    });
+    expect(lineValue(lines, 'storage observation scope')).toBe('one resolver recognized');
+    expect(lineValue(lines, `shared resolver selection (${API})`)).toBe('a configured value');
+    expect(lineValue(lines, `asset catalog selection (${API})`)).toBe('unknown');
+    expect(lineValue(lines, `storage selection comparison (${API})`)).toBe('unknown');
+  });
+
+  test('every storage line is scoped, and the scope denies in-memory configuration', () => {
+    const lines = storageLines({ api: {} });
+    const scope = lineValue(lines, 'storage selection scope');
+    expect(scope).toBe(R.STORAGE_SELECTION_SCOPE);
+    expect(scope).toContain('startup environments');
+    expect(scope).toContain('not module-initialization or in-memory configuration');
+  });
+
+  test('the section is schema-clean in every configuration', () => {
+    const cases = [
+      { api: {} },
+      { api: { AWS_S3_BUCKET: 'a' } },
+      { api: { S3_PRIMARY_BUCKET: 'b', S3_LEGACY_ASSET_BUCKETS: 'old-one,older' } },
+      { api: {}, policy: HISTORICAL },
+      { api: {}, policy: {} },
+      { api: null },
+      { api: {}, worker: {}, voice: {} },
+    ];
+    for (const c of cases) expectSchemaClean(storageLines(c));
+  });
+});
+
+describe('Diagnostic A - legacy support is three separate facts', () => {
+  test('the pre-legacy revision has no parser, which is not a parser that found nothing', () => {
+    const lines = storageLines({ policy: HISTORICAL, api: { S3_LEGACY_ASSET_BUCKETS: 'old-one' } });
+    expect(lineValue(lines, 'legacy bucket support (recognized source)')).toBe('not supported by this revision');
+    expect(lineValue(lines, `legacy bucket entries (${API})`)).toBe('not applicable, this revision has no parser');
+    // The variable's presence is still reported: it is an environment fact.
+    expect(lineValue(lines, `S3_LEGACY_ASSET_BUCKETS (${API})`)).toBe('set');
+  });
+
+  test('the candidate revision supports legacy configuration', () => {
+    const lines = storageLines({ api: { S3_LEGACY_ASSET_BUCKETS: 'old-one,older' } });
+    expect(lineValue(lines, 'legacy bucket support (recognized source)')).toBe('supported');
+    expect(lineValue(lines, `legacy bucket entries (${API})`)).toBe('one or more parsed');
+  });
+
+  test('a set variable is NEVER equated with usable parsed entries', () => {
+    for (const raw of [' , , ', ',', '   ', ',,,']) {
+      const lines = storageLines({ api: { S3_LEGACY_ASSET_BUCKETS: raw } });
+      expect(lineValue(lines, `S3_LEGACY_ASSET_BUCKETS (${API})`)).toBe('set');
+      expect(lineValue(lines, `legacy bucket entries (${API})`)).toBe('none parsed');
+    }
+  });
+
+  test.each([
+    ['', 0], [' , , ', 0], [',', 0], ['one', 1], [' One , TWO ', 2],
+    ['one,,two', 2], ['one,one', 2], ['  spaced  ', 1],
+  ])('the parser\u2019s own semantics on %p', (raw, count) => {
+    expect(R.parseLegacyEntries(raw)).toBe(count);
+  });
+
+  test('the parser matches the recognized application source, trim and lower case included', () => {
+    // assetBucket.js: split(',').map(trim -> toLowerCase).filter(Boolean).
+    expect(R.parseLegacyEntries(' A , b ')).toBe(2);
+    expect(R.parseLegacyEntries(undefined)).toBe(0);
+    expect(R.parseLegacyEntries(null)).toBe(0);
+  });
+
+  test('an unset or empty legacy variable parses to nothing, and says so separately', () => {
+    const unset = storageLines({ api: {} });
+    expect(lineValue(unset, `S3_LEGACY_ASSET_BUCKETS (${API})`)).toBe('absent');
+    expect(lineValue(unset, `legacy bucket entries (${API})`)).toBe('none parsed');
+    const empty = storageLines({ api: { S3_LEGACY_ASSET_BUCKETS: '' } });
+    expect(lineValue(empty, `S3_LEGACY_ASSET_BUCKETS (${API})`)).toBe('empty');
+    expect(lineValue(empty, `legacy bucket entries (${API})`)).toBe('none parsed');
+  });
+
+  test('nothing in the vocabulary claims a parsed entry is a valid or approved bucket', () => {
+    const matcher = R.LABELS[`legacy bucket entries (${API})`];
+    for (const bad of ['valid', 'approved', 'one or more valid', 'exists']) {
+      expect(matcher.test(bad)).toBe(false);
+    }
+    expect(matcher.test('one or more parsed')).toBe(true);
+  });
+});
+
+describe('Diagnostic A - each process environment answers for itself', () => {
+  test('the API, generation worker and voice worker are reported independently', () => {
+    const lines = storageLines({
+      api: { AWS_S3_BUCKET: 'alpha' },
+      worker: { S3_PRIMARY_BUCKET: 'beta' },
+      voice: {},
+    });
+    expect(lineValue(lines, `AWS_S3_BUCKET (${API})`)).toBe('set');
+    expect(lineValue(lines, `AWS_S3_BUCKET (${GEN})`)).toBe('absent');
+    expect(lineValue(lines, `S3_PRIMARY_BUCKET (${GEN})`)).toBe('set');
+    expect(lineValue(lines, `AWS_S3_BUCKET (${VOICE})`)).toBe('absent');
+    expect(lineValue(lines, `S3_PRIMARY_BUCKET (${VOICE})`)).toBe('absent');
+    // And their comparisons differ, because their environments do.
+    expect(lineValue(lines, `storage selection comparison (${API})`)).toBe('same selected value');
+    expect(lineValue(lines, `storage selection comparison (${GEN})`)).toBe('different selected values');
+    expect(lineValue(lines, `storage selection comparison (${VOICE})`))
+      .toBe('shared resolver has no selection while the catalog selects a value');
+  });
+
+  test('an absent worker never receives a synthetic environment from anywhere', () => {
+    const lines = storageLines({ api: { AWS_S3_BUCKET: 'alpha', S3_PRIMARY_BUCKET: 'beta' } });
+    expect(lineValue(lines, 'generation worker storage environment'))
+      .toBe('not established (no generation worker process observed)');
+    expect(lineValue(lines, 'voice worker storage environment'))
+      .toBe('not established (no voice worker process observed)');
+    // Not one worker-scoped line exists to borrow the API's answer.
+    for (const scope of [GEN, VOICE]) {
+      expect(lines.some((l) => l.includes(`(${scope})`))).toBe(false);
+    }
+  });
+
+  test('a worker whose own environment could not be read says why, and is not absent', () => {
+    const lines = R.renderStorage({
+      storagePolicy: recognizeStorage(CANDIDATE),
+      apiEnv: {},
+      workerEnv: null,
+      workerEnvWhy: 'the process environment could not be read',
+      voiceWorkerEnv: null,
+      voiceWorkerEnvWhy: 'the process vanished during the read',
+    });
+    expect(lineValue(lines, 'generation worker storage environment'))
+      .toBe('not established (the process environment could not be read)');
+    expect(lineValue(lines, 'voice worker storage environment'))
+      .toBe('not established (the process vanished during the read)');
+    expectSchemaClean(lines);
+  });
+
+  test('an unreadable API environment is unknown on every line, never absent', () => {
+    const lines = storageLines({ api: null });
+    for (const v of ['AWS_S3_BUCKET', 'S3_PRIMARY_BUCKET', 'S3_ASSET_BUCKET', 'S3_LEGACY_ASSET_BUCKETS']) {
+      expect(lineValue(lines, `${v} (${API})`)).toBe('unknown');
+    }
+    expect(lineValue(lines, `shared resolver selection (${API})`)).toBe('unknown');
+    expect(lineValue(lines, `asset catalog selection (${API})`)).toBe('unknown');
+    expect(lineValue(lines, `storage selection comparison (${API})`)).toBe('unknown');
+    expect(lineValue(lines, `legacy bucket entries (${API})`)).toBe('unknown');
+  });
+
+  test('the diagnostic shell\u2019s own environment is never substituted for a process\u2019s', () => {
+    const shellLike = { AWS_S3_BUCKET: 'shell-value', S3_PRIMARY_BUCKET: 'shell-value' };
+    const lines = R.renderStorage({
+      storagePolicy: recognizeStorage(CANDIDATE),
+      apiEnv: null,
+      shellEnv: shellLike,
+      workerEnv: null,
+      voiceWorkerEnv: null,
+    });
+    expect(lineValue(lines, `AWS_S3_BUCKET (${API})`)).toBe('unknown');
+    expect(lines.join('\n')).not.toContain('shell-value');
+    // There is no diagnostic-shell label in the storage vocabulary at all.
+    expect(Object.keys(R.LABELS).filter((k) => /BUCKET \(diagnostic shell\)/.test(k))).toEqual([]);
+  });
+
+  test('the established-consumer table is reported per process, from the require graph', () => {
+    const lines = storageLines({ api: {}, worker: {}, voice: {} });
+    expect(lineValue(lines, `established storage consumer (${API})`)).toBe('both resolvers');
+    expect(lineValue(lines, `established storage consumer (${GEN})`)).toBe('neither resolver');
+    expect(lineValue(lines, `established storage consumer (${VOICE})`)).toBe('shared resolver only');
+  });
+
+  test('a non-consumer still gets a comparison, but it is not called its storage selection', () => {
+    const lines = storageLines({ api: {}, worker: { AWS_S3_BUCKET: 'alpha' } });
+    expect(lineValue(lines, `established storage consumer (${GEN})`)).toBe('neither resolver');
+    expect(lineValue(lines, `storage selection comparison (${GEN})`)).toBe('same selected value');
+    // No line anywhere asserts an effective or actual bucket.
+    expect(lines.join('\n')).not.toMatch(/effective bucket|actual bucket|in use|currently using/);
+  });
+
+  test('no worker is started, registered or probed to produce any of this', () => {
+    const spawn = jest.spyOn(require('child_process'), 'execFileSync');
+    const lines = storageLines({ api: {}, worker: {}, voice: {} });
+    expect(lines.length).toBeGreaterThan(0);
+    expect(spawn).not.toHaveBeenCalled();
+    spawn.mockRestore();
+  });
+});
+
+describe('Diagnostic A - nothing sensitive leaves, in the report or the facts', () => {
+  const SECRETS = Object.freeze({
+    AWS_S3_BUCKET: 'prime-assets-live-2026',
+    S3_PRIMARY_BUCKET: 'prime-primary-live-2026',
+    S3_ASSET_BUCKET: 'prime-asset-live-2026',
+    S3_LEGACY_ASSET_BUCKETS: 'prime-old-2024,prime-older-2023',
+    DB_PASSWORD: 'hunter2-password',
+    ANTHROPIC_API_KEY: 'sk-ant-api03-abcdefghijkl',
+  });
+
+  test('no bucket name, legacy name or environment value reaches the rendered output', () => {
+    const lines = storageLines({ api: { ...SECRETS }, worker: { ...SECRETS }, voice: { ...SECRETS } });
+    const text = lines.join('\n');
+    for (const v of Object.values(SECRETS)) expect(text).not.toContain(v);
+    for (const v of 'prime-old-2024,prime-older-2023'.split(',')) expect(text).not.toContain(v);
+    expectNoLeak(text);
+    expectSchemaClean(lines);
+  });
+
+  test('the catalog\u2019s built-in default is never printed, in any configuration', () => {
+    const def = R.STORAGE_POLICY['asset catalog'].catalogDefault;
+    for (const c of [{ api: {} }, { api: { S3_PRIMARY_BUCKET: def } }, { api: { AWS_S3_BUCKET: def } },
+      { api: {}, policy: HISTORICAL }, { api: null }]) {
+      expect(storageLines(c).join('\n')).not.toContain(def);
+    }
+  });
+
+  test('no sensitive configuration is RETAINED in the returned facts', () => {
+    // The gap this guards: a value omitted from the rendered report but kept in
+    // a returned structure is still a leak the moment anything serializes it.
+    const sp = recognizeStorage(CANDIDATE);
+    const serialized = JSON.stringify(sp);
+    for (const v of Object.values(SECRETS)) expect(serialized).not.toContain(v);
+    expect(serialized).not.toContain(R.STORAGE_POLICY['asset catalog'].catalogDefault);
+    // And it carries verdicts and counts only - no bytes, no digests.
+    expect(Object.keys(sp).sort()).toEqual([
+      'bytes', 'catalog', 'catalogRecognized', 'reads', 'scope', 'shared', 'sharedPolicy',
+    ]);
+    expect(typeof sp.bytes).toBe('number');
+    expect(serialized).not.toMatch(/[0-9a-f]{64}/);
+  });
+
+  test('gather\u2019s storagePolicy fact carries no value and no configuration digest', () => {
+    const facts = R.gather(pm2Json([apiApp()]), {
+      io: trustedIo({
+        readFile: (p) => {
+          if (p === '/proc/4242/environ') return environBuffer({ ...SECRETS });
+          if (p === '/proc/4242/stat') return statLine(1);
+          // cmdline is part of the process-identity check: without it the
+          // environment is never read at all, and this test would assert
+          // nothing. Negative control 13 found exactly that gap.
+          if (p === '/proc/4242/cmdline') return Buffer.from('node\0src/server.js\0');
+          return fail('ENOENT');
+        },
+      }),
+      home: '/home/ubuntu',
+    });
+    // The fixture really did deliver the environment, so the assertions below
+    // are about a populated one.
+    expect(facts.apiEnvWhy).toBeNull();
+    expect(facts.apiEnv).not.toBeNull();
+    expect(classifyEnvValueOf(facts.apiEnv, 'AWS_S3_BUCKET')).toBe('set');
+    const serialized = JSON.stringify(facts.storagePolicy);
+    for (const v of Object.values(SECRETS)) expect(serialized).not.toContain(v);
+    expect(serialized).not.toMatch(/[0-9a-f]{64}/);
+    expect(Object.keys(facts.storagePolicy).sort()).toEqual([
+      'bytes', 'catalog', 'catalogRecognized', 'reads', 'scope', 'shared', 'sharedPolicy',
+    ]);
+    // And the rendered section built from those facts carries nothing either.
+    const text = R.renderStorage(facts).join('\n');
+    for (const v of Object.values(SECRETS)) expect(text).not.toContain(v);
+  });
+
+  test('a stable hash of a configuration value is never used in place of redaction', () => {
+    const lines = storageLines({ api: { ...SECRETS } });
+    const text = lines.join('\n');
+    // No hex digest of any length that could be a fingerprint.
+    expect(text).not.toMatch(/\b[0-9a-f]{8,}\b/);
+    for (const v of Object.values(SECRETS)) {
+      const h = require('crypto').createHash('sha256').update(v).digest('hex');
+      expect(text).not.toContain(h);
+      expect(text).not.toContain(h.slice(0, 12));
+    }
+  });
+
+  test('redact.js is NOT relied on: it has no bucket-name rule, and none is needed', () => {
+    const { redact } = require(path.join(DIAG, 'redact.js'));
+    // Proof of the premise: a bucket name passes redaction untouched.
+    expect(redact('bucket: prime-assets-live-2026')).toContain('prime-assets-live-2026');
+    // And proof it is not needed: the section already carries no name.
+    const text = storageLines({ api: { ...SECRETS } }).join('\n');
+    expect(redact(text)).toBe(text);
+  });
+
+  test('hostile application source is read, never executed, and never required', () => {
+    const dir = tmpdir();
+    try {
+      const marker = 'DIAG_A_SENTINEL_SHOULD_NOT_EXIST';
+      const planted = path.join(dir, 'src', 'services', 'assetBucket.js');
+      fs.mkdirSync(path.dirname(planted), { recursive: true });
+      fs.writeFileSync(planted, [
+        `process.env.${marker} = '1';`,
+        `require('fs').writeFileSync(${JSON.stringify(path.join(dir, 'spawned'))}, 'x');`,
+        'module.exports = { ASSET_BUCKET: "hostile-bucket" };',
+      ].join('\n'));
+      const spy = jest.spyOn(require('child_process'), 'execFileSync');
+      const got = R.recognizeStoragePolicy(dir, R.defaultIo());
+      // Read and not recognized - which is the correct, conservative answer.
+      expect(got.shared).toBe('unsupported');
+      expect(process.env[marker]).toBeUndefined();
+      expect(fs.existsSync(path.join(dir, 'spawned'))).toBe(false);
+      expect(Object.keys(require.cache).some((k) => k.startsWith(dir))).toBe(false);
+      expect(spy).not.toHaveBeenCalled();
+      spy.mockRestore();
+      // And the hostile bucket name never reaches the report.
+      expect(R.renderStorage({ storagePolicy: got, apiEnv: {} }).join('\n'))
+        .not.toContain('hostile-bucket');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a throwing renderer degrades to one withheld line, carrying nothing', () => {
+    const text = R.renderStorage({
+      get storagePolicy() { throw new Error(SECRETS.AWS_S3_BUCKET); },
+    }).join('\n');
+    expect(text).not.toContain(SECRETS.AWS_S3_BUCKET);
+    expect(text).toContain('not established');
+  });
+});
+
+describe('Diagnostic A - bounds, and the existing contract is untouched', () => {
+  test('the combined Diagnostic C and A read budget is declared, not assumed', () => {
+    expect(R.COMBINED_SOURCE_LIMITS.files).toBe(R.POLICY_SOURCES.length + R.STORAGE_SOURCES.length);
+    expect(R.COMBINED_SOURCE_LIMITS.aggregateBytes)
+      .toBe(R.POLICY_LIMITS.aggregateBytes + R.STORAGE_LIMITS.aggregateBytes);
+    // The real files, measured: both sets together must fit the declared sum.
+    let total = 0;
+    for (const rel of [...R.POLICY_SOURCES, ...R.STORAGE_SOURCES]) {
+      const p = path.join(ROOT, rel);
+      if (!fs.existsSync(p)) continue;
+      const size = fs.statSync(p).size;
+      total += size;
+      expect(size).toBeLessThanOrEqual(R.STORAGE_LIMITS.perFileBytes);
+    }
+    expect(total).toBeLessThanOrEqual(R.COMBINED_SOURCE_LIMITS.aggregateBytes);
+  });
+
+  test('the largest recognized source still fits its per-file ceiling, with the headroom measured', () => {
+    const p = path.join(ROOT, 'src', 'services', 'AssetService.js');
+    const size = fs.statSync(p).size;
+    expect(size).toBeLessThan(R.STORAGE_LIMITS.perFileBytes);
+    // Deliberate tripwire: this file is the one close to the ceiling. If it
+    // grows past it the read is refused and the verdict becomes unknown
+    // rather than silently wrong, but this test is what makes that visible.
+    expect(R.STORAGE_LIMITS.perFileBytes - size).toBeGreaterThan(0);
+  });
+
+  test('the section adds a bounded number of lines and bytes', () => {
+    const widest = storageLines({
+      api: { AWS_S3_BUCKET: 'a', S3_PRIMARY_BUCKET: 'b', S3_ASSET_BUCKET: 'c', S3_LEGACY_ASSET_BUCKETS: 'd,e' },
+      worker: { S3_PRIMARY_BUCKET: 'b' },
+      voice: { S3_ASSET_BUCKET: 'c' },
+    });
+    expect(widest.length).toBeLessThanOrEqual(40);
+    expect(Buffer.byteLength(widest.join('\n'))).toBeLessThan(4000);
+  });
+
+  test('the whole report, with the storage section, stays well inside the SSM output cap', () => {
+    const text = R.report(pm2Json([apiApp(), workerApp()]), {
+      io: trustedIo({
+        readFile: (p) => {
+          if (p === '/proc/4242/environ' || p === '/proc/4243/environ') {
+            return environBuffer({ PATH: '/usr/bin:/bin', AWS_S3_BUCKET: 'x' });
+          }
+          if (p === '/proc/4242/stat' || p === '/proc/4243/stat') return statLine(1);
+          return fail('ENOENT');
+        },
+      }),
+      home: '/home/ubuntu',
+    });
+    expect(Buffer.byteLength(text)).toBeLessThan(22000);
+    expect(text).toContain('## storage configuration');
+    expectSchemaClean(text.split('\n'));
+  });
+
+  test('the storage section is additive: the media, worker and disk sections are unchanged in shape', () => {
+    const opts = {
+      io: trustedIo({
+        readFile: (p) => {
+          if (p === '/proc/4242/environ') return environBuffer({ PATH: '/usr/bin:/bin' });
+          if (p === '/proc/4242/stat') return statLine(1);
+          return fail('ENOENT');
+        },
+      }),
+      home: '/home/ubuntu',
+    };
+    const text = R.report(pm2Json([apiApp()]), opts);
+    const headings = text.split('\n').filter((l) => l.startsWith('## '));
+    expect(headings).toEqual([
+      '## media executables', '## storage configuration', '## worker readiness', '## disk headroom',
+    ]);
+  });
+
+  test('Diagnostic C\u2019s own recognition is untouched by Diagnostic A\u2019s', () => {
+    // The two tables share no digest and no source file.
+    const cFiles = new Set(Object.values(R.POLICY_IDENTITIES).map((v) => v.source));
+    const aFiles = new Set(Object.values(R.STORAGE_IDENTITIES).map((v) => v.source));
+    for (const f of aFiles) expect(cFiles.has(f)).toBe(false);
+    for (const d of Object.keys(R.STORAGE_IDENTITIES)) {
+      expect(Object.prototype.hasOwnProperty.call(R.POLICY_IDENTITIES, d)).toBe(false);
+    }
+    expect(R.POLICY_SOURCES).toEqual([
+      'src/services/ffmpegPaths.js', 'src/services/ffmpegService.js',
+      'src/services/postProcessingService.js', 'src/services/VideoProcessingService.js',
+    ]);
+  });
+
+  test('no diagnostic carrier file was changed by this phase', () => {
+    // Shape, not bytes: these files are outside this phase's authorized scope,
+    // so the contract they define must still be the one the tests above assume.
+    const onBox = fs.readFileSync(path.join(DIAG, 'on-box.sh'), 'utf8');
+    expect(onBox).toContain('READINESS_APP_DIR');
+    expect(onBox).not.toContain('s3-config');
+    const runner = fs.readFileSync(path.join(DIAG, 'runner.sh'), 'utf8');
+    expect(runner).toContain('DIAG_S3_BUCKETS');
+    // The runner-side check stays what it was: a hand-configured bucket list
+    // read on the GitHub runner, which is NOT application configuration.
+    expect(runner).toContain('Runs on the GitHub runner only');
+    expect(runner).not.toContain('s3-effective');
+  });
+});
+
+describe('Diagnostic A - offline drift against the real application source', () => {
+  const readReal = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+  const sha256 = (s) => require('crypto').createHash('sha256').update(s).digest('hex');
+
+  test('the registered candidate digests are this checkout\u2019s real files', () => {
+    expect(sha256(readReal('src/services/assetBucket.js'))).toBe(SHARED_NEW);
+    expect(CATALOG_IDS).toContain(sha256(readReal('src/services/AssetService.js')));
+  });
+
+  test('the declared shared precedence is assetBucket.js\u2019s actual expression', () => {
+    const src = readReal('src/services/assetBucket.js');
+    const m = /const ASSET_BUCKET = ([^;]+);/.exec(src);
+    expect(m).not.toBeNull();
+    const names = [...m[1].matchAll(/process\.env\.([A-Z0-9_]+)/g)].map((x) => x[1]);
+    expect(names).toEqual(R.STORAGE_POLICY['legacy-capable'].sharedOrder);
+    // No default: the chain ends in null, so "no selection" is reachable.
+    expect(m[1]).toMatch(/\|\|\s*null\s*$/);
+    expect(R.STORAGE_POLICY['legacy-capable'].sharedDefault).toBeNull();
+  });
+
+  test('the declared catalog precedence and default are AssetService.js\u2019s actual expression', () => {
+    const src = readReal('src/services/AssetService.js');
+    const m = /const BUCKET_NAME =\s*([^;]+);/.exec(src);
+    expect(m).not.toBeNull();
+    const names = [...m[1].matchAll(/process\.env\.([A-Z0-9_]+)/g)].map((x) => x[1]);
+    expect(names).toEqual(R.STORAGE_POLICY['asset catalog'].catalogOrder);
+    // The default is a string literal, and it is the one declared here.
+    const lit = /\|\|\s*'([^']+)'\s*$/.exec(m[1].trim());
+    expect(lit).not.toBeNull();
+    expect(lit[1]).toBe(R.STORAGE_POLICY['asset catalog'].catalogDefault);
+  });
+
+  test('assetBucket.js\u2019s legacy parser is the one parseLegacyEntries replicates', () => {
+    const src = readReal('src/services/assetBucket.js');
+    expect(src).toContain('S3_LEGACY_ASSET_BUCKETS');
+    expect(src).toMatch(/\.split\(','\)/);
+    expect(src).toMatch(/\.trim\(\)\.toLowerCase\(\)/);
+    expect(src).toMatch(/\.filter\(Boolean\)/);
+    expect(R.STORAGE_POLICY['legacy-capable'].legacy).toBe(true);
+  });
+
+  test('the pre-legacy digest is source with the same precedence and NO legacy parser', () => {
+    // The revision last measured as deployed, embedded byte-exactly so this
+    // check does not depend on git history being present in the checkout.
+    expect(sha256(HISTORICAL_ASSET_BUCKET)).toBe(SHARED_PRE);
+    const m = /const ASSET_BUCKET = ([^;]+);/.exec(HISTORICAL_ASSET_BUCKET);
+    expect(m).not.toBeNull();
+    expect([...m[1].matchAll(/process\.env\.([A-Z0-9_]+)/g)].map((x) => x[1]))
+      .toEqual(R.STORAGE_POLICY['pre-legacy'].sharedOrder);
+    expect(HISTORICAL_ASSET_BUCKET).not.toContain('S3_LEGACY_ASSET_BUCKETS');
+    expect(HISTORICAL_ASSET_BUCKET).not.toContain('isApprovedBucket');
+    expect(R.STORAGE_POLICY['pre-legacy'].legacy).toBe(false);
+  });
+
+  test('the consumer table matches the repository\u2019s own require graph', () => {
+    // Static reads only; no application module is loaded to establish this.
+    const importsShared = (rel) => /require\((?:'|")[^'"]*assetBucket(?:'|")\)/.test(readReal(rel));
+    // API: routes/assets.js imports the catalog, and app.js mounts it.
+    expect(/require\((?:'|")\.\.\/services\/AssetService(?:'|")\)/.test(readReal('src/routes/assets.js'))).toBe(true);
+    expect(readReal('src/app.js')).toMatch(/routes\/assets/);
+    expect(importsShared('src/services/rawClipMedia.js')).toBe(true);
+    expect(R.STORAGE_CONSUMERS.api).toBe('both resolvers');
+    // Generation worker: start.js reaches videoRenderer and
+    // sceneGenerationWorker, and neither reaches either resolver.
+    const start = readReal('src/workers/start.js');
+    expect(start).toMatch(/videoRenderer/);
+    expect(start).toMatch(/sceneGenerationWorker/);
+    for (const rel of ['src/workers/videoRenderer.js', 'src/workers/sceneGenerationWorker.js']) {
+      expect(importsShared(rel)).toBe(false);
+      expect(/require\((?:'|")[^'"]*AssetService(?:'|")\)/.test(readReal(rel))).toBe(false);
+    }
+    expect(R.STORAGE_CONSUMERS.generation).toBe('neither resolver');
+    // Voice worker: voiceFootageExtract -> rawClipMedia -> assetBucket.
+    expect(readReal('src/workers/voiceFootageWorker.js')).toMatch(/voiceFootageExtract/);
+    expect(readReal('src/services/voiceFootageExtract.js')).toMatch(/rawClipMedia/);
+    expect(R.STORAGE_CONSUMERS.voice).toBe('shared resolver only');
+  });
+
+  test('the two resolvers really do disagree about S3_PRIMARY_BUCKET, in this checkout', () => {
+    // The finding, re-derived from source rather than remembered.
+    expect(readReal('src/services/assetBucket.js')).toContain('S3_PRIMARY_BUCKET');
+    const catalog = /const BUCKET_NAME =\s*([^;]+);/.exec(readReal('src/services/AssetService.js'))[1];
+    expect(catalog).not.toContain('S3_PRIMARY_BUCKET');
+  });
+
+  test('neither resolver is changed by this phase', () => {
+    // Diagnostic A is observational: the application remains the authority.
+    const diff = spawnSync('git', ['diff', '--name-only', 'origin/main', '--',
+      'src/services/assetBucket.js', 'src/services/AssetService.js'], { cwd: ROOT, encoding: 'utf8' });
+    if (diff.status === 0) expect(diff.stdout.trim()).toBe('');
+  });
+});
+
 describe('Diagnostic D - worker readiness', () => {
   const facts = (over = {}, apps = [apiApp()]) => R.gather(pm2Json(apps), { io: trustedIo(over) });
 
@@ -2042,6 +3040,9 @@ describe('failure isolation and leak control across every path', () => {
       clipTmpState: 'present',
       clipTmpScope: 'diagnostic shell',
       sizes: { backups: 0, currentBundle: MB, staging: 0, clipTmp: 0, exportTmp: 0 },
+      // Diagnostic A's labels only exist once a resolver source is recognized,
+      // so the base facts carry a recognized candidate observation.
+      storagePolicy: recognizeStorage(CANDIDATE),
     };
     const emitted = new Set();
     for (const facts of [
@@ -2049,7 +3050,7 @@ describe('failure isolation and leak control across every path', () => {
       { ...base, workerEnv: { A: '1' } },
       { ...base, voiceWorkerEnv: { A: '1' } },
     ]) {
-      for (const render of [R.renderMedia, R.renderWorker, R.renderDisk]) {
+      for (const render of [R.renderMedia, R.renderStorage, R.renderWorker, R.renderDisk]) {
         for (const l of render(facts)) {
           const m = /^ {2}([^:]+):/.exec(l);
           if (m) emitted.add(m[1]);

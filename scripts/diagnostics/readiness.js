@@ -173,6 +173,93 @@ const FREE_TEXT_CLOSED = new RegExp(`^(${[
   'TCP reachable', 'TCP not reachable', 'not attempted', 'unknown',
 ].join('|')})$`);
 
+// --- A: storage configuration -----------------------------------------------
+//
+// Diagnostic A describes how the application WOULD resolve a storage bucket,
+// from recognized source applied to an observed process STARTUP environment.
+// It is observational only: nothing here configures storage, and the
+// application remains the only thing that selects a bucket.
+//
+// Each dimension is independent on purpose. Equality, configuration presence,
+// default selection and source recognition answer different questions, and one
+// mutually exclusive verdict would let a true answer to one conceal a false
+// answer to another.
+
+// Which shared-resolver source was recognized. The two recognized revisions
+// share one precedence and differ ONLY in legacy support, so the value names
+// that difference rather than pretending the precedence changed.
+const STORAGE_SOURCE_SHARED = new RegExp(`^(${[
+  'recognized, legacy-capable',
+  'recognized, pre-legacy',
+  'unsupported',
+  'absent',
+  'unknown',
+].join('|')})$`);
+
+// The asset catalog has ONE recognized policy carried by TWO source
+// identities, so recognition is reported without a policy name: two revisions
+// of the same semantics are not a policy conflict.
+const STORAGE_SOURCE_CATALOG = /^(recognized|unsupported|absent|unknown)$/;
+
+// How much of the observation stands. "Inconsistent during observation" is the
+// whole-observation degradation, not a per-file result.
+const STORAGE_SCOPE_VERDICT = new RegExp(`^(${[
+  'both resolvers recognized',
+  'one resolver recognized',
+  'no resolver recognized',
+  'inconsistent during observation',
+  'unknown',
+].join('|')})$`);
+
+// The shared resolver ends in `|| null`, so it genuinely may select nothing.
+const STORAGE_SELECTION_SHARED = /^(a configured value|no selection|unknown)$/;
+// The asset catalog ends in a nonempty built-in default, so "no selection" is
+// not a reachable outcome for a recognized catalog policy and is absent here.
+const STORAGE_SELECTION_CATALOG = /^(a configured value|its built-in default|unknown)$/;
+const STORAGE_DEFAULT = /^(would be selected|not reached|unknown)$/;
+
+// The comparison of the two hypothetical selections. "Both unset" is NOT a
+// value: a recognized catalog policy always selects something.
+const STORAGE_COMPARISON = new RegExp(`^(${[
+  'same selected value',
+  'different selected values',
+  'shared resolver has no selection while the catalog selects a value',
+  'unknown',
+].join('|')})$`);
+
+// Legacy support is a property of the RECOGNIZED SOURCE; the variable's
+// presence and the parsed entry count are separate facts, because a set
+// variable is not a nonempty list and a nonempty list is not a valid bucket.
+const STORAGE_LEGACY_SUPPORT = /^(supported|not supported by this revision|unknown)$/;
+const STORAGE_LEGACY_ENTRIES = new RegExp(`^(${[
+  'one or more parsed',
+  'none parsed',
+  // The pre-legacy revision has no parser at all, which is a different
+  // fact from a parser that found nothing.
+  'not applicable, this revision has no parser',
+  'unknown',
+].join('|')})$`);
+
+// Whether a process is an established consumer of each resolver, from the
+// repository's own require graph (drift-tested offline). A process that is not
+// a consumer still gets a comparison, but it is hypothetical compatibility
+// evidence about that environment, never that process's storage selection.
+const STORAGE_CONSUMER = new RegExp(`^(${[
+  'both resolvers',
+  'shared resolver only',
+  'asset catalog only',
+  'neither resolver',
+  'unknown',
+].join('|')})$`);
+
+// Says in the report what every selection line above rests on, and what it does
+// not: a startup environment is not a module-initialization value, and
+// recognized source is not a loaded module.
+const STORAGE_SCOPE = new RegExp(
+  '^recognized application source applied to observed process startup '
+  + 'environments, not module-initialization or in-memory configuration$',
+);
+
 /**
  * label -> matcher for its value. A label absent from here cannot be printed.
  * Keeping the vocabulary closed is the point: adding a line means adding a
@@ -254,6 +341,48 @@ const LABELS = Object.freeze({
   "one deploy's staging and backup (lower bound)": VERDICT,
   'all inspected consumers at once': VERDICT,
 
+
+  // --- A: storage configuration
+  'shared resolver source': STORAGE_SOURCE_SHARED,
+  'asset catalog source': STORAGE_SOURCE_CATALOG,
+  'storage observation scope': STORAGE_SCOPE_VERDICT,
+  'legacy bucket support (recognized source)': STORAGE_LEGACY_SUPPORT,
+  'storage selection scope': STORAGE_SCOPE,
+  // API process startup environment
+  'AWS_S3_BUCKET (API process startup environment)': PRESENCE,
+  'S3_PRIMARY_BUCKET (API process startup environment)': PRESENCE,
+  'S3_ASSET_BUCKET (API process startup environment)': PRESENCE,
+  'S3_LEGACY_ASSET_BUCKETS (API process startup environment)': PRESENCE,
+  'established storage consumer (API process startup environment)': STORAGE_CONSUMER,
+  'shared resolver selection (API process startup environment)': STORAGE_SELECTION_SHARED,
+  'asset catalog selection (API process startup environment)': STORAGE_SELECTION_CATALOG,
+  'asset catalog built-in default (API process startup environment)': STORAGE_DEFAULT,
+  'storage selection comparison (API process startup environment)': STORAGE_COMPARISON,
+  'legacy bucket entries (API process startup environment)': STORAGE_LEGACY_ENTRIES,
+  // generation worker process startup environment
+  'AWS_S3_BUCKET (generation worker process startup environment)': PRESENCE,
+  'S3_PRIMARY_BUCKET (generation worker process startup environment)': PRESENCE,
+  'S3_ASSET_BUCKET (generation worker process startup environment)': PRESENCE,
+  'S3_LEGACY_ASSET_BUCKETS (generation worker process startup environment)': PRESENCE,
+  'established storage consumer (generation worker process startup environment)': STORAGE_CONSUMER,
+  'shared resolver selection (generation worker process startup environment)': STORAGE_SELECTION_SHARED,
+  'asset catalog selection (generation worker process startup environment)': STORAGE_SELECTION_CATALOG,
+  'asset catalog built-in default (generation worker process startup environment)': STORAGE_DEFAULT,
+  'storage selection comparison (generation worker process startup environment)': STORAGE_COMPARISON,
+  'legacy bucket entries (generation worker process startup environment)': STORAGE_LEGACY_ENTRIES,
+  // voice worker process startup environment
+  'AWS_S3_BUCKET (voice worker process startup environment)': PRESENCE,
+  'S3_PRIMARY_BUCKET (voice worker process startup environment)': PRESENCE,
+  'S3_ASSET_BUCKET (voice worker process startup environment)': PRESENCE,
+  'S3_LEGACY_ASSET_BUCKETS (voice worker process startup environment)': PRESENCE,
+  'established storage consumer (voice worker process startup environment)': STORAGE_CONSUMER,
+  'shared resolver selection (voice worker process startup environment)': STORAGE_SELECTION_SHARED,
+  'asset catalog selection (voice worker process startup environment)': STORAGE_SELECTION_CATALOG,
+  'asset catalog built-in default (voice worker process startup environment)': STORAGE_DEFAULT,
+  'storage selection comparison (voice worker process startup environment)': STORAGE_COMPARISON,
+  'legacy bucket entries (voice worker process startup environment)': STORAGE_LEGACY_ENTRIES,
+  'generation worker storage environment': NOT_ESTABLISHED,
+  'voice worker storage environment': NOT_ESTABLISHED,
   // --- shared
   observation: NOT_ESTABLISHED,
 });
@@ -591,6 +720,133 @@ const POLICY_FILE_SETS = Object.freeze({
   'shared policy': Object.freeze({ 'src/services/ffmpegPaths.js': true }),
 });
 
+// ---------------------------------------------------------------------------
+// Diagnostic A: storage configuration
+//
+// SCOPE, stated once. This describes TWO resolvers and nothing else:
+//
+//   src/services/assetBucket.js   the shared resolver twelve modules import
+//   src/services/AssetService.js  the asset catalog's own resolution
+//
+// Every other storage consumer in the tree belongs to the repository
+// inventory, not to this runtime diagnostic. Nothing here establishes that all
+// storage consumers agree, and nothing here is a second storage configuration
+// authority: the application remains the only thing that selects a bucket.
+// ---------------------------------------------------------------------------
+
+const STORAGE_SOURCES = Object.freeze([
+  'src/services/assetBucket.js',
+  'src/services/AssetService.js',
+]);
+
+/**
+ * Byte ceilings for the storage reads, and the COMBINED ceiling across
+ * Diagnostic C and Diagnostic A. Two separately bounded reads do not by
+ * themselves bound their sum, so the sum is declared here and asserted by a
+ * test rather than assumed.
+ */
+const STORAGE_LIMITS = Object.freeze({
+  perFileBytes: 64 * 1024,
+  aggregateBytes: 128 * 1024,
+});
+
+const COMBINED_SOURCE_LIMITS = Object.freeze({
+  files: POLICY_SOURCES.length + STORAGE_SOURCES.length,
+  aggregateBytes: POLICY_LIMITS.aggregateBytes + STORAGE_LIMITS.aggregateBytes,
+});
+
+/**
+ * sha256(file bytes) -> { source, policy }.
+ *
+ * FOUR source identities, THREE policies. The asset catalog's two recognized
+ * revisions carry the SAME resolution semantics, so both map to one policy:
+ * recognized source from different revisions is not a policy conflict when the
+ * measured semantics are identical. Source-file identity and policy identity
+ * are deliberately separate here.
+ *
+ *   assetBucket.js
+ *     pre-legacy       b12526fe8 (26 lines) - the revision last measured as
+ *                      deployed. No S3_LEGACY_ASSET_BUCKETS, no approved-bucket
+ *                      list, no isApprovedBucket.
+ *     legacy-capable   4d300ccd8 (58 lines) - the candidate. Same precedence;
+ *                      adds legacy configuration and bucket approval.
+ *   AssetService.js
+ *     asset catalog    b12526fe8 (1,482 lines) and 4d300ccd8 (1,717 lines).
+ *                      The files differ; the bucket expression does not.
+ *
+ * An identity absent from here is "unsupported", never "absent" and never a
+ * guessed policy.
+ */
+const STORAGE_IDENTITIES = Object.freeze({
+  'eb2129e7b35439b46d04eb533a870ad833eadc9e214c4ff7572f2937cd8389bf':
+    Object.freeze({ source: 'src/services/assetBucket.js', policy: 'pre-legacy' }),
+  'a0a58470951c49cc612e0da1889715f7425a8b6bae733239572d9a6e3f3fd7f8':
+    Object.freeze({ source: 'src/services/assetBucket.js', policy: 'legacy-capable' }),
+  '2f5fee9ccaf79c0015ee827ff01ac42731290d462a93e60532bacbbe14bd42a7':
+    Object.freeze({ source: 'src/services/AssetService.js', policy: 'asset catalog' }),
+  'ff8f79775cae077eed8bdde237c7864b1b891662f2e97acd8002df775cf28b8c':
+    Object.freeze({ source: 'src/services/AssetService.js', policy: 'asset catalog' }),
+});
+
+/**
+ * The resolution semantics of each recognized policy, DECLARED as data so the
+ * report can describe application source it must never load.
+ *
+ * The precedence lists are the application's own `||` chains in order. They are
+ * applied with JavaScript's own truthiness and NOTHING else: no trim, no
+ * lowercase, no normalization and no bucket-name validation, because the
+ * recognized application source does none of those when it selects. A value of
+ * " " is truthy there and is truthy here. Diagnostic validation and application
+ * selection are different concepts, and conflating them would make the
+ * diagnostic describe a bucket the application would not choose.
+ *
+ * `catalogDefault` is source text from this repository, held here ONLY so the
+ * two selections can be compared inside this process. It is never printed,
+ * never hashed into output and never returned in diagnostic facts.
+ */
+const STORAGE_POLICY = Object.freeze({
+  'pre-legacy': Object.freeze({
+    sharedOrder: Object.freeze(['AWS_S3_BUCKET', 'S3_PRIMARY_BUCKET', 'S3_ASSET_BUCKET']),
+    sharedDefault: null,
+    legacy: false,
+  }),
+  'legacy-capable': Object.freeze({
+    sharedOrder: Object.freeze(['AWS_S3_BUCKET', 'S3_PRIMARY_BUCKET', 'S3_ASSET_BUCKET']),
+    sharedDefault: null,
+    legacy: true,
+  }),
+  'asset catalog': Object.freeze({
+    catalogOrder: Object.freeze(['AWS_S3_BUCKET', 'S3_ASSET_BUCKET']),
+    catalogDefault: 'episode-metadata-assets-dev',
+  }),
+});
+
+/**
+ * Which processes are ESTABLISHED consumers of each resolver, from the
+ * repository's own require graph. Drift-tested offline against that graph; no
+ * application module is loaded to produce it.
+ *
+ *   API            both. Twelve modules import assetBucket; routes/assets.js
+ *                  imports AssetService, and app.js mounts it.
+ *   generation     neither. start.js loads videoRenderer and
+ *                  sceneGenerationWorker; neither reaches either resolver.
+ *   voice          the shared resolver only, through
+ *                  voiceFootageExtract -> rawClipMedia -> assetBucket.
+ *
+ * A process that is not a consumer still gets a comparison, because its
+ * startup environment is still evidence about compatibility - but the report
+ * says it is not that process's storage selection.
+ */
+const STORAGE_CONSUMERS = Object.freeze({
+  api: 'both resolvers',
+  generation: 'neither resolver',
+  voice: 'shared resolver only',
+});
+
+/** The one sentence every storage selection line is scoped by. */
+const STORAGE_SELECTION_SCOPE = 'recognized application source applied to observed '
+  + 'process startup environments, not module-initialization or in-memory configuration';
+
 /**
  * The media executable policy, DECLARED here as data so the report can describe
  * a deployed application it must not load.
@@ -823,6 +1079,191 @@ function recognizeMediaPolicy(appDir, io, limits = POLICY_LIMITS) {
 }
 
 /**
+ * Recognizes which storage resolver source is deployed, by the same bounded,
+ * descriptor-anchored mechanism Diagnostic C uses. No second filesystem reader
+ * is introduced: readPolicySource / statPolicySource / sameId / io.rootId are
+ * the merged ones, with their safeguards and their accepted limitations.
+ *
+ * Returns per-resolver verdicts, NOT one combined policy name. The two
+ * resolvers are independent code: the asset catalog's semantics are the same in
+ * both recognized revisions, so pairing its older source with the candidate
+ * shared resolver is a revision difference and not a policy conflict. A single
+ * claimed-policy set would have had to call that "mixed".
+ *
+ *   shared   'recognized, legacy-capable' | 'recognized, pre-legacy'
+ *            | 'unsupported' | 'absent' | 'unknown'
+ *   catalog  'recognized' | 'unsupported' | 'absent' | 'unknown'
+ *   scope    'both resolvers recognized' | 'one resolver recognized'
+ *            | 'no resolver recognized' | 'inconsistent during observation'
+ *            | 'unknown'
+ *
+ * This is NOT an atomic snapshot and says nothing about loaded modules.
+ */
+function recognizeStoragePolicy(appDir, io, limits = STORAGE_LIMITS) {
+  const unknown = {
+    shared: 'unknown',
+    catalog: 'unknown',
+    scope: 'unknown',
+    sharedPolicy: null,
+    catalogRecognized: false,
+    bytes: 0,
+    reads: 0,
+  };
+  if (!io || typeof io.hash !== 'function') return unknown;
+
+  const state = {};
+  const ids = {};
+  let budget = limits.aggregateBytes;
+  let bytesRead = 0;
+  let reads = 0;
+
+  let rootBefore = null;
+  if (typeof io.rootId === 'function') {
+    try { rootBefore = io.rootId(appDir); } catch { rootBefore = null; }
+  }
+
+  for (const relative of STORAGE_SOURCES) {
+    const allowance = Math.min(limits.perFileBytes, Math.max(budget, 0));
+    if (allowance <= 0) { state[relative] = { kind: 'unknown' }; continue; }
+    const read = readPolicySource(appDir, relative, io, allowance);
+    if (read.state === 'absent') { state[relative] = { kind: 'absent' }; continue; }
+    if (read.state !== 'bytes') { state[relative] = { kind: 'unknown' }; continue; }
+    reads += 1;
+    bytesRead += read.bytes.length;
+    budget -= read.bytes.length;
+    ids[relative] = read.id;
+    let digest;
+    try { digest = io.hash(read.bytes); } catch { digest = null; }
+    const known = digest && Object.prototype.hasOwnProperty.call(STORAGE_IDENTITIES, digest)
+      ? STORAGE_IDENTITIES[digest] : null;
+    if (!known) { state[relative] = { kind: 'unsupported' }; continue; }
+    if (known.source !== relative) {
+      // One recognized file's bytes under the other's name is not a policy.
+      state[relative] = { kind: 'inconsistent' };
+      continue;
+    }
+    state[relative] = { kind: 'recognized', policy: known.policy };
+  }
+
+  // WHOLE-OBSERVATION CONSISTENCY, the merged mechanism: a second identity-only
+  // pass, no bytes and no hashing, so a source replaced - or modified in place
+  // at the same size - after it was inspected and before the other was degrades
+  // the WHOLE observation instead of leaving one stale line standing. A change
+  // that begins and completes between the two observations of the same file,
+  // with the identity restored, would not be seen.
+  let inconsistentDuringRead = false;
+  for (const relative of Object.keys(ids)) {
+    const again = statPolicySource(appDir, relative, io);
+    if (again.state !== 'id' || !sameId(ids[relative], again.id)) inconsistentDuringRead = true;
+  }
+  if (typeof io.rootId === 'function') {
+    let rootAfter = null;
+    try { rootAfter = io.rootId(appDir); } catch { rootAfter = null; }
+    const rootSame = !!rootBefore && !!rootAfter
+      && rootBefore.dev === rootAfter.dev && rootBefore.ino === rootAfter.ino;
+    if (!rootSame) inconsistentDuringRead = true;
+  }
+  if (inconsistentDuringRead) {
+    return {
+      shared: 'unknown',
+      catalog: 'unknown',
+      scope: 'inconsistent during observation',
+      sharedPolicy: null,
+      catalogRecognized: false,
+      bytes: bytesRead,
+      reads,
+    };
+  }
+
+  const sharedState = state['src/services/assetBucket.js'] || { kind: 'unknown' };
+  const catalogState = state['src/services/AssetService.js'] || { kind: 'unknown' };
+
+  // 'inconsistent' is a recognition failure, not an absence: it reports as
+  // unsupported, which is the "this is not a policy I can speak for" answer,
+  // and is kept distinct from unknown, which is "I could not look".
+  const sharedVerdict = sharedState.kind === 'recognized'
+    ? `recognized, ${sharedState.policy}`
+    : (sharedState.kind === 'inconsistent' ? 'unsupported' : sharedState.kind);
+  const catalogVerdict = catalogState.kind === 'recognized'
+    ? 'recognized'
+    : (catalogState.kind === 'inconsistent' ? 'unsupported' : catalogState.kind);
+
+  const recognizedCount = (sharedState.kind === 'recognized' ? 1 : 0)
+    + (catalogState.kind === 'recognized' ? 1 : 0);
+  // A partial observation is never dressed up as an established revision.
+  let scope;
+  if (recognizedCount === 2) scope = 'both resolvers recognized';
+  else if (recognizedCount === 1) scope = 'one resolver recognized';
+  else if (sharedState.kind === 'unknown' || catalogState.kind === 'unknown') scope = 'unknown';
+  else scope = 'no resolver recognized';
+
+  return {
+    shared: sharedVerdict,
+    catalog: catalogVerdict,
+    scope,
+    sharedPolicy: sharedState.kind === 'recognized' ? sharedState.policy : null,
+    catalogRecognized: catalogState.kind === 'recognized',
+    bytes: bytesRead,
+    reads,
+  };
+}
+
+/**
+ * Applies one recognized precedence chain to one environment, exactly as the
+ * application's `||` does: the first name whose value is present and not the
+ * empty string wins, with no trim, no lowercase and no validation. Whitespace
+ * is truthy in JavaScript, so whitespace wins here too.
+ *
+ * Returns { value, from } where `from` is 'variable', 'default' or null. The
+ * value is for internal comparison only; no caller may return or print it.
+ */
+function selectBucket(order, env, fallback) {
+  if (!env || typeof env !== 'object') return { value: null, from: null };
+  for (const name of order || []) {
+    if (!Object.prototype.hasOwnProperty.call(env, name)) continue;
+    const raw = env[name];
+    if (raw === undefined) continue;
+    const str = String(raw);
+    if (str === '') continue;
+    return { value: str, from: 'variable' };
+  }
+  if (typeof fallback === 'string' && fallback !== '') return { value: fallback, from: 'default' };
+  return { value: null, from: null };
+}
+
+/**
+ * The recognized legacy parser's own semantics - split on commas, trim, lower
+ * case, drop the empties - reporting the COUNT only. A set variable is not a
+ * nonempty list: " , , " is `set` and parses to nothing. A nonempty list is
+ * not a list of valid bucket names either, and nothing here claims it is.
+ */
+function parseLegacyEntries(raw) {
+  if (raw === undefined || raw === null) return 0;
+  return String(raw)
+    .split(',')
+    .map((name) => name.trim().toLowerCase())
+    .filter(Boolean)
+    .length;
+}
+
+/**
+ * Compares the two hypothetical selections within ONE startup environment.
+ *
+ * "both unset" is deliberately not a possible answer: a recognized asset
+ * catalog policy always ends in a nonempty built-in default, so it always
+ * selects something. Whether that something was the default is a SEPARATE line,
+ * so "same selected value" can never conceal a default selection, and
+ * "different selected values" can never conceal missing configuration.
+ */
+function classifyStorageComparison(shared, catalog) {
+  if (!shared || !catalog) return 'unknown';
+  if (shared.value === null && catalog.value === null) return 'unknown';
+  if (shared.value === null) return 'shared resolver has no selection while the catalog selects a value';
+  if (catalog.value === null) return 'unknown';
+  return shared.value === catalog.value ? 'same selected value' : 'different selected values';
+}
+
+/**
  * What the recognized policy makes one service resolve for one program, BEFORE
  * anything is examined on disk.
  *
@@ -1018,6 +1459,112 @@ function renderMedia(facts) {
     }
     return out;
   }, 'the media section could not be assembled');
+}
+
+/**
+ * Diagnostic A's section.
+ *
+ * Six independent dimensions, never collapsed into one verdict:
+ *
+ *   A  which resolver source was recognized, and how much of the observation
+ *      stands (three lines)
+ *   B  the shared resolver's selection outcome
+ *   C  the asset catalog's selection outcome
+ *   D  whether the catalog's built-in default would be selected
+ *   E  the comparison of B and C within the SAME startup environment
+ *   F  legacy support, the legacy variable's presence, and the parsed count
+ *
+ * Every selection line is scoped by STORAGE_SELECTION_SCOPE: it is recognized
+ * source applied to an observed STARTUP environment, which is not a
+ * module-initialization value and not current in-memory configuration. For a
+ * process that is not an established consumer of a resolver, the comparison is
+ * compatibility evidence about that environment, not that process's storage
+ * selection, and the consumer line says which.
+ *
+ * No bucket name, prefix, key, URL, account id, hostname or environment value
+ * reaches this function's output: the selections are compared inside it and
+ * only a category leaves. redact.js has no rule for bucket names, so nothing
+ * here may rely on it.
+ */
+function renderStorage(facts) {
+  return isolate(() => {
+    const f = facts || {};
+    const sp = f.storagePolicy || {};
+    const sharedVerdict = sp.shared || 'unknown';
+    const catalogVerdict = sp.catalog || 'unknown';
+    const sharedPolicy = sp.sharedPolicy ? STORAGE_POLICY[sp.sharedPolicy] : null;
+    const catalogPolicy = sp.catalogRecognized ? STORAGE_POLICY['asset catalog'] : null;
+
+    const out = [
+      line('shared resolver source', sharedVerdict),
+      line('asset catalog source', catalogVerdict),
+      line('storage observation scope', sp.scope || 'unknown'),
+      line('legacy bucket support (recognized source)', (() => {
+        if (!sharedPolicy) return 'unknown';
+        return sharedPolicy.legacy ? 'supported' : 'not supported by this revision';
+      })()),
+      line('storage selection scope', STORAGE_SELECTION_SCOPE),
+    ];
+
+    // One block per process, from that process's OWN startup environment. A
+    // worker's environment is never filled in from the API's, from the other
+    // worker's or from the diagnostic shell's, and an environment that could
+    // not be read is "unknown", never a variable reported as absent.
+    const bodyFor = (env, scope, consumerKey) => {
+      const presence = (n) => (env ? classifyEnvValue(env, n) : 'unknown');
+      const sharedSel = sharedPolicy && env
+        ? selectBucket(sharedPolicy.sharedOrder, env, sharedPolicy.sharedDefault) : null;
+      const catalogSel = catalogPolicy && env
+        ? selectBucket(catalogPolicy.catalogOrder, env, catalogPolicy.catalogDefault) : null;
+      return [
+        line(`AWS_S3_BUCKET (${scope})`, presence('AWS_S3_BUCKET')),
+        line(`S3_PRIMARY_BUCKET (${scope})`, presence('S3_PRIMARY_BUCKET')),
+        line(`S3_ASSET_BUCKET (${scope})`, presence('S3_ASSET_BUCKET')),
+        line(`S3_LEGACY_ASSET_BUCKETS (${scope})`, presence('S3_LEGACY_ASSET_BUCKETS')),
+        line(`established storage consumer (${scope})`, STORAGE_CONSUMERS[consumerKey] || 'unknown'),
+        line(`shared resolver selection (${scope})`, (() => {
+          if (!sharedSel) return 'unknown';
+          return sharedSel.from === 'variable' ? 'a configured value' : 'no selection';
+        })()),
+        line(`asset catalog selection (${scope})`, (() => {
+          if (!catalogSel) return 'unknown';
+          if (catalogSel.from === 'variable') return 'a configured value';
+          if (catalogSel.from === 'default') return 'its built-in default';
+          return 'unknown';
+        })()),
+        // Kept separate from the comparison on purpose: a "same selected value"
+        // verdict must not be able to hide the fact that the catalog got there
+        // through its own development default.
+        line(`asset catalog built-in default (${scope})`, (() => {
+          if (!catalogSel) return 'unknown';
+          return catalogSel.from === 'default' ? 'would be selected' : 'not reached';
+        })()),
+        line(`storage selection comparison (${scope})`, classifyStorageComparison(sharedSel, catalogSel)),
+        line(`legacy bucket entries (${scope})`, (() => {
+          if (!sharedPolicy) return 'unknown';
+          if (!sharedPolicy.legacy) return 'not applicable, this revision has no parser';
+          const p = presence('S3_LEGACY_ASSET_BUCKETS');
+          if (p === 'unknown') return 'unknown';
+          if (p !== 'set') return 'none parsed';
+          return parseLegacyEntries(env.S3_LEGACY_ASSET_BUCKETS) > 0
+            ? 'one or more parsed' : 'none parsed';
+        })()),
+      ];
+    };
+
+    out.push(...bodyFor(f.apiEnv || null, 'API process startup environment', 'api'));
+
+    const workerBody = (env, which, consumerKey, why, fallbackWhy) => {
+      if (env) return bodyFor(env, `${which} worker process startup environment`, consumerKey);
+      return [line(`${which} worker storage environment`, `not established (${why || fallbackWhy})`)];
+    };
+    out.push(...workerBody(f.workerEnv || null, 'generation', 'generation',
+      f.workerEnvWhy, 'no generation worker process observed'));
+    out.push(...workerBody(f.voiceWorkerEnv || null, 'voice', 'voice',
+      f.voiceWorkerEnvWhy, 'no voice worker process observed'));
+
+    return out;
+  }, 'the storage configuration section could not be assembled');
 }
 
 /**
@@ -1530,6 +2077,24 @@ function gather(pm2Text, opts = {}) {
     mediaPolicy: (() => {
       try { return recognizeMediaPolicy(appDir, io).policy; } catch (_err) { return 'unknown'; }
     })(),
+    // Diagnostic A's recognition, guarded the same way and for the same
+    // reason. The returned object carries VERDICTS and counts only: no bytes,
+    // no digests of configuration and no selected bucket value, so no sensitive
+    // configuration is retained in the facts even though it is omitted from the
+    // rendered report.
+    storagePolicy: (() => {
+      try { return recognizeStoragePolicy(appDir, io); } catch (_err) {
+        return {
+          shared: 'unknown',
+          catalog: 'unknown',
+          scope: 'unknown',
+          sharedPolicy: null,
+          catalogRecognized: false,
+          bytes: 0,
+          reads: 0,
+        };
+      }
+    })(),
     ffmpegTrust: trustOf(ffmpegResolved),
     ffprobeTrust: trustOf(ffprobeResolved),
     ffmpegVersion: ffmpegResolved.path ? probeVersion(ffmpegResolved.path, io, 'ffmpeg') : 'unknown',
@@ -1571,6 +2136,8 @@ function report(pm2Text, opts = {}) {
   out.push('', '## media executables');
   out.push(...renderMedia(facts));
   if (facts.apiEnvWhy) out.push(line('observation', `not established (${facts.apiEnvWhy})`));
+  out.push('', '## storage configuration');
+  out.push(...renderStorage(facts));
   out.push('', '## worker readiness');
   out.push(...renderWorker(facts));
   out.push('', '## disk headroom');
@@ -1626,6 +2193,10 @@ module.exports = {
   mediaTarget,
   bareTarget,
   recognizeMediaPolicy,
+  recognizeStoragePolicy,
+  selectBucket,
+  parseLegacyEntries,
+  classifyStorageComparison,
   readPolicySource,
   statPolicySource,
   safeRelative,
@@ -1636,11 +2207,19 @@ module.exports = {
   POLICY_IDENTITIES,
   POLICY_LIMITS,
   POLICY_FILE_SETS,
+  STORAGE_SOURCES,
+  STORAGE_IDENTITIES,
+  STORAGE_LIMITS,
+  STORAGE_POLICY,
+  STORAGE_CONSUMERS,
+  STORAGE_SELECTION_SCOPE,
+  COMBINED_SOURCE_LIMITS,
   classifyCredentialFile,
   sanitizeVersion,
   combineDiskConsumers,
   sumBytes,
   renderMedia,
+  renderStorage,
   renderWorker,
   renderDisk,
   bytesToMb,
