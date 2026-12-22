@@ -1026,7 +1026,10 @@ describe('a hostile input object is contained, not believed', () => {
       { raw: { variant: 'raw', outcome: '__proto__' }, processed: acceptedProcessed() },
       { raw: { variant: 'raw', outcome: 'constructor' }, processed: acceptedProcessed() },
       { raw: { variant: 'raw', outcome: C.OUTCOMES.ACCEPTED, key: SENTINEL, url: SENTINEL, bucket: SENTINEL }, processed: acceptedProcessed() },
-      { __proto__: { polluted: true }, raw: acceptedRaw(), processed: acceptedProcessed() },
+      // Prototype-sourced data, built without a literal __proto__ key: an
+      // Object.prototype member name used as a literal key collides with the
+      // schema-agreement collector's property-name-indexed accumulator.
+      Object.assign(Object.create({ polluted: true }), { raw: acceptedRaw(), processed: acceptedProcessed() }),
     ];
 
     test('no hostile entry adds, renames or removes an output field', () => {
