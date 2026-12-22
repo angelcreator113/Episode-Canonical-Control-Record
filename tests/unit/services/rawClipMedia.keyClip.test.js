@@ -362,10 +362,22 @@ describe('low disk space', () => {
 
 describe('the earlier cut-out is kept', () => {
   test('success, failed re-key, success: each run its own file, the failed one changes nothing, nothing is deleted', async () => {
+    // The key's suffix is a complete UUID v4 (rawClipsService.cutoutKeyFor).
+    // Both successful attempts draw one; the failed re-key throws in ffmpeg
+    // before a key is minted, so two are enough. They are given here so that
+    // "each run its own file" is settled by the keys themselves rather than by
+    // two random draws happening to differ.
+    const U_FIRST = '11111111-2222-4333-8444-555555555555';
+    const U_THIRD = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    const uuid = jest.spyOn(require('crypto'), 'randomUUID')
+      .mockReturnValueOnce(U_FIRST)
+      .mockReturnValueOnce(U_THIRD);
+
     const first = await key();
     expect(first.key_status).toBe('done');
     const k1 = first.s3_key_cutout;
-    expect(k1).toMatch(/^episodes\/ep1\/raw-clips\/c1\/cutout-\d{8}T\d{9}Z-[0-9a-z]{1,4}\.webm$/);
+    expect(k1).toMatch(/^episodes\/ep1\/raw-clips\/c1\/cutout-\d{8}T\d{9}Z-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.webm$/);
+    expect(k1.endsWith(`-${U_FIRST}.webm`)).toBe(true);
     expect(first.url_cutout).toBe(`https://key-test-bucket.s3.us-east-1.amazonaws.com/${k1}`);
 
     // The re-key fails part-way.
@@ -382,9 +394,12 @@ describe('the earlier cut-out is kept', () => {
     const third = await key({ hadCutout: true });
     expect(third.key_status).toBe('done');
     expect(third.s3_key_cutout).not.toBe(k1);
+    expect(third.s3_key_cutout.endsWith(`-${U_THIRD}.webm`)).toBe(true);
     expect(puts()).toEqual([k1, third.s3_key_cutout]);
     expect(deletes()).toEqual([]);
     expect(sent.some((c) => c.key === k1 && c.name !== 'PutObjectCommand')).toBe(false);
+    // One key per attempt that got as far as minting one: the two successes.
+    expect(uuid).toHaveBeenCalledTimes(2);
   });
 
   test('ffmpeg exits 0 with a short cut-out (its read broke): not stored, the earlier cut-out stays', async () => {
