@@ -32,7 +32,7 @@
       "inputs": {
         "timeoutSeconds": "120",
         "runCommand": [
-          "sudo -u ubuntu -H bash -c 'set -euo pipefail; cd /home/ubuntu/episode-metadata; git fetch --quiet origin main || echo \"note: git fetch failed; using the last fetched origin/main\"; git merge-base --is-ancestor {{ sha }} origin/main; d=$(mktemp -d); trap \"rm -rf $d\" EXIT; git archive {{ sha }} scripts/diagnostics | tar -x -C \"$d\"; bash \"$d/scripts/diagnostics/on-box.sh\" {{ check }} {{ sha }} {{ page }} {{ run }}'"
+          "sudo -u ubuntu -H bash -c 'set -euo pipefail; cd /home/ubuntu/episode-metadata; git fetch --quiet origin main || echo \"note: git fetch failed; using the last fetched origin/main\"; git merge-base --is-ancestor {{ sha }} origin/main; d=$(mktemp -d); trap \"rm -rf $d\" EXIT; git archive {{ sha }} scripts/diagnostics src/services/assetReference.js | tar -x -C \"$d\"; bash \"$d/scripts/diagnostics/on-box.sh\" {{ check }} {{ sha }} {{ page }} {{ run }}'"
         ]
       }
     }
