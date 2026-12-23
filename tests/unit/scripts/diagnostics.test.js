@@ -1395,7 +1395,7 @@ describe('archive-integrity: the bundle verifies itself', () => {
   // are written and BEFORE the commit, so a change to `arch` alone makes the
   // archive differ from the revision, and the same change written to both
   // leaves the identities agreeing.
-  function archiveBox({ mutate, postCommit, env = {}, asNobody = false } = {}) {
+  function archiveBox({ mutate, postCommit, env = {}, unreadable = null } = {}) {
     const tmp = tmpdir();
     const bin = path.join(tmp, 'bin');
     fs.mkdirSync(bin);
@@ -1440,23 +1440,35 @@ describe('archive-integrity: the bundle verifies itself', () => {
     // the deployed working tree changes.
     if (postCommit) postCommit({ tmp, bin, arch, app, VALIDATOR, CLASSIFIER });
 
-    // Running as an unprivileged user is the only way to make a mode-000 file
-    // genuinely unreadable: this suite runs as root, where chmod 000 proves
-    // nothing. The tree is opened for traversal, the one member under test is
-    // not, and git is told the root-owned repository is safe to read.
-    const dropped = asNobody ? { uid: 65534, gid: 65534 } : {};
-    if (asNobody) {
-      // The archive must be OWNED by the user that runs the check, which is what
-      // mktemp -d gives it on the box; the member under test is then made
-      // unreadable to that same owner.
-      spawnSync('chown', ['-R', '65534:65534', tmp]);
-      if (typeof asNobody === 'function') asNobody({ tmp, arch, app, VALIDATOR, CLASSIFIER });
+    // Making a member genuinely unreadable depends on who THIS test process is,
+    // so the mechanism is chosen by capability rather than assumed:
+    //
+    //   not root  -- a process cannot read its own mode-000 file, so the chmod
+    //                alone is enough and no privilege change is needed. This is
+    //                the branch an ordinary CI runner takes.
+    //   root      -- root bypasses the mode bits entirely, so the run must first
+    //                drop to an unprivileged user, which only root can do. The
+    //                archive is chowned to that user because mktemp -d gives the
+    //                real archive to the user that runs the check, and git is
+    //                told the repository is safe to read from there.
+    //
+    // Either branch exercises the PRODUCTION read-error path in on-box.sh. Nothing
+    // is mocked and no behaviour is reimplemented.
+    const asRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    let dropped = {};
+    let gitSafe = {};
+    if (unreadable) {
+      if (asRoot) {
+        spawnSync('chown', ['-R', '65534:65534', tmp]);
+        dropped = { uid: 65534, gid: 65534 };
+        gitSafe = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: '*' };
+      }
+      fs.chmodSync(path.join(arch, unreadable), 0o000);
     }
     const res = spawnSync('bash', [path.join(arch, 'scripts', 'diagnostics', 'on-box.sh'), 'archive-integrity', env.SHA || sha], {
       env: {
-        PATH: `${bin}:${NODE_DIR}:/usr/bin:/bin`, HOME: asNobody ? '/tmp' : tmp, NVM_DIR: path.join(tmp, 'nvm'),
-        APP_DIR: app, NGINX_LOG_DIR: path.join(tmp, 'nginx'),
-        ...(asNobody ? { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: '*' } : {}),
+        PATH: `${bin}:${NODE_DIR}:/usr/bin:/bin`, HOME: dropped.uid ? '/tmp' : tmp, NVM_DIR: path.join(tmp, 'nvm'),
+        APP_DIR: app, NGINX_LOG_DIR: path.join(tmp, 'nginx'), ...gitSafe,
         ...env,
       },
       encoding: 'utf8',
@@ -1468,7 +1480,7 @@ describe('archive-integrity: the bundle verifies itself', () => {
     const timeoutArgs = fs.existsSync(argsFile)
       ? fs.readFileSync(argsFile, 'utf8').split('\n').filter(Boolean) : [];
     fs.rmSync(tmp, { recursive: true, force: true });
-    return { ...res, called, timeoutArgs, sha };
+    return { ...res, called, timeoutArgs, sha, mechanism: unreadable ? (asRoot ? 'privilege-drop' : 'mode-bits') : null };
   }
 
   test('a sound archive: both members present, identities agree with the revision, both load, exports complete', () => {
@@ -1786,9 +1798,15 @@ describe('archive-integrity: the bundle verifies itself', () => {
 
   // ── D7-9E §5: an unreadable member, without relying on chmod as root ─────
   test('a member that cannot be read fails closed, loads nothing, and publishes no path or exception', () => {
-    const res = archiveBox({
-      asNobody: ({ arch, VALIDATOR }) => fs.chmodSync(path.join(arch, VALIDATOR), 0o000),
-    });
+    const res = archiveBox({ unreadable: path.join('src', 'services', 'assetReference.js') });
+    // A spawn that never started, or one killed before it wrote anything, must
+    // NEVER be read as the archive refusing a member. Establish that the child
+    // ran and produced output before interpreting any of it.
+    expect(res.error).toBeUndefined();
+    expect(res.signal).toBeNull();
+    expect(typeof res.stdout).toBe('string');
+    expect(res.stdout).toContain('## archive integrity');
+    expect(['mode-bits', 'privilege-drop']).toContain(res.mechanism);
     expect(res.stdout).toContain('validator member: unreadable');
     expect(res.stdout).toContain('validator load: not attempted (identity not established)');
     expect(res.stdout).toContain('classifier load: not attempted (validator not loaded)');
