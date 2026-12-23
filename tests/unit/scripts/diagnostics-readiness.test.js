@@ -1706,7 +1706,8 @@ function storageDigests(source, policy) {
     .map(([k]) => k);
 }
 const SHARED_PRE = storageDigests(SPATHS.shared, 'pre-legacy')[0];
-const SHARED_NEW = storageDigests(SPATHS.shared, 'legacy-capable')[0];
+const SHARED_IDS = storageDigests(SPATHS.shared, 'legacy-capable');
+const SHARED_NEW = SHARED_IDS[0];
 const CATALOG_IDS = storageDigests(SPATHS.catalog, 'asset catalog');
 
 /** policyIo's shape, anchored to STORAGE_SOURCES so the two files get distinct inodes. */
@@ -1779,20 +1780,21 @@ const GEN = 'generation worker process startup environment';
 const VOICE = 'voice worker process startup environment';
 
 describe('Diagnostic A - which storage resolver source is deployed', () => {
-  test('the registered table holds five source identities and three policies', () => {
+  test('the registered table holds seven source identities and three policies', () => {
     const entries = Object.entries(R.STORAGE_IDENTITIES);
-    expect(entries).toHaveLength(5);
-    // MEASURED, and the point of the table: the asset catalog's three revisions
-    // are three SOURCE identities carrying ONE policy. Source-file identity and
-    // policy identity are not the same thing. The count grows when an
+    expect(entries).toHaveLength(7);
+    // MEASURED, and the point of the table: the asset catalog's four revisions
+    // are four SOURCE identities carrying ONE policy, and the shared resolver's
+    // two legacy-capable revisions carry one between them. Source-file identity
+    // and policy identity are not the same thing. The count grows when an
     // authorized phase changes a recognized file; the POLICY count does not,
     // and a new policy name here would be a different kind of change.
-    expect(CATALOG_IDS).toHaveLength(3);
+    expect(CATALOG_IDS).toHaveLength(4);
     expect(storageDigests(SPATHS.shared, 'pre-legacy')).toHaveLength(1);
-    expect(storageDigests(SPATHS.shared, 'legacy-capable')).toHaveLength(1);
+    expect(storageDigests(SPATHS.shared, 'legacy-capable')).toHaveLength(2);
     const policies = new Set(entries.map(([, v]) => v.policy));
     expect([...policies].sort()).toEqual(['asset catalog', 'legacy-capable', 'pre-legacy']);
-    expect(new Set(entries.map(([k]) => k)).size).toBe(5);
+    expect(new Set(entries.map(([k]) => k)).size).toBe(7);
     for (const [digest] of entries) expect(digest).toMatch(/^[0-9a-f]{64}$/);
   });
 
@@ -2542,29 +2544,34 @@ describe('Diagnostic A - offline drift against the real application source', () 
   const sha256 = (s) => require('crypto').createHash('sha256').update(s).digest('hex');
 
   test('the registered candidate digests are this checkout\u2019s real files', () => {
-    expect(sha256(readReal('src/services/assetBucket.js'))).toBe(SHARED_NEW);
+    expect(SHARED_IDS).toContain(sha256(readReal('src/services/assetBucket.js')));
     expect(CATALOG_IDS).toContain(sha256(readReal('src/services/AssetService.js')));
   });
 
   test('the declared shared precedence is assetBucket.js\u2019s actual expression', () => {
+    // The precedence now lives in one named candidate list rather than a `||`
+    // chain; the declared order must still be that list, in that order.
     const src = readReal('src/services/assetBucket.js');
-    const m = /const ASSET_BUCKET = ([^;]+);/.exec(src);
+    const m = /const ASSET_BUCKET_CANDIDATES = Object\.freeze\(\[([^\]]+)\]\);/.exec(src);
     expect(m).not.toBeNull();
-    const names = [...m[1].matchAll(/process\.env\.([A-Z0-9_]+)/g)].map((x) => x[1]);
+    const names = [...m[1].matchAll(/'([A-Z0-9_]+)'/g)].map((x) => x[1]);
     expect(names).toEqual(R.STORAGE_POLICY['legacy-capable'].sharedOrder);
-    // No default: the chain ends in null, so "no selection" is reachable.
-    expect(m[1]).toMatch(/\|\|\s*null\s*$/);
+    // Exactly one list, so a second order cannot hide below.
+    expect(src.match(/const ASSET_BUCKET_CANDIDATES =/g)).toHaveLength(1);
+    // No default: the selection ends in null, so "no selection" is reachable.
+    expect(src).toMatch(/value: null, provenance: 'no selection'/);
+    expect(src).not.toMatch(/provenance: 'its built-in default'/);
     expect(R.STORAGE_POLICY['legacy-capable'].sharedDefault).toBeNull();
   });
 
   test('the declared catalog precedence and default are AssetService.js\u2019s actual expression', () => {
     const src = readReal('src/services/AssetService.js');
-    const m = /const BUCKET_NAME =\s*([^;]+);/.exec(src);
+    const m = /const CATALOG_BUCKET_CANDIDATES = Object\.freeze\(\[([^\]]+)\]\);/.exec(src);
     expect(m).not.toBeNull();
-    const names = [...m[1].matchAll(/process\.env\.([A-Z0-9_]+)/g)].map((x) => x[1]);
+    const names = [...m[1].matchAll(/'([A-Z0-9_]+)'/g)].map((x) => x[1]);
     expect(names).toEqual(R.STORAGE_POLICY['asset catalog'].catalogOrder);
     // The default is a string literal, and it is the one declared here.
-    const lit = /\|\|\s*'([^']+)'\s*$/.exec(m[1].trim());
+    const lit = /const CATALOG_BUCKET_DEFAULT = '([^']+)';/.exec(src);
     expect(lit).not.toBeNull();
     expect(lit[1]).toBe(R.STORAGE_POLICY['asset catalog'].catalogDefault);
   });
@@ -2650,27 +2657,33 @@ describe('Diagnostic A - offline drift against the real application source', () 
     expect(got.catalogRecognized).toBe(true);
     expect(got.scope).toBe('both resolvers recognized');
     // C, stated as identity: the shared resolver is at its registered digest.
-    expect(sha256(readReal('src/services/assetBucket.js'))).toBe(SHARED_NEW);
+    expect(SHARED_IDS).toContain(sha256(readReal('src/services/assetBucket.js')));
   });
 
   test('the catalog\u2019s bucket-selection expression is byte-for-byte the approved policy', () => {
     // B. Not "a familiar expression appears somewhere": the exact declaration.
     const src = readReal('src/services/AssetService.js');
-    const m = /const BUCKET_NAME =\s*([^;]+);/.exec(src);
-    expect(m).not.toBeNull();
-    const expr = m[1].replace(/\s+/g, ' ').trim();
-    expect(expr).toBe(
-      "process.env.AWS_S3_BUCKET || process.env.S3_ASSET_BUCKET || 'episode-metadata-assets-dev'",
+    // The exact declarations, not "a familiar expression appears somewhere".
+    expect(src).toContain(
+      "const CATALOG_BUCKET_CANDIDATES = Object.freeze(['AWS_S3_BUCKET', 'S3_ASSET_BUCKET']);",
     );
-    // And exactly one such declaration, so a second selector cannot hide below.
+    expect(src).toContain("const CATALOG_BUCKET_DEFAULT = 'episode-metadata-assets-dev';");
+    expect(src).toContain('const BUCKET_NAME = CATALOG_BUCKET_SELECTION.value;');
+    // One selection function, one captured selection, one BUCKET_NAME: a second
+    // selector cannot hide below any of them.
+    expect(src.match(/function selectCatalogBucket\(/g)).toHaveLength(1);
+    expect(src.match(/const CATALOG_BUCKET_SELECTION =/g)).toHaveLength(1);
     expect(src.match(/const BUCKET_NAME =/g)).toHaveLength(1);
+    // The selection reads the environment once, at initialization, and the
+    // candidates are the only environment names it reads for the bucket.
+    expect(src).toContain('const CATALOG_BUCKET_SELECTION = selectCatalogBucket(process.env);');
   });
 
   test('the catalog still selects from its own two variables and nothing shared', () => {
     // D. The disagreement finding, re-derived, now also covering the legacy
     // configuration and the shared approved-bucket set.
     const src = readReal('src/services/AssetService.js');
-    const expr = /const BUCKET_NAME =\s*([^;]+);/.exec(src)[1];
+    const expr = /const CATALOG_BUCKET_CANDIDATES = Object\.freeze\(\[([^\]]+)\]\);/.exec(src)[1];
     for (const name of ['S3_PRIMARY_BUCKET', 'S3_LEGACY_ASSET_BUCKETS']) {
       expect(expr).not.toContain(name);
       expect(src).not.toContain(name);
@@ -2718,9 +2731,9 @@ describe('Diagnostic A - offline drift against the real application source', () 
   test('every historical identity stays recognized alongside the new one', () => {
     // G. Adding a digest must not displace one. All three catalog revisions
     // and both shared revisions still resolve to their recorded policies.
-    expect(CATALOG_IDS).toHaveLength(3);
+    expect(CATALOG_IDS).toHaveLength(4);
     expect(CATALOG_IDS).toContain(sha256(readReal('src/services/AssetService.js')));
-    expect(new Set(CATALOG_IDS).size).toBe(3);
+    expect(new Set(CATALOG_IDS).size).toBe(4);
     for (const id of CATALOG_IDS) {
       expect(R.STORAGE_IDENTITIES[id]).toEqual({
         source: 'src/services/AssetService.js', policy: 'asset catalog',
@@ -2736,8 +2749,9 @@ describe('Diagnostic A - offline drift against the real application source', () 
     expect(hist.catalog).toBe('recognized');
     // And the shared table is untouched: exactly its two revisions.
     expect(storageDigests(SPATHS.shared, 'pre-legacy')).toEqual([SHARED_PRE]);
-    expect(storageDigests(SPATHS.shared, 'legacy-capable')).toEqual([SHARED_NEW]);
-    expect(Object.keys(R.STORAGE_IDENTITIES)).toHaveLength(5);
+    expect(storageDigests(SPATHS.shared, 'legacy-capable')).toEqual(SHARED_IDS);
+    expect(SHARED_IDS).toHaveLength(2);
+    expect(Object.keys(R.STORAGE_IDENTITIES)).toHaveLength(7);
   });
 });
 

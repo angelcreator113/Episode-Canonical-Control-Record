@@ -47,8 +47,35 @@ const getS3Client = () => {
   return s3Client;
 };
 
-const BUCKET_NAME =
-  process.env.AWS_S3_BUCKET || process.env.S3_ASSET_BUCKET || 'episode-metadata-assets-dev';
+/**
+ * The asset catalog's own bucket policy, selected once at initialization
+ * (Evoni, 2026-12-23).
+ *
+ * selectCatalogBucket is the single authoritative selection operation for this
+ * policy: it chooses the bucket and records where the choice came from in one
+ * pass. Provenance has to be captured here, not derived later, because an
+ * explicitly configured value may be identical to the built-in default and the
+ * two are then indistinguishable from the result alone.
+ *
+ * The precedence is unchanged and remains DISTINCT from the shared resolver's:
+ * this policy reads only the two variables named below, and it ends in a
+ * nonempty built-in default rather than null. `if (value)` is the same
+ * truthiness test `||` applied, so an empty string is skipped and a
+ * whitespace-only value is selected, exactly as before.
+ */
+const CATALOG_BUCKET_CANDIDATES = Object.freeze(['AWS_S3_BUCKET', 'S3_ASSET_BUCKET']);
+const CATALOG_BUCKET_DEFAULT = 'episode-metadata-assets-dev';
+
+function selectCatalogBucket(env) {
+  for (const variable of CATALOG_BUCKET_CANDIDATES) {
+    const value = env[variable];
+    if (value) return Object.freeze({ value, provenance: 'a configured value' });
+  }
+  return Object.freeze({ value: CATALOG_BUCKET_DEFAULT, provenance: 'its built-in default' });
+}
+
+const CATALOG_BUCKET_SELECTION = selectCatalogBucket(process.env);
+const BUCKET_NAME = CATALOG_BUCKET_SELECTION.value;
 
 // ── the download presigner (Evoni's emergency ruling, 2026-12-18) ───────────
 //
@@ -1531,6 +1558,56 @@ class AssetService {
       'video/quicktime': '.mov',
     };
     return extensions[mimetype] || '.bin';
+  }
+
+  /**
+   * Where this policy's bucket came from, as a CATEGORY and nothing else: one
+   * of 'a configured value' or 'its built-in default'. Captured when this
+   * module was initialized, because it cannot be recovered afterwards - an
+   * explicitly configured value may be identical to the built-in default.
+   *
+   * This policy always ends in a nonempty default, so 'no selection' is not
+   * reachable here and is never returned. The value itself is never returned
+   * and there is no accessor for it: a bucket name is a protected value.
+   */
+  storageSelectionProvenance() {
+    return CATALOG_BUCKET_SELECTION.provenance;
+  }
+
+  /**
+   * How this policy's captured selection compares with another captured
+   * selection, in the diagnostic's existing words (readiness.js
+   * classifyStorageComparison): 'same selected value', 'different selected
+   * values', or 'shared resolver has no selection while the catalog selects a
+   * value'. The comparison happens HERE, on the real values, so the caller gets
+   * a verdict and never this policy's bucket name.
+   *
+   * The comparison is EXACT. It does not lower-case, trim or otherwise normalize
+   * either value, because the question is whether the two policies selected the
+   * same value - not whether two normalized representations of them would match.
+   * Two buckets differing only in case, or only in surrounding whitespace, are
+   * different selections and are reported as such. Legacy-bucket normalization
+   * and bucket approval are operational behaviour and are untouched by this.
+   *
+   * Categories must not be compared in its place: two policies can both report
+   * 'a configured value' and still have selected different values.
+   *
+   * 'unknown' is deliberately not reachable here. Both selections were captured
+   * when their modules initialized, so they are deterministically available, and
+   * this policy ends in a nonempty built-in default, so it always selected
+   * something. Only the shared resolver can have selected nothing.
+   *
+   * This service deliberately does not reach the shared resolver - not for
+   * selection, not for approval - so the other value is passed in rather than
+   * fetched here, and that independence is unchanged.
+   */
+  compareSelectionWith(otherValue) {
+    const mine = CATALOG_BUCKET_SELECTION.value;
+    const other = otherValue === undefined ? null : otherValue;
+    if (other === null) {
+      return 'shared resolver has no selection while the catalog selects a value';
+    }
+    return mine === other ? 'same selected value' : 'different selected values';
   }
 }
 

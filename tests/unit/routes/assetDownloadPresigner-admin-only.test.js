@@ -1088,7 +1088,19 @@ describe('the service calls the extracted reference rules correctly', () => {
     expect(SRC).toMatch(/resolveVariantReference\(asset, type, BUCKET_NAME\)/);
     // One call site, and the bucket it passes is this service's own constant.
     expect((SRC.match(/resolveVariantReference\(/g) || []).length).toBe(1);
-    expect(SRC).toMatch(/const BUCKET_NAME =\s*\n?\s*process\.env\.AWS_S3_BUCKET \|\| process\.env\.S3_ASSET_BUCKET \|\| 'episode-metadata-assets-dev'/);
+    // BUCKET_NAME is the selection this service captured when it initialized -
+    // the same two variables in the same order, with the same built-in default -
+    // so the presigner still signs against this service's own bucket and never a
+    // literal or a request-time re-read of the environment.
+    expect(SRC).toMatch(/const BUCKET_NAME = CATALOG_BUCKET_SELECTION\.value;/);
+    expect(SRC).toContain(
+      "const CATALOG_BUCKET_CANDIDATES = Object.freeze(['AWS_S3_BUCKET', 'S3_ASSET_BUCKET']);",
+    );
+    expect(SRC).toContain("const CATALOG_BUCKET_DEFAULT = 'episode-metadata-assets-dev';");
+    expect(SRC).toContain('const CATALOG_BUCKET_SELECTION = selectCatalogBucket(process.env);');
+    // The environment is read once, at initialization, and nowhere else for the
+    // bucket: no handler-time substitution can reach the value being signed.
+    expect((SRC.match(/selectCatalogBucket\(process\.env\)/g) || []).length).toBe(1);
     // It does not reach for the shared resolver's approved set.
     expect(SRC).not.toMatch(/assetBucket|APPROVED_BUCKETS|isApprovedBucket|S3_PRIMARY_BUCKET|S3_LEGACY/);
   });

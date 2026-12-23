@@ -12,6 +12,7 @@
 const express = require('express');
 const multer = require('multer');
 const AssetService = require('../services/AssetService');
+const assetBucket = require('../services/assetBucket');
 const { models } = require('../models');
 const { isBudgetError } = require('../services/imageCostService');
 const { requireAuth, authorize } = require('../middleware/auth');
@@ -1456,7 +1457,52 @@ router.post('/process', requireAuth, authorize(['ADMIN']), validateBodyAssetId('
  * Check AWS and API configuration (for debugging). Admin only, and it says
  * only whether each setting is there (SEC-2, 2026-10-29): it was open to
  * anyone and returned the first 8 characters of the AWS access key ID.
+ *
+ * Storage configuration (Evoni, 2026-12-23). `awsRegion` and `s3Bucket`
+ * returned literal configuration values; both are now categories. Neither had
+ * a consumer anywhere in this repository: `removeBgApiKey` (the frontend's
+ * SceneStudio) and `awsAccessKeyId` (the SEC-2 test) are the only fields read,
+ * and both are unchanged, as is the response envelope. An ADMIN client outside
+ * this repository reading either as a literal is possible and stays UNKNOWN.
+ *
+ * `storage` reports what the two bucket policies actually selected when their
+ * modules were INITIALIZED. A re-read of process.env cannot establish that: it
+ * answers about the environment at the moment of the request, not about the
+ * selection the process is using. The categories are fixed strings, and the
+ * agreement verdict comes from comparing the real values inside the modules
+ * that hold them - never from comparing categories, since two policies can
+ * both report 'a configured value' and still have chosen different buckets.
+ *
+ * It does not establish that the configuration is correct, that a bucket
+ * exists or is reachable, that credentials permit anything, that signing
+ * succeeds, or that stored references are compatible.
  */
+/**
+ * The two storage policies' captured selections, as fixed categories and one
+ * verdict. Assembled HERE because AssetService deliberately does not reach the
+ * shared resolver - not for selection, not for approval - and that independence
+ * is part of what Diagnostic A measures. Each module reports its own category,
+ * and the comparison is computed by AssetService on the real values, so neither
+ * bucket name is returned or even assembled into a string here.
+ *
+ * This is MODULE-INITIALIZATION evidence: what each policy actually selected
+ * when it was required. It is a different kind of fact from the presence
+ * indicators alongside it in this response, which are read at request time.
+ *
+ * selectionComparison uses the diagnostic's existing three words and compares
+ * the captured values EXACTLY: case-only and whitespace-only differences are
+ * different selections. 'unknown' is not among them, because both selections
+ * were captured at initialization and the catalog always selected something.
+ */
+function storageConfigurationReport() {
+  return {
+    catalogSelection: AssetService.storageSelectionProvenance(),
+    sharedSelection: assetBucket.assetBucketSelectionProvenance(),
+    selectionComparison: AssetService.compareSelectionWith(assetBucket.ASSET_BUCKET),
+    legacyBucketSupport: assetBucket.legacyBucketSupportCategory(),
+  };
+}
+
 router.get('/config/check', noStore, requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const hasRemoveBgProvider = !!(
@@ -1465,13 +1511,22 @@ router.get('/config/check', noStore, requireAuth, authorize(['ADMIN']), async (r
       || process.env.RUNWAY_ML_API_KEY
     );
 
+    // Two different kinds of fact, deliberately not merged:
+    //   the flat fields below are REQUEST-TIME PRESENCE indicators - whether a
+    //     variable has a value in process.env at the moment of this request. A
+    //     'configured' here does not establish effective configuration, that the
+    //     running process is using that value, or that storage is valid;
+    //   `storage` is MODULE-INITIALIZATION selection evidence - what each bucket
+    //     policy actually selected when it was required, which a request-time
+    //     read cannot recover.
     const config = {
-      awsRegion: process.env.AWS_REGION || 'not set',
+      awsRegion: process.env.AWS_REGION ? 'configured' : 'not set',
       awsAccessKeyId: process.env.AWS_ACCESS_KEY_ID ? 'configured' : 'not set',
       awsSecretKey: process.env.AWS_SECRET_ACCESS_KEY ? 'configured' : 'not set',
-      s3Bucket: process.env.AWS_S3_BUCKET || 'not set',
+      s3Bucket: process.env.AWS_S3_BUCKET ? 'configured' : 'not set',
       runwayApiKey: process.env.RUNWAY_ML_API_KEY ? 'configured' : 'not set',
       removeBgApiKey: hasRemoveBgProvider ? 'configured' : 'not set',
+      storage: storageConfigurationReport(),
     };
 
     res.json({
@@ -1479,10 +1534,17 @@ router.get('/config/check', noStore, requireAuth, authorize(['ADMIN']), async (r
       message: 'Configuration check',
       data: config,
     });
-  } catch (error) {
+  } catch {
+    // A FIXED event, and nothing from the exception. The exception object, its
+    // message, stack, cause, name, code and any other property can each carry a
+    // bucket name, a storage key, a URL, a signature or a credential, and a
+    // server log is not exempt from that: none of them is logged. The binding is
+    // omitted so there is nothing here to log by accident.
+    console.error('[assets] config check failed');
     res.status(500).json({
       error: 'Failed to check config',
-      message: error.message,
+      // Fixed text, for the same reason: this answer carries none of it either.
+      message: 'The configuration check did not complete.',
     });
   }
 });
