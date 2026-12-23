@@ -758,8 +758,8 @@ const COMBINED_SOURCE_LIMITS = Object.freeze({
 /**
  * sha256(file bytes) -> { source, policy }.
  *
- * FIVE source identities, THREE policies. The asset catalog's three recognized
- * revisions carry the SAME resolution semantics, so all three map to one
+ * SEVEN source identities, THREE policies. The asset catalog's four recognized
+ * revisions carry the SAME resolution semantics, so all four map to one
  * policy: recognized source from different revisions is not a policy conflict
  * when the measured semantics are identical. Source-file identity and policy
  * identity are deliberately separate here.
@@ -770,14 +770,26 @@ const COMBINED_SOURCE_LIMITS = Object.freeze({
  *                      list, no isApprovedBucket.
  *     legacy-capable   4d300ccd8 (58 lines) - the candidate. Same precedence;
  *                      adds legacy configuration and bucket approval.
+ *     legacy-capable   the provenance revision (108 lines) - the SAME precedence
+ *                      and the same legacy configuration and bucket approval;
+ *                      the `||` chain became one selection function that also
+ *                      records where the value came from. `if (value)` is the
+ *                      same truthiness test, so no branch moved.
  *   AssetService.js
- *     asset catalog    b12526fe8 (1,482 lines), 4d300ccd8 (1,717 lines) and the
+ *     asset catalog    b12526fe8 (1,482 lines), 4d300ccd8 (1,717 lines), the
  *                      reference-validator extraction (1,537 lines), which moved
- *                      stored-reference classification out to assetReference.js.
- *                      The files differ; the bucket expression does not. The
- *                      extraction moved no selection logic, so assetReference.js
- *                      is deliberately NOT in STORAGE_SOURCES: this diagnostic
+ *                      stored-reference classification out to assetReference.js,
+ *                      and the provenance revision (1,614 lines), which made the
+ *                      bucket expression one selection function that records its
+ *                      own provenance and added a sanitized report method.
+ *                      The files differ; the bucket precedence does not. Neither
+ *                      change moved selection logic, so assetReference.js is
+ *                      deliberately NOT in STORAGE_SOURCES: this diagnostic
  *                      recognizes bucket SELECTION, and selection stayed here.
+ *
+ * SEVEN source identities, THREE policies: a new revision of a recognized file
+ * whose measured selection semantics are unchanged joins its existing policy
+ * rather than creating one.
  *
  * An identity absent from here is "unsupported", never "absent" and never a
  * guessed policy.
@@ -792,6 +804,10 @@ const STORAGE_IDENTITIES = Object.freeze({
   'ff8f79775cae077eed8bdde237c7864b1b891662f2e97acd8002df775cf28b8c':
     Object.freeze({ source: 'src/services/AssetService.js', policy: 'asset catalog' }),
   'd65685f6d0dbd7b50140d6ebaa78a4dcedeb92f892588e1ff59a5ee54d228b74':
+    Object.freeze({ source: 'src/services/AssetService.js', policy: 'asset catalog' }),
+  'a922f5d7e359f7827dcfce45311afdbd7ffe4ce3d63bac53a1ad920faed44953':
+    Object.freeze({ source: 'src/services/assetBucket.js', policy: 'legacy-capable' }),
+  '8b86eadc375bf9d9debb8bb9780bad8ecc081b828b7d27ea19c97c21432ecd68':
     Object.freeze({ source: 'src/services/AssetService.js', policy: 'asset catalog' }),
 });
 

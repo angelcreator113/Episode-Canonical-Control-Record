@@ -17,7 +17,13 @@ jest.mock('../../../src/services/AssetRoleService', () => ({
   getAssetsByRole: jest.fn(async () => []),
   validateRequiredRoles: jest.fn(async () => ({ valid: true })),
 }));
-jest.mock('../../../src/services/AssetService', () => ({}));
+// The config check reports the catalog's captured bucket provenance, so the
+// stand-in carries those two members; this suite is about authorization, and the
+// real behaviour of both is covered in storageConfigurationLevel4.test.js.
+jest.mock('../../../src/services/AssetService', () => ({
+  storageSelectionProvenance: () => 'a configured value',
+  compareSelectionWith: () => 'same selected value',
+}));
 jest.mock('../../../src/models', () => ({ models: {} }));
 jest.mock('../../../src/services/imageCostService', () => ({ isBudgetError: () => false }));
 
