@@ -10,7 +10,7 @@
  *   - Story content saved explicitly via postMessage from the app
  */
 
-const CACHE_NAME = 'lalaverse-v5';
+const CACHE_NAME = 'lalaverse-v6';
 const STORY_CACHE = 'lalaverse-stories-v1';
 
 // ── The private asset catalog (Evoni, 2026-12-19) ──────────────────────

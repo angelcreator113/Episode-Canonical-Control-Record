@@ -25,6 +25,12 @@ import vm from 'node:vm';
 import { vi, describe, test, expect, beforeEach } from 'vitest';
 
 const SW_SOURCE = readFileSync('public/sw.js', 'utf8');
+
+/** The worker's own cache generation, read from the worker itself so these
+ *  tests follow the implementation instead of a literal that must be edited
+ *  on every bump. A generation change is a deployment concern, not a test
+ *  concern: what must stay true is the behaviour, not the name. */
+const CACHE_NAME = SW_SOURCE.match(/^const CACHE_NAME = '([^']+)';$/m)[1];
 const ORIGIN = 'https://studio.example.invalid';
 
 /** A Cache Storage that remembers what it was told, so the test can look. */
@@ -150,7 +156,7 @@ describe('protected paths are network only', () => {
 
   test.each(PROTECTED_PATHS)('%s is not answered from a cache, even when one holds it', async (path) => {
     const url = `${ORIGIN}${path}`;
-    const { api } = makeCaches({ 'lalaverse-v5': { [url]: okJson({ leaked: true }) } });
+    const { api } = makeCaches({ [CACHE_NAME]: { [url]: okJson({ leaked: true }) } });
     const sw = loadWorker({ caches: api, fetch: fetchImpl });
     const res = await sw.handleFetch(req(path));
     expect(netCalls).toHaveLength(1);
@@ -159,7 +165,7 @@ describe('protected paths are network only', () => {
 
   test('an unreachable network answers as an API, never with the application shell', async () => {
     const shell = new Response('<!doctype html><title>LalaVerse</title>', { status: 200, headers: { 'Content-Type': 'text/html' } });
-    const { api } = makeCaches({ 'lalaverse-v5': { [`${ORIGIN}/index.html`]: shell } });
+    const { api } = makeCaches({ [CACHE_NAME]: { [`${ORIGIN}/index.html`]: shell } });
     const offline = vi.fn(async () => { throw new TypeError('Failed to fetch'); });
     const sw = loadWorker({ caches: api, fetch: offline });
 
@@ -174,19 +180,19 @@ describe('protected paths are network only', () => {
 
   test('a direct navigation to a protected path is protected too, before the navigation branch', async () => {
     const shell = new Response('<!doctype html><title>LalaVerse</title>', { status: 200 });
-    const { api, store } = makeCaches({ 'lalaverse-v5': { [`${ORIGIN}/index.html`]: shell } });
+    const { api, store } = makeCaches({ [CACHE_NAME]: { [`${ORIGIN}/index.html`]: shell } });
     const sw = loadWorker({ caches: api, fetch: fetchImpl });
 
     const res = await sw.handleFetch(req('/api/v1/assets/11111111-1111-4111-8111-111111111111/download/raw', { mode: 'navigate' }));
     expect(res.status).toBe(200);
     expect(netCalls[0].init).toMatchObject({ cache: 'no-store' });
     // The navigation branch would have cached the page; nothing was cached.
-    expect([...store.get('lalaverse-v5').keys()]).toEqual([`${ORIGIN}/index.html`]);
+    expect([...store.get(CACHE_NAME).keys()]).toEqual([`${ORIGIN}/index.html`]);
   });
 
   test('a navigation to a protected path offline is a 503 JSON, not index.html', async () => {
     const shell = new Response('<!doctype html><title>LalaVerse</title>', { status: 200 });
-    const { api } = makeCaches({ 'lalaverse-v5': { [`${ORIGIN}/index.html`]: shell } });
+    const { api } = makeCaches({ [CACHE_NAME]: { [`${ORIGIN}/index.html`]: shell } });
     const offline = vi.fn(async () => { throw new TypeError('Failed to fetch'); });
     const sw = loadWorker({ caches: api, fetch: offline });
 
@@ -211,7 +217,7 @@ describe('what is not protected keeps working exactly as before', () => {
     expect(netCalls[0].init).toBeUndefined();
     // …and the old branches still put it in the cache.
     await new Promise((resolve) => { setTimeout(resolve, 0); });
-    const cached = [...(store.get('lalaverse-v5')?.keys() || [])];
+    const cached = [...(store.get(CACHE_NAME)?.keys() || [])];
     expect(cached).toContain(`${ORIGIN}${path}`);
   });
 
@@ -226,7 +232,7 @@ describe('what is not protected keeps working exactly as before', () => {
 
 describe('answers already kept are removed, and nothing else is', () => {
   const populated = () => makeCaches({
-    'lalaverse-v5': {
+    [CACHE_NAME]: {
       [`${ORIGIN}/api/v1/assets`]: okJson({ leaked: 'list' }),
       [`${ORIGIN}/api/v1/assets?limit=50`]: okJson({ leaked: 'list with a query' }),
       [`${ORIGIN}/api/v1/assets/abc/download/raw`]: okJson({ leaked: 'a signed link' }),
@@ -248,7 +254,7 @@ describe('answers already kept are removed, and nothing else is', () => {
     const sw = loadWorker({ caches: api, fetch: fetchImpl });
     await sw.activate();
 
-    expect([...store.get('lalaverse-v5').keys()].sort()).toEqual([
+    expect([...store.get(CACHE_NAME).keys()].sort()).toEqual([
       `${ORIGIN}/api/v1/episodes`,
       `${ORIGIN}/assets/index-abc123.js`,
       `${ORIGIN}/index.html`,
@@ -276,7 +282,7 @@ describe('answers already kept are removed, and nothing else is', () => {
     // Everything else is still there, in every cache.
     expect([...store.get('lalaverse-stories-v1').keys()]).toEqual(['/offline-stories/story-1']);
     expect([...store.get('lalaverse-drafts').keys()]).toEqual(['/drafts/scene-7']);
-    expect([...store.get('lalaverse-v5').keys()]).toContain(`${ORIGIN}/index.html`);
+    expect([...store.get(CACHE_NAME).keys()]).toContain(`${ORIGIN}/index.html`);
   });
 
   test('the purge is awaited, so the app can wait for it before showing the new account anything', async () => {
@@ -290,7 +296,7 @@ describe('answers already kept are removed, and nothing else is', () => {
     const { api, store } = populated();
     const sw = loadWorker({ caches: api, fetch: fetchImpl });
     await sw.message({ type: 'IDENTITY_CHANGED' });
-    expect([...store.keys()].sort()).toEqual(['lalaverse-drafts', 'lalaverse-stories-v1', 'lalaverse-v5']);
+    expect([...store.keys()].sort()).toEqual(['lalaverse-drafts', 'lalaverse-stories-v1', CACHE_NAME]);
   });
 
   test('the story messages still work and are not disturbed', async () => {
