@@ -1,11 +1,11 @@
 {
   "schemaVersion": "2.2",
-  "description": "Prime Studios read-only diagnostics: runs one named check from scripts/diagnostics/on-box.sh, taken from a commit on origin/main, as ubuntu. Changes nothing. db-snapshot returns the daily database snapshot in pages (page, run).",
+  "description": "Prime Studios read-only diagnostics: runs one named check from scripts/diagnostics/on-box.sh, taken from a commit on origin/main, as ubuntu. Changes nothing. db-snapshot returns the daily database snapshot in pages (page, run). archive-integrity verifies the extracted archive itself and touches no database.",
   "parameters": {
     "check": {
       "type": "String",
       "description": "One check from the fixed list",
-      "allowedValues": ["health", "deploy-state", "app-logs", "worker-logs", "nginx-logs", "db", "db-schema", "db-counts", "db-season-integrity", "self-test", "db-snapshot"]
+      "allowedValues": ["health", "deploy-state", "app-logs", "worker-logs", "nginx-logs", "db", "db-schema", "db-counts", "db-season-integrity", "self-test", "archive-integrity", "db-snapshot"]
     },
     "sha": {
       "type": "String",

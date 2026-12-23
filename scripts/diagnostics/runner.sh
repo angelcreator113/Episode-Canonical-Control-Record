@@ -25,6 +25,13 @@ SSM_DOCUMENT="${SSM_DOCUMENT:-PrimeStudios-Diagnostics}"
 BOX_WAIT_S="${BOX_WAIT_S:-150}"
 POLL_S="${POLL_S:-5}"
 RC=0
+# archive-integrity only: the association the invocation already carries. The
+# widened query below asks ONE invocation response for all of it, so no extra
+# API call is made; every other check keeps its single-field query untouched
+# and reads and prints none of this.
+BOX_COMMAND_ID=""
+BOX_META=""
+BOX_STATUS=""
 
 usage() {
   cat <<'EOF'
@@ -44,6 +51,10 @@ checks:
   s3-config       bucket settings and listing summaries (never object contents)
   cognito-config  user pool settings, app clients, groups (no users, no secrets)
   self-test       proves reads work and writes, secrets and object reads are refused
+  archive-integrity  the extracted diagnostics bundle verifies itself: the
+                  authoritative validator and the offline classifier are present, match
+                  the requested revision, load and export what callers rely on (no
+                  database connection, no SQL, no credentials read)
   db-snapshot     the daily database snapshot: schema, exact counts, allowlisted samples
                   (scheduled runs only; F-Tools-2 Amendment 1)
 EOF
@@ -54,7 +65,7 @@ if [ -n "${CLAUDECODE:-}" ]; then
   exit 2
 fi
 case "$CHECK" in
-  overview|health|deploy-state|app-logs|worker-logs|nginx-logs|db|db-schema|db-counts|db-season-integrity|aws-infra|s3-config|cognito-config|self-test|db-snapshot) ;;
+  overview|health|deploy-state|app-logs|worker-logs|nginx-logs|db|db-schema|db-counts|db-season-integrity|aws-infra|s3-config|cognito-config|self-test|archive-integrity|db-snapshot) ;;
   *) echo "REFUSED: unknown check '$CHECK'."; usage; exit 2 ;;
 esac
 # Amendment 1 §2: the snapshot, with its content samples, comes only from the
@@ -115,8 +126,23 @@ box() {
   while :; do
     sleep "$POLL_S"
     waited=$((waited + POLL_S))
-    status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$EC2_INSTANCE_ID" \
-      --query "Status" --output text 2>/dev/null || echo Pending)"
+    if [ "$check" = "archive-integrity" ]; then
+      # The SAME invocation query this loop already makes, widened: one response
+      # carries the command, the instance, the document, the status AND the
+      # executed version, so the association comes from one trusted read and the
+      # call count does not change. The repository copy of the document, the
+      # current default version and the latest version are all different facts
+      # and none of them is read here.
+      BOX_META="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$EC2_INSTANCE_ID" \
+        --query "[Status,CommandId,InstanceId,DocumentName,DocumentVersion]" --output text 2>/dev/null || printf 'Pending')"
+      BOX_COMMAND_ID="$cmd_id"
+      status="$(printf '%s' "$BOX_META" | cut -f1)"
+      [ -n "$status" ] || status="Pending"
+      BOX_STATUS="$status"
+    else
+      status="$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$EC2_INSTANCE_ID" \
+        --query "Status" --output text 2>/dev/null || echo Pending)"
+    fi
     case "$status" in Pending|InProgress|Delayed) ;; *) break ;; esac
     if [ "$waited" -ge "$BOX_WAIT_S" ]; then echo "no answer within ${BOX_WAIT_S}s (last status: $status)"; RC=1; return; fi
   done
@@ -330,6 +356,54 @@ self_test() {
   box self-test
 }
 
+# ---------------------------------------------------------------------------
+# archive-integrity (D7-9D/D7-9E): the box half verifies the extracted bundle
+# against the requested revision; this half checks the association the
+# invocation itself reports -- that the version named belongs to THIS command,
+# on THIS instance, for THIS document, at the status this run observed.
+#
+# Numeric formatting alone establishes nothing, so the version is accepted only
+# once the other four agree. Missing, malformed or inconsistent evidence fails
+# THIS check and no other. The instance identifier is compared, never printed.
+# ---------------------------------------------------------------------------
+archive_integrity() {
+  BOX_COMMAND_ID=""
+  BOX_META=""
+  BOX_STATUS=""
+  box archive-integrity
+  section "invocation metadata"
+  if [ -z "$BOX_COMMAND_ID" ] || [ -z "$BOX_META" ]; then
+    echo "invocation metadata: unavailable (no invocation answered)"
+    echo "executed document version: not established"
+    RC=1; return
+  fi
+  local f_status f_cmd f_inst f_doc f_ver agrees
+  f_status="$(printf '%s' "$BOX_META" | cut -f1)"
+  f_cmd="$(printf '%s' "$BOX_META" | cut -f2)"
+  f_inst="$(printf '%s' "$BOX_META" | cut -f3)"
+  f_doc="$(printf '%s' "$BOX_META" | cut -f4)"
+  f_ver="$(printf '%s' "$BOX_META" | cut -f5)"
+  agrees=1
+  [ "$f_cmd" = "$BOX_COMMAND_ID" ] || agrees=0
+  [ "$f_inst" = "$EC2_INSTANCE_ID" ] || agrees=0
+  [ "$f_doc" = "$SSM_DOCUMENT" ] || agrees=0
+  [ "$f_status" = "$BOX_STATUS" ] || agrees=0
+  if [ "$agrees" != 1 ]; then
+    echo "invocation metadata: inconsistent (the command, instance, document or status does not match the invocation this run made)"
+    echo "executed document version: not established"
+    RC=1; return
+  fi
+  echo "invocation metadata: agrees (command, instance, document and status all match the invocation this run made)"
+  if printf '%s' "$f_ver" | grep -qE '^[0-9]+$'; then
+    echo "executed document version: $f_ver"
+    echo "for document $SSM_DOCUMENT, requested revision $TARGET_SHA"
+  else
+    echo "executed document version: unavailable (the invocation reported none)"
+    RC=1
+  fi
+}
+
+
 echo "# Diagnostics: $CHECK"
 echo "run ${GITHUB_RUN_ID:-local}; scripts at ${TARGET_SHA}; $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
 case "$CHECK" in
@@ -340,6 +414,7 @@ case "$CHECK" in
   s3-config) s3_config ;;
   cognito-config) cognito_config ;;
   self-test) self_test ;;
+  archive-integrity) archive_integrity ;;
   db-snapshot) snapshot ;;
 esac
 echo

@@ -61,6 +61,7 @@ on:
           - s3-config
           - cognito-config
           - self-test
+          - archive-integrity
 
 permissions:
   contents: read

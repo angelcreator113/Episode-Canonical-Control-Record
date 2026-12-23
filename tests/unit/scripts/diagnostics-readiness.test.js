@@ -3312,9 +3312,16 @@ describe('the rest of the diagnostic contract is untouched', () => {
   const WORKFLOW = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'diagnostics.yml'), 'utf8');
   const SRC = fs.readFileSync(path.join(DIAG, 'readiness.js'), 'utf8');
 
-  test('no new check name was introduced anywhere', () => {
+  // The on-box check vocabulary is a closed, ordered list. This guard exists so
+  // that a check name cannot appear on one allowlist surface and not another, and
+  // so that adding one is a deliberate, authorized act rather than a side effect.
+  // archive-integrity was added by that route (Evoni, 2026-12-23, D7-9D/D7-9G):
+  // it verifies the extracted diagnostics bundle against the requested revision
+  // and opens no database connection. readiness.js is still reached only from the
+  // health check and is still not a check of its own.
+  test('the on-box check vocabulary is exactly the approved set, in order, on every surface', () => {
     const expected = ['health', 'deploy-state', 'app-logs', 'worker-logs', 'nginx-logs', 'db', 'db-schema',
-      'db-counts', 'db-season-integrity', 'self-test', 'db-snapshot'];
+      'db-counts', 'db-season-integrity', 'self-test', 'archive-integrity', 'db-snapshot'];
     expect(SSM.parameters.check.allowedValues).toEqual(expected);
     expect(ONBOX).toContain(`  ${expected.join('|')}) ;;`);
     expect(WORKFLOW).not.toContain('readiness');
