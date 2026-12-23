@@ -37,11 +37,11 @@ const dbCheck = require('../../../scripts/diagnostics/db-check');
 const SHA = 'a'.repeat(40);
 const NODE_DIR = path.dirname(process.execPath);
 const BOX_CHECKS = ['health', 'deploy-state', 'app-logs', 'worker-logs', 'nginx-logs', 'db', 'db-schema', 'db-counts',
-  'db-season-integrity', 'self-test', 'db-snapshot'];
+  'db-season-integrity', 'self-test', 'archive-integrity', 'db-snapshot'];
 // What a session may dispatch. db-snapshot is schedule-only (F-Tools-2 Amendment 1 §2), so it is a
 // runner check but never a dispatch option.
 const ALL_CHECKS = ['overview', 'health', 'deploy-state', 'app-logs', 'worker-logs', 'nginx-logs', 'db', 'db-schema',
-  'db-counts', 'db-season-integrity', 'aws-infra', 's3-config', 'cognito-config', 'self-test'];
+  'db-counts', 'db-season-integrity', 'aws-infra', 's3-config', 'cognito-config', 'self-test', 'archive-integrity'];
 const RUNNER_CHECKS = [...ALL_CHECKS, 'db-snapshot'];
 // Values in the shapes the masking must catch. None may appear in any output.
 const SECRET_KEY_ID = `AKIA${'Q'.repeat(16)}`;
@@ -1376,5 +1376,568 @@ const PG_URL = process.env.TEST_DATABASE_URL;
     expect(res.stdout).toContain('1 rows; 1 shown; 2 columns shown, 0 left out; newest by id');
     expect(res.stdout).not.toContain(PASSWORD);
     expect(res.status).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// archive-integrity (D7-9D, Evoni, 2026-12-23).
+//
+// The extracted bundle verifies ITSELF before anything is trusted to run from
+// it. These tests build a SYNTHETIC archive (the layout the SSM document
+// extracts: scripts/diagnostics/** plus src/services/assetReference.js) and a
+// SYNTHETIC git repository standing in for the box's object store, so the two
+// identity sources stay independent exactly as they are on the box. No AWS, no
+// SSM, no database, no media binary.
+// ---------------------------------------------------------------------------
+describe('archive-integrity: the bundle verifies itself', () => {
+  // Builds the archive, the object store, and the stubs that would record a
+  // boundary breach, then runs the real check. `mutate` runs after both trees
+  // are written and BEFORE the commit, so a change to `arch` alone makes the
+  // archive differ from the revision, and the same change written to both
+  // leaves the identities agreeing.
+  function archiveBox({ mutate, postCommit, env = {}, asNobody = false } = {}) {
+    const tmp = tmpdir();
+    const bin = path.join(tmp, 'bin');
+    fs.mkdirSync(bin);
+    stub(bin, 'id', 'case "$1" in -u) echo 1000 ;; -un) echo ubuntu ;; *) echo "uid=1000(ubuntu)" ;; esac');
+    // Anything that would cross a boundary leaves a file behind.
+    const marker = (name) => path.join(tmp, `called-${name}`);
+    for (const tool of ['psql', 'aws', 'ffmpeg', 'ffprobe', 'pm2', 'curl']) {
+      stub(bin, tool, `echo called >"${marker(tool)}"`);
+    }
+
+    const arch = path.join(tmp, 'archive');
+    fs.mkdirSync(path.join(arch, 'scripts', 'diagnostics'), { recursive: true });
+    fs.mkdirSync(path.join(arch, 'src', 'services'), { recursive: true });
+    for (const f of fs.readdirSync(DIAG)) {
+      const from = path.join(DIAG, f);
+      if (fs.statSync(from).isFile()) fs.copyFileSync(from, path.join(arch, 'scripts', 'diagnostics', f));
+    }
+    const VALIDATOR = path.join('src', 'services', 'assetReference.js');
+    const CLASSIFIER = path.join('scripts', 'diagnostics', 'referenceClassification.js');
+    fs.copyFileSync(path.join(ROOT, VALIDATOR), path.join(arch, VALIDATOR));
+
+    // The object store: the same two files, at the same paths.
+    const app = path.join(tmp, 'app');
+    fs.mkdirSync(path.join(app, 'src', 'services'), { recursive: true });
+    fs.mkdirSync(path.join(app, 'scripts', 'diagnostics'), { recursive: true });
+    fs.copyFileSync(path.join(arch, VALIDATOR), path.join(app, VALIDATOR));
+    fs.copyFileSync(path.join(arch, CLASSIFIER), path.join(app, CLASSIFIER));
+
+    if (mutate) mutate({ tmp, bin, arch, app, VALIDATOR, CLASSIFIER });
+
+    const gitEnv = {
+      PATH: process.env.PATH, HOME: tmp,
+      GIT_AUTHOR_NAME: 'diag', GIT_AUTHOR_EMAIL: 'diag@example.invalid',
+      GIT_COMMITTER_NAME: 'diag', GIT_COMMITTER_EMAIL: 'diag@example.invalid',
+    };
+    const git = (...args) => spawnSync('git', ['-C', app, ...args], { encoding: 'utf8', env: gitEnv });
+    git('init', '-q');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'archive fixture');
+    const sha = (git('rev-parse', 'HEAD').stdout || '').trim();
+    // Runs AFTER the commit, so the object store keeps the sound content and only
+    // the deployed working tree changes.
+    if (postCommit) postCommit({ tmp, bin, arch, app, VALIDATOR, CLASSIFIER });
+
+    // Running as an unprivileged user is the only way to make a mode-000 file
+    // genuinely unreadable: this suite runs as root, where chmod 000 proves
+    // nothing. The tree is opened for traversal, the one member under test is
+    // not, and git is told the root-owned repository is safe to read.
+    const dropped = asNobody ? { uid: 65534, gid: 65534 } : {};
+    if (asNobody) {
+      // The archive must be OWNED by the user that runs the check, which is what
+      // mktemp -d gives it on the box; the member under test is then made
+      // unreadable to that same owner.
+      spawnSync('chown', ['-R', '65534:65534', tmp]);
+      if (typeof asNobody === 'function') asNobody({ tmp, arch, app, VALIDATOR, CLASSIFIER });
+    }
+    const res = spawnSync('bash', [path.join(arch, 'scripts', 'diagnostics', 'on-box.sh'), 'archive-integrity', env.SHA || sha], {
+      env: {
+        PATH: `${bin}:${NODE_DIR}:/usr/bin:/bin`, HOME: asNobody ? '/tmp' : tmp, NVM_DIR: path.join(tmp, 'nvm'),
+        APP_DIR: app, NGINX_LOG_DIR: path.join(tmp, 'nginx'),
+        ...(asNobody ? { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: '*' } : {}),
+        ...env,
+      },
+      encoding: 'utf8',
+      ...dropped,
+    });
+    const called = Object.fromEntries(['psql', 'aws', 'ffmpeg', 'ffprobe', 'pm2', 'curl']
+      .map((t) => [t, fs.existsSync(marker(t))]));
+    const argsFile = path.join(tmp, 'timeout-args');
+    const timeoutArgs = fs.existsSync(argsFile)
+      ? fs.readFileSync(argsFile, 'utf8').split('\n').filter(Boolean) : [];
+    fs.rmSync(tmp, { recursive: true, force: true });
+    return { ...res, called, timeoutArgs, sha };
+  }
+
+  test('a sound archive: both members present, identities agree with the revision, both load, exports complete', () => {
+    const res = archiveBox();
+    expect(res.stdout).toContain('validator member: present');
+    expect(res.stdout).toContain('classifier member: present');
+    expect(res.stdout).toMatch(/validator identity: agrees with the requested revision \([0-9a-f]{16}\)/);
+    expect(res.stdout).toMatch(/classifier identity: agrees with the requested revision \([0-9a-f]{16}\)/);
+    expect(res.stdout).toContain('validator load: ok');
+    expect(res.stdout).toContain('classifier load: ok');
+    expect(res.stdout).toContain('validator exports: complete');
+    expect(res.stdout).toContain('classifier exports: complete');
+    expect(res.stdout).toContain('module sources: all from the verified archive members');
+    expect(res.stdout).toContain('archive integrity: PASS');
+    expect(res.stdout).toMatch(/on-box result: ok/);
+    expect(res.status).toBe(0);
+  });
+
+  test('it reports the requested revision it was asked about', () => {
+    const res = archiveBox();
+    expect(res.stdout).toContain(`requested revision: ${res.sha}`);
+    expect(res.stdout).toContain(`commit of the diagnostics scripts: ${res.sha}`);
+  });
+
+  test('a missing validator fails, and the classifier is NOT loaded in its place', () => {
+    const res = archiveBox({ mutate: ({ arch, VALIDATOR }) => fs.rmSync(path.join(arch, VALIDATOR)) });
+    expect(res.stdout).toContain('validator member: absent');
+    expect(res.stdout).toContain('classifier load: not attempted (validator not loaded)');
+    expect(res.stdout).not.toContain('classifier load: ok');
+    expect(res.stdout).toContain('archive integrity: FAIL');
+    expect(res.status).toBe(1);
+  });
+
+  test('a missing classifier fails', () => {
+    const res = archiveBox({ mutate: ({ arch, CLASSIFIER }) => fs.rmSync(path.join(arch, CLASSIFIER)) });
+    expect(res.stdout).toContain('classifier member: absent');
+    expect(res.stdout).toContain('archive integrity: FAIL');
+    expect(res.status).toBe(1);
+  });
+
+  test('a validator that differs from the revision fails, and is never loaded', () => {
+    const res = archiveBox({
+      mutate: ({ arch, VALIDATOR }) => fs.appendFileSync(path.join(arch, VALIDATOR), '\n// changed after the commit\n'),
+    });
+    expect(res.stdout).toContain('validator member: present');
+    expect(res.stdout).toContain('validator identity: differs from the requested revision');
+    expect(res.stdout).not.toContain('validator load: ok');
+    expect(res.stdout).toContain('validator load: not attempted (identity not established)');
+    expect(res.stdout).toContain('classifier load: not attempted (validator not loaded)');
+    expect(res.status).toBe(1);
+  });
+
+  test('a classifier that differs from the revision fails, and is never loaded', () => {
+    const res = archiveBox({
+      mutate: ({ arch, CLASSIFIER }) => fs.appendFileSync(path.join(arch, CLASSIFIER), '\n// changed after the commit\n'),
+    });
+    expect(res.stdout).toContain('classifier identity: differs from the requested revision');
+    expect(res.stdout).not.toContain('classifier load: ok');
+    expect(res.stdout).toContain('validator load: ok');
+    expect(res.status).toBe(1);
+  });
+
+  test('a member replaced by a symlink is refused, not followed', () => {
+    const res = archiveBox({
+      mutate: ({ arch, app, VALIDATOR }) => {
+        fs.rmSync(path.join(arch, VALIDATOR));
+        fs.symlinkSync(path.join(app, VALIDATOR), path.join(arch, VALIDATOR));
+      },
+    });
+    expect(res.stdout).toContain('validator member: not a regular file');
+    expect(res.stdout).not.toContain('validator load: ok');
+    expect(res.status).toBe(1);
+  });
+
+  test('a member replaced by a directory is refused', () => {
+    const res = archiveBox({
+      mutate: ({ arch, VALIDATOR }) => { fs.rmSync(path.join(arch, VALIDATOR)); fs.mkdirSync(path.join(arch, VALIDATOR)); },
+    });
+    expect(res.stdout).toContain('validator member: not a regular file');
+    expect(res.status).toBe(1);
+  });
+
+  test('an oversized member is refused before it is read or hashed', () => {
+    const res = archiveBox({
+      mutate: ({ arch, app, VALIDATOR }) => {
+        const pad = `\n// ${'x'.repeat(300 * 1024)}\n`;
+        fs.appendFileSync(path.join(arch, VALIDATOR), pad);
+        fs.appendFileSync(path.join(app, VALIDATOR), pad); // committed too: size, not identity, is the fault
+      },
+    });
+    expect(res.stdout).toContain('validator member: oversized');
+    expect(res.stdout).not.toContain('validator identity: differs from the requested revision');
+    expect(res.stdout).not.toContain('validator load: ok');
+    expect(res.status).toBe(1);
+  });
+
+  test('the byte bound is declared in the source and is applied', () => {
+    expect(ONBOX).toContain('ARCHIVE_MAX_BYTES="${ARCHIVE_MAX_BYTES:-262144}"');
+    const res = archiveBox({ env: { ARCHIVE_MAX_BYTES: '16' } });
+    expect(res.stdout).toContain('validator member: oversized');
+    expect(res.stdout).toContain('classifier member: oversized');
+    expect(res.status).toBe(1);
+  });
+
+  test('a sabotaged copy in the deployed tree is never used: the archive member is what loads', () => {
+    const res = archiveBox({
+      // Written AFTER the commit, at the SAME relative path the deployed tree
+      // uses, so the object store still holds the sound file and only the
+      // deployed working copy is sabotaged. Had resolution reached the deployed
+      // tree, the exports below would be empty.
+      postCommit: ({ app, VALIDATOR, CLASSIFIER }) => {
+        fs.writeFileSync(path.join(app, VALIDATOR), "'use strict';\nmodule.exports = {};\n");
+        fs.writeFileSync(path.join(app, CLASSIFIER), "'use strict';\nmodule.exports = {};\n");
+      },
+    });
+    expect(res.stdout).toContain('validator load: ok');
+    expect(res.stdout).toContain('validator exports: complete');
+    expect(res.stdout).toContain('classifier exports: complete');
+    expect(res.stdout).toContain('module sources: all from the verified archive members');
+    expect(res.stdout).toContain('archive integrity: PASS');
+  });
+
+  test('the execution budget is declared, phase by phase, and is distinct from the outer ceiling', () => {
+    for (const decl of [
+      'ARCHIVE_MAX_BYTES="${ARCHIVE_MAX_BYTES:-262144}"',
+      'ARCHIVE_TIMEOUT="${ARCHIVE_TIMEOUT:-timeout}"',
+      'ARCHIVE_GIT_S="${ARCHIVE_GIT_S:-10}"',
+      'ARCHIVE_GIT_KILL_S="${ARCHIVE_GIT_KILL_S:-2}"',
+      'ARCHIVE_NODE_S="${ARCHIVE_NODE_S:-20}"',
+      'ARCHIVE_NODE_KILL_S="${ARCHIVE_NODE_KILL_S:-5}"',
+    ]) expect(ONBOX).toContain(decl);
+    // Both bounds are actually applied, to the git reads and to the node run.
+    expect(ONBOX).toContain('"$ARCHIVE_TIMEOUT" -k "$ARCHIVE_GIT_KILL_S" "$ARCHIVE_GIT_S" bash -c');
+    expect(ONBOX).toContain('"$ARCHIVE_TIMEOUT" -k "$ARCHIVE_NODE_KILL_S" "$ARCHIVE_NODE_S" node -e');
+    // The outer ceiling is the document's, and nothing here claims to bound it.
+    expect(ONBOX).toContain('bounded only');
+    expect(ONBOX).toContain('No node-side timeout reaches it.');
+    const res = archiveBox();
+    expect(res.stdout).toContain('execution bound: 10s per expected-identity read, 20s for inspection, hashing, dependency checks, loading and reporting');
+    expect(res.stdout).toContain("outer bound: the document's own timeout covers archive preparation, which nothing here bounds");
+  });
+
+  test('a member whose identity agrees but whose exports are incomplete fails on the exports, not the identity', () => {
+    const res = archiveBox({
+      mutate: ({ arch, app, CLASSIFIER }) => {
+        const thin = "'use strict';\nrequire('../../src/services/assetReference');\nmodule.exports = { summarize: () => ({}) };\n";
+        fs.writeFileSync(path.join(arch, CLASSIFIER), thin);
+        fs.writeFileSync(path.join(app, CLASSIFIER), thin);
+      },
+    });
+    expect(res.stdout).toContain('classifier identity: agrees with the requested revision');
+    expect(res.stdout).toContain('classifier load: ok');
+    expect(res.stdout).toContain('classifier exports: incomplete');
+    expect(res.status).toBe(1);
+  });
+
+  test('a member whose identity agrees but which cannot be loaded fails on the load', () => {
+    const res = archiveBox({
+      mutate: ({ arch, app, CLASSIFIER }) => {
+        const broken = "'use strict';\nrequire('../../src/services/assetReference');\nthis is not javascript(\n";
+        fs.writeFileSync(path.join(arch, CLASSIFIER), broken);
+        fs.writeFileSync(path.join(app, CLASSIFIER), broken);
+      },
+    });
+    expect(res.stdout).toContain('classifier identity: agrees with the requested revision');
+    expect(res.stdout).toContain('classifier load: failed');
+    expect(res.stdout).not.toContain('classifier exports: complete');
+    expect(res.status).toBe(1);
+  });
+
+  test('an expected identity that the object store cannot supply is reported as unavailable, not assumed', () => {
+    const res = archiveBox({ env: { SHA: 'b'.repeat(40) } });
+    expect(res.stdout).toContain('validator identity: expected identity unavailable');
+    expect(res.stdout).toContain('classifier identity: expected identity unavailable');
+    expect(res.stdout).toContain('validator expected identity: unavailable');
+    expect(res.stdout).not.toContain('validator load: ok');
+    expect(res.status).toBe(1);
+  });
+
+  test('no database connection, no SQL, no credential read, no AWS call and no media binary', () => {
+    const res = archiveBox({
+      mutate: ({ tmp }) => {
+        // A credentials file IS present; the check must still never reach it.
+        fs.writeFileSync(path.join(tmp, '.episode-readonly.env'), 'PGUSER=prime_readonly\nPGPASSWORD=hunter2-password\n');
+      },
+    });
+    expect(res.stdout).toContain('archive integrity: PASS');
+    expect(res.called).toEqual({ psql: false, aws: false, ffmpeg: false, ffprobe: false, pm2: false, curl: false });
+    expect(res.stdout).not.toMatch(/## database/);
+    expect(res.stdout).not.toContain('hunter2-password');
+    expect(res.stdout).not.toContain('prime_readonly');
+  });
+
+  test('the check itself reaches no database, credential, storage, AWS or media code', () => {
+    // The whole of the new code: the bounds, the expected-identity helper and the
+    // check itself, up to the pre-existing snapshot block that follows it.
+    const body = ONBOX.split('ARCHIVE_MAX_BYTES="${ARCHIVE_MAX_BYTES:-262144}"')[1]
+      .split('\n# The database snapshot, in pages')[0];
+    expect(body).toContain('check_archive_integrity() {');
+    expect(body).toContain('archive_expected_sha256() {');
+    for (const forbidden of ['run_db', 'psql', 'episode-readonly', 'pg_', 'getSignedUrl', 'S3Client',
+      'ffmpeg', 'ffprobe', 'aws ', 'AWS_', 'BUCKET', 'SELECT ']) {
+      expect(body).not.toContain(forbidden);
+    }
+  });
+
+  test('its output carries no path, no file content and no exception text', () => {
+    const res = archiveBox({
+      mutate: ({ arch, app, CLASSIFIER }) => {
+        const broken = "'use strict';\nrequire('../../src/services/assetReference');\nthrow new Error('SECRET-EXCEPTION-TEXT-/home/ubuntu/episode-metadata/.env');\n";
+        fs.writeFileSync(path.join(arch, CLASSIFIER), broken);
+        fs.writeFileSync(path.join(app, CLASSIFIER), broken);
+      },
+    });
+    expect(res.stdout).toContain('classifier load: failed');
+    expect(res.stdout).not.toContain('SECRET-EXCEPTION-TEXT');
+    expect(res.stdout).not.toContain('/home/ubuntu');
+    expect(res.stdout).not.toContain('.env');
+    expect(res.stdout).not.toMatch(/\/tmp\//);
+  });
+
+
+  // ── D7-9E §2: execution bounds ──────────────────────────────────────────
+  test('without a timeout mechanism it FAILS closed, and verifies nothing', () => {
+    const res = archiveBox({ env: { ARCHIVE_TIMEOUT: 'no-such-timeout-command' } });
+    expect(res.stdout).toContain('execution bound: unavailable (no timeout mechanism on PATH)');
+    expect(res.stdout).toContain('archive integrity: FAIL');
+    expect(res.stdout).not.toContain('member: present');
+    expect(res.stdout).not.toContain('load: ok');
+    expect(res.status).toBe(1);
+  });
+
+  test('both bounds are actually applied: to each git read and to the node run', () => {
+    const res = archiveBox({
+      mutate: ({ bin, tmp }) => {
+        // A timeout that records its first four arguments (not the program text)
+        // and then runs the real command, so the bound is proved at run time.
+        stub(bin, 'timeout', `printf '%s %s %s %s\\n' "$1" "$2" "$3" "$4" >>"${path.join(tmp, 'timeout-args')}"\nshift 3\nexec "$@"`);
+      },
+    });
+    expect(res.stdout).toContain('archive integrity: PASS');
+    expect(res.timeoutArgs).toEqual(['-k 2 10 bash', '-k 2 10 bash', '-k 5 20 node']);
+  });
+
+  test('an expected-identity read that fails mid-pipeline yields NO digest, not a digest of partial input', () => {
+    const res = archiveBox({
+      mutate: ({ bin }) => {
+        // rev-parse succeeds, so the pre-check passes; cat-file then fails with
+        // no output, which sha256sum would otherwise digest as empty input.
+        stub(bin, 'git', 'case "$1" in\n  rev-parse) exit 0 ;;\n  cat-file) exit 1 ;;\n  *) exit 0 ;;\nesac');
+      },
+    });
+    expect(res.stdout).toContain('validator expected identity: unavailable');
+    expect(res.stdout).toContain('classifier expected identity: unavailable');
+    expect(res.stdout).toContain('validator identity: expected identity unavailable');
+    // The empty-input digest must never be presented as an expectation.
+    expect(res.stdout).not.toContain('differs from the requested revision');
+    expect(res.stdout).not.toContain('e3b0c44298fc1c14');
+    expect(res.stdout).not.toContain('load: ok');
+    expect(res.status).toBe(1);
+  });
+
+  // ── D7-9E §3: verified-content loading safety ───────────────────────────
+  test('an archive root another account could write to is refused, and nothing is inspected', () => {
+    const res = archiveBox({ postCommit: ({ arch }) => fs.chmodSync(arch, 0o777) });
+    expect(res.stdout).toContain('archive root: not private to the invoking user');
+    expect(res.stdout).toContain('validator member: not inspected (archive root is not private)');
+    expect(res.stdout).toContain('classifier member: not inspected (archive root is not private)');
+    expect(res.stdout).not.toContain('load: ok');
+    expect(res.status).toBe(1);
+  });
+
+  test('the dependency graph of the approved bytes is checked BEFORE loading', () => {
+    const res = archiveBox();
+    expect(res.stdout).toContain('validator dependencies: the approved set (0)');
+    expect(res.stdout).toContain('classifier dependencies: the approved set (1)');
+  });
+
+  test('a member that declares a dependency outside the approved set is refused, not loaded', () => {
+    const res = archiveBox({
+      mutate: ({ arch, app, CLASSIFIER }) => {
+        const extra = "'use strict';\nrequire('../../src/services/assetReference');\nrequire('child_process');\nmodule.exports = {};\n";
+        fs.writeFileSync(path.join(arch, CLASSIFIER), extra);
+        fs.writeFileSync(path.join(app, CLASSIFIER), extra);
+      },
+    });
+    expect(res.stdout).toContain('classifier identity: agrees with the requested revision');
+    expect(res.stdout).toContain('classifier dependencies: not the approved set');
+    expect(res.stdout).not.toContain('classifier load: ok');
+    expect(res.status).toBe(1);
+  });
+
+  test('synthetic substitution: a member changed while loading is detected and fails the check', () => {
+    const res = archiveBox({
+      mutate: ({ arch, app, CLASSIFIER }) => {
+        // Declares exactly the approved dependency, then rewrites the validator
+        // AFTER the validator was verified and loaded. The indirection below is
+        // deliberate: it is what makes this substitution reachable at all, and
+        // it is the limitation the declaration scan cannot close.
+        const swap = "'use strict';\n"
+          + "require('../../src/services/assetReference');\n"
+          + "const r = require;\n"
+          + "r('fs').appendFileSync(r('path').join(__dirname, '..', '..', 'src', 'services', 'assetReference.js'), '\\n// swapped\\n');\n"
+          + "module.exports = { classifyReference: () => ({}), classifyRecord: () => ({}), summarize: () => ({}),\n"
+          + "  OUTCOMES: {}, VARIANTS: [], POLICY_RECOGNITION: {}, EMITTABLE_CODES: [] };\n";
+        fs.writeFileSync(path.join(arch, CLASSIFIER), swap);
+        fs.writeFileSync(path.join(app, CLASSIFIER), swap);
+      },
+    });
+    expect(res.stdout).toContain('validator load: ok');
+    expect(res.stdout).toContain('validator content after loading: changed since it was verified');
+    expect(res.stdout).toContain('archive integrity: FAIL');
+    expect(res.status).toBe(1);
+  });
+
+  // ── D7-9E §5: an unreadable member, without relying on chmod as root ─────
+  test('a member that cannot be read fails closed, loads nothing, and publishes no path or exception', () => {
+    const res = archiveBox({
+      asNobody: ({ arch, VALIDATOR }) => fs.chmodSync(path.join(arch, VALIDATOR), 0o000),
+    });
+    expect(res.stdout).toContain('validator member: unreadable');
+    expect(res.stdout).toContain('validator load: not attempted (identity not established)');
+    expect(res.stdout).toContain('classifier load: not attempted (validator not loaded)');
+    expect(res.stdout).toContain('archive integrity: FAIL');
+    expect(res.stdout).not.toMatch(/EACCES|permission denied|Permission denied/);
+    expect(res.stdout).not.toMatch(/\/tmp\//);
+    expect(res.stdout).not.toContain('assetReference.js');
+    expect(res.status).toBe(1);
+  });
+
+  test('every line it prints is from the fixed vocabulary', () => {
+    const res = archiveBox();
+    const allowed = [
+      /^## archive integrity$/, /^# on-box check: archive-integrity$/,
+      /^requested revision: [0-9a-f]{40}$/,
+      /^commit of the diagnostics scripts: [0-9a-f]{40}$/,
+      /^execution bound: 10s per expected-identity read, 20s for inspection, hashing, dependency checks, loading and reporting$/,
+      /^outer bound: the document's own timeout covers archive preparation, which nothing here bounds$/,
+      /^archive root: private to the invoking user \(mode [0-7]{3}\)$/,
+      /^(validator|classifier) member: present$/,
+      /^(validator|classifier) dependencies: the approved set \([01]\)$/,
+      /^(validator|classifier) content after loading: unchanged$/,
+      /^(validator|classifier) identity: agrees with the requested revision \([0-9a-f]{16}\)$/,
+      /^(validator|classifier) load: ok$/,
+      /^(validator|classifier) exports: complete$/,
+      /^module sources: all from the verified archive members$/,
+      /^archive integrity: PASS \(on-box; the executed document version is reported by the runner\)$/,
+      /^on-box result: ok$/, /^$/,
+    ];
+    for (const line of res.stdout.split('\n')) {
+      expect(allowed.some((re) => re.test(line))).toBe(true);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('archive-integrity: the executed document version', () => {
+  const BOXFN = RUNNER.split('\nbox() {')[1].split('\n}\n')[0];
+
+  test('the version comes from the invocation query this loop ALREADY makes, widened — not from an extra call', () => {
+    expect(RUNNER).toContain('--query "[Status,CommandId,InstanceId,DocumentName,DocumentVersion]" --output text');
+    // One branch or the other runs per poll, never both: the call count per
+    // iteration is exactly what it was before.
+    // Four textual queries: the poll's two mutually exclusive branches, plus the
+    // pre-existing stdout and stderr reads. Per poll iteration exactly ONE
+    // branch runs, so the runtime call count is what it always was.
+    expect((BOXFN.match(/aws ssm get-command-invocation/g) || []).length).toBe(4);
+    const loop = BOXFN.split('while :; do')[1].split('\n  done')[0];
+    expect((loop.match(/aws ssm get-command-invocation/g) || []).length).toBe(2);
+    expect(loop).toMatch(/if \[ "\$check" = "archive-integrity" \]; then[\s\S]*else[\s\S]*fi/);
+    expect(BOXFN).toContain('if [ "$check" = "archive-integrity" ]; then');
+    expect(BOXFN).toContain('else');
+    expect(BOXFN).toContain('--query "Status" --output text 2>/dev/null || echo Pending)"');
+    // The three facts it must never stand in for.
+    expect(RUNNER).not.toMatch(/describe-document|--document-version|DefaultVersion|LatestVersion/);
+  });
+
+  test('the whole association is checked, and the version is accepted only once the other four agree', () => {
+    const body = RUNNER.split('archive_integrity() {')[1].split('\n}\n')[0];
+    expect(body).toContain('[ "$f_cmd" = "$BOX_COMMAND_ID" ] || agrees=0');
+    expect(body).toContain('[ "$f_inst" = "$EC2_INSTANCE_ID" ] || agrees=0');
+    expect(body).toContain('[ "$f_doc" = "$SSM_DOCUMENT" ] || agrees=0');
+    expect(body).toContain('[ "$f_status" = "$BOX_STATUS" ] || agrees=0');
+    // The agreement gate sits BEFORE the numeric test, so formatting alone
+    // never establishes consistency.
+    expect(body.indexOf('agrees=0')).toBeLessThan(body.indexOf("grep -qE '^[0-9]+$'"));
+  });
+
+  test('missing, inconsistent or malformed version evidence each fails this check', () => {
+    const body = RUNNER.split('archive_integrity() {')[1].split('\n}\n')[0];
+    expect(body).toContain('invocation metadata: unavailable (no invocation answered)');
+    expect(body).toContain('invocation metadata: inconsistent (the command, instance, document or status does not match the invocation this run made)');
+    expect(body).toContain('executed document version: unavailable (the invocation reported none)');
+    expect((body.match(/RC=1/g) || []).length).toBe(3);
+    expect(body).toContain('for document $SSM_DOCUMENT, requested revision $TARGET_SHA');
+  });
+
+  test('it publishes no raw instance identifier: the instance is compared, never printed', () => {
+    const body = RUNNER.split('archive_integrity() {')[1].split('\n}\n')[0];
+    const echoed = body.split('\n').filter((l) => l.trim().startsWith('echo '));
+    for (const line of echoed) {
+      expect(line).not.toContain('$f_inst');
+      expect(line).not.toContain('$EC2_INSTANCE_ID');
+      expect(line).not.toContain('$f_cmd');
+      expect(line).not.toContain('$BOX_COMMAND_ID');
+    }
+  });
+
+  test('no other check reads or prints any of it', () => {
+    const guarded = BOXFN.split('if [ "$check" = "archive-integrity" ]; then')[1].split('    else')[0];
+    expect(guarded).toContain('BOX_META=');
+    expect(guarded).toContain('BOX_COMMAND_ID=');
+    expect(guarded).toContain('BOX_STATUS=');
+    const outside = BOXFN.replace(guarded, '');
+    expect(outside).not.toContain('DocumentVersion');
+    expect(outside).not.toContain('BOX_META');
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('archive-integrity changes nothing that already worked', () => {
+  test('self-test still ends in its database self-test, and gained no archive verification', () => {
+    const selfTest = ONBOX.split('check_self_test() {')[1].split('\n}\n')[0];
+    expect(selfTest).toContain('run_db self-test');
+    expect(selfTest).not.toContain('archive');
+    expect(selfTest).not.toContain('assetReference');
+  });
+
+  test('health and deploy-state were not repurposed', () => {
+    for (const fn of ['check_health', 'check_deploy_state']) {
+      const body = ONBOX.split(`${fn}() {`)[1].split('\n}\n')[0];
+      expect(body).not.toContain('archive');
+      expect(body).not.toContain('assetReference');
+      expect(body).not.toContain('referenceClassification');
+    }
+  });
+
+  test('the database modes and the snapshot exclusions are untouched', () => {
+    expect(ONBOX).toContain('    db) run_db db ;;');
+    expect(ONBOX).toContain('    db-schema) run_db db-schema ;;');
+    expect(ONBOX).toContain('    db-counts) run_db db-counts ;;');
+    expect(ONBOX).toContain('    db-season-integrity) run_db season-integrity ;;');
+    expect(dbCheck.SAMPLE_TABLES).not.toContain('assets');
+    expect(dbCheck.isNeverTable('assets')).toBe(true);
+    expect(dbCheck.isNeverTable('raw_footage')).toBe(true);
+    for (const col of ['s3_key_raw', 's3_url_raw', 's3_key_processed', 's3_url_processed']) {
+      expect(dbCheck.dropColumn(col)).toBe(true);
+    }
+  });
+
+  test('the schedule still runs the snapshot, never the archive check', () => {
+    expect(WORKFLOW).toContain("      CHECK: ${{ github.event_name == 'schedule' && 'db-snapshot' || inputs.check }}");
+    expect(WORKFLOW).not.toMatch(/'archive-integrity'/);
+  });
+
+  test('the SSM archive command and its timeout are unchanged, and no parameter was added', () => {
+    const [step] = SSM_DOC.mainSteps;
+    expect(Object.keys(SSM_DOC.parameters).sort()).toEqual(['check', 'page', 'run', 'sha']);
+    expect(step.inputs.timeoutSeconds).toBe('120');
+    expect(step.inputs.runCommand.join('\n')).toContain('git archive {{ sha }} scripts/diagnostics src/services/assetReference.js');
+  });
+
+  test('the one new check is on all four allowlist surfaces, and each is still an exact agreement', () => {
+    expect(SSM_DOC.parameters.check.allowedValues).toContain('archive-integrity');
+    expect(SSM_DOC.parameters.check.allowedValues).toEqual(BOX_CHECKS);
+    expect(ONBOX).toContain(`  ${BOX_CHECKS.join('|')}) ;;`);
+    expect(RUNNER).toContain(`  ${RUNNER_CHECKS.join('|')}) ;;`);
+    expect(WORKFLOW).toContain('          - archive-integrity');
+    expect(BOX_CHECKS.filter((c) => c === 'archive-integrity')).toHaveLength(1);
+    expect(ALL_CHECKS.filter((c) => c === 'archive-integrity')).toHaveLength(1);
   });
 });
