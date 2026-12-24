@@ -1121,7 +1121,13 @@ function cutoutAlphaArgs(input, at, { width = ALPHA_SAMPLE_WIDTH, height = ALPHA
     // The box bounds BOTH sides: scale=W:-2 alone bounds only the width, so a
     // very tall frame would still come back as megabytes on a pipe that is
     // read into memory whole.
-    '-vf', `alphaextract,scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=neighbor`,
+    // in_range/out_range are pinned because scale() will otherwise convert a
+    // plane it believes is limited-range. ffmpeg 4.4.2, the deployed build,
+    // hands the alpha on from alphaextract still tagged color_range:tv, so
+    // that conversion fires on values that were already 0..255: <= 16 collapses
+    // to 0 and >= 235 stretches to 255, inflating BOTH the solid and the clear
+    // share. Measured on a saved cut-out: solid 3.98% read as 9.18%.
+    '-vf', `alphaextract,scale=${width}:${height}:force_original_aspect_ratio=decrease:flags=neighbor:in_range=full:out_range=full`,
     '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1',
   ];
 }

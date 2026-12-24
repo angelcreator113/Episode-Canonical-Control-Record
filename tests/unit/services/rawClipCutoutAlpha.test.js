@@ -534,3 +534,157 @@ withReal('against a real VP9-alpha WebM built here', () => {
     expect(clips.cutoutAlphaVerdict([st, st], { asked: 2 }).verdict).toBe('invalid');
   });
 });
+
+// ── Stage 3B: the statistics must describe the alpha that was saved ─────────
+// scale() converts a frame it believes is limited-range. On ffmpeg 4.4.2, the
+// deployed build, alphaextract hands the alpha plane on still tagged
+// color_range:tv, so that conversion fires on values that were already
+// 0..255: <= 16 collapses to 0 and >= 235 stretches to 255, inflating BOTH
+// the solid and the clear share. Measured on the saved cut-out of 2026-12-13:
+// a true 3.98% solid read as 9.18%, and on a synthetic ramp 30.39% read as
+// 38.40%. Newer ffmpeg tags the plane pc and the conversion never fires, so
+// these tests only REPRODUCE the defect on a build that mis-tags it. The
+// assertion they make holds on every build, which is the point of keeping it.
+describe('the sampled alpha statistics describe the saved alpha', () => {
+  test('the scale step is pinned to full range on both sides', () => {
+    const args = clips.cutoutAlphaArgs('c.webm', 1);
+    const vf = args[args.indexOf('-vf') + 1];
+    expect(vf).toContain('in_range=full:out_range=full');
+    // and the order and the sampling it was chosen for are untouched
+    expect(vf.startsWith('alphaextract,scale=')).toBe(true);
+    expect(vf).toContain('flags=neighbor');
+  });
+
+  const ffmpegAt2 = process.env.FFMPEG_PATH || 'ffmpeg';
+  const haveFfmpeg2 = (() => {
+    try {
+      const r = spawnSync(ffmpegAt2, ['-hide_banner', '-encoders'], { encoding: 'utf8' });
+      return r.status === 0 && /libvpx-vp9/.test(r.stdout || '');
+    } catch (e) { return false; }
+  })();
+  const withReal2 = haveFfmpeg2 ? describe : describe.skip;
+
+  withReal2('against real VP9-alpha fixtures', () => {
+    let dir2;
+    const made = {};
+
+    // The reference deliberately does NOT go through cutoutAlphaArgs: it reads
+    // the alpha at full resolution with no scale step at all, so it cannot
+    // inherit the very conversion these tests exist to catch.
+    const reference = (file) => {
+      const r = spawnSync(ffmpegAt2, ['-hide_banner', '-v', 'error', '-nostdin',
+        '-c:v', 'libvpx-vp9', '-i', file, '-vf', 'alphaextract',
+        '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', 'pipe:1'],
+        { maxBuffer: 256 * 1024 * 1024 });
+      if (r.status !== 0) throw new Error(`reference read failed: ${r.stderr}`);
+      let solid = 0;
+      let clear = 0;
+      for (const a of r.stdout) {
+        if (a >= clips.ALPHA_SOLID_AT_LEAST) solid += 1;
+        else if (a <= clips.ALPHA_CLEAR_AT_MOST) clear += 1;
+      }
+      const n = r.stdout.length;
+      return { solid: solid / n, clear: clear / n, partial: (n - solid - clear) / n, pixels: n };
+    };
+
+    const sampled = (file) => {
+      const r = spawnSync(ffmpegAt2, clips.cutoutAlphaArgs(file, 0.1), { maxBuffer: 64 * 1024 * 1024 });
+      if (r.status !== 0) throw new Error(`sample read failed: ${r.stderr}`);
+      const st = clips.alphaFrameStats(r.stdout);
+      if (!st) throw new Error('the sample was too large for alphaFrameStats');
+      return { ...st, partial: 1 - st.solid - st.clear };
+    };
+
+    const build = (name, filterComplex) => {
+      const out = path.join(dir2, `${name}.webm`);
+      const r = spawnSync(ffmpegAt2, ['-hide_banner', '-v', 'error', '-y',
+        '-f', 'lavfi', '-i', 'color=c=0x00B140:s=320x240:d=1:r=10',
+        '-f', 'lavfi', '-i', 'color=c=magenta:s=320x240:d=1:r=10',
+        '-f', 'lavfi', '-i', 'gradients=s=320x240:c0=black:c1=white:x0=0:y0=0:x1=320:y1=240:d=1:r=10',
+        '-filter_complex', filterComplex,
+        '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-b:v', '0', '-crf', '20',
+        '-deadline', 'realtime', '-cpu-used', '8', '-auto-alt-ref', '0',
+        '-frames:v', '3', out], { encoding: 'buffer' });
+      if (r.status !== 0) throw new Error(`could not build ${name}: ${r.stderr}`);
+      made[name] = out;
+    };
+
+    const KEYED = 'chromakey=color=0x00B140:similarity=0.16:blend=0.0636,format=yuva420p';
+
+    beforeAll(() => {
+      dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'alpha-range-'));
+      // a performer: a magenta block on the green plate
+      build('performer', `[1:v]crop=120:120:0:0[b];[0:v][b]overlay=100:60,${KEYED}`);
+      // nothing but the plate: every pixel keyed away
+      build('transparent', `[0:v]${KEYED}`);
+      // no green at all: every pixel kept
+      build('opaque', `[1:v]${KEYED}`);
+      // a lone speck, the shape an equipment-only or subject-absent frame
+      // takes. 16x16 of 320x240 is 0.33% solid, which sits deliberately
+      // between ALPHA_MIN_SOLID_SHARE (0.1%, below which no frame counts as
+      // usable at all) and ALPHA_REVIEW_SOLID_SHARE (1%), so it lands on
+      // 'review' rather than 'invalid'.
+      build('speck', `[1:v]crop=16:16:0:0[b];[0:v][b]overlay=20:20,${KEYED}`);
+      // an explicit 0..255 alpha ramp, so most of the plane is MID-RANGE and
+      // a range conversion cannot hide in pixels that are already 0 or 255
+      build('ramp', '[1:v]format=yuv420p[v];[2:v]format=gray[a];[v][a]alphamerge,format=yuva420p');
+    });
+    afterAll(() => { try { fs.rmSync(dir2, { recursive: true, force: true }); } catch (e) { /* temp dir */ } });
+
+    test('the ramp fixture is genuinely mid-range, or every check below is vacuous', () => {
+      const ref = reference(made.ramp);
+      expect(ref.partial).toBeGreaterThan(0.25);
+      expect(ref.solid).toBeLessThan(0.90);
+      expect(ref.clear).toBeLessThan(0.90);
+    });
+
+    // Two points of slack: the sample is 19,200 of 76,800 pixels taken with
+    // nearest-neighbour, so it is an estimate even when nothing is converted.
+    // Measured slack on a correct build is under 0.4 points; the defect this
+    // guards against moved the ramp by 8 points.
+    const TOLERANCE = 0.02;
+
+    test.each([
+      ['performer'], ['transparent'], ['opaque'], ['speck'], ['ramp'],
+    ])('%s: the sampled shares match the full-resolution reference', (name) => {
+      const ref = reference(made[name]);
+      const got = sampled(made[name]);
+      expect(Math.abs(got.solid - ref.solid)).toBeLessThan(TOLERANCE);
+      expect(Math.abs(got.clear - ref.clear)).toBeLessThan(TOLERANCE);
+      expect(Math.abs(got.partial - ref.partial)).toBeLessThan(TOLERANCE);
+    });
+
+    // These say what the alpha NUMBERS are, not whether a person is in shot.
+    // Stage 1 cannot tell Lala from a light stand, and no threshold would let
+    // it: the speck case below asserts the measurement, never a presence.
+    test('a performer cut-out keeps some and drops some', () => {
+      const st = sampled(made.performer);
+      expect(st.solid).toBeGreaterThan(0.05);
+      expect(st.clear).toBeGreaterThan(0.50);
+      expect(clips.cutoutAlphaVerdict([st, st, st], { asked: 3 }).verdict).toBe('valid');
+    });
+
+    test('a fully transparent cut-out keeps nothing and is invalid', () => {
+      const st = sampled(made.transparent);
+      expect(st.solid).toBe(0);
+      expect(st.clear).toBeGreaterThan(0.99);
+      expect(clips.cutoutAlphaVerdict([st, st, st], { asked: 3 }).verdict).toBe('invalid');
+    });
+
+    test('a fully opaque cut-out dropped nothing and is invalid', () => {
+      const st = sampled(made.opaque);
+      expect(st.clear).toBe(0);
+      expect(st.solid).toBeGreaterThan(0.99);
+      expect(clips.cutoutAlphaVerdict([st, st, st], { asked: 3 }).verdict).toBe('invalid');
+    });
+
+    test('a lone speck is measured, and the verdict only ever doubts it', () => {
+      const st = sampled(made.speck);
+      expect(st.solid).toBeGreaterThan(0);
+      expect(st.solid).toBeLessThan(clips.ALPHA_REVIEW_SOLID_SHARE);
+      // 'review' says very little was kept. It does NOT say what was kept:
+      // a tripod leg and a performer of the same size read the same here.
+      expect(clips.cutoutAlphaVerdict([st, st, st], { asked: 3 }).verdict).toBe('review');
+    });
+  });
+});
