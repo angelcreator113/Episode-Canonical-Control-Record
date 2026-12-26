@@ -30,11 +30,19 @@ const multer = require('multer');
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const { requireAuth, authorize } = require('../middleware/auth');
+const { noStoreProtectedReads } = require('../middleware/noStoreProtected');
 const models = require('../models');
 const voice = require('../services/scriptVoiceClipsService');
 const media = require('../services/rawClipMedia');
 
 const router = express.Router();
+
+// Protected production reads are never written down by a cache. First in
+// this router, so the header is on an authentication or authorization
+// refusal, a validation failure and a handler error as much as on a
+// success. This router is mounted on its own exact prefix, so nothing else
+// passes through here.
+router.use(noStoreProtectedReads);
 
 const MAX_MB = Number(process.env.VOICE_CLIP_MAX_MB) || 25;
 const AUDIO_EXTS = ['.webm', '.ogg', '.oga', '.opus', '.m4a', '.mp4', '.mp3', '.wav', '.aac'];

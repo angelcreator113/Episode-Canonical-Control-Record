@@ -34,6 +34,12 @@ const _path    = require('path');
 // requireAuth. The Export panel downloads through apiClient, which sends the
 // token, so its buttons keep working.
 const { requireAuth } = require('../middleware/auth');
+// Protected production answers are never written down by a cache. Placed on
+// each protected GET rather than on the router, and first in each chain, so
+// the header is on an authentication refusal as much as on a success. The
+// existing authentication and ownership rules are unchanged: these reads
+// stay the book owner's, not an administrator's.
+const { noStoreProtected } = require('../middleware/noStoreProtected');
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -142,7 +148,7 @@ function safeFilename(title) {
 
 // ── META endpoint ──────────────────────────────────────────────────────────
 
-router.get('/book/:bookId/meta', requireAuth, async (req, res) => {
+router.get('/book/:bookId/meta', noStoreProtected, requireAuth, async (req, res) => {
   try {
     const db   = req.app.get('db') || require('../models');
     const book = await fetchBook(db, req.params.bookId);
@@ -176,7 +182,7 @@ router.get('/book/:bookId/meta', requireAuth, async (req, res) => {
 
 // ── DOCX export ────────────────────────────────────────────────────────────
 
-router.get('/book/:bookId/docx', requireAuth, async (req, res) => {
+router.get('/book/:bookId/docx', noStoreProtected, requireAuth, async (req, res) => {
   try {
     const db   = req.app.get('db') || require('../models');
     const book = await fetchBook(db, req.params.bookId);
@@ -586,7 +592,7 @@ router.get('/book/:bookId/docx', requireAuth, async (req, res) => {
 
 // ── PDF export ─────────────────────────────────────────────────────────────
 
-router.get('/book/:bookId/pdf', requireAuth, async (req, res) => {
+router.get('/book/:bookId/pdf', noStoreProtected, requireAuth, async (req, res) => {
   try {
     const db   = req.app.get('db') || require('../models');
     const book = await fetchBook(db, req.params.bookId);

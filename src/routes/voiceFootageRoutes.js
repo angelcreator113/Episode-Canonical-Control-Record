@@ -16,6 +16,7 @@
 
 const express = require('express');
 const { requireAuth, authorize } = require('../middleware/auth');
+const { noStoreProtectedReads } = require('../middleware/noStoreProtected');
 const models = require('../models');
 const clips = require('../services/rawClipsService');
 const jobs = require('../services/voiceFootageJobs');
@@ -23,6 +24,13 @@ const jobs = require('../services/voiceFootageJobs');
 const router = express.Router();
 const admin = [requireAuth, authorize(['ADMIN'])];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Protected production reads are never written down by a cache. First in
+// this router, so the header is on the feature gate's 404, an
+// authentication or authorization refusal, a validation failure and a
+// handler error as much as on a success. This router is mounted on its own
+// exact prefix, so nothing else passes through here.
+router.use(noStoreProtectedReads);
 
 router.use((req, res, next) => {
   if (jobs.enabled()) return next();
