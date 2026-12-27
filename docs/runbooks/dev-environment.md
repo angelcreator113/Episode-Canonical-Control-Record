@@ -133,7 +133,7 @@ What does not change with the input: the instance (tag `Name=episode-dev-backend
 
 Migrations the commit has and the database lacks are not a refusal: the installer applies them before the swap, as before.
 
-**Schema and rollback.** With no migration between the installed commit and the one selected, installing the earlier commit is a complete rollback of the code. Data the newer code wrote stays in the local database; older code ignores JSON keys it does not know. Across a migration the preflight refuses, because this workflow never runs a down-migration. The choices then are to fix forward, or to refresh the dev data (which replaces the whole local database and erases test records).
+**Schema and rollback.** With no migration between the installed commit and the one selected, installing the earlier commit is a complete rollback of the code. Data the newer code wrote stays in the local database; older code ignores JSON keys it does not know. Across a migration the preflight refuses, because this workflow never runs a down-migration. The choices are to fix forward, to recover from the checkpoint the deploy took before migrating (Recovery, below), or to refresh the dev data, which replaces the whole local database and erases test records. The refresh is the last of the three, not the first: it is a working copy of production, not a recovery point.
 
 **How names are compared** (`preflight-dev-deploy.sh`, `NAME_RE` and `RETIRED_APPLIED`). Exactly as the ledger and the commit give them: nothing is renamed, trimmed or given a missing `.js`, and the ledger is never written. Two conventions are recognised, the ones `src/migrations` uses: a 14-digit prefix (403 files on 2026-11-21) and an 8-digit prefix (3 files). A name in neither, applied or in the commit, is a refusal, never skipped.
 
@@ -160,6 +160,124 @@ What that exception does and does not show: none of the nine is a file in any se
 1. **A deploy that fails its own verification** puts the previous tree back by itself (`deploy-dev-box.sh`).
 2. **By workflow:** Actions, *Deploy to Development*, Run workflow on `main`, with `commit` set to the sha to return to. The last successful deploy's sha is in that run's summary.
 3. **By hand, on the box** (needs a shell): stop both, `mv episode-metadata episode-metadata.bad && mv episode-metadata.prev episode-metadata`, start (the commands are under *Installing a commit*). `.prev` holds the commit installed before the current one.
+
+## Recovery (checkpoint before migration)
+
+**What exists.** `checkpoint-local-db.sh` takes a recovery point of the local
+database before any migration runs; `restore-local-db.sh` restores one into a
+nominated verification database and reports six verdicts. Neither deletes
+anything. The deploy workflow delivers and runs only the first. **The restore
+script is not delivered by the workflow and is never run by a deploy**: it is
+an operator capability, and running it is authorized separately, one action at
+a time.
+
+**Where the checkpoint goes.** `DEV_CHECKPOINT_DIR`, outside the application
+checkout, mode 700, owned by the account the checkpoint runs as. The deploy
+does not create it: the preflight refuses if it is absent, because its
+ownership and mode are decisions, not defaults. A checkpoint holds every row
+of the database.
+
+**Configuration has no defaults.** `DEV_CHECKPOINT_MIN_FREE_MIB`,
+`DEV_CHECKPOINT_SIZE_FACTOR_PCT`, `DEV_PG_MAJOR`, `DEV_DB_NAME`, `DEV_DB_OID`,
+`DEV_DB_OWNER`, `DEV_DB_PORT`, `DEV_DB_HOST`, `DEV_CHECKPOINT_DIR`,
+`DEV_CHECKPOINT_OWNER`, `DEV_VERIFIED_CHECKPOINT_DIR`,
+`DEV_VERIFIED_CHECKPOINT_AUTHORIZATION`. Any one unset refuses a deploy that
+would migrate. A guessed threshold is not a control, and there is deliberately
+no age rule on the owner's restoration verification: how long one stays good is
+your policy, not a number this script invents. An older verification is not
+quietly read as covering a newer checkpoint — it never covers one, at any age.
+
+**Each execution has its own identity.** The deploy directory is named after the
+revision, and the same revision is deployed to dev more than once, so without an
+attempt identity a re-run would find the previous attempt's migration-state
+record exactly where its own belongs. `DEPLOY_ATTEMPT_ID` is the workflow's
+`run_id-run_attempt`; the record carries it, the state file is named with it,
+and a record for another revision or another attempt reads as `UNKNOWN`.
+
+**Six things kept apart, and what follows from them.** The pre-migration gate
+prints: (1) recovery capability validated with synthetic fixtures, (2)
+restoration of this database verified earlier by the owner, (3) integrity of the
+checkpoint just created, (4) **restoration of the checkpoint just created — not
+established**, (5) authorization to migrate — **refused, because 4 is required
+and absent**, (6) authorization to perform an actual recovery — not given. Four
+does not follow from two: matching database identity, however recent, says
+nothing about this archive.
+
+**So, plainly: a deploy carrying a pending migration does not migrate.** It
+takes the checkpoint, verifies the checkpoint's integrity, prints the six items
+and stops, with the app left as it was and the checkpoint kept and named. Items
+1, 2 and 3 are real evidence; none of them is 4, and this script does not let
+them stand in for it. There is deliberately **no flag, variable or argument**
+that turns the refusal off — an override would be the same substitution under
+another name. A deploy with no pending migration is unaffected: the stage does
+not run for it, and such a deploy completes as it always did.
+
+Moving a migration forward therefore takes one of two owner decisions, neither
+of which a deploy can make: restore and verify the checkpoint it just took, or
+decide explicitly and separately to accept migrating without that evidence.
+
+**One execution at a time.** Besides the attempt identity, each execution writes
+its own `execution_id` (a pid and a timestamp, not a secret) into the record,
+and the deploy checks it. A second run of the same attempt is a different
+execution: it reads the first one's record as `UNKNOWN`, and if that record says
+`BEGUN`, `FAILED` or `COMPLETED` it refuses to write over it rather than
+starting again on top of it.
+
+**Transitions are named, not ranked.** Only `NOT_BEGUN→NOT_BEGUN`,
+`NOT_BEGUN→BEGUN`, `BEGUN→COMPLETED` and `BEGUN→FAILED` are permitted.
+`COMPLETED` and `FAILED` are both terminal and neither can become the other: a
+failed migration cannot be re-recorded as finished, nor a finished one as
+failed.
+
+**Two stages, and they are not the same check.**
+
+1. *Preflight*, before the app is stopped: configuration present, the
+   checkpoint script's sha256 is the reviewed one, the directory exists with
+   the right owner and mode and is outside the checkout, there is room, and the
+   owner's restoration verification is on file and inside its age limit.
+2. *Pre-migration*, after the app is stopped and before `db:migrate`: the
+   checkpoint is created, then its **result** is verified — manifest present,
+   archive digest matching that manifest, recorded database identity matching
+   the configured database — and it is associated with the deploy's revision.
+
+**What the gate does not establish.** Neither stage establishes that a
+checkpoint can be restored. A dump that was created, whose digest matches and
+whose table of contents reads, is not a restoration test. The reviewed script
+digests, the archive listing and the synthetic validation are evidence about
+the *capability*, not about the archive taken a moment ago. The GitHub
+`development` environment approval is approval to deploy; it is not approval of
+a checkpoint.
+
+**So restoration verification is yours.** The deploy requires a standing,
+owner-performed restoration verification of *this* database, named in
+`DEV_VERIFIED_CHECKPOINT_*`, whose recorded database, oid, port, owner and
+server major must match the fresh checkpoint's. Without it, the migration is
+refused — there is no bypass, and no deploy creates a second copy of the data
+to test itself with.
+
+**Migration state, and why the previous tree is not always restarted.** The
+installer records one of `NOT_BEGUN`, `BEGUN`, `COMPLETED`, `FAILED` in
+`migration-state.txt` in the deploy directory, flushed to disk, and
+`deploy-dev-box.sh` reads that file — never the log. A missing or unreadable
+record is `UNKNOWN`, which is **not** evidence that no migration ran.
+
+Only `NOT_BEGUN` lets the previous application tree be put back and started, as
+it always was. In the other four the deploy fails closed: the application is
+stopped, the stop is checked and reported honestly, and **the dev app stays
+offline** rather than running older code against a schema it was not written
+for. The ledger is not consulted for this: a migration can run DDL or DML and
+fail before its ledger row is written, and a statement that cannot run inside a
+transaction stays applied when a later one fails, so counting applied
+migrations cannot tell a changed database from an unchanged one.
+
+**Recovery itself is a separate decision.** No deploy restores a database,
+reverses a migration, renames or replaces a database, deletes a checkpoint or
+refreshes from production. After a fail-closed stop the recovery point is named
+in the log; what happens next is yours to authorize.
+
+**Not settled yet.** PostgreSQL 17 recovery is unvalidated (validation was on
+16.15). Capacity thresholds need one measurement on this box. Encryption at
+rest, retention and deletion are undecided; nothing prunes.
 
 ## Disk
 

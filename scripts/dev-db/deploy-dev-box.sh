@@ -28,8 +28,9 @@ INSTALLER="${INSTALLER:-/home/ubuntu/dev-db/bin/install-dev-app.sh}"
 PREFLIGHT="${PREFLIGHT:-/home/ubuntu/dev-db/bin/preflight-dev-deploy.sh}"
 MIGRATIONS_FILE="${MIGRATIONS_FILE:?set MIGRATIONS_FILE to the list of migration files of the commit}"
 APP_USER="${APP_USER:-ubuntu}"
-APP_DIR="/home/${APP_USER}/episode-metadata"
-PREV="/home/${APP_USER}/episode-metadata.prev"
+# Overridable so the mock harness can drive this script without a real box.
+APP_DIR="${APP_DIR:-/home/${APP_USER}/episode-metadata}"
+PREV="${PREV:-${APP_DIR}.prev}"
 
 step() { echo "== $*"; }
 pm2u() { sudo -u "$APP_USER" -H bash -lc "$1"; }
@@ -49,31 +50,181 @@ verify() {
   case "$code" in 401|403) ;; *) echo "   FAIL: an authenticated route answered without a token"; return 1;; esac
 }
 
+# --- Migration state, read from the installer's record --------------------
+# Never parsed out of log text. A missing or unreadable record is UNKNOWN, not
+# "migration never began": the installer writes NOT_BEGUN as its first recovery
+# action, so silence means the installer died somewhere we cannot place.
+migration_state() {
+  local f="${RECOVERY_STATE_FILE:-}" v="" r="" a="" c="" e=""
+  [ -n "$f" ] && [ -r "$f" ] || { echo "UNKNOWN"; return; }
+  c="$(sed -n 's/^record_complete=//p' "$f" | tail -1 || true)"
+  r="$(sed -n 's/^deploy_ref=//p' "$f" | tail -1 || true)"
+  a="$(sed -n 's/^attempt_id=//p' "$f" | tail -1 || true)"
+  v="$(sed -n 's/^migration_state=//p' "$f" | tail -1 || true)"
+  # A record is this execution's only if it is complete, for this revision and
+  # for this attempt. The same revision is deployed to dev more than once, and
+  # an earlier attempt's NOT_BEGUN must never authorize restarting old code now.
+  [ "$c" = "1" ] || { echo "UNKNOWN"; return; }
+  [ -n "$r" ] && [ "$r" = "$REF" ] || { echo "UNKNOWN"; return; }
+  [ -n "$a" ] && [ "$a" = "${DEPLOY_ATTEMPT_ID:-}" ] || { echo "UNKNOWN"; return; }
+  e="$(sed -n 's/^execution_id=//p' "$f" | tail -1 || true)"
+  [ -n "$e" ] && [ "$e" = "${EXECUTION_ID:-}" ] || { echo "UNKNOWN"; return; }
+  case "$v" in
+    NOT_BEGUN|BEGUN|COMPLETED|FAILED) echo "$v" ;;
+    *) echo "UNKNOWN" ;;
+  esac
+}
+
+# Is it safe to put the previous application tree back and start it?
+# Only when migration execution never began. COMPLETED means the schema moved
+# forward; FAILED and BEGUN mean it may have moved part-way; UNKNOWN means we
+# cannot say. In all four the previous tree would run against a database it was
+# not written for, so it is not started.
+previous_tree_is_safe() { [ "$(migration_state)" = "NOT_BEGUN" ]; }
+
+# Leave the deployment off rather than up against a database state nobody has
+# verified. Stops what is running, then checks that it actually stopped, and
+# says so either way: "offline" is a claim that needs evidence.
+fail_closed() {
+  local why="$1" st; st="$(migration_state)"
+  echo "== FAIL CLOSED: ${why}"
+  echo "   migration state: ${st}  (recorded by the installer, not inferred)"
+  case "$st" in
+    COMPLETED) echo "   The schema was migrated forward. The previous tree was written for the older schema." ;;
+    FAILED)    echo "   A migration failed. Earlier migrations in the same run may have applied, and a statement that cannot run in a transaction stays applied." ;;
+    BEGUN)     echo "   A migration started and reported no outcome. The schema may be part-way." ;;
+    UNKNOWN)   echo "   No usable state record for this revision and attempt: it is absent, incomplete, unreadable, or belongs to another revision, attempt or execution. This is NOT evidence that no migration ran." ;;
+  esac
+  step "stop the application and verify it is stopped"
+  pm2u "pm2 stop episode-api episode-worker >/dev/null 2>&1 || true"
+  local jl; jl="$(pm2u 'pm2 jlist' 2>/dev/null || true)"
+  local still
+  still="$(printf '%s' "$jl" | python3 -c 'import json,sys
+try: d=json.load(sys.stdin)
+except Exception: print("UNREADABLE"); sys.exit(0)
+bad=[p["name"] for p in d if p.get("name") in ("episode-api","episode-worker") and p.get("pm2_env",{}).get("status")!="stopped"]
+print(" ".join(bad) if bad else "")' 2>/dev/null || echo UNREADABLE)"
+  if [ -z "$still" ]; then
+    echo "   stopped: episode-api and episode-worker both report status=stopped"
+  elif [ "$still" = "UNREADABLE" ]; then
+    echo "   STOP NOT CONFIRMED: pm2's process list could not be read. The application may STILL BE RUNNING against an unverified database state."
+  else
+    echo "   STOP FAILED: ${still} did not stop. The application is STILL RUNNING against an unverified database state."
+  fi
+  echo "   Recovery point: ${CHECKPOINT_ID_SEEN:-see the install log}"
+  echo "   No database was restored, reversed, replaced or refreshed. Recovery is"
+  echo "   authorized by the owner, one action at a time (docs/runbooks/dev-environment.md)."
+  exit 1
+}
+
+# Each execution needs an identity of its own: the same revision is deployed to
+# dev more than once, and the deploy directory is named after the revision, so
+# without this a previous attempt's record sits exactly where this one's goes.
+DEPLOY_ATTEMPT_ID="${DEPLOY_ATTEMPT_ID:?set DEPLOY_ATTEMPT_ID to a value unique to this execution (the workflow uses run_id-run_attempt)}"
+# And an identifier for this execution in particular, so that a second run of
+# the same attempt cannot be mistaken for this one. A pid and a timestamp, not
+# a secret; it is handed to the installer and checked in what comes back.
+EXECUTION_ID="${EXECUTION_ID:-$$-$(date -u +%s)}"
+export DEPLOY_ATTEMPT_ID EXECUTION_ID
+echo "== deployment attempt ${DEPLOY_ATTEMPT_ID} of ${REF:0:12}"
+
 # Nothing above this line changes the box, and neither does the preflight.
 step "preflight (read-only; the dev app keeps running)"
 [ -f "$PREFLIGHT" ] || { echo "== PREFLIGHT MISSING: $PREFLIGHT not found. Nothing was stopped or changed."; exit 1; }
-if ! REF="$REF" MIGRATIONS_FILE="$MIGRATIONS_FILE" APP_USER="$APP_USER" bash "$PREFLIGHT"; then
+if ! REF="$REF" MIGRATIONS_FILE="$MIGRATIONS_FILE" APP_USER="$APP_USER" APP_DIR="$APP_DIR" \
+     CHECKPOINT_DIR="${CHECKPOINT_DIR:-}" CHECKPOINT_SCRIPT="${CHECKPOINT_SCRIPT:-}" \
+     CHECKPOINT_SCRIPT_SHA256="${CHECKPOINT_SCRIPT_SHA256:-}" CHECKPOINT_OWNER="${CHECKPOINT_OWNER:-}" \
+     CHECKPOINT_MIN_FREE_MIB="${CHECKPOINT_MIN_FREE_MIB:-}" CHECKPOINT_SIZE_FACTOR_PCT="${CHECKPOINT_SIZE_FACTOR_PCT:-}" \
+     EXPECT_DATABASE="${EXPECT_DATABASE:-}" EXPECT_DATABASE_OID="${EXPECT_DATABASE_OID:-}" \
+     EXPECT_DB_OWNER="${EXPECT_DB_OWNER:-}" EXPECT_DB_PORT="${EXPECT_DB_PORT:-}" EXPECT_DB_HOST="${EXPECT_DB_HOST:-}" \
+     RECOVERY_STATE_FILE="${RECOVERY_STATE_FILE:-}" \
+     VERIFIED_CHECKPOINT_DIR="${VERIFIED_CHECKPOINT_DIR:-}" \
+     VERIFIED_CHECKPOINT_AUTHORIZATION="${VERIFIED_CHECKPOINT_AUTHORIZATION:-}" \
+     DEPLOY_ATTEMPT_ID="$DEPLOY_ATTEMPT_ID" EXECUTION_ID="$EXECUTION_ID" \
+     PREFLIGHT_RESULT_FILE="${PREFLIGHT_RESULT_FILE:-}" \
+     bash "$PREFLIGHT"; then
   echo "== preflight REFUSED ${REF:0:12}: the dev app was not stopped; the live and rollback trees are as they were"
   exit 1
 fi
 
+# Read the preflight's machine-readable result. An unreadable or absent result
+# is treated as "a migration may run", not as "none will".
+RECOVERY_REQUIRED=1
+if [ -n "${PREFLIGHT_RESULT_FILE:-}" ] && [ -r "${PREFLIGHT_RESULT_FILE:-}" ]; then
+  PF_PENDING="$(sed -n 's/^pending=//p' "$PREFLIGHT_RESULT_FILE" | tail -1)"
+  if [ "$PF_PENDING" = "0" ]; then RECOVERY_REQUIRED=0; fi
+  echo "   preflight result: pending=${PF_PENDING:-unreadable} -> recovery stage $([ "$RECOVERY_REQUIRED" = 1 ] && echo required || echo "not required")"
+else
+  echo "   preflight result: not available -> recovery stage required (fail closed)"
+fi
+export RECOVERY_REQUIRED
+
 step "stop the dev app"
 pm2u "pm2 stop episode-api episode-worker >/dev/null 2>&1 || true"
-pm2u 'pm2 jlist' | python3 -c 'import json,sys;[print("  ",p["name"],p["pm2_env"]["status"]) for p in json.load(sys.stdin)]'
+# The process list has to be read and understood, not just printed. An
+# unreadable list is not evidence that anything stopped, and the steps after
+# this one take a checkpoint of a database and then migrate it: both need the
+# writers gone. So an unreadable or still-online list stops the deploy here,
+# before any checkpoint or migration, and nothing is restarted to compensate.
+JL="$(pm2u 'pm2 jlist' 2>/dev/null || true)"
+STOPSTATE="$(printf '%s' "$JL" | python3 -c 'import json,sys
+try: apps=json.load(sys.stdin)
+except Exception: print("UNREADABLE"); sys.exit(0)
+if not isinstance(apps,list): print("UNREADABLE"); sys.exit(0)
+seen={a.get("name"):a.get("pm2_env",{}).get("status") for a in apps if isinstance(a,dict)}
+for n in ("episode-api","episode-worker"):
+    print("  ",n,seen.get(n,"absent"))
+bad=[n for n in ("episode-api","episode-worker") if seen.get(n,"absent") not in ("stopped","absent","errored")]
+print("ONLINE "+" ".join(bad) if bad else "CONFIRMED")' 2>/dev/null || echo UNREADABLE)"
+printf '%s\n' "$STOPSTATE" | sed '$d'
+case "$(printf '%s' "$STOPSTATE" | tail -1)" in
+  CONFIRMED) echo "   stop confirmed: neither process is online" ;;
+  UNREADABLE)
+    echo "== FAIL CLOSED: pm2's process list could not be read, so there is no evidence the dev app stopped."
+    echo "   Nothing was checkpointed, migrated, installed or restarted. The stop command was issued; whether it took effect is unknown."
+    echo "   The application may STILL BE RUNNING. Check it before retrying."
+    exit 1 ;;
+  ONLINE*)
+    echo "== FAIL CLOSED: $(printf '%s' "$STOPSTATE" | tail -1 | cut -d' ' -f2-) did not stop."
+    echo "   Nothing was checkpointed, migrated, installed or restarted. A checkpoint taken while the application writes is not a consistent recovery point, and a migration against a live writer is worse."
+    exit 1 ;;
+esac
 
 step "install ${REF:0:12}"
-if ! REF="$REF" DIST_TARBALL="$DIST_TARBALL" DIST_SHA256="$DIST_SHA256" MIGRATIONS_FILE="$MIGRATIONS_FILE" bash "$INSTALLER"; then
+if ! REF="$REF" DIST_TARBALL="$DIST_TARBALL" DIST_SHA256="$DIST_SHA256" MIGRATIONS_FILE="$MIGRATIONS_FILE" \
+     RECOVERY_REQUIRED="${RECOVERY_REQUIRED:-}" RECOVERY_STATE_FILE="${RECOVERY_STATE_FILE:-}" \
+     CHECKPOINT_SCRIPT="${CHECKPOINT_SCRIPT:-}" CHECKPOINT_DIR="${CHECKPOINT_DIR:-}" \
+     CHECKPOINT_MIN_FREE_MIB="${CHECKPOINT_MIN_FREE_MIB:-}" CHECKPOINT_SIZE_FACTOR_PCT="${CHECKPOINT_SIZE_FACTOR_PCT:-}" \
+     PG_MAJOR="${PG_MAJOR:-}" \
+     EXPECT_DATABASE="${EXPECT_DATABASE:-}" EXPECT_DATABASE_OID="${EXPECT_DATABASE_OID:-}" \
+     EXPECT_DB_OWNER="${EXPECT_DB_OWNER:-}" EXPECT_DB_PORT="${EXPECT_DB_PORT:-}" EXPECT_DB_HOST="${EXPECT_DB_HOST:-}" \
+     VERIFIED_CHECKPOINT_DIR="${VERIFIED_CHECKPOINT_DIR:-}" \
+     VERIFIED_CHECKPOINT_AUTHORIZATION="${VERIFIED_CHECKPOINT_AUTHORIZATION:-}" \
+     bash "$INSTALLER"; then
   echo "== install FAILED before or during the tree swap"
-  # Failed mid-swap: the live tree was moved aside but the new one not in.
+  # `|| true`: with no state file at all, sed exits non-zero, and `set -e` would
+  # abort the deploy here instead of reporting UNKNOWN and failing closed.
+  CHECKPOINT_ID_SEEN="$(sed -n 's/^checkpoint_id=//p' "${RECOVERY_STATE_FILE:-/dev/null}" 2>/dev/null | tail -1 || true)"
+  if ! previous_tree_is_safe; then
+    fail_closed "the install failed and the database state is not certain, so the previous tree is NOT being started."
+  fi
+  # Migration execution never began, so the database is as the previous tree
+  # left it. This is the one failure where putting it back is still correct.
   if [ ! -d "$APP_DIR" ] && [ -d "$PREV" ]; then echo "   moving the previous tree back"; mv "$PREV" "$APP_DIR"; fi
-  if [ -d "$APP_DIR" ]; then echo "   restarting the existing tree"; start_apps; verify || true; fi
+  if [ -d "$APP_DIR" ]; then echo "   restarting the existing tree (migration never began)"; start_apps; verify || true; fi
   exit 1
 fi
 
 step "start ${REF:0:12}"
 start_apps
 if ! verify; then
-  echo "== verification FAILED: putting the previous tree back"
+  # `|| true`: with no state file at all, sed exits non-zero, and `set -e` would
+  # abort the deploy here instead of reporting UNKNOWN and failing closed.
+  CHECKPOINT_ID_SEEN="$(sed -n 's/^checkpoint_id=//p' "${RECOVERY_STATE_FILE:-/dev/null}" 2>/dev/null | tail -1 || true)"
+  if ! previous_tree_is_safe; then
+    fail_closed "the new revision started but did not verify, and a migration ran, so the previous tree is NOT being put back."
+  fi
+  echo "== verification FAILED: putting the previous tree back (migration never began)"
   pm2u "pm2 stop episode-api episode-worker >/dev/null 2>&1 || true"
   if [ -d "$PREV" ]; then
     rm -rf "$APP_DIR.failed"; mv "$APP_DIR" "$APP_DIR.failed"; mv "$PREV" "$APP_DIR"

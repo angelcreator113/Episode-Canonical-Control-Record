@@ -167,8 +167,114 @@ else
   fi
 fi
 
+# 4. Recovery prerequisites. Only what can be established BEFORE a checkpoint
+#    exists: configuration, the checkpoint script's identity, where the
+#    checkpoint will be written, and room for it. This stage does NOT verify a
+#    checkpoint and does NOT establish that anything can be restored; the
+#    installer's pre-migration stage does the first, and only the owner can do
+#    the second. Nothing here is checked unless this deploy would migrate.
+if [ "${PENDING:-0}" -gt 0 ] 2>/dev/null; then
+  echo "== recovery prerequisites (${PENDING} migration(s) would run)"
+  # Every value is required. A guessed threshold is not a fail-closed control,
+  # so there are no defaults here: an unset variable refuses the deploy.
+  for v in CHECKPOINT_DIR CHECKPOINT_SCRIPT CHECKPOINT_SCRIPT_SHA256 \
+           CHECKPOINT_MIN_FREE_MIB CHECKPOINT_SIZE_FACTOR_PCT \
+           CHECKPOINT_OWNER EXPECT_DATABASE EXPECT_DATABASE_OID EXPECT_DB_OWNER \
+           EXPECT_DB_PORT EXPECT_DB_HOST RECOVERY_STATE_FILE \
+           VERIFIED_CHECKPOINT_DIR VERIFIED_CHECKPOINT_AUTHORIZATION; do
+    if [ -z "${!v:-}" ]; then
+      echo "PREFLIGHT REFUSED: ${v} is not configured, and this deploy would run a migration. Recovery configuration has no defaults: a guessed value is not a control. See docs/runbooks/dev-environment.md, Recovery."; refused=1
+    fi
+  done
+  for n in "${CHECKPOINT_MIN_FREE_MIB:-x}" "${CHECKPOINT_SIZE_FACTOR_PCT:-x}"; do
+    [[ "$n" =~ ^[0-9]+$ ]] || { echo "PREFLIGHT REFUSED: a recovery threshold is not a whole number. Nothing was changed."; refused=1; }
+  done
+
+  # The checkpoint script must be the reviewed one. The expected digest is
+  # configuration, not a literal in this file, so reviewing a new version is a
+  # configuration change and not an edit here.
+  if [ -n "${CHECKPOINT_SCRIPT:-}" ]; then
+    if [ ! -f "$CHECKPOINT_SCRIPT" ]; then
+      echo "PREFLIGHT REFUSED: the checkpoint script was not delivered to ${CHECKPOINT_SCRIPT}. Nothing was changed."; refused=1
+    else
+      GOT="$(sha256sum "$CHECKPOINT_SCRIPT" 2>/dev/null | cut -d' ' -f1)"
+      echo "   checkpoint script: ${CHECKPOINT_SCRIPT} sha256 ${GOT:0:16}"
+      if [ "$GOT" != "${CHECKPOINT_SCRIPT_SHA256:-}" ]; then
+        echo "PREFLIGHT REFUSED: the checkpoint script's sha256 is not the reviewed one. Nothing was changed."; refused=1
+      fi
+    fi
+  fi
+
+  # Where the checkpoint goes. It must be outside the application checkout, so
+  # that a tree swap, a .prev move or a checkout cannot take it with them.
+  if [ -n "${CHECKPOINT_DIR:-}" ]; then
+    case "$CHECKPOINT_DIR" in
+      /*) : ;;
+      *) echo "PREFLIGHT REFUSED: CHECKPOINT_DIR must be an absolute path. Nothing was changed."; refused=1 ;;
+    esac
+    if [ -n "${APP_DIR:-}" ] && [ "${CHECKPOINT_DIR#"$APP_DIR"}" != "$CHECKPOINT_DIR" ]; then
+      echo "PREFLIGHT REFUSED: CHECKPOINT_DIR is inside the application directory, where a tree swap would take it. Nothing was changed."; refused=1
+    fi
+    if [ ! -d "$CHECKPOINT_DIR" ]; then
+      echo "PREFLIGHT REFUSED: ${CHECKPOINT_DIR} does not exist. It is created by the owner, with its ownership and mode, not by a deploy. Nothing was changed."; refused=1
+    else
+      MODE="$(stat -c %a "$CHECKPOINT_DIR" 2>/dev/null)"; OWN="$(stat -c %U "$CHECKPOINT_DIR" 2>/dev/null)"
+      echo "   checkpoint directory: ${CHECKPOINT_DIR} mode ${MODE} owner ${OWN}"
+      [ "$MODE" = "700" ] || { echo "PREFLIGHT REFUSED: ${CHECKPOINT_DIR} is mode ${MODE}, not 700. A recovery point holds every row of the database. Nothing was changed."; refused=1; }
+      [ "$OWN" = "${CHECKPOINT_OWNER:-}" ] || { echo "PREFLIGHT REFUSED: ${CHECKPOINT_DIR} is owned by ${OWN}, not ${CHECKPOINT_OWNER:-unset}. Nothing was changed."; refused=1; }
+      CK_FREE="$(df -Pm "$CHECKPOINT_DIR" 2>/dev/null | awk 'NR==2{print $4}')"
+      if ! [[ "$CK_FREE" =~ ^[0-9]+$ ]]; then
+        echo "PREFLIGHT REFUSED: free space for the checkpoint could not be read."; refused=1
+      else
+        echo "   checkpoint space: ${CK_FREE} MiB free (need ${CHECKPOINT_MIN_FREE_MIB:-unset})"
+        if [ -n "${CHECKPOINT_MIN_FREE_MIB:-}" ] && [ "$CK_FREE" -lt "$CHECKPOINT_MIN_FREE_MIB" ] 2>/dev/null; then
+          echo "PREFLIGHT REFUSED: ${CK_FREE} MiB free where the checkpoint goes is under ${CHECKPOINT_MIN_FREE_MIB} MiB. Nothing was changed."; refused=1
+        fi
+      fi
+    fi
+  fi
+
+  # The owner's restoration verification. A deploy cannot establish that a
+  # checkpoint restores: doing so means restoring it, which makes a second copy
+  # of the data and a database to remove afterwards. So the owner does it, and
+  # names what she verified. Its absence refuses the migration; it is never
+  # inferred, and the environment approval on the workflow is not this.
+  #
+  # There is deliberately no age rule here. How long a restoration verification
+  # stays good is the owner's policy, not this script's guess, and an older
+  # verification is not quietly treated as covering a newer checkpoint either:
+  # it never covers one, at any age.
+  if [ -n "${VERIFIED_CHECKPOINT_DIR:-}" ]; then
+    if [ ! -s "${VERIFIED_CHECKPOINT_DIR}/manifest.txt" ]; then
+      echo "PREFLIGHT REFUSED: the owner-verified restoration named in VERIFIED_CHECKPOINT_DIR has no manifest. Nothing was changed."; refused=1
+    else
+      echo "   owner-verified restoration on file: ${VERIFIED_CHECKPOINT_AUTHORIZATION:-unset}"
+      echo "     recorded: $(date -u -d "@$(stat -c %Y "${VERIFIED_CHECKPOINT_DIR}/manifest.txt" 2>/dev/null || echo 0)" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)"
+      echo "     It is evidence that THIS DATABASE has been restored before. It is"
+      echo "     not evidence about the checkpoint this deploy is about to take,"
+      echo "     and it does not authorize the migration. Under current policy a"
+      echo "     deploy carrying a pending migration takes its checkpoint and then"
+      echo "     stops: see docs/runbooks/dev-environment.md, Recovery."
+    fi
+  fi
+  echo "   NOTE: these are prerequisites only. They do not verify a checkpoint,"
+  echo "   and they do not establish that any checkpoint can be restored."
+fi
+
 if [ "$refused" -ne 0 ]; then
   echo "PREFLIGHT FAILED for ${REF:0:12}: nothing was stopped, deleted or installed."
   exit 1
+fi
+# A machine-readable result for deploy-dev-box.sh. The pending count decides
+# only whether migration code has anything to execute at all; it is NOT what
+# decides, after a failure, whether the previous tree may restart. That comes
+# from the installer's own state record.
+if [ -n "${PREFLIGHT_RESULT_FILE:-}" ]; then
+  { printf 'ref=%s\n' "$REF"
+    printf 'pending=%s\n' "${PENDING:-unknown}"
+    printf 'written_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "${PREFLIGHT_RESULT_FILE}.new"
+  mv -f "${PREFLIGHT_RESULT_FILE}.new" "$PREFLIGHT_RESULT_FILE"
+  sync "$PREFLIGHT_RESULT_FILE" 2>/dev/null || sync || true
 fi
 echo "PREFLIGHT OK for ${REF:0:12}"
