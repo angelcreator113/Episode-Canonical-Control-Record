@@ -775,6 +775,19 @@ const COMBINED_SOURCE_LIMITS = Object.freeze({
  *                      the `||` chain became one selection function that also
  *                      records where the value came from. `if (value)` is the
  *                      same truthiness test, so no branch moved.
+ *     legacy-capable   the shared-policy extraction (138 lines, Evoni,
+ *                      2026-12-27, Route A) - the SAME precedence, the same
+ *                      legacy parsing and the same approved set. The legacy
+ *                      parse and the approved-set union became pure functions
+ *                      over a supplied configuration object, and the module's
+ *                      own constants are those functions applied to its ambient
+ *                      configuration, so the values cannot diverge from them.
+ *                      Measured, not asserted: a before/after comparison of
+ *                      every pre-existing export across 19 synthetic
+ *                      configurations was identical in all 19, and the
+ *                      application's own suite passed unchanged. No branch
+ *                      moved, nothing was normalized that was not normalized
+ *                      before, and the approved set was not widened.
  *   AssetService.js
  *     asset catalog    b12526fe8 (1,482 lines), 4d300ccd8 (1,717 lines), the
  *                      reference-validator extraction (1,537 lines), which moved
@@ -787,7 +800,7 @@ const COMBINED_SOURCE_LIMITS = Object.freeze({
  *                      deliberately NOT in STORAGE_SOURCES: this diagnostic
  *                      recognizes bucket SELECTION, and selection stayed here.
  *
- * SEVEN source identities, THREE policies: a new revision of a recognized file
+ * EIGHT source identities, THREE policies: a new revision of a recognized file
  * whose measured selection semantics are unchanged joins its existing policy
  * rather than creating one.
  *
@@ -809,6 +822,8 @@ const STORAGE_IDENTITIES = Object.freeze({
     Object.freeze({ source: 'src/services/assetBucket.js', policy: 'legacy-capable' }),
   '8b86eadc375bf9d9debb8bb9780bad8ecc081b828b7d27ea19c97c21432ecd68':
     Object.freeze({ source: 'src/services/AssetService.js', policy: 'asset catalog' }),
+  'a8d6f29d005207c872fa5466b973918b6633495a3d1377b07d8fb5d9704b5d24':
+    Object.freeze({ source: 'src/services/assetBucket.js', policy: 'legacy-capable' }),
 });
 
 /**
@@ -1947,14 +1962,23 @@ const kbToBytes = (kb) => {
  * process during the read therefore reports as an identity change rather than
  * as somebody else's environment.
  */
-function readProcEnviron(pid, io, expectInCmdline = 'node') {
+function readProcEnviron(pid, io, expectInCmdline = 'node', probeRaw = null) {
   if (!Number.isInteger(pid) || pid <= 0) return { env: null, why: 'no pid in the inspected list' };
   const startAt = (() => {
     try { return parseStartTime(String(io.readFile(`${PROC}/${pid}/stat`))); } catch { return null; }
   })();
   if (!startAt) return { env: null, why: 'the process identity could not be established' };
   let env;
-  try { env = parseEnviron(io.readFile(`${PROC}/${pid}/environ`)); } catch {
+  let probe = false;
+  try {
+    const raw = io.readFile(`${PROC}/${pid}/environ`);
+    // One read serves both. probeRaw lets a caller ask a yes/no question of the
+    // bytes -- a relevant variable defined twice, which parseEnviron collapses --
+    // before they are parsed. Its answer is coerced to a boolean, so the buffer
+    // itself, and anything derived from it, cannot leave through this path.
+    if (typeof probeRaw === 'function') probe = probeRaw(raw) === true;
+    env = parseEnviron(raw);
+  } catch {
     return { env: null, why: 'the process environment could not be read' };
   }
   if (!env) return { env: null, why: 'the process environment could not be read' };
@@ -1971,7 +1995,9 @@ function readProcEnviron(pid, io, expectInCmdline = 'node') {
   })();
   if (!startAfter) return { env: null, why: 'the process disappeared during inspection' };
   if (startAfter !== startAt) return { env: null, why: 'the process identity changed during inspection' };
-  return { env, why: null };
+  // The shape existing callers see is unchanged: `probe` appears only when a
+  // caller asked for it.
+  return probeRaw ? { env, why: null, probe } : { env, why: null };
 }
 
 /**
