@@ -37,7 +37,8 @@ set +x
 REF="${REF:?set REF to the full commit sha to install}"
 REPO_URL="${REPO_URL:-https://github.com/angelcreator113/Episode-Canonical-Control-Record.git}"
 APP_USER="${APP_USER:-ubuntu}"
-HOME_DIR="/home/${APP_USER}"
+# Overridable so the mock harness can drive this script without a real box.
+HOME_DIR="${HOME_DIR:-/home/${APP_USER}}"
 APP_DIR="${HOME_DIR}/episode-metadata"
 STAGE="${HOME_DIR}/episode-metadata.next"
 PREV="${HOME_DIR}/episode-metadata.prev"
@@ -123,6 +124,203 @@ as_app "ln -sfn '$DEV_ENV' '$STAGE/.env' && mkdir -p '$STAGE/logs' '$STAGE/expor
 echo "keys: $(sed -nE 's/^([A-Z_]+)=.*/\1/p' "$DEV_ENV" | tr '\n' ' ')"
 echo "DB_HOST=$(sed -n 's/^DB_HOST=//p' "$DEV_ENV")  DB_NAME=$(sed -n 's/^DB_NAME=//p' "$DEV_ENV")  DB_USER=$(sed -n 's/^DB_USER=//p' "$DEV_ENV")"
 
+# --- Recovery state, recorded for deploy-dev-box.sh ------------------------
+# Machine-readable and deployment-scoped. deploy-dev-box.sh decides from this
+# whether restarting the PREVIOUS tree is safe, so it must never be inferred
+# from log text. Five states, matching the five things that can be true:
+#   NOT_BEGUN  migration execution has not started
+#   BEGUN      migration execution has started and has not reported an outcome
+#   COMPLETED  migration execution finished successfully
+#   FAILED     migration execution reported failure
+#   (absent or unparseable) -> the reader treats it as UNKNOWN
+# BEGUN is written and flushed BEFORE db:migrate runs, so a kill, a reboot or an
+# OOM between the two leaves BEGUN behind, not silence. An absent record is
+# never read as "migration never began": it is UNKNOWN, which fails closed.
+# Which transitions are allowed, named one by one. A numeric rank is not enough:
+# FAILED and COMPLETED would share a rank, and neither may become the other —
+# a failed migration cannot be re-recorded as finished, and a finished one
+# cannot be re-recorded as failed. Both are terminal.
+#   NOT_BEGUN -> NOT_BEGUN   re-recorded once the checkpoint id is known
+#   NOT_BEGUN -> BEGUN       migration is about to execute
+#   BEGUN     -> COMPLETED   it finished
+#   BEGUN     -> FAILED      it did not
+#   COMPLETED -> (nothing)   terminal
+#   FAILED    -> (nothing)   terminal
+allowed_transition() {
+  case "$1:$2" in
+    NOT_BEGUN:NOT_BEGUN|NOT_BEGUN:BEGUN|BEGUN:COMPLETED|BEGUN:FAILED) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# This execution's own identifier: a pid and a timestamp, not a secret. Two runs
+# of the same deployment attempt are not the same execution, and the second must
+# not quietly take over the first one's record.
+EXECUTION_ID="${EXECUTION_ID:-$$-$(date -u +%s)}"
+
+recorded_field() {
+  local f="${RECOVERY_STATE_FILE:-}"
+  [ -n "$f" ] && [ -r "$f" ] || return 0
+  sed -n "s/^$1=//p" "$f" | tail -1
+}
+
+# Read this execution's recorded state, or nothing. A record belonging to
+# another revision, another attempt or another execution is not this one's.
+recorded_state() {
+  local f="${RECOVERY_STATE_FILE:-}"
+  [ -n "$f" ] && [ -r "$f" ] || return 0
+  [ "$(recorded_field record_complete)" = "1" ] || return 0
+  [ "$(recorded_field deploy_ref)" = "$REF" ] || return 0
+  [ "$(recorded_field attempt_id)" = "${DEPLOY_ATTEMPT_ID:-}" ] || return 0
+  [ "$(recorded_field execution_id)" = "$EXECUTION_ID" ] || return 0
+  recorded_field migration_state
+}
+
+recovery_state() {
+  [ -n "${RECOVERY_STATE_FILE:-}" ] || return 0
+  local want="$1" have other; have="$(recorded_state)"
+  if [ -z "$have" ]; then
+    # Nothing of this execution's is on record. If a record exists at all it is
+    # another execution's, and starting again does not entitle this one to write
+    # over it — least of all over a terminal or uncertain state.
+    if [ -r "$RECOVERY_STATE_FILE" ]; then
+      other="$(recorded_field migration_state)"
+      case "$other" in
+        BEGUN|FAILED|COMPLETED)
+          echo "== RECOVERY STATE REFUSED: a record from another execution of this deployment attempt says ${other}. That is uncertain or final, and this execution will not write over it. Nothing was migrated or changed." >&2
+          exit 1 ;;
+      esac
+    fi
+  elif ! allowed_transition "$have" "$want"; then
+    echo "== RECOVERY STATE REFUSED: ${have} to ${want} is not a permitted transition. Nothing was migrated or changed." >&2
+    exit 1
+  fi
+  # record_complete is written last, inside the same temporary file, and the
+  # file is moved into place atomically. A write cut short therefore leaves
+  # either the previous record or an incomplete one that reads as UNKNOWN; it
+  # can never leave a plausible-looking NOT_BEGUN behind.
+  { printf 'deploy_ref=%s\n' "$REF"
+    printf 'attempt_id=%s\n' "${DEPLOY_ATTEMPT_ID:-unset}"
+    printf 'execution_id=%s\n' "$EXECUTION_ID"
+    printf 'checkpoint_id=%s\n' "${CHECKPOINT_ID:-none}"
+    printf 'migration_state=%s\n' "$want"
+    printf 'recorded_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    printf 'record_complete=1\n'
+  } > "${RECOVERY_STATE_FILE}.new"
+  chmod 600 "${RECOVERY_STATE_FILE}.new" 2>/dev/null || true
+  sync "${RECOVERY_STATE_FILE}.new" 2>/dev/null || sync || true
+  mv -f "${RECOVERY_STATE_FILE}.new" "$RECOVERY_STATE_FILE"
+  sync "$RECOVERY_STATE_FILE" 2>/dev/null || sync || true
+  echo "   recovery state: ${want} (attempt ${DEPLOY_ATTEMPT_ID:-unset})"
+}
+
+# --- Pre-migration recovery stage -----------------------------------------
+# Runs only when a migration would run, after the stop guard (so the database
+# is as quiet as it is going to get) and before db:migrate. It creates a
+# checkpoint with the reviewed script, verifies the RESULT of that creation,
+# and checks the owner's standing restoration verification. It does NOT
+# restore anything and does NOT establish that this checkpoint can be restored.
+if [ "${RECOVERY_REQUIRED:-}" = "1" ]; then
+  step "recovery checkpoint (before any migration)"
+  [ -n "${DEPLOY_ATTEMPT_ID:-}" ] || { echo "== RECOVERY REFUSED: DEPLOY_ATTEMPT_ID is not set, so this execution has no identity of its own and an earlier attempt's record could be mistaken for it. Nothing was migrated or changed." >&2; exit 1; }
+  if [ -n "${RECOVERY_STATE_FILE:-}" ] && [ -r "${RECOVERY_STATE_FILE:-}" ]; then
+    PRIOR_ATT="$(sed -n 's/^attempt_id=//p' "$RECOVERY_STATE_FILE" | tail -1)"
+    PRIOR_ST="$(sed -n 's/^migration_state=//p' "$RECOVERY_STATE_FILE" | tail -1)"
+    if [ "$PRIOR_ATT" != "${DEPLOY_ATTEMPT_ID}" ]; then
+      echo "   a record from attempt ${PRIOR_ATT:-unidentified} (${PRIOR_ST:-unreadable}) is present and is NOT this attempt's; it is being replaced, not trusted"
+    fi
+  fi
+  recovery_state NOT_BEGUN
+
+  for v in CHECKPOINT_SCRIPT CHECKPOINT_DIR CHECKPOINT_MIN_FREE_MIB \
+           CHECKPOINT_SIZE_FACTOR_PCT EXPECT_DATABASE EXPECT_DATABASE_OID \
+           EXPECT_DB_OWNER EXPECT_DB_PORT EXPECT_DB_HOST PG_MAJOR \
+           VERIFIED_CHECKPOINT_DIR VERIFIED_CHECKPOINT_AUTHORIZATION; do
+    [ -n "${!v:-}" ] || { echo "== RECOVERY REFUSED: ${v} is not configured, and a migration would run. Not installed; nothing was migrated or changed." >&2; exit 1; }
+  done
+
+  CK_OUT="$(mktemp)"; chmod 600 "$CK_OUT"
+  if ! sudo -n -u postgres env -i PATH=/usr/bin:/bin \
+        PGBIN="/usr/lib/postgresql/${PG_MAJOR}/bin" PG_MAJOR="$PG_MAJOR" \
+        PG_USER=postgres APP_USER="$APP_USER" APP_DIR="$APP_DIR" \
+        CHECKPOINT_DIR="$CHECKPOINT_DIR" \
+        EXPECT_DATABASE="$EXPECT_DATABASE" EXPECT_DATABASE_OID="$EXPECT_DATABASE_OID" \
+        EXPECT_OWNER="$EXPECT_DB_OWNER" EXPECT_PORT="$EXPECT_DB_PORT" \
+        EXPECT_HOST="$EXPECT_DB_HOST" \
+        MIN_FREE_MIB="$CHECKPOINT_MIN_FREE_MIB" SIZE_FACTOR_PCT="$CHECKPOINT_SIZE_FACTOR_PCT" \
+        bash "$CHECKPOINT_SCRIPT" > "$CK_OUT" 2>&1; then
+    sed 's/^/   /' "$CK_OUT"
+    echo "== CHECKPOINT FAILED: no recovery point was created, so no migration was run. ${REF:0:12} is NOT installed; the live tree and the database were not changed." >&2
+    exit 1
+  fi
+  sed 's/^/   /' "$CK_OUT"
+  CKPT="$(sed -n 's/^CHECKPOINT OK: //p' "$CK_OUT" | tail -1)"
+  [ -n "$CKPT" ] && [ -d "$CKPT" ] || { echo "== CHECKPOINT FAILED: the checkpoint script reported success without naming a run directory. Treating it as no checkpoint. ${REF:0:12} is NOT installed." >&2; exit 1; }
+  CHECKPOINT_ID="$(basename "$CKPT")"
+
+  step "verify the checkpoint that was just created"
+  [ -s "$CKPT/manifest.txt" ] || { echo "== CHECKPOINT INVALID: ${CHECKPOINT_ID} has no manifest. ${REF:0:12} is NOT installed; nothing was migrated." >&2; exit 1; }
+  M_SHA="$(sed -n 's/^dump_sha256=//p' "$CKPT/manifest.txt")"
+  A_SHA="$(sha256sum "$CKPT/database.dump" 2>/dev/null | cut -d' ' -f1)"
+  [ -n "$M_SHA" ] && [ "$M_SHA" = "$A_SHA" ] || { echo "== CHECKPOINT INVALID: ${CHECKPOINT_ID}'s archive does not match its own manifest. ${REF:0:12} is NOT installed; nothing was migrated." >&2; exit 1; }
+  for pair in "database=$EXPECT_DATABASE" "database_oid=$EXPECT_DATABASE_OID" "port=$EXPECT_DB_PORT" "owner=$EXPECT_DB_OWNER"; do
+    k="${pair%%=*}"; want="${pair#*=}"; got="$(sed -n "s/^${k}=//p" "$CKPT/manifest.txt" | head -1)"
+    [ "$got" = "$want" ] || { echo "== CHECKPOINT INVALID: ${CHECKPOINT_ID} records ${k}=${got}, not ${want}. ${REF:0:12} is NOT installed; nothing was migrated." >&2; exit 1; }
+  done
+  # Tie the checkpoint to this deploy, so a later recovery knows which revision
+  # it is the recovery point for and which tree it would be going back to.
+  { printf 'deploy_ref=%s\n' "$REF"
+    printf 'previous_tree_revision=%s\n' "$(as_app "git -C '$APP_DIR' rev-parse HEAD" 2>/dev/null || echo unknown)"
+    printf 'associated_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  } > "$CKPT/deploy-association.txt"
+  chmod 600 "$CKPT/deploy-association.txt" 2>/dev/null || true
+  recovery_state NOT_BEGUN   # re-records the same state, now carrying checkpoint_id
+  echo "   checkpoint ${CHECKPOINT_ID}: archive matches its manifest; identity matches the configured database; associated with ${REF:0:12}"
+  echo "   INTEGRITY AND PREREQUISITES ONLY. This does NOT establish that this"
+  echo "   checkpoint can be restored. A dump that was created, whose digest"
+  echo "   matches and whose table of contents reads is not a restoration test."
+
+  step "owner's restoration verification for this database"
+  V_MAN="${VERIFIED_CHECKPOINT_DIR}/manifest.txt"
+  [ -s "$V_MAN" ] || { echo "== RECOVERY REFUSED: no owner-verified restoration is on file at ${VERIFIED_CHECKPOINT_DIR}. Restoration cannot be verified by a deploy: it means restoring the archive, which makes a second copy of the data and a database to remove afterwards. ${REF:0:12} is NOT installed; nothing was migrated." >&2; exit 1; }
+  for k in database database_oid port owner server_major; do
+    a="$(sed -n "s/^${k}=//p" "$CKPT/manifest.txt" | head -1)"
+    b="$(sed -n "s/^${k}=//p" "$V_MAN" | head -1)"
+    [ -n "$a" ] && [ "$a" = "$b" ] || { echo "== RECOVERY REFUSED: the owner's verified restoration was of a different database (${k}: verified '${b}', this one '${a}'), so it does not cover this one. ${REF:0:12} is NOT installed; nothing was migrated." >&2; exit 1; }
+  done
+  echo "   verified restoration on file: ${VERIFIED_CHECKPOINT_AUTHORIZATION}"
+  echo "   What this gate has and has not established, kept apart on purpose:"
+  echo "     1 recovery capability, validated earlier with synthetic fixtures ... on file"
+  echo "     2 restoration of THIS database, verified earlier by the owner ...... on file"
+  echo "     3 integrity of the checkpoint just created .......................... verified here"
+  echo "     4 restoration of THE CHECKPOINT JUST CREATED ....................... NOT ESTABLISHED"
+  echo "     5 authorization to migrate ......................................... REFUSED: 4 is required and absent"
+  echo "     6 authorization to perform an actual recovery ...................... NOT GIVEN; the owner's, one action at a time"
+  echo "   4 is not implied by 2. Matching database identity, and however recent"
+  echo "   the owner's verification is, say nothing about this archive. No deploy"
+  echo "   can establish 4 without restoring it, which would put a second copy of"
+  echo "   the data on this box and leave a database to remove afterwards."
+
+  # And so the migration stops here. Items 1, 2 and 3 are real evidence, but
+  # none of them is 4, and the policy this script implements does not let them
+  # stand in for it. There is deliberately NO flag, environment variable or
+  # argument that turns this off: an override would be the silent substitution
+  # the policy forbids, wearing a different name.
+  #
+  # Nothing has been migrated, and nothing has been changed. The checkpoint is
+  # kept exactly where it was written, named below, because it is the thing the
+  # owner would verify. Deploys that carry no pending migration are unaffected;
+  # this stage does not run for them.
+  echo "== MIGRATION REFUSED: the checkpoint just created has not been restored, and nothing else establishes that it can be."
+  echo "   Recovery point kept at: ${CHECKPOINT_ID} (under CHECKPOINT_DIR, not deleted)"
+  echo "   ${REF:0:12} is NOT installed. Nothing was migrated. The database is as it was."
+  echo "   To move forward, either this checkpoint is restored and verified by the"
+  echo "   owner, or the owner decides, explicitly and separately, to accept"
+  echo "   migrating without that evidence. This script will not decide either."
+  echo "MIGRATION REFUSED: checkpoint-specific recovery evidence is absent; ${REF:0:12} is not installed and nothing was migrated" >&2
+  exit 1
+fi
+
 step "pending migrations against the LOCAL database"
 # Before the swap, and it must succeed: scripts/dev-db/migrate-local-db.sh
 # (from the commit being installed) exits non-zero when db:migrate fails, when
@@ -131,11 +329,28 @@ step "pending migrations against the LOCAL database"
 # leaves them as they were; deploy-dev-box.sh restarts the existing tree and
 # fails the deploy. The staged tree is kept for diagnosis until the next run.
 [ -f "$STAGE/scripts/dev-db/migrate-local-db.sh" ] || { echo "== MIGRATION FAILED: ${REF:0:12} has no scripts/dev-db/migrate-local-db.sh, so its migrations cannot be checked. Not installed; the live tree was not changed." >&2; exit 1; }
+# BEGUN is recorded and flushed before db:migrate starts. From here on, the
+# database may have changed even if the ledger has not: a migration can run DDL
+# or DML and fail before its ledger row is written, and a statement that cannot
+# run in a transaction (a concurrent index, an added enum value) stays applied
+# when the one after it fails. Counting applied migrations cannot tell the
+# difference, so the count is not what the next stage reads.
+# RECOVERY_REQUIRED is set by deploy-dev-box.sh from the preflight's
+# machine-readable result: 1 when this commit has migration files the ledger
+# does not. With none, sequelize has nothing to execute, so execution does not
+# begin. That is the ONLY thing the pending count is used for. It is never used
+# to judge, after a failure, whether the schema or the data stayed as they were.
+if [ "${RECOVERY_REQUIRED:-}" = "1" ]; then recovery_state BEGUN; else recovery_state NOT_BEGUN; fi
 if ! as_app "bash '$STAGE/scripts/dev-db/migrate-local-db.sh' '$STAGE' '$DEV_ENV'"; then
+  recovery_state FAILED
   echo "== MIGRATION FAILED: ${REF:0:12} is NOT installed. The live tree at $APP_DIR was not changed (see the MIGRATION line above)."
+  echo "   The database may have changed even if the ledger did not. The previous"
+  echo "   tree is NOT restarted automatically from here; recovery is authorized"
+  echo "   by the owner. Recovery point: ${CHECKPOINT_ID:-none}"
   echo "MIGRATION FAILED: ${REF:0:12} is not installed; the live tree was not changed" >&2
   exit 1
 fi
+if [ "${RECOVERY_REQUIRED:-}" = "1" ]; then recovery_state COMPLETED; fi
 
 step "swap trees"
 rm -rf "$PREV"
