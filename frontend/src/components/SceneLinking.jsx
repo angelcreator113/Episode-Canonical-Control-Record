@@ -31,6 +31,7 @@ export default function SceneLinking({ episodeId, scriptId }) {
   const [links, setLinks] = useState([]);
   const [loading, setLoading] = useState(true);
   const [expandedScenes, setExpandedScenes] = useState({});
+  const [mediaErrors, setMediaErrors] = useState({});
   const { logSceneLink } = useDecisionLogger();
 
   useEffect(() => {
@@ -48,10 +49,9 @@ export default function SceneLinking({ episodeId, scriptId }) {
 
       // Load uploaded footage scenes
       const footageScenes = await footageService.getScenes(episodeId);
-      console.log('🎬 Footage scenes loaded:', footageScenes.scenes);
-      if (footageScenes.scenes?.length > 0) {
-        console.log('📹 First footage item:', footageScenes.scenes[0]);
-      }
+      // Footage rows now carry a short-lived signed URL, so the rows themselves
+      // are never logged.
+      console.log('Footage scenes loaded:', footageScenes.scenes?.length || 0);
       setUploadedScenes(footageScenes.scenes || []);
 
       // Load existing links
@@ -156,17 +156,55 @@ export default function SceneLinking({ episodeId, scriptId }) {
     return `${mins}:${secs.toString().padStart(2, '0')}`;
   };
 
-  const getVideoUrl = (footage) => {
-    console.log('🔍 Getting video URL for footage:', footage.title, footage);
-    // Get S3 URL from raw_footage_s3_key (snake_case) or rawFootageS3Key (camelCase)
-    const s3Key = footage.raw_footage_s3_key || footage.rawFootageS3Key;
-    if (s3Key) {
-      const bucketUrl = 'https://episode-metadata-raw-footage-dev.s3.us-east-1.amazonaws.com';
-      const url = `${bucketUrl}/${s3Key}`;
-      console.log('✅ Video URL constructed:', url);
-      return url;
+  const MEDIA_UNAVAILABLE_REASONS = {
+    'bucket-not-approved': 'Media storage is not approved for playback',
+    'footage-bucket-not-configured': 'Media storage is not configured',
+    'signing-failed': 'Media link could not be created',
+    'unrecognised-reference': 'Stored media reference is not recognised',
+    'unresolved-reference': 'Stored media reference could not be resolved',
+  };
+
+  // Re-fetch only the footage list, so an expired media link can be signed
+  // again without reloading links or collapsing the scenes the user has open.
+  const refreshFootage = async () => {
+    try {
+      const refreshed = await footageService.getScenes(episodeId);
+      setUploadedScenes(refreshed.scenes || []);
+      setMediaErrors({});
+    } catch (error) {
+      console.error('Failed to refresh footage media:', error.message);
     }
-    console.log('❌ No raw_footage_s3_key or rawFootageS3Key found for footage');
+  };
+
+  // Shown in place of the player when no signed URL is available, when signing
+  // failed, or when a short-lived link has expired. It never falls back to an
+  // unsigned URL: the only remedy offered is asking the server to sign again.
+  const renderMediaFallback = (item, color) => {
+    const reason = mediaErrors[item.id]
+      ? 'Media link expired'
+      : MEDIA_UNAVAILABLE_REASONS[item.video_unavailable] || null;
+    return (
+      <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', flexShrink: 0 }}>
+        <FiVideo style={{ color, fontSize: '1.25rem' }} title={reason || undefined} />
+        {reason && (
+          <button
+            type="button"
+            onClick={refreshFootage}
+            aria-label={`${reason}. Refresh media`}
+            style={{ fontSize: '0.6875rem', color: '#6b7280', background: 'none', border: 'none', cursor: 'pointer', padding: 0, textDecoration: 'underline' }}
+          >
+            Refresh
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  const getVideoUrl = (footage) => {
+    // The server resolves and signs footage references; the client never builds
+    // an S3 URL. A signed URL is short lived, so it is read from the response
+    // as given and is never logged, stored or cached on the client.
+    if (footage && footage.video_url) return footage.video_url;
     return null;
   };
 
@@ -403,7 +441,7 @@ export default function SceneLinking({ episodeId, scriptId }) {
                               gap: '0.75rem'
                             }}
                           >
-                            {getVideoUrl(linkedFootage) ? (
+                            {getVideoUrl(linkedFootage) && !mediaErrors[linkedFootage.id] ? (
                               <video
                                 src={`${getVideoUrl(linkedFootage)}#t=0.1`}
                                 style={{
@@ -418,11 +456,10 @@ export default function SceneLinking({ episodeId, scriptId }) {
                                 preload="metadata"
                                 muted
                                 playsInline
-                                onError={(e) => console.error('❌ Video load error:', linkedFootage.title, e.target.src)}
-                                onLoadedMetadata={(e) => console.log('✅ Video loaded:', linkedFootage.title, e.target.src)}
+                                onError={() => setMediaErrors((prev) => ({ ...prev, [linkedFootage.id]: true }))}
                               />
                             ) : (
-                              <FiVideo style={{ color: '#16a34a', fontSize: '1.25rem', flexShrink: 0 }} />
+                              renderMediaFallback(linkedFootage, '#16a34a')
                             )}
                             <div style={{ flex: 1, minWidth: 0 }}>
                               <p style={{ 
@@ -481,7 +518,7 @@ export default function SceneLinking({ episodeId, scriptId }) {
                                     gap: '0.75rem'
                                   }}
                                 >
-                                  {getVideoUrl(clip) ? (
+                                  {getVideoUrl(clip) && !mediaErrors[clip.id] ? (
                                     <video
                                       src={getVideoUrl(clip)}
                                       style={{
@@ -496,11 +533,10 @@ export default function SceneLinking({ episodeId, scriptId }) {
                                       preload="metadata"
                                       muted
                                       playsInline
-                                      onError={(e) => console.error('❌ Video load error:', clip.title, e.target.src)}
-                                      onLoadedMetadata={(e) => console.log('✅ Video loaded:', clip.title, e.target.src)}
+                                      onError={() => setMediaErrors((prev) => ({ ...prev, [clip.id]: true }))}
                                     />
                                   ) : (
-                                    <FiVideo style={{ color: '#9b59b6', fontSize: '1.25rem', flexShrink: 0 }} />
+                                    renderMediaFallback(clip, '#9b59b6')
                                   )}
                                   <div style={{ flex: 1, minWidth: 0 }}>
                                     <p style={{ 

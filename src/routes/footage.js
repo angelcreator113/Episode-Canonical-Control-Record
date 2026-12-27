@@ -12,6 +12,7 @@ const { requireAuth } = require('../middleware/auth');
 const { authorize } = require('../middleware/auth');
 const { EPISODE_NESTED_FIELDS } = require('../services/episodeReadFields');
 const { isDocumentPresentation, refuseDocumentPresentation } = require('../utils/documentPresentationAssets');
+const media = require('../services/rawClipMedia');
 
 // Configure multer for memory storage (we'll upload directly to S3)
 const upload = multer({
@@ -43,6 +44,50 @@ const upload = multer({
     }
   },
 });
+
+/**
+ * Resolve a stored footage reference to a short-lived signed URL, at read time.
+ *
+ * Stored references are never rewritten. A historical absolute S3 URL is
+ * resolved through the shared reference helpers; a bare key is signed against
+ * the configured raw-footage bucket. The existing approval-checked signer
+ * decides whether a bucket may be signed for at all, so nothing here widens
+ * the approved set. An unresolvable or refused reference returns a reason
+ * rather than throwing, so one unavailable clip cannot fail a whole listing,
+ * and the URL is never logged or persisted.
+ */
+async function signedFootageUrl(stored) {
+  if (!stored || typeof stored !== 'string') return { url: null, unavailable: 'no-reference' };
+  let bucket;
+  let key;
+  const named = media.bucketFromStoredUrl(stored);
+  if (named !== null) {
+    // A stored absolute URL of the form this application writes. The shared
+    // approval-checked resolver, not this route, decides whether that bucket
+    // may be signed for, so the signer is not the only gate.
+    if (media.bucketForStoredUrl(stored) === null) return { url: null, unavailable: 'bucket-not-approved' };
+    bucket = named;
+    key = media.keyFromStoredUrl(stored);
+  } else if (stored.indexOf('://') !== -1) {
+    // URL-shaped, but not a reference this application wrote: a path-style or
+    // CloudFront host, a port, userinfo, or a query string that would mean a
+    // signature had been persisted in a row. Refused rather than read as a
+    // bare key, so a reference nobody has checked is never signed by accident.
+    return { url: null, unavailable: 'unrecognised-reference' };
+  } else {
+    key = stored;
+    bucket = process.env.S3_RAW_FOOTAGE_BUCKET || null;
+    if (!bucket) return { url: null, unavailable: 'footage-bucket-not-configured' };
+  }
+  if (!key) return { url: null, unavailable: 'unresolved-reference' };
+  try {
+    const url = await media.signedUrl(key, media.SIGNED_URL_SECONDS, bucket);
+    return { url, unavailable: null };
+  } catch (err) {
+    logger.error('Footage signing refused', { status: err.status || null });
+    return { url: null, unavailable: err.status === 400 ? 'bucket-not-approved' : 'signing-failed' };
+  }
+}
 
 /**
  * POST /api/footage/upload
@@ -127,7 +172,7 @@ router.post('/upload', requireAuth, authorize(['ADMIN']), upload.single('video')
  * GET /api/footage/scenes/:episodeId
  * Get all scenes for an episode
  */
-router.get('/scenes/:episodeId', requireAuth, async (req, res) => {
+router.get('/scenes/:episodeId', requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const { episodeId } = req.params;
 
@@ -156,10 +201,18 @@ router.get('/scenes/:episodeId', requireAuth, async (req, res) => {
       ],
     });
 
+    const withMedia = await Promise.all(scenes.map(async (scene) => {
+      const row = typeof scene.get === 'function' ? scene.get({ plain: true }) : scene;
+      const resolved = await signedFootageUrl(row.raw_footage_s3_key);
+      return { ...row, video_url: resolved.url, video_unavailable: resolved.unavailable };
+    }));
+
+    // A signed URL is short lived and must not be stored by any cache.
+    res.set('Cache-Control', 'no-store');
     res.json({
       success: true,
-      scenes,
-      count: scenes.length,
+      scenes: withMedia,
+      count: withMedia.length,
     });
 
   } catch (error) {
@@ -231,7 +284,7 @@ router.post('/episodes/:episodeId/assets', requireAuth, authorize(['ADMIN']), as
  * GET /api/footage/episodes/:episodeId/assets
  * Get all assets linked to an episode (both via junction table AND direct episode_id)
  */
-router.get('/episodes/:episodeId/assets', requireAuth, async (req, res) => {
+router.get('/episodes/:episodeId/assets', requireAuth, authorize(['ADMIN']), async (req, res) => {
   try {
     const { episodeId } = req.params;
     const { sequelize } = require('../models');
@@ -246,6 +299,7 @@ router.get('/episodes/:episodeId/assets', requireAuth, async (req, res) => {
       { replacements: { episodeId } }
     );
 
+    res.set('Cache-Control', 'no-store');
     res.json({
       assets: assets || [],
       count: assets?.length || 0,
