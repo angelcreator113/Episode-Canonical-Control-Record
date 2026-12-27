@@ -69,6 +69,9 @@ afterAll(() => {
 const mockAddExportJob = jest.fn(async () => ({ id: 'job-1' }));
 const mockProcess = jest.fn();
 jest.mock('../../../src/queues/videoQueue', () => ({
+  // The real module exports isQueueEnabled; the gate in export.js and the
+  // guard in videoRenderer.js both call it, so the double must provide it.
+  isQueueEnabled: jest.fn(() => true),
   addExportJob: (...a) => mockAddExportJob(...a),
   getExportJob: jest.fn(),
   getQueueStats: jest.fn(),

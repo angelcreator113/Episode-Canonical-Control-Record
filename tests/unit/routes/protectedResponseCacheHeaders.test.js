@@ -82,6 +82,9 @@ jest.mock('../../../src/services/assetBucket', () => ({ NO_BUCKET_MESSAGE: 'no b
 
 // Export: the queue, the database handle, S3 and the SDK are all replaced.
 jest.mock('../../../src/queues/videoQueue', () => ({
+  // The real module exports isQueueEnabled; the gate in export.js and the
+  // guard in videoRenderer.js both call it, so the double must provide it.
+  isQueueEnabled: jest.fn(() => true),
   addExportJob: jest.fn(async () => ({ id: 'job-1' })),
   getExportJob: jest.fn(async () => null),
   getQueueStats: jest.fn(async () => ({})),

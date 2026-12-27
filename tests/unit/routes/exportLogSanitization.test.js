@@ -105,6 +105,9 @@ jest.mock('../../../src/middleware/auth', () => ({
 jest.mock('../../../src/models', () => ({ sequelize: { query: jest.fn(async () => [[]]) } }));
 jest.mock('../../../src/config/database', () => ({}));
 jest.mock('../../../src/queues/videoQueue', () => ({
+  // The real module exports isQueueEnabled; the gate in export.js and the
+  // guard in videoRenderer.js both call it, so the double must provide it.
+  isQueueEnabled: jest.fn(() => true),
   addExportJob: jest.fn(async () => ({ id: 'job-1' })),
   getExportJob: jest.fn(async () => mockJob.value),
   getQueueStats: jest.fn(async () => ({})),
