@@ -11,7 +11,7 @@ const app = require('./app');
 const { corsOptions } = require('./app');
 const db = require('./models');
 const sequelize = db.sequelize;
-const { initializeSocket } = require('./sockets');
+const { initializeSocket, closeSockets } = require('./sockets');
 const { testRedisConnection, closeRedis } = require('./config/redis');
 const { closeQueue } = require('./queues/videoQueue');
 
@@ -37,13 +37,16 @@ async function gracefulShutdown(signal) {
 
   // Stop accepting new requests
   if (server) {
-    server.close(async (err) => {
-      if (err) {
-        console.error('❌ Error closing HTTP server:', err);
-      } else {
-        console.log('✓ HTTP server closed');
-      }
+    // Force shutdown after timeout. Armed BEFORE the first potentially blocking
+    // await, so the guard exists even if a closure operation never settles.
+    const forceExitTimer = setTimeout(() => {
+      console.error('⏰ Shutdown timeout - forcing exit');
+      process.exit(1);
+    }, 10000); // 10 second timeout
 
+    // The existing cleanup sequence, unchanged in content and order. Extracted
+    // so that exactly one of the two HTTP-closure owners below runs it.
+    const finishShutdown = async () => {
       try {
         // Close export queue
         console.log('🔌 Closing export queue...');
@@ -63,18 +66,49 @@ async function gracefulShutdown(signal) {
         console.log('✓ Database connections closed');
 
         console.log('👋 Graceful shutdown complete');
+        clearTimeout(forceExitTimer);
         process.exit(0);
       } catch (error) {
         console.error('❌ Error during shutdown:', error);
+        clearTimeout(forceExitTimer);
         process.exit(1);
       }
-    });
+    };
 
-    // Force shutdown after timeout
-    setTimeout(() => {
-      console.error('⏰ Shutdown timeout - forcing exit');
-      process.exit(1);
-    }, 10000); // 10 second timeout
+    // Socket.IO's own closure reaches established connections, incomplete
+    // handshakes, Engine.IO clients and the WebSocket server, and then closes
+    // the HTTP server it was attached to. When it owns that closure this file
+    // must not close the same server again; when it does not — no mounted
+    // instance, partial initialization, or a closure that never reached HTTP
+    // closure — the existing fallback below owns it.
+    let httpClosureAttempted = false;
+    try {
+      const closure = await closeSockets();
+      httpClosureAttempted = Boolean(closure && closure.httpClosureAttempted);
+      if (closure && closure.httpCloseError) {
+        console.error('❌ Error closing HTTP server:', closure.httpCloseError.message);
+      } else if (httpClosureAttempted) {
+        console.log('✓ HTTP server closed');
+      }
+      console.log('✓ Socket connections closed');
+    } catch (socketError) {
+      // A rejected closure is never treated as a successful one: the fallback
+      // keeps ownership of the HTTP server.
+      console.error('❌ Error closing socket connections:', socketError.message);
+    }
+
+    if (httpClosureAttempted) {
+      await finishShutdown();
+    } else {
+      server.close(async (err) => {
+        if (err) {
+          console.error('❌ Error closing HTTP server:', err);
+        } else {
+          console.log('✓ HTTP server closed');
+        }
+        await finishShutdown();
+      });
+    }
   } else {
     process.exit(0);
   }

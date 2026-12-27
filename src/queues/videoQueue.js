@@ -5,7 +5,19 @@
  */
 
 const Bull = require('bull');
+// D8-10A -- the module object, not a destructured binding: `crypto.randomUUID`
+// is the Node.js built-in the export worker already uses, and reaching it
+// through the module keeps the one call site observable to a scoped test double.
+// The `uuid` package is deliberately NOT used here: tests/setup.js replaces it
+// globally with a double that returns non-canonical "test-uuid-..." strings, so
+// an identifier built from it could never be asserted to be a canonical v4.
+const crypto = require('crypto');
 const { redisConfig } = require('../config/redis');
+
+// The stored binding requirement. Version 1 means: the export's own object lives
+// under exports/<episodeId>/<exportInstanceId>/<uploadId>.mp4 and retrieval
+// refuses anything else (src/services/exportStorageAuthorization.js).
+const BINDING_VERSION_1 = 1;
 
 let queueErrorLogged = false;
 let queueConnErrorLogged = false;
@@ -127,13 +139,47 @@ videoQueue.on('error', (error) => {
  * @param {string} jobData.resolution - Output resolution (1920x1080, etc.)
  * @param {string} jobData.quality - Quality preset (low, medium, high, ultra)
  * @param {string} jobData.userId - User who requested the export
- * @param {Object} [options] - Bull job options override
+ * @param {Object} [options] - Bull job options override. `jobId` is REFUSED; see below.
  * @returns {Promise<Bull.Job>}
+ *
+ * Server-owned creation evidence (D8-10A). Every new export job carries:
+ *   bindingVersion    1, the stored retrieval requirement.
+ *   exportInstanceId  a canonical lowercase UUID v4, generated ONCE here, per
+ *                     creation invocation, from no input whatsoever -- not the
+ *                     Bull job id (a reusable Redis counter), not the episode,
+ *                     user, clock or attempt count, and not anything the caller
+ *                     supplied.
+ *
+ * Both are assigned AFTER the caller-data spread, so caller input cannot override
+ * them, exactly as `createdAt` has always worked.
+ *
+ * A Bull retry re-runs the same stored job record, so the retry keeps this same
+ * logical instance. The per-execution workspace identifier and the per-upload
+ * identifier are generated separately, inside the worker.
  */
 async function addExportJob(jobData, options = {}) {
+  // A caller-chosen jobId is REFUSED rather than honoured or quietly dropped.
+  // Honouring one lets a caller address an unrelated queued job, or reuse an
+  // identifier; dropping one silently would make the caller believe it took
+  // effect. It also protects a contract that already exists elsewhere:
+  // src/sockets/index.js validates export job identifiers against
+  // /^[1-9][0-9]{0,18}$/, documented there as resting on this function never
+  // passing a custom jobId. Presence is enough to refuse -- an explicit
+  // `jobId: undefined` is still a caller trying to control the identifier.
+  if (options && Object.prototype.hasOwnProperty.call(options, 'jobId')) {
+    const error = new Error('An export job identifier is assigned by the queue, not by the caller');
+    error.code = 'EXPORT_JOB_ID_UNASSIGNABLE';
+    throw error;
+  }
+
+  // One logical export instance per creation invocation.
+  const exportInstanceId = crypto.randomUUID();
+
   const job = await videoQueue.add('export-video', {
     ...jobData,
     createdAt: new Date().toISOString(),
+    bindingVersion: BINDING_VERSION_1,
+    exportInstanceId,
   }, {
     priority: jobData.priority || 0,
     ...options,
@@ -212,6 +258,7 @@ async function closeQueue() {
 
 module.exports = {
   videoQueue,
+  BINDING_VERSION_1,
   addExportJob,
   getQueueStats,
   getExportJob,

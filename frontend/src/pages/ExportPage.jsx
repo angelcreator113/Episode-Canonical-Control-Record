@@ -8,6 +8,7 @@ import {
   subscribeToExportProgress,
   disconnectSocket,
 } from '../services/exportService';
+import { identityEpoch, isCurrentEpoch, subscribeIdentity } from '../utils/authSession';
 import api from '../services/api';
 import './ExportPage.css';
 
@@ -51,6 +52,13 @@ function ScenePreview({ scene, platform }) {
   );
 }
 
+// Transient, sanitized presentation messages. They carry no worker error, no
+// queue internals, no storage location, no token and no signed URL, and they
+// state no retry count -- the socket payload carries none, so any count shown
+// would be invented.
+const VERIFYING_NOTICE = "A processing issue occurred. We're checking whether your export can continue.";
+const UNAVAILABLE_NOTICE = "Export status is temporarily unavailable. We'll keep checking.";
+
 function ExportPage() {
   const { episodeId } = useParams();
   const navigate = useNavigate();
@@ -66,9 +74,16 @@ function ExportPage() {
   const [exportState, setExportState] = useState('idle'); // idle | exporting | completed | failed
   const [exportProgress, setExportProgress] = useState(0);
   const [exportStage, setExportStage] = useState('');
+  // A TRANSIENT presentation message shown inside the existing rendering
+  // interface. It is not an export state: it never gates a control, never
+  // reaches the stage stepper, and is cleared by the next authoritative status.
+  const [exportNotice, setExportNotice] = useState('');
   const [exportJobId, setExportJobId] = useState(null);
   const [exportResult, setExportResult] = useState(null);
   const [exportError, setExportError] = useState(null);
+  // A DELIVERY failure, which is not a render failure: the export stays
+  // completed and the existing Download button stays available to try again.
+  const [downloadError, setDownloadError] = useState(null);
 
   // Playback state
   const [currentTime, setCurrentTime] = useState(0);
@@ -77,6 +92,72 @@ function ExportPage() {
 
   // Cleanup ref for socket unsubscribe
   const unsubRef = useRef(null);
+
+  // ─── Export attempt ownership ────────────────────────────────────────
+  // Every asynchronous callback — the render request, socket events, poll
+  // responses and poll rescheduling — carries the attempt and identity that
+  // started it, so a superseded attempt or a previous session can never write
+  // to this page. `terminal` is the single terminal-state boundary for the
+  // current attempt: once set, late progress, a duplicate completion, a
+  // delayed failure and any rescheduling are ignored.
+  const attemptRef = useRef({ id: 0, epoch: identityEpoch(), terminal: false, jobId: null });
+  const pollTimerRef = useRef(null);
+
+  const clearPollTimer = useCallback(() => {
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  // Supersede the current attempt. Returns the token the new attempt's
+  // callbacks must carry.
+  const startAttempt = useCallback(() => {
+    clearPollTimer();
+    const next = { id: attemptRef.current.id + 1, epoch: identityEpoch(), terminal: false, jobId: null };
+    attemptRef.current = next;
+    return next;
+  }, [clearPollTimer]);
+
+  // An old callback can neither write state nor clear a newer attempt's work.
+  const ownsAttempt = useCallback(
+    (attempt) => attemptRef.current.id === attempt.id && isCurrentEpoch(attempt.epoch),
+    []
+  );
+  const attemptLive = useCallback(
+    (attempt) => ownsAttempt(attempt) && !attemptRef.current.terminal,
+    [ownsAttempt]
+  );
+  // Accept a terminal outcome exactly once for the attempt that owns the page.
+  const settleAttempt = useCallback(
+    (attempt) => {
+      if (!attemptLive(attempt)) return false;
+      attemptRef.current.terminal = true;
+      clearPollTimer();
+      setExportNotice('');
+      // The socket no longer retires itself on a failure notification, because
+      // that notification is not terminal. Authoritative settlement is now what
+      // releases the subscription, through the SAME unsubscribe the page
+      // already owns -- no second teardown path and no second attempt manager.
+      if (unsubRef.current) {
+        unsubRef.current();
+        unsubRef.current = null;
+      }
+      return true;
+    },
+    [attemptLive, clearPollTimer]
+  );
+
+  // Live job ownership, read from the ref rather than from a captured closure:
+  // the attempt must still own the page under its identity AND still be the
+  // attempt that produced this job. Terminal state is deliberately excluded, so
+  // a completed export stays eligible for its own legitimate download.
+  const ownsJob = useCallback(
+    (attempt, jobId) => ownsAttempt(attempt)
+      && attemptRef.current.jobId !== null
+      && attemptRef.current.jobId === jobId,
+    [ownsAttempt]
+  );
 
   const platforms = {
     youtube: { width: 1920, height: 1080, ratio: '16:9', name: 'YouTube', icon: '📺' },
@@ -128,10 +209,56 @@ function ExportPage() {
   // ─── Cleanup socket on unmount ───────────────────────────────────────
   useEffect(() => {
     return () => {
+      // Invalidate the attempt outright. Marking it terminal alone would NOT
+      // stop a delayed download, because download ownership deliberately
+      // ignores terminal state so that a completed export stays downloadable.
+      // Advancing the attempt id and dropping the live job identifier is what
+      // makes every asynchronous callback - poll, socket and download - fail
+      // its ownership check after unmount. Discarding a response does not
+      // cancel the underlying request, no server-side cancellation is issued
+      // because this component unmounts, and an already-issued signed URL is
+      // not revoked by this.
+      attemptRef.current = {
+        id: attemptRef.current.id + 1,
+        epoch: attemptRef.current.epoch,
+        terminal: true,
+        jobId: null,
+      };
+      clearPollTimer();
       if (unsubRef.current) unsubRef.current();
       disconnectSocket();
     };
-  }, []);
+  }, [clearPollTimer]);
+
+  // ─── Identity changes end the current attempt ────────────────────────
+  // A logout, account switch or group change raises the identity epoch; the
+  // attempt is superseded so no previous-session delivery can update the page.
+  useEffect(() => subscribeIdentity(() => {
+    // Invalidate synchronously FIRST, so nothing already in flight can write to
+    // the state being cleared, then clear what the previous session can see.
+    attemptRef.current = {
+      id: attemptRef.current.id + 1,
+      epoch: identityEpoch(),
+      terminal: true,
+      jobId: null,
+    };
+    clearPollTimer();
+    if (unsubRef.current) {
+      unsubRef.current();
+      unsubRef.current = null;
+    }
+    // A previous session's completed export must not stay visible or
+    // actionable. Only export-specific state is cleared: the episode, scenes,
+    // platform, quality, format and preview state are untouched.
+    setExportState('idle');
+    setExportProgress(0);
+    setExportStage('');
+    setExportNotice('');
+    setExportJobId(null);
+    setExportResult(null);
+    setExportError(null);
+    setDownloadError(null);
+  }), [clearPollTimer]);
 
   const formatTime = (seconds) => {
     if (!seconds || isNaN(seconds)) return '0:00';
@@ -183,52 +310,93 @@ function ExportPage() {
 
   // ─── Export Handlers ─────────────────────────────────────────────────
   const handleExport = useCallback(async () => {
+    const attempt = startAttempt();
     setExportState('exporting');
     setExportProgress(0);
     setExportStage('queued');
     setExportResult(null);
     setExportError(null);
+    setDownloadError(null);
 
     try {
       const result = await startExport(episodeId, { platform, quality, format });
+      // A render request that resolves after its attempt was superseded or the
+      // identity changed must not touch the page or start a subscription.
+      if (!attemptLive(attempt)) return;
       const jobId = result.jobId;
+      attemptRef.current.jobId = jobId;
       setExportJobId(jobId);
 
       // Subscribe to real-time progress via Socket.io
       const unsub = subscribeToExportProgress(jobId, {
         onProgress: (data) => {
-          setExportProgress(data.percent || data.progress || 0);
+          if (!attemptLive(attempt)) return;
+          // The SAME normalization as before, read once so the notice can be
+          // gated on it. Progress and stage behaviour are unchanged, the
+          // zero-value finding included.
+          const percent = data.percent || data.progress || 0;
+          setExportProgress(percent);
           setExportStage(data.stage || 'rendering');
+          // Normal rendering has resumed, so a verification message has served
+          // its purpose and need not wait up to 3000 ms for the next poll. A
+          // malformed, empty or non-advancing notification normalizes to 0
+          // through that same expression and clears nothing, and an obsolete
+          // callback never reaches this line.
+          if (percent > 0) setExportNotice('');
         },
         onComplete: (data) => {
+          if (!settleAttempt(attempt)) return;
           setExportState('completed');
           setExportProgress(100);
           setExportStage('complete');
           setExportResult(data);
         },
-        onFailed: (data) => {
-          setExportState('failed');
-          setExportError(data.error || data.message || 'Export failed');
+        // An unsuccessful PROCESSING ATTEMPT. The worker emits this from inside
+        // its catch, before it rethrows, so the queue has not yet decided
+        // between scheduling a retry and failing the job -- this event cannot
+        // establish either. The attempt therefore stays live and the existing
+        // poll, which settles only on an authoritative completed or failed
+        // state, decides. No status request is issued from here: the already
+        // scheduled poll is the reconciliation.
+        onFailed: () => {
+          if (!attemptLive(attempt)) return;
+          setExportNotice(VERIFYING_NOTICE);
         },
       });
 
       unsubRef.current = unsub;
 
-      // Also poll status as fallback (in case socket misses events)
-      pollExportStatus(jobId);
+      // Also poll status as fallback (in case socket misses events, or the
+      // socket could not authenticate at all — polling is the recovery path and
+      // a socket failure never starts another render).
+      pollExportStatus(jobId, attempt);
     } catch (error) {
       console.error('Failed to start export:', error);
+      if (!settleAttempt(attempt)) return;
       setExportState('failed');
       setExportError(error.response?.data?.message || error.message || 'Failed to start export');
     }
-  }, [episodeId, platform, quality, format]);
+  }, [episodeId, platform, quality, format, startAttempt, attemptLive, settleAttempt]);
 
-  const pollExportStatus = useCallback(async (jobId) => {
-    const poll = async () => {
+  const pollExportStatus = useCallback(async (jobId, attempt) => {
+    const schedule = (delay) => {
+      // Only the attempt that still owns the page may reschedule, and a
+      // terminal attempt never does.
+      if (!attemptLive(attempt)) return;
+      clearPollTimer();
+      pollTimerRef.current = setTimeout(poll, delay);
+    };
+
+    async function poll() {
+      pollTimerRef.current = null;
+      if (!attemptLive(attempt)) return;
       try {
         const status = await getExportStatus(jobId);
 
+        if (!attemptLive(attempt)) return;   // superseded while the request was in flight
+
         if (status.state === 'completed') {
+          if (!settleAttempt(attempt)) return;
           setExportState('completed');
           setExportProgress(100);
           setExportStage('complete');
@@ -237,10 +405,15 @@ function ExportPage() {
         }
 
         if (status.state === 'failed') {
+          if (!settleAttempt(attempt)) return;
           setExportState('failed');
           setExportError(status.error || 'Export failed');
           return; // stop polling
         }
+
+        // An authoritative status arrived: any transient verification or
+        // unavailability message has served its purpose.
+        setExportNotice('');
 
         // Update progress from poll if socket hasn't provided it
         if (status.progress > 0) {
@@ -251,25 +424,36 @@ function ExportPage() {
         }
 
         // Continue polling
-        setTimeout(poll, 3000);
+        schedule(3000);
       } catch (e) {
-        // Don't fail on poll errors — socket is primary
+        // A status read that fails is NOT an export failure: the attempt stays
+        // live and the existing error backoff keeps checking.
         console.warn('Poll error:', e.message);
-        setTimeout(poll, 5000);
+        if (attemptLive(attempt)) setExportNotice(UNAVAILABLE_NOTICE);
+        schedule(5000);
       }
-    };
+    }
 
     // Start polling after a short delay (socket should be faster)
-    setTimeout(poll, 2000);
-  }, []);
+    schedule(2000);
+  }, [attemptLive, settleAttempt, clearPollTimer]);
 
   const handleCancel = useCallback(async () => {
     if (!exportJobId) return;
+    const attempt = attemptRef.current;
+    const jobId = exportJobId;
     try {
-      await cancelExport(exportJobId);
+      await cancelExport(jobId);
+      // A cancellation response applies only while it still owns the attempt
+      // and the job it was issued for: a stale response must not reset a newer
+      // export. Cancelling then supersedes the attempt, so a completion or
+      // failure already in flight cannot revive it.
+      if (!ownsJob(attempt, jobId)) return;
+      startAttempt();
       setExportState('idle');
       setExportProgress(0);
       setExportStage('');
+      setExportNotice('');
       setExportJobId(null);
       if (unsubRef.current) {
         unsubRef.current();
@@ -278,27 +462,55 @@ function ExportPage() {
     } catch (error) {
       console.error('Failed to cancel:', error);
     }
-  }, [exportJobId]);
+  }, [exportJobId, startAttempt, ownsJob]);
 
   const handleDownload = useCallback(async () => {
     if (!exportJobId) return;
+    // Captured for comparison against LIVE state when the response arrives.
+    // Suppressing a stale response does not cancel the request and does not
+    // revoke a signed URL that has already been issued.
+    const attempt = attemptRef.current;
+    const jobId = exportJobId;
+    if (!ownsJob(attempt, jobId)) return;
+    setDownloadError(null);
     try {
-      const dlData = await getExportDownload(exportJobId);
+      const dlData = await getExportDownload(jobId);
+      if (!ownsJob(attempt, jobId)) return;
       if (dlData.downloadUrl) {
         window.open(dlData.downloadUrl, '_blank');
+      } else {
+        setDownloadError('Download temporarily unavailable. Try downloading again without rendering another video.');
       }
     } catch (error) {
-      console.error('Download failed:', error);
+      // Nothing of the backend's answer is shown or logged: a delivery failure
+      // can carry a storage reference, and the user cannot act on it anyway.
+      // A missing or expired job is the one case where trying again cannot
+      // help, so that case does not promise that it can.
+      if (!ownsJob(attempt, jobId)) return;
+      const status = error?.response?.status;
+      // A 404 now covers every unusable stored reference, not only a missing or
+      // expired job: an unapproved bucket, another episode's namespace, an
+      // ambiguous object name. Rendering the episode again repairs none of
+      // those, so this no longer instructs it -- the wording is neutral and the
+      // existing Download action stays available to try again.
+      // A 503 is the server's own storage configuration, which is temporary
+      // from the user's side and likewise not a reason to render anything.
+      setDownloadError(status === 404
+        ? 'This export is not available to download.'
+        : 'Download temporarily unavailable. Try downloading again without rendering another video.');
     }
-  }, [exportJobId]);
+  }, [exportJobId, ownsJob]);
 
   const handleExportAnother = useCallback(() => {
+    startAttempt();
     setExportState('idle');
     setExportProgress(0);
     setExportStage('');
+    setExportNotice('');
     setExportJobId(null);
     setExportResult(null);
     setExportError(null);
+    setDownloadError(null);
   }, []);
 
   // ─── Computed ────────────────────────────────────────────────────────
@@ -541,6 +753,9 @@ function ExportPage() {
                   ? 'Export complete!'
                   : `${exportStage ? exportStage.charAt(0).toUpperCase() + exportStage.slice(1) : 'Processing'}... ${Math.round(exportProgress)}%`}
               </p>
+              {exportNotice && (
+                <p className="progress-text progress-notice" role="status">{exportNotice}</p>
+              )}
             </div>
           )}
 
@@ -552,6 +767,9 @@ function ExportPage() {
               <p className="complete-details">
                 {currentPlatform.icon} {currentPlatform.name} &bull; {quality} &bull; {format.toUpperCase()}
               </p>
+              {downloadError && (
+                <p className="error-message" role="alert">{downloadError}</p>
+              )}
               <div className="complete-actions">
                 <button className="download-btn" onClick={handleDownload}>
                   📥 Download Video
