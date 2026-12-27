@@ -10,7 +10,7 @@
  *   5. Return video URL
  */
 
-const { videoQueue } = require('../queues/videoQueue');
+const { videoQueue, isQueueEnabled } = require('../queues/videoQueue');
 const ffmpeg = require('fluent-ffmpeg');
 const { createCanvas, loadImage } = require('canvas');
 const fs = require('fs').promises;
@@ -40,6 +40,12 @@ const QUALITY_CRF = {
 // MAIN JOB PROCESSOR
 // ============================================================================
 
+// Importing this module must not register a processor when the queue is
+// switched off, and must not end the process: whether a disabled worker should
+// exit is the entry point's decision, not an imported module's.
+if (!isQueueEnabled()) {
+  console.warn('[videoRenderer] processor NOT registered: VIDEO_QUEUE_ENABLED is false');
+} else {
 videoQueue.process(
   'export-video',
   parseInt(process.env.EXPORT_MAX_CONCURRENT_JOBS, 10) || 2,
@@ -124,6 +130,7 @@ videoQueue.process(
     }
   },
 );
+}
 
 // ============================================================================
 // ASSET DOWNLOADER

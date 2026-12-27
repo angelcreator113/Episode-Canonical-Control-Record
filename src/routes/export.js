@@ -6,7 +6,29 @@
 const express = require('express');
 const router = express.Router();
 const { requireAuth, authorize } = require('../middleware/auth');
-const { addExportJob, getExportJob, getQueueStats, cancelExportJob, videoQueue } = require('../queues/videoQueue');
+const { addExportJob, getExportJob, getQueueStats, cancelExportJob, videoQueue, isQueueEnabled } = require('../queues/videoQueue');
+
+// ── Export queue availability ────────────────────────────────────────────────
+// Reuses the 503 contract this file already returns when Redis is down, so the
+// frontend needs no new case. Called after authMiddleware and after the
+// existing validation, and always before any state change, so a refusal never
+// creates a record, charges anything, or reports a job as queued.
+function exportQueueUnavailable(res) {
+  if (isQueueEnabled()) return false;
+  console.warn('[Export] refused: VIDEO_QUEUE_ENABLED is false');
+  // ExportPanel.jsx:45 and :72 display `err.response?.data?.error`, not
+  // `.message`, so the actionable sentence goes in `error` as well: the existing
+  // frontend then shows why nothing was queued, with no frontend change. The
+  // Redis-down 503 further down this file keeps its own wording.
+  res.status(503).json({
+    success: false,
+    error: 'Video export is switched off on the server (VIDEO_QUEUE_ENABLED is false), so nothing was queued.',
+    message: 'The video export queue is switched off on the server (VIDEO_QUEUE_ENABLED is false), so nothing was queued.',
+    code: 'QUEUE_DISABLED',
+    available: false,
+  });
+  return true;
+}
 const _db = require('../config/database');
 const { sequelize } = require('../models');
 const s3Service = require('../services/S3Service');
@@ -66,6 +88,12 @@ router.post('/episodes/:episodeId/export', authMiddleware, async (req, res) => {
 
     if (!episodeRows || episodeRows.length === 0) {
       return res.status(404).json({ error: 'Episode not found' });
+    }
+
+    // Availability is checked after authorization and validation, and before any
+    // further work: no timeline read, no job record, no enqueue when disabled.
+    if (exportQueueUnavailable(res)) {
+      return undefined;
     }
 
     const episode = episodeRows[0];
@@ -237,6 +265,7 @@ router.post('/episodes/:episodeId/export', authMiddleware, async (req, res) => {
 // GET /api/v1/export/status/:jobId  — Get status of a specific export job
 // ============================================================================
 router.get('/export/status/:jobId', authMiddleware, async (req, res) => {
+  if (exportQueueUnavailable(res)) return undefined;   // unavailable, never an empty list or zero counts
   try {
     const { jobId } = req.params;
     const job = await getExportJob(jobId);
@@ -278,6 +307,7 @@ router.get('/export/status/:jobId', authMiddleware, async (req, res) => {
 // GET /api/v1/exports  — List recent export jobs for the current user
 // ============================================================================
 router.get('/exports', authMiddleware, async (req, res) => {
+  if (exportQueueUnavailable(res)) return undefined;   // unavailable, never an empty list or zero counts
   try {
     const userId = req.user?.id || 'anonymous';
     const limit = parseInt(req.query.limit) || 20;
@@ -331,6 +361,7 @@ router.get('/exports', authMiddleware, async (req, res) => {
 // DELETE /api/v1/export/:jobId  — Cancel a pending export job
 // ============================================================================
 router.delete('/export/:jobId', authMiddleware, async (req, res) => {
+  if (exportQueueUnavailable(res)) return undefined;   // unavailable, never an empty list or zero counts
   try {
     const { jobId } = req.params;
     const job = await getExportJob(jobId);
@@ -365,6 +396,7 @@ router.delete('/export/:jobId', authMiddleware, async (req, res) => {
 // GET /api/v1/export/download/:jobId  — Get download URL for completed export
 // ============================================================================
 router.get('/export/download/:jobId', authMiddleware, async (req, res) => {
+  if (exportQueueUnavailable(res)) return undefined;   // unavailable, never an empty list or zero counts
   try {
     const { jobId } = req.params;
     const job = await getExportJob(jobId);
@@ -437,6 +469,7 @@ router.get('/export/download/:jobId', authMiddleware, async (req, res) => {
 // GET /api/v1/export/file/:jobId  — Stream the file through the backend (avoids CORS)
 // ============================================================================
 router.get('/export/file/:jobId', authMiddleware, async (req, res) => {
+  if (exportQueueUnavailable(res)) return undefined;   // unavailable, never an empty list or zero counts
   try {
     const { jobId } = req.params;
     const job = await getExportJob(jobId);

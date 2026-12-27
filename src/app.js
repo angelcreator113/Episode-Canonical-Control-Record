@@ -758,8 +758,11 @@ const designAgentRoutes = trackRouteLoad('designAgent', () => require('./routes/
 app.use('/api/v1/design-agent', designAgentRoutes);
 
 // Start CFO Agent scheduler (runs audit every 6 hours automatically)
+// CFO_SCHEDULER_ENABLED follows the repository's opt-out convention: on unless
+// the value is exactly 'false'. Independent of the queue and post-release flags;
+// switching it off affects this scheduler alone.
 const { startScheduler: startCFO } = require('./services/cfoAgent');
-if (process.env.NODE_ENV !== 'test') startCFO(6);
+if (process.env.NODE_ENV !== 'test' && process.env.CFO_SCHEDULER_ENABLED !== 'false') startCFO(6);
 
 // Feed Scheduler routes + startup (auto-fills both Feed layers every 4 hours)
 const feedSchedulerRoutes = trackRouteLoad('feedScheduler', () => require('./routes/feedSchedulerRoutes'));
@@ -795,7 +798,9 @@ if (process.env.PULSE_ENGINE_ENABLED === 'true' && process.env.NODE_ENV !== 'tes
 // Release time (Character Consistency Engine step 6c, services/postRelease):
 // each minute, drafts Evoni scheduled whose time has come go live. Not under
 // the posting engine's switch (she chose each time herself); never in tests.
-if (process.env.NODE_ENV !== 'test') require('./services/postRelease').startScheduler(db);
+// POST_RELEASE_SCHEDULER_ENABLED follows the same opt-out convention and is
+// independent of the other three controls.
+if (process.env.NODE_ENV !== 'test' && process.env.POST_RELEASE_SCHEDULER_ENABLED !== 'false') require('./services/postRelease').startScheduler(db);
 
 // Scheduled world moments (services/worldMoments; Evoni, 2026-10-18): the routes, and
 // the automatic run, which starts only when the server sets WORLD_MOMENTS_ENABLED=true

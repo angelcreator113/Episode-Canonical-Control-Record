@@ -31,7 +31,63 @@ const sharedRedisOpts = {
 };
 
 // Bull uses ioredis-style config (host/port), not the redis URL format
-const videoQueue = new Bull('video-export', {
+// ── Initialization control (startup-control tranche) ─────────────────────────
+// VIDEO_QUEUE_ENABLED follows the repository's existing opt-out flag convention
+// (AI_CACHE_ENABLED, aiResponseCache.js:33): on unless the value is exactly
+// 'false', so unset or unrecognised values keep today's behaviour. When it is
+// 'false', this module constructs no Bull queue and no Redis client, registers
+// no processor, and refuses every operation explicitly rather than reporting an
+// empty queue. Jobs already persisted in Redis are never read, removed,
+// cancelled, cleaned, paused or completed by the disabled path.
+const QUEUE_ENABLED = process.env.VIDEO_QUEUE_ENABLED !== 'false';
+const DISABLED_MESSAGE =
+  'The video export queue is switched off on the server (VIDEO_QUEUE_ENABLED is false), so nothing was queued.';
+
+function isQueueEnabled() { return QUEUE_ENABLED; }
+
+function queueDisabledError() {
+  const err = new Error(DISABLED_MESSAGE);
+  err.code = 'QUEUE_DISABLED';
+  err.queueDisabled = true;
+  err.flag = 'VIDEO_QUEUE_ENABLED';
+  err.status = 503;
+  err.publicMessage = DISABLED_MESSAGE;
+  return err;
+}
+
+// Used only when disabled. An explicit, finite interface built from the methods
+// this repository actually calls on these queue objects — not a catch-all. A
+// catch-all Proxy was tried first and rejected: it returned a rejected promise
+// for `on()` (so event registration floated a rejection) and for
+// Symbol.toStringTag (so merely inspecting or logging the object raised an
+// unhandled rejection). Here listener registration is synchronous and
+// chainable, processor registration throws synchronously, data operations
+// reject with the typed error, close() is inert, and any property not listed is
+// plainly undefined, so inspection, Symbols and promise assimilation behave as
+// they do for any ordinary object.
+const REJECTING_METHODS = Object.freeze([
+  'add', 'getJob', 'getWaiting', 'getActive', 'getCompleted', 'getFailed', 'getDelayed',
+  'getWaitingCount', 'getActiveCount', 'getCompletedCount', 'getFailedCount',
+  'getDelayedCount', 'getPausedCount', 'clean', 'empty', 'obliterate', 'removeJobs',
+  'pause', 'resume', 'isPaused', 'getJobCounts', 'getJobs',
+]);
+
+function buildDisabledQueue(queueName) {
+  const stub = { name: queueName, disabled: true };
+  // Listeners: synchronous and chainable. Never a promise, so nothing can float.
+  for (const m of ['on', 'once', 'off', 'addListener', 'removeListener', 'removeAllListeners']) {
+    stub[m] = () => stub;
+  }
+  // Registering a processor against a disabled queue is a programming error, and
+  // a synchronous throw cannot become an unhandled rejection.
+  stub.process = () => { throw queueDisabledError(); };
+  // Shutdown is inert: nothing was opened, so closing resolves.
+  stub.close = () => Promise.resolve();
+  for (const m of REJECTING_METHODS) stub[m] = () => Promise.reject(queueDisabledError());
+  return Object.freeze(stub);
+}
+
+const videoQueue = QUEUE_ENABLED ? new Bull('video-export', {
   createClient(_type) {
     const IORedis = require('ioredis');
     const client = new IORedis(sharedRedisOpts);
@@ -68,12 +124,13 @@ const videoQueue = new Bull('video-export', {
     lockDuration: 300000,      // 5 min lock (video exports can be long)
     lockRenewTime: 150000,     // Renew lock halfway through
   },
-});
+}) : buildDisabledQueue('video-export');
 
 // ============================================================================
 // Queue Event Handlers
 // ============================================================================
 
+if (QUEUE_ENABLED) {
 videoQueue.on('waiting', (jobId) => {
   console.log(`📋 Export job ${jobId} waiting in queue`);
 });
@@ -113,6 +170,7 @@ videoQueue.on('error', (error) => {
     console.error('❌ Queue error:', error.message);
   }
 });
+}
 
 // ============================================================================
 // Queue Helper Functions
@@ -131,6 +189,7 @@ videoQueue.on('error', (error) => {
  * @returns {Promise<Bull.Job>}
  */
 async function addExportJob(jobData, options = {}) {
+  if (!QUEUE_ENABLED) throw queueDisabledError();   // never report a job as queued
   const job = await videoQueue.add('export-video', {
     ...jobData,
     createdAt: new Date().toISOString(),
@@ -148,6 +207,7 @@ async function addExportJob(jobData, options = {}) {
  * @returns {Promise<Object>} Queue counts by status
  */
 async function getQueueStats() {
+  if (!QUEUE_ENABLED) throw queueDisabledError();   // unavailable, not six zeros
   const [waiting, active, completed, failed, delayed] = await Promise.all([
     videoQueue.getWaitingCount(),
     videoQueue.getActiveCount(),
@@ -165,6 +225,7 @@ async function getQueueStats() {
  * @returns {Promise<Bull.Job|null>}
  */
 async function getExportJob(jobId) {
+  if (!QUEUE_ENABLED) throw queueDisabledError();
   return videoQueue.getJob(jobId);
 }
 
@@ -174,6 +235,7 @@ async function getExportJob(jobId) {
  * @returns {Promise<void>}
  */
 async function cancelExportJob(jobId) {
+  if (!QUEUE_ENABLED) throw queueDisabledError();   // no cancellation of persisted jobs
   const job = await videoQueue.getJob(jobId);
   if (job) {
     const state = await job.getState();
@@ -193,6 +255,7 @@ async function cancelExportJob(jobId) {
  * @param {number} [gracePeriod=86400000] - Grace period in ms (default 24h)
  */
 async function cleanOldJobs(gracePeriod = 86400000) {
+  if (!QUEUE_ENABLED) throw queueDisabledError();   // no pruning while disabled
   await videoQueue.clean(gracePeriod, 'completed');
   await videoQueue.clean(gracePeriod * 7, 'failed');
   console.log('🧹 Old export jobs cleaned');
@@ -202,6 +265,9 @@ async function cleanOldJobs(gracePeriod = 86400000) {
  * Close the queue gracefully
  */
 async function closeQueue() {
+  // Inert when disabled: nothing was opened, so nothing is closed and no Redis
+  // call is made. The existing shutdown caller in src/server.js is unchanged.
+  if (!QUEUE_ENABLED) return;
   try {
     await videoQueue.close();
     console.log('✅ Video export queue closed');
@@ -212,6 +278,7 @@ async function closeQueue() {
 
 module.exports = {
   videoQueue,
+  isQueueEnabled,
   addExportJob,
   getQueueStats,
   getExportJob,

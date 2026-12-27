@@ -42,7 +42,64 @@ const sharedRedisOpts = {
   },
 };
 
-const refinementQueue = new Bull('scene-refinement', {
+// ── Initialization control (startup-control tranche) ─────────────────────────
+// SCENE_REFINEMENT_QUEUE_ENABLED follows the repository's existing opt-out flag
+// convention (AI_CACHE_ENABLED, aiResponseCache.js:33): on unless the value is
+// exactly 'false', so unset or unrecognised values keep today's behaviour. When
+// it is 'false', this module constructs no Bull queue and no Redis client,
+// registers no processor, makes no provider call, and refuses every operation
+// explicitly. Jobs already persisted in Redis are never read, removed,
+// cancelled, cleaned, paused or completed by the disabled path. Independent of
+// VIDEO_QUEUE_ENABLED.
+const QUEUE_ENABLED = process.env.SCENE_REFINEMENT_QUEUE_ENABLED !== 'false';
+const DISABLED_MESSAGE =
+  'Scene refinement is switched off on the server (SCENE_REFINEMENT_QUEUE_ENABLED is false), so nothing was queued.';
+
+function isQueueEnabled() { return QUEUE_ENABLED; }
+
+function queueDisabledError() {
+  const err = new Error(DISABLED_MESSAGE);
+  err.code = 'QUEUE_DISABLED';
+  err.queueDisabled = true;
+  err.flag = 'SCENE_REFINEMENT_QUEUE_ENABLED';
+  err.status = 409;
+  err.publicMessage = DISABLED_MESSAGE;
+  return err;
+}
+
+// Used only when disabled. An explicit, finite interface built from the methods
+// this repository actually calls on these queue objects — not a catch-all. A
+// catch-all Proxy was tried first and rejected: it returned a rejected promise
+// for `on()` (so event registration floated a rejection) and for
+// Symbol.toStringTag (so merely inspecting or logging the object raised an
+// unhandled rejection). Here listener registration is synchronous and
+// chainable, processor registration throws synchronously, data operations
+// reject with the typed error, close() is inert, and any property not listed is
+// plainly undefined, so inspection, Symbols and promise assimilation behave as
+// they do for any ordinary object.
+const REJECTING_METHODS = Object.freeze([
+  'add', 'getJob', 'getWaiting', 'getActive', 'getCompleted', 'getFailed', 'getDelayed',
+  'getWaitingCount', 'getActiveCount', 'getCompletedCount', 'getFailedCount',
+  'getDelayedCount', 'getPausedCount', 'clean', 'empty', 'obliterate', 'removeJobs',
+  'pause', 'resume', 'isPaused', 'getJobCounts', 'getJobs',
+]);
+
+function buildDisabledQueue(queueName) {
+  const stub = { name: queueName, disabled: true };
+  // Listeners: synchronous and chainable. Never a promise, so nothing can float.
+  for (const m of ['on', 'once', 'off', 'addListener', 'removeListener', 'removeAllListeners']) {
+    stub[m] = () => stub;
+  }
+  // Registering a processor against a disabled queue is a programming error, and
+  // a synchronous throw cannot become an unhandled rejection.
+  stub.process = () => { throw queueDisabledError(); };
+  // Shutdown is inert: nothing was opened, so closing resolves.
+  stub.close = () => Promise.resolve();
+  for (const m of REJECTING_METHODS) stub[m] = () => Promise.reject(queueDisabledError());
+  return Object.freeze(stub);
+}
+
+const refinementQueue = QUEUE_ENABLED ? new Bull('scene-refinement', {
   createClient(_type) {
     const IORedis = require('ioredis');
     const client = new IORedis(sharedRedisOpts);
@@ -67,10 +124,11 @@ const refinementQueue = new Bull('scene-refinement', {
     lockDuration: 600000,
     lockRenewTime: 300000,
   },
-});
+}) : buildDisabledQueue('scene-refinement');
 
 // ─── QUEUE EVENTS ────────────────────────────────────────────────────────────
 
+if (QUEUE_ENABLED) {
 refinementQueue.on('active', (job) => {
   console.log(`[RefinementQueue] Job ${job.id} started — pass ${job.data.pass}/${MAX_REFINEMENT_PASSES}`);
 });
@@ -88,6 +146,7 @@ refinementQueue.on('error', (error) => {
     console.error('[RefinementQueue] Queue error:', error.message);
   }
 });
+}
 
 // ─── WORKER PROCESSOR ────────────────────────────────────────────────────────
 
@@ -96,6 +155,11 @@ refinementQueue.on('error', (error) => {
  * Must be called once at app startup.
  */
 function registerWorker() {
+  // No processor is registered while disabled; the caller is told, not misled.
+  if (!QUEUE_ENABLED) {
+    console.warn('[RefinementQueue] registerWorker skipped: SCENE_REFINEMENT_QUEUE_ENABLED is false');
+    return false;
+  }
   const sceneGenService = require('../services/sceneGenerationService');
   const postProcessService = require('../services/postProcessingService');
   const { refineFixes } = require('../services/artifactDetectionService');
@@ -225,6 +289,7 @@ function registerWorker() {
  * Add a refinement job to the queue.
  */
 async function addRefinementJob(data) {
+  if (!QUEUE_ENABLED) throw queueDisabledError();   // never report a job as queued
   const pass = data.pass || 1;
   // One chain per picture: the job id names the angle, the pass and the
   // picture (generation_attempt), so a second click while a pass waits gets
@@ -262,6 +327,11 @@ async function addRefinementJob(data) {
  * Called automatically after generation completes.
  */
 async function autoRefineIfNeeded(sceneAngle, sceneSet) {
+  // Deliberately NOT null while disabled: null is this function's "nothing was
+  // needed" answer, and a skipped refinement must never read as a finished or
+  // approved one. It throws so the caller cannot confuse the two. There is no
+  // caller today (exported only), so no existing contract is broken.
+  if (!QUEUE_ENABLED) throw queueDisabledError();
   const score = sceneAngle.quality_score;
   if (score == null || score >= QUALITY_THRESHOLD) {
     return null;
@@ -290,6 +360,7 @@ async function autoRefineIfNeeded(sceneAngle, sceneSet) {
  * Get refinement queue stats.
  */
 async function getQueueStats() {
+  if (!QUEUE_ENABLED) throw queueDisabledError();   // unavailable, not zeros
   const [waiting, active, completed, failed, delayed] = await Promise.all([
     refinementQueue.getWaitingCount(),
     refinementQueue.getActiveCount(),
@@ -301,10 +372,13 @@ async function getQueueStats() {
 }
 
 async function getRefinementJob(jobId) {
+  if (!QUEUE_ENABLED) throw queueDisabledError();
   return refinementQueue.getJob(jobId);
 }
 
 async function closeQueue() {
+  // Inert when disabled: nothing was opened, so no Redis call is made.
+  if (!QUEUE_ENABLED) return;
   try {
     await refinementQueue.close();
     console.log('[RefinementQueue] Queue closed');
@@ -315,6 +389,7 @@ async function closeQueue() {
 
 module.exports = {
   refinementQueue,
+  isQueueEnabled,
   registerWorker,
   addRefinementJob,
   autoRefineIfNeeded,
