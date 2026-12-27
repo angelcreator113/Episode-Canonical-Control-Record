@@ -12,9 +12,21 @@
 
 'use strict';
 
-// The shared asset-bucket precedence, exactly as src/services/assetBucket.js
-// resolves it (ASSET_BUCKET_CANDIDATES) and as readiness.js already models it.
-const ASSET_BUCKET_ORDER = Object.freeze(['AWS_S3_BUCKET', 'S3_PRIMARY_BUCKET', 'S3_ASSET_BUCKET']);
+// The shared asset-bucket precedence and the shared approved-set calculation,
+// taken from the application itself (Evoni, 2026-12-27, Route A) rather than
+// restated here. assetBucket requires nothing and opens nothing: importing it
+// evaluates its two ambient reads and nothing else, and this module never uses
+// the constants that come from them -- only the pure functions, applied to a
+// configuration source it was handed. referenceClassification.js already
+// imports src/services/assetReference the same way.
+const {
+  ASSET_BUCKET_CANDIDATES,
+  LEGACY_VARIABLE,
+  legacyBucketsFrom,
+  approvedBucketsFrom,
+} = require('../../src/services/assetBucket');
+
+const ASSET_BUCKET_ORDER = ASSET_BUCKET_CANDIDATES;
 
 // The dedicated footage selection is NOT a fourth fallback in that chain: no
 // asset-bucket code path reads it, and s3AIService is its only consumer.
@@ -29,7 +41,7 @@ const ASSET_BUCKET_ORDER = Object.freeze(['AWS_S3_BUCKET', 'S3_PRIMARY_BUCKET', 
 const FOOTAGE_VARIABLE = 'S3_RAW_FOOTAGE_BUCKET';
 const FOOTAGE_ORDER = Object.freeze([FOOTAGE_VARIABLE]);
 
-const ALL_VARIABLES = Object.freeze([...ASSET_BUCKET_ORDER, FOOTAGE_VARIABLE]);
+const ALL_VARIABLES = Object.freeze([...ASSET_BUCKET_ORDER, FOOTAGE_VARIABLE, LEGACY_VARIABLE]);
 
 // Held ONLY so a selection can be compared inside this process. Never printed,
 // never hashed into output, never returned in any fact. Same rule as
@@ -43,11 +55,41 @@ const APPROVED_ASSET_BUCKETS = Object.freeze([
 // An arbitrary non-empty name is NOT an approved asset bucket. Anything that is
 // neither the dedicated footage bucket nor a known approved asset bucket is
 // reported as unapproved-or-unknown, which is a finding, not a pass.
+//
+// WHAT THIS LIST IS, AND IS NOT (Evoni, 2026-12-27, section C).
+// APPROVED_ASSET_BUCKETS is a DIAGNOSTIC RECOGNITION classification, not a copy
+// of runtime signer approval, and it is retained as such. The two answer
+// different questions and cannot be merged:
+//
+//   - `other-approved-asset-bucket` asks: is the bucket this process selected a
+//     bucket we recognise? Runtime approval cannot answer that, because the
+//     selected asset bucket is ALWAYS in the runtime approved set by
+//     construction (APPROVED_BUCKETS starts from the selection), so classifying
+//     the selection by runtime approval would return approved for every value,
+//     including a typo, and carry no information at all.
+//   - `footage_approval` below asks the runtime question -- may this server sign
+//     for the dedicated footage bucket -- and answers it with the application's
+//     own approvedBucketsFrom, not with this list.
+//
+// So there is exactly one definition of runtime approval in the process, and it
+// lives in src/services/assetBucket.js.
 const SELECTION = /^(raw-footage-bucket|other-approved-asset-bucket|unapproved-or-unknown-bucket|unset|indeterminate)$/;
 const DETERMINATE = Object.freeze(['raw-footage-bucket', 'other-approved-asset-bucket', 'unapproved-or-unknown-bucket']);
 const PRESENCE = /^(absent|empty|set|unknown)$/;
 
-const FACT_KEYS = Object.freeze(['asset', 'footage', 'presence']);
+// Whether this server may sign for the dedicated footage bucket, by the
+// application's own approved-set calculation. `indeterminate` whenever the
+// evidence cannot carry the question: an unknown or incomplete observation is
+// never reported as not-approved (Evoni, 2026-12-27, section D).
+const APPROVAL = /^(approved-for-signing|not-approved-for-signing|indeterminate)$/;
+
+// Whether legacy bucket support is configured, as a category. `none-configured`
+// is an OBSERVATION that the variable was seen and carried nothing;
+// `indeterminate` is the absence of an observation. They are not the same and
+// must never collapse into each other.
+const LEGACY_SUPPORT = /^(configured|none-configured|indeterminate)$/;
+
+const FACT_KEYS = Object.freeze(['asset', 'footage', 'presence', 'legacy_support', 'footage_approval']);
 const SELECTION_KEYS = Object.freeze(['selection', 'winning_variable']);
 
 function isEnvObject(source) {
@@ -109,16 +151,56 @@ function selectFrom(source, order) {
 }
 
 /**
+ * Whether legacy bucket support is configured, through the application's own
+ * parser. A variable that was SEEN and carried nothing usable -- absent, empty,
+ * whitespace, or only separators -- is `none-configured`, which is a real
+ * observation and matches what the application would compute. A variable that
+ * could not be observed at all, or whose value is not a string this module can
+ * parse, is `indeterminate`. An unobserved configuration is never reported as
+ * an absent one.
+ */
+function classifyLegacySupport(source) {
+  if (classifyPresence(source, LEGACY_VARIABLE) === 'unknown') return 'indeterminate';
+  return legacyBucketsFrom(source).length > 0 ? 'configured' : 'none-configured';
+}
+
+/**
+ * Whether a server with this configuration may sign for the dedicated footage
+ * bucket, answered by the application's own approved-set calculation.
+ *
+ * Fails to `indeterminate` rather than to `not-approved-for-signing` whenever
+ * the evidence cannot carry the question: no usable configuration source, an
+ * asset selection this module could not classify, or a legacy value it could
+ * not parse. Each of those leaves the approved set unknown, and an unknown
+ * approved set is not an empty one.
+ *
+ * This answers only what the SIGNER would permit. It says nothing about whether
+ * S3 itself would then serve the object.
+ */
+function classifyFootageApproval(source, assetSelection, legacyPresence) {
+  if (!isEnvObject(source)) return 'indeterminate';
+  if (assetSelection === 'indeterminate') return 'indeterminate';
+  if (legacyPresence === 'unknown') return 'indeterminate';
+  return approvedBucketsFrom(source).includes(DEDICATED_FOOTAGE_BUCKET)
+    ? 'approved-for-signing'
+    : 'not-approved-for-signing';
+}
+
+/**
  * The whole contract: two selections as categories, one winning variable name
- * each, and presence for all four variables. No value, ever.
+ * each, presence for all five nominated variables, the legacy-support category
+ * and the footage approval category. No value, ever.
  */
 function classifyBucketConfiguration(source) {
   const presence = {};
   for (const variable of ALL_VARIABLES) presence[variable] = classifyPresence(source, variable);
+  const asset = selectFrom(source, ASSET_BUCKET_ORDER);
   return Object.freeze({
-    asset: selectFrom(source, ASSET_BUCKET_ORDER),
+    asset,
     footage: selectFrom(source, FOOTAGE_ORDER),
     presence: Object.freeze(presence),
+    legacy_support: classifyLegacySupport(source),
+    footage_approval: classifyFootageApproval(source, asset.selection, presence[LEGACY_VARIABLE]),
   });
 }
 
@@ -171,11 +253,32 @@ function validateFacts(facts) {
       }
     }
   }
+
+  if (!LEGACY_SUPPORT.test(facts.legacy_support)) return false;
+  if (!APPROVAL.test(facts.footage_approval)) return false;
+
+  // An unobserved legacy value and an observed-but-empty one are different
+  // facts, and each forces its own category: `indeterminate` exactly when the
+  // value could not be parsed, never otherwise.
+  const legacyUnknown = p[LEGACY_VARIABLE] === 'unknown';
+  if (legacyUnknown !== (facts.legacy_support === 'indeterminate')) return false;
+  if (legacyUnknown && facts.footage_approval !== 'indeterminate') return false;
+
+  // A selected bucket is in the approved set by construction, so an asset side
+  // that selected the footage bucket cannot report it as unapproved.
+  if (facts.asset.selection === 'raw-footage-bucket' && !legacyUnknown
+    && facts.footage_approval !== 'approved-for-signing') return false;
+
+  // An asset selection this module could not classify leaves the approved set
+  // unknown too.
+  if (facts.asset.selection === 'indeterminate' && facts.footage_approval !== 'indeterminate') return false;
+
   return true;
 }
 
 module.exports = {
-  ASSET_BUCKET_ORDER, FOOTAGE_VARIABLE, FOOTAGE_ORDER, ALL_VARIABLES,
-  SELECTION, DETERMINATE, PRESENCE, FACT_KEYS, SELECTION_KEYS,
-  classifyPresence, classifyBucketConfiguration, validateFacts,
+  ASSET_BUCKET_ORDER, FOOTAGE_VARIABLE, FOOTAGE_ORDER, LEGACY_VARIABLE, ALL_VARIABLES,
+  SELECTION, DETERMINATE, PRESENCE, APPROVAL, LEGACY_SUPPORT, FACT_KEYS, SELECTION_KEYS,
+  classifyPresence, classifyLegacySupport, classifyFootageApproval,
+  classifyBucketConfiguration, validateFacts,
 };

@@ -1,9 +1,15 @@
 /**
  * tests/unit/bucketClassification.test.js — the bucket-config classifier.
  *
- * Synthetic inputs only. The module under test requires nothing, so this suite
- * opens no socket, touches no database, attempts no Redis connection and makes
- * no AWS call (Stage 3a decision C, no Redis exception).
+ * Synthetic inputs only. Since 2026-12-27 (Route A) the module under test
+ * imports src/services/assetBucket, so it no longer requires nothing: that
+ * import evaluates assetBucket's own two ambient reads at load. assetBucket has
+ * zero require calls of its own and opens nothing, so this suite still opens no
+ * socket, touches no database, attempts no Redis connection and makes no AWS
+ * call (Stage 3a decision C, no Redis exception). Every classification below is
+ * a PURE evaluation of a supplied synthetic object; the constants assetBucket
+ * computed at initialization are never consulted, which the ambient-independence
+ * tests at the end of this file assert directly rather than assume.
  *
  * The selector under test must mirror src/services/assetBucket.js exactly:
  *   for (const variable of ORDER) { const value = env[variable]; if (value) return value; }
@@ -116,13 +122,23 @@ describe('precedence', () => {
   });
 });
 
-describe('presence of all four variables', () => {
+describe('presence of all five nominated variables', () => {
   it('distinguishes absent, empty and set', () => {
     expect(bc.classifyBucketConfiguration({ AWS_S3_BUCKET: APPROVED, S3_PRIMARY_BUCKET: '' }).presence)
       .toEqual({
         AWS_S3_BUCKET: 'set', S3_PRIMARY_BUCKET: 'empty',
         S3_ASSET_BUCKET: 'absent', S3_RAW_FOOTAGE_BUCKET: 'absent',
+        S3_LEGACY_ASSET_BUCKETS: 'absent',
       });
+  });
+
+  it('nominates exactly these five variables, written out, not derived', () => {
+    // Independent of the module's own exported list on purpose: if the contract
+    // and this literal ever disagree, that is the change to look at.
+    expect([...bc.ALL_VARIABLES].sort()).toEqual([
+      'AWS_S3_BUCKET', 'S3_ASSET_BUCKET', 'S3_LEGACY_ASSET_BUCKETS',
+      'S3_PRIMARY_BUCKET', 'S3_RAW_FOOTAGE_BUCKET',
+    ]);
   });
 
   it('reports unknown for every variable when process data is missing', () => {
@@ -201,5 +217,226 @@ describe('output contract and cross-field invariants', () => {
     for (const leak of [FOOTAGE, APPROVED, STRANGER, SECRET, 'AWS_SECRET_ACCESS_KEY']) {
       expect(out).not.toContain(leak);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The shared-policy extraction (Evoni, 2026-12-27, Route A). Promoted here from
+// the standalone 30-case matrix so the coverage is permanent and runs with the
+// rest of the suite. Synthetic configuration objects only.
+// ---------------------------------------------------------------------------
+
+describe('the public output contract, written out', () => {
+  it('emits exactly these five facts, named literally', () => {
+    const f = bc.classifyBucketConfiguration({ S3_PRIMARY_BUCKET: APPROVED });
+    expect(Object.keys(f).sort()).toEqual([
+      'asset', 'footage', 'footage_approval', 'legacy_support', 'presence',
+    ]);
+  });
+
+  it('uses exactly these approval categories, named literally', () => {
+    for (const category of ['approved-for-signing', 'not-approved-for-signing', 'indeterminate']) {
+      expect(bc.APPROVAL.test(category)).toBe(true);
+    }
+    for (const wrong of ['approved', 'denied', 'unapproved', '', 'APPROVED-FOR-SIGNING']) {
+      expect(bc.APPROVAL.test(wrong)).toBe(false);
+    }
+  });
+
+  it('uses exactly these legacy-support categories, named literally', () => {
+    for (const category of ['configured', 'none-configured', 'indeterminate']) {
+      expect(bc.LEGACY_SUPPORT.test(category)).toBe(true);
+    }
+    for (const wrong of ['none configured', 'absent', 'empty', '']) {
+      expect(bc.LEGACY_SUPPORT.test(wrong)).toBe(false);
+    }
+  });
+});
+
+describe('footage approval: direct, legacy, nonapproval, indeterminate', () => {
+  it('DIRECT: the footage bucket selected as the asset bucket is approved', () => {
+    const f = bc.classifyBucketConfiguration({ S3_PRIMARY_BUCKET: FOOTAGE });
+    expect(f.asset.selection).toBe('raw-footage-bucket');
+    expect(f.footage_approval).toBe('approved-for-signing');
+  });
+
+  it('LEGACY: naming it in the legacy list approves it', () => {
+    expect(bc.classifyBucketConfiguration({ S3_PRIMARY_BUCKET: APPROVED, S3_LEGACY_ASSET_BUCKETS: FOOTAGE })
+      .footage_approval).toBe('approved-for-signing');
+  });
+
+  it('LEGACY: padded and mixed case still approves, matching the parser', () => {
+    expect(bc.classifyBucketConfiguration({
+      S3_PRIMARY_BUCKET: APPROVED, S3_LEGACY_ASSET_BUCKETS: '  Episode-Metadata-Raw-Footage-Dev ',
+    }).footage_approval).toBe('approved-for-signing');
+  });
+
+  it('LEGACY: among several entries, with stray separators', () => {
+    expect(bc.classifyBucketConfiguration({
+      S3_PRIMARY_BUCKET: APPROVED, S3_LEGACY_ASSET_BUCKETS: ',a,,' + FOOTAGE + ',b,',
+    }).footage_approval).toBe('approved-for-signing');
+  });
+
+  it('NONAPPROVAL: an asset bucket with no legacy list does not approve it', () => {
+    expect(bc.classifyBucketConfiguration({ S3_PRIMARY_BUCKET: APPROVED })
+      .footage_approval).toBe('not-approved-for-signing');
+  });
+
+  it('NONAPPROVAL: a legacy list naming other buckets does not approve it', () => {
+    expect(bc.classifyBucketConfiguration({ S3_PRIMARY_BUCKET: APPROVED, S3_LEGACY_ASSET_BUCKETS: 'a,b' })
+      .footage_approval).toBe('not-approved-for-signing');
+  });
+
+  it('NONAPPROVAL: an observed configuration that sets nothing approves nothing', () => {
+    // An env object with entries but no bucket variables IS a real observation.
+    expect(bc.classifyBucketConfiguration({ PATH: '/usr/bin' })
+      .footage_approval).toBe('not-approved-for-signing');
+  });
+
+  it('INDETERMINATE: no configuration source at all', () => {
+    expect(bc.classifyBucketConfiguration(null).footage_approval).toBe('indeterminate');
+  });
+
+  it('INDETERMINATE: a legacy value that is not a parsable string', () => {
+    const f = bc.classifyBucketConfiguration({ S3_PRIMARY_BUCKET: APPROVED, S3_LEGACY_ASSET_BUCKETS: 42 });
+    expect(f.legacy_support).toBe('indeterminate');
+    expect(f.footage_approval).toBe('indeterminate');
+  });
+
+  it('INDETERMINATE: an asset selection this module cannot classify', () => {
+    const f = bc.classifyBucketConfiguration({ AWS_S3_BUCKET: {} });
+    expect(f.asset.selection).toBe('indeterminate');
+    expect(f.footage_approval).toBe('indeterminate');
+  });
+
+  it('the footage selector is independent of the asset chain', () => {
+    expect(bc.classifyBucketConfiguration({ S3_PRIMARY_BUCKET: APPROVED, S3_RAW_FOOTAGE_BUCKET: FOOTAGE }).footage)
+      .toEqual({ selection: 'raw-footage-bucket', winning_variable: 'S3_RAW_FOOTAGE_BUCKET' });
+    expect(bc.classifyBucketConfiguration({ S3_PRIMARY_BUCKET: APPROVED }).footage.selection).toBe('unset');
+  });
+
+  it('a footage variable that is set does not by itself grant signing approval', () => {
+    // The footage selector and the signer's approved set are different things.
+    expect(bc.classifyBucketConfiguration({ S3_PRIMARY_BUCKET: APPROVED, S3_RAW_FOOTAGE_BUCKET: FOOTAGE })
+      .footage_approval).toBe('not-approved-for-signing');
+  });
+});
+
+describe('an observed-empty legacy value is not an unobserved one', () => {
+  it('absent reads as none-configured', () => {
+    expect(bc.classifyBucketConfiguration({ S3_PRIMARY_BUCKET: APPROVED }).legacy_support).toBe('none-configured');
+  });
+
+  it('empty, whitespace and separators only read as none-configured', () => {
+    for (const value of ['', '   ', ',,,', ' , , ']) {
+      expect(bc.classifyBucketConfiguration({ S3_PRIMARY_BUCKET: APPROVED, S3_LEGACY_ASSET_BUCKETS: value })
+        .legacy_support).toBe('none-configured');
+    }
+  });
+
+  it('configured reads as configured', () => {
+    expect(bc.classifyBucketConfiguration({ S3_PRIMARY_BUCKET: APPROVED, S3_LEGACY_ASSET_BUCKETS: 'a' })
+      .legacy_support).toBe('configured');
+  });
+
+  it('no source at all reads as indeterminate, never none-configured', () => {
+    expect(bc.classifyBucketConfiguration(null).legacy_support).toBe('indeterminate');
+  });
+});
+
+describe('incomplete evidence never becomes a definitive refusal', () => {
+  it('every unclassifiable input yields indeterminate, not not-approved-for-signing', () => {
+    for (const source of [null, undefined, 'a string', 42, [], true]) {
+      expect(bc.classifyBucketConfiguration(source).footage_approval).toBe('indeterminate');
+    }
+  });
+
+  it('a partially unreadable configuration does not refuse on the readable part', () => {
+    // The legacy value could not be parsed, so the approved set is unknown even
+    // though the asset selection was classified.
+    const f = bc.classifyBucketConfiguration({ S3_PRIMARY_BUCKET: APPROVED, S3_LEGACY_ASSET_BUCKETS: { a: 1 } });
+    expect(f.asset.selection).toBe('other-approved-asset-bucket');
+    expect(f.footage_approval).toBe('indeterminate');
+  });
+});
+
+describe('the shared implementation is used, not reproduced', () => {
+  const ab = require('../../src/services/assetBucket');
+
+  it('the precedence order is the application constant, by identity', () => {
+    expect(bc.ASSET_BUCKET_ORDER).toBe(ab.ASSET_BUCKET_CANDIDATES);
+  });
+
+  it('approval agrees with the application calculation in every shape', () => {
+    for (const env of [
+      { S3_PRIMARY_BUCKET: APPROVED },
+      { S3_PRIMARY_BUCKET: FOOTAGE },
+      { S3_PRIMARY_BUCKET: APPROVED, S3_LEGACY_ASSET_BUCKETS: FOOTAGE },
+      { S3_PRIMARY_BUCKET: APPROVED, S3_LEGACY_ASSET_BUCKETS: STRANGER },
+      { AWS_S3_BUCKET: STRANGER, S3_LEGACY_ASSET_BUCKETS: FOOTAGE },
+    ]) {
+      const expected = ab.approvedBucketsFrom(env).includes(FOOTAGE)
+        ? 'approved-for-signing' : 'not-approved-for-signing';
+      expect(bc.classifyBucketConfiguration(env).footage_approval).toBe(expected);
+    }
+  });
+
+  it('a bucket the application would refuse to sign for is not approved here', () => {
+    const env = { S3_PRIMARY_BUCKET: APPROVED, S3_LEGACY_ASSET_BUCKETS: STRANGER };
+    expect(ab.approvedBucketsFrom(env)).not.toContain(FOOTAGE);
+    expect(bc.classifyBucketConfiguration(env).footage_approval).toBe('not-approved-for-signing');
+  });
+});
+
+describe('no protected value reaches the output', () => {
+  it('no bucket name, and nothing else supplied, appears in the facts', () => {
+    const env = {
+      AWS_S3_BUCKET: APPROVED, S3_RAW_FOOTAGE_BUCKET: FOOTAGE,
+      S3_LEGACY_ASSET_BUCKETS: FOOTAGE + ',' + STRANGER, AWS_SECRET_ACCESS_KEY: SECRET,
+    };
+    const out = JSON.stringify(bc.classifyBucketConfiguration(env));
+    for (const leak of [APPROVED, FOOTAGE, STRANGER, SECRET]) expect(out).not.toContain(leak);
+  });
+
+  it('the output does not vary with how many legacy buckets are configured', () => {
+    const one = JSON.stringify(bc.classifyBucketConfiguration({ S3_PRIMARY_BUCKET: APPROVED, S3_LEGACY_ASSET_BUCKETS: 'a' }));
+    const many = JSON.stringify(bc.classifyBucketConfiguration({ S3_PRIMARY_BUCKET: APPROVED, S3_LEGACY_ASSET_BUCKETS: 'a,b,c,d,e' }));
+    expect(one).toBe(many);
+  });
+});
+
+describe('classification does not depend on the runner own configuration', () => {
+  const KEYS = ['AWS_S3_BUCKET', 'S3_PRIMARY_BUCKET', 'S3_ASSET_BUCKET', 'S3_LEGACY_ASSET_BUCKETS'];
+  const withAmbient = (ambient, fn) => {
+    const saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
+    KEYS.forEach((k) => { delete process.env[k]; });
+    Object.assign(process.env, ambient);
+    try { return fn(); } finally {
+      KEYS.forEach((k) => { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; });
+    }
+  };
+  const SUBJECT = Object.freeze({ S3_PRIMARY_BUCKET: APPROVED });
+
+  it('an already loaded classifier ignores a hostile ambient configuration', () => {
+    const before = JSON.stringify(bc.classifyBucketConfiguration(SUBJECT));
+    const during = withAmbient(
+      { AWS_S3_BUCKET: FOOTAGE, S3_LEGACY_ASSET_BUCKETS: FOOTAGE },
+      () => JSON.stringify(bc.classifyBucketConfiguration(SUBJECT)),
+    );
+    expect(during).toBe(before);
+    expect(JSON.parse(during).footage_approval).toBe('not-approved-for-signing');
+  });
+
+  it('a classifier loaded UNDER a hostile ambient configuration behaves the same', () => {
+    // assetBucket reads its ambient configuration at initialization, so this
+    // loads both modules fresh with the footage bucket ambiently approved. The
+    // verdict for the supplied object must not move.
+    const out = withAmbient({ AWS_S3_BUCKET: FOOTAGE, S3_LEGACY_ASSET_BUCKETS: FOOTAGE }, () => {
+      let fresh;
+      jest.isolateModules(() => { fresh = require('../../scripts/diagnostics/bucketClassification'); });
+      return JSON.stringify(fresh.classifyBucketConfiguration(SUBJECT));
+    });
+    expect(JSON.parse(out).footage_approval).toBe('not-approved-for-signing');
+    expect(out).toBe(JSON.stringify(bc.classifyBucketConfiguration(SUBJECT)));
   });
 });

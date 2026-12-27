@@ -1780,9 +1780,9 @@ const GEN = 'generation worker process startup environment';
 const VOICE = 'voice worker process startup environment';
 
 describe('Diagnostic A - which storage resolver source is deployed', () => {
-  test('the registered table holds seven source identities and three policies', () => {
+  test('the registered table holds eight source identities and three policies', () => {
     const entries = Object.entries(R.STORAGE_IDENTITIES);
-    expect(entries).toHaveLength(7);
+    expect(entries).toHaveLength(8);
     // MEASURED, and the point of the table: the asset catalog's four revisions
     // are four SOURCE identities carrying ONE policy, and the shared resolver's
     // two legacy-capable revisions carry one between them. Source-file identity
@@ -1791,10 +1791,10 @@ describe('Diagnostic A - which storage resolver source is deployed', () => {
     // and a new policy name here would be a different kind of change.
     expect(CATALOG_IDS).toHaveLength(4);
     expect(storageDigests(SPATHS.shared, 'pre-legacy')).toHaveLength(1);
-    expect(storageDigests(SPATHS.shared, 'legacy-capable')).toHaveLength(2);
+    expect(storageDigests(SPATHS.shared, 'legacy-capable')).toHaveLength(3);
     const policies = new Set(entries.map(([, v]) => v.policy));
     expect([...policies].sort()).toEqual(['asset catalog', 'legacy-capable', 'pre-legacy']);
-    expect(new Set(entries.map(([k]) => k)).size).toBe(7);
+    expect(new Set(entries.map(([k]) => k)).size).toBe(8);
     for (const [digest] of entries) expect(digest).toMatch(/^[0-9a-f]{64}$/);
   });
 
@@ -2548,6 +2548,61 @@ describe('Diagnostic A - offline drift against the real application source', () 
     expect(CATALOG_IDS).toContain(sha256(readReal('src/services/AssetService.js')));
   });
 
+  // ---- The shared-policy extraction (Evoni, 2026-12-27, Route A) ----------
+  // The count moved from seven to eight because a recognized file changed. These
+  // establish WHY that is legitimate, so the numbers are not simply chased.
+
+  test('the eighth identity is exactly this checkout\u2019s resolver, under the existing policy', () => {
+    const real = sha256(readReal('src/services/assetBucket.js'));
+    expect(R.STORAGE_IDENTITIES[real]).toEqual({
+      source: 'src/services/assetBucket.js', policy: 'legacy-capable',
+    });
+    // The policy is justified by measured equivalence, not by resemblance: the
+    // extraction kept the precedence, the legacy parsing and the approved set,
+    // so the file still EXPOSES both, and a pre-legacy revision would not.
+    const src = readReal('src/services/assetBucket.js');
+    expect(src).toContain('S3_LEGACY_ASSET_BUCKETS');
+    expect(src).toContain('isApprovedBucket');
+    expect(src).toContain('approvedBucketsFrom');
+    expect(R.STORAGE_POLICY['legacy-capable'].legacy).toBe(true);
+    expect(R.STORAGE_POLICY['legacy-capable'].sharedOrder)
+      .toEqual(['AWS_S3_BUCKET', 'S3_PRIMARY_BUCKET', 'S3_ASSET_BUCKET']);
+    expect(R.STORAGE_POLICY['legacy-capable'].sharedDefault).toBeNull();
+  });
+
+  test('every identity registered before this phase is still supported', () => {
+    const before = {
+      eb2129e7b35439b46d04eb533a870ad833eadc9e214c4ff7572f2937cd8389bf: 'pre-legacy',
+      a0a58470951c49cc612e0da1889715f7425a8b6bae733239572d9a6e3f3fd7f8: 'legacy-capable',
+      a922f5d7e359f7827dcfce45311afdbd7ffe4ce3d63bac53a1ad920faed44953: 'legacy-capable',
+      '2f5fee9ccaf79c0015ee827ff01ac42731290d462a93e60532bacbbe14bd42a7': 'asset catalog',
+      ff8f79775cae077eed8bdde237c7864b1b891662f2e97acd8002df775cf28b8c: 'asset catalog',
+      d65685f6d0dbd7b50140d6ebaa78a4dcedeb92f892588e1ff59a5ee54d228b74: 'asset catalog',
+      '8b86eadc375bf9d9debb8bb9780bad8ecc081b828b7d27ea19c97c21432ecd68': 'asset catalog',
+    };
+    for (const [digest, policy] of Object.entries(before)) {
+      expect(R.STORAGE_IDENTITIES[digest]).toBeDefined();
+      expect(R.STORAGE_IDENTITIES[digest].policy).toBe(policy);
+    }
+    expect([...new Set(Object.values(R.STORAGE_IDENTITIES).map((v) => v.policy))].sort())
+      .toEqual(['asset catalog', 'legacy-capable', 'pre-legacy']);
+  });
+
+  test('a modified or unknown source identity stays unsupported, never a guessed policy', () => {
+    const mutated = sha256(readReal('src/services/assetBucket.js') + '\n');
+    expect(R.STORAGE_IDENTITIES[mutated]).toBeUndefined();
+    const got = recognizeStorage(Object.freeze({
+      [SPATHS.shared]: mutated, [SPATHS.catalog]: CATALOG_IDS[0],
+    }));
+    expect(got.shared).toBe('unsupported');
+  });
+
+  test('recognition describes source, not verified effective runtime configuration', () => {
+    expect(R.STORAGE_SELECTION_SCOPE)
+      .toContain('not module-initialization or in-memory configuration');
+    expect(R.STORAGE_SELECTION_SCOPE).toContain('process startup environments');
+  });
+
   test('the declared shared precedence is assetBucket.js\u2019s actual expression', () => {
     // The precedence now lives in one named candidate list rather than a `||`
     // chain; the declared order must still be that list, in that order.
@@ -2747,11 +2802,11 @@ describe('Diagnostic A - offline drift against the real application source', () 
     const hist = recognizeStorage(HISTORICAL);
     expect(hist.shared).toBe('recognized, pre-legacy');
     expect(hist.catalog).toBe('recognized');
-    // And the shared table is untouched: exactly its two revisions.
+    // And the shared table is untouched: exactly its three revisions.
     expect(storageDigests(SPATHS.shared, 'pre-legacy')).toEqual([SHARED_PRE]);
     expect(storageDigests(SPATHS.shared, 'legacy-capable')).toEqual(SHARED_IDS);
-    expect(SHARED_IDS).toHaveLength(2);
-    expect(Object.keys(R.STORAGE_IDENTITIES)).toHaveLength(7);
+    expect(SHARED_IDS).toHaveLength(3);
+    expect(Object.keys(R.STORAGE_IDENTITIES)).toHaveLength(8);
   });
 });
 
