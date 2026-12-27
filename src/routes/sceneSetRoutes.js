@@ -99,6 +99,26 @@ function getAnthropicClient() {
   return anthropicClient;
 }
 const refinementQueue    = require('../queues/sceneRefinementQueue');
+
+// ── Scene refinement availability ────────────────────────────────────────────
+// Mirrors the refusal the feed scheduler already returns when its flag is off
+// (feedSchedulerRoutes.js:110-112): 409, a plain sentence naming the flag, and
+// an explicit code the frontend can tell apart from a successful submission.
+// Checked after the route's existing auth and validation, before any state
+// change, so a refusal never enqueues, marks a scene refined, or charges a
+// provider call.
+function refinementUnavailable(res) {
+  if (refinementQueue.isQueueEnabled()) return false;
+  console.warn('[SceneSets] refinement refused: SCENE_REFINEMENT_QUEUE_ENABLED is false');
+  res.status(409).json({
+    success: false,
+    available: false,
+    code: 'QUEUE_DISABLED',
+    error: 'Scene refinement is switched off on the server (SCENE_REFINEMENT_QUEUE_ENABLED is false), so nothing was queued.',
+    message: 'Scene refinement is switched off on the server (SCENE_REFINEMENT_QUEUE_ENABLED is false), so nothing was queued.',
+  });
+  return true;
+}
 const { SceneSet, SceneAngle, Show, Episode, SceneSetEpisode, GenerationJob } = require('../models');
 
 const S3_BUCKET  = process.env.S3_PRIMARY_BUCKET || process.env.AWS_S3_BUCKET || process.env.S3_BUCKET_NAME;
@@ -2234,6 +2254,7 @@ router.post('/:id/angles/:angleId/post-process', validateUUIDParam('id'), requir
 // ─── POST /:id/angles/:angleId/auto-refine  — queue auto-refinement ─────────
 
 router.post('/:id/angles/:angleId/auto-refine', validateUUIDParam('id'), requireAuth, authorize(['ADMIN']), aiRateLimiter, validateUUIDParam('angleId'), async (req, res) => {
+  if (refinementUnavailable(res)) return undefined;   // refuse before any state change
   try {
     const set = await SceneSet.findByPk(req.params.id);
     if (!set) return res.status(404).json({ success: false, error: 'Scene set not found' });
@@ -2280,6 +2301,7 @@ router.post('/:id/angles/:angleId/auto-refine', validateUUIDParam('id'), require
 // ─── GET /refinement-queue/stats  — refinement queue statistics ──────────────
 
 router.get('/refinement-queue/stats', requireAuth, async (req, res) => {
+  if (refinementUnavailable(res)) return undefined;   // refuse before any state change
   try {
     const stats = await refinementQueue.getQueueStats();
     res.json({ success: true, data: stats });
@@ -2292,6 +2314,7 @@ router.get('/refinement-queue/stats', requireAuth, async (req, res) => {
 // ─── GET /refinement-queue/jobs/:jobId  — get refinement job status ──────────
 
 router.get('/refinement-queue/jobs/:jobId', requireAuth, async (req, res) => {
+  if (refinementUnavailable(res)) return undefined;   // refuse before any state change
   try {
     const job = await refinementQueue.getRefinementJob(req.params.jobId);
     if (!job) return res.status(404).json({ success: false, error: 'Job not found' });
