@@ -13,7 +13,22 @@ const db = require('./models');
 const sequelize = db.sequelize;
 const { initializeSocket, closeSockets } = require('./sockets');
 const { testRedisConnection, closeRedis, redisConsumersEnabled } = require('./config/redis');
-const { closeQueue } = require('./queues/videoQueue');
+const { closeQueue, isQueueEnabled } = require('./queues/videoQueue');
+
+// Startup banner wording. Three Redis states, and an export-queue line taken
+// from the queue's own configuration: an enabled queue with a reachable Redis
+// is NOT called ready, because nothing here establishes readiness.
+const REDIS_BANNER = {
+  'not probed': 'not probed (no consumer enabled)',
+  connected: 'connected',
+  unavailable: '⚠️  unavailable',
+};
+function exportQueueBanner(redisStatus) {
+  if (!isQueueEnabled()) return 'disabled by configuration';
+  if (redisStatus === 'connected') return 'enabled; Redis reachable';
+  if (redisStatus === 'unavailable') return '⚠️  enabled, but Redis is unavailable';
+  return '⚠️  enabled, but Redis was not probed';
+}
 
 // Default to 3000 to match .env.example and production nginx config
 const PORT = process.env.PORT || 3000;
@@ -212,9 +227,14 @@ async function startServer() {
     // and the AI response cache all switched off there is no consumer, so
     // probing would be the only thing that opens a connection. The check is
     // made before the client is built, not after a failure is caught.
+    // Three states, not two: the banner below must distinguish a probe that
+    // was deliberately not made from one that failed. Declared here, in the
+    // scope the listen callback closes over.
+    let redisStatus = 'not probed';
     if (redisConsumersEnabled()) {
       console.log('🔌 Testing Redis connection...');
       const redisAvailable = await testRedisConnection();
+      redisStatus = redisAvailable ? 'connected' : 'unavailable';
       if (!redisAvailable) {
         console.warn('⚠️  Redis not available - export queue will not function');
         console.warn('   Install Redis or start Docker: docker run -d -p 6379:6379 redis:alpine');
@@ -239,8 +259,8 @@ async function startServer() {
       console.log(`✓ Environment: ${process.env.NODE_ENV || 'development'}`);
       console.log(`✓ API Version: ${process.env.API_VERSION || 'v1'}`);
       console.log(`✓ Socket.io:   enabled`);
-      console.log(`✓ Redis:       ${redisAvailable ? 'connected' : '⚠️  unavailable'}`);
-      console.log(`✓ Export Queue: ${redisAvailable ? 'ready' : '⚠️  degraded'}`);
+      console.log(`✓ Redis:       ${REDIS_BANNER[redisStatus]}`);
+      console.log(`✓ Export Queue: ${exportQueueBanner(redisStatus)}`);
       // Surface missing AI credentials at boot so operators see the
       // root cause in PM2 logs instead of hunting after a 503 in the UI.
       // Listed features fail soft when the key is absent: wardrobe auto-fill,

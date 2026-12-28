@@ -1161,9 +1161,13 @@ function step4() {
     let ast; try { ast = parse(file); } catch { continue; }
     const f = rel(file);
     const seenRow = new Set();
-    const fnDecls = {}; // name -> fn node (file-wide, first wins)
-    const allProps = {}; // key -> [value nodes]  (for parameter feeds)
-    const varInits = {}; // name -> [init nodes]
+    // Null-prototype: these are keyed by identifiers taken from the source, and
+    // a source key of toString, constructor or valueOf would otherwise resolve
+    // to the inherited Object.prototype member -- which crashed this walk with
+    // "allProps[k].push is not a function", and silently mis-resolved fnDecls.
+    const fnDecls = Object.create(null); // name -> fn node (file-wide, first wins)
+    const allProps = Object.create(null); // key -> [value nodes]  (for parameter feeds)
+    const varInits = Object.create(null); // name -> [init nodes]
     walk(ast, (n) => {
       if (n.type === 'FunctionDeclaration' && n.id && !fnDecls[n.id.name]) fnDecls[n.id.name] = n;
       if (n.type === 'VariableDeclarator' && n.id.type === 'Identifier' && n.init) {
@@ -1241,7 +1245,7 @@ function step4() {
         case 'CallExpression': {
           const c = expr.callee;
           if (c.type === 'Identifier' && fnDecls[c.name]) {
-            const fn = fnDecls[c.name]; const b = {};
+            const fn = fnDecls[c.name]; const b = Object.create(null); // keyed by parameter name
             fn.params.forEach((p, i) => {
               const arg = expr.arguments[i];
               if (p.type === 'Identifier' && arg) b[p.name] = arg;

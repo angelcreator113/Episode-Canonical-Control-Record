@@ -10,6 +10,21 @@ const router = express.Router();
 // produces (D8-2V, Evoni, 2026-12-24).
 const { contentDisposition } = require('../utils/contentDisposition');
 
+// Which stage of starting an export was running when it failed. Fixed labels,
+// nothing taken from the exception: D8-2V §10 keeps the operation and the
+// failure category and drops the exception's own words, so a stage label is
+// safe even when the exception carries a bucket, a key, a SQL statement, a bind
+// parameter or a row. A label not on this list is reported as 'unknown', so a
+// future stage name cannot leak through by being passed here.
+const EXPORT_START_STAGES = Object.freeze([
+  'validate', 'episode-read', 'beat-scene-sync', 'scenes-read',
+  'omitted-beats-read', 'timeline-read', 'queue-submit',
+]);
+/** The stage as a fixed label, or 'unknown'. Never the exception's text. */
+function exportStartStage(stage) {
+  return EXPORT_START_STAGES.includes(stage) ? stage : 'unknown';
+}
+
 /**
  * A JSON answer on a path where the file headers may already be set.
  * Content-Disposition is removed (it names a file this body is not) and the
@@ -314,7 +329,10 @@ const storageRefusalLog = (code) =>
 // POST /api/v1/episodes/:episodeId/export  — Start a new export job
 // ============================================================================
 router.post('/episodes/:episodeId/export', authMiddleware, async (req, res) => {
+  let stage = 'validate';
   try {
+    // See EXPORT_START_STAGES: a fixed label, for the failure log only.
+    stage = 'validate';
     const { episodeId } = req.params;
     const { platform, quality, format, compositionId } = req.body;
     const userId = req.user?.id || 'anonymous';
@@ -338,6 +356,7 @@ router.post('/episodes/:episodeId/export', authMiddleware, async (req, res) => {
       : `${platformRes.width}x${platformRes.height}`;
 
     // Fetch episode to verify it exists
+    stage = 'episode-read';
     const [episodeRows] = await sequelize.query(
       'SELECT id, title, episode_number, show_id FROM episodes WHERE id = $1',
       { bind: [episodeId] }
@@ -357,9 +376,11 @@ router.post('/episodes/:episodeId/export', authMiddleware, async (req, res) => {
 
     // L12a (§8(hh)): the beats' scenes are brought up to date first.
     const { syncBeatScenesQuietly } = require('../services/beatScenesService');
+    stage = 'beat-scene-sync';
     const sync = await syncBeatScenesQuietly(sequelize, episodeId, 'export');
 
     // Fetch scenes for this episode
+    stage = 'scenes-read';
     const [scenes] = await sequelize.query(
       `SELECT id, title, scene_number, duration_seconds, background_url,
               characters, ui_elements
@@ -412,6 +433,7 @@ router.post('/episodes/:episodeId/export', authMiddleware, async (req, res) => {
     // removed Scene Set — none of those is a reason to block, and no count
     // of scenes is required. This uses the plan and the scenes the sync
     // already reads; it adds no readiness engine and no stored state.
+    stage = 'omitted-beats-read';
     const [omitted] = await sequelize.query(
       `SELECT DISTINCT p.beat_number, p.beat_name
          FROM scene_plans p
@@ -440,6 +462,7 @@ router.post('/episodes/:episodeId/export', authMiddleware, async (req, res) => {
     }
 
     // Fetch timeline data (keyframes, etc) if available
+    stage = 'timeline-read';
     let timelineData = null;
     try {
       const [tlRows] = await sequelize.query(
@@ -458,6 +481,7 @@ router.post('/episodes/:episodeId/export', authMiddleware, async (req, res) => {
     }
 
     // Build the export job payload
+    stage = 'queue-submit';
     const jobData = {
       episodeId,
       compositionId: compositionId || null,
@@ -515,7 +539,10 @@ router.post('/episodes/:episodeId/export', authMiddleware, async (req, res) => {
       settings: { platform, quality, format, resolution },
     });
   } catch (error) {
-    console.error('[Export] An export could not be started.');
+    // The stage, and nothing else: no message, code, stack, statement, bind
+    // parameter, request body, storage identifier or row (D8-2V §10). The
+    // answer below is unchanged.
+    console.error(`[Export] An export could not be started. stage=${exportStartStage(stage)}`);
     return res.status(500).json({
       error: 'Failed to start export',
       // Fixed text, not the exception's own words (D8-2V §10).

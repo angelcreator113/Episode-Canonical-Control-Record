@@ -1286,7 +1286,10 @@ describe('D8-11B worker log information boundary', () => {
   test.each([
     ['an object', { toString: () => 'SENTINEL-COERCED-ID' }],
     ['a crafted string', 'SENTINEL-CRAFTED-ID'],
-    ['a number', 9007199254740993],
+    // 2**53 + 1: deliberately past Number.MAX_SAFE_INTEGER. Written as an
+    // expression because the literal is rounded at parse time to
+    // 9007199254740992 -- the same value this expression produces.
+    ['a number', 2 ** 53 + 1],
   ])('a Bull job identifier that is %s never reaches the log', async (_label, id) => {
     answerRouteQueries(null);
     const data = await queueThroughRoute({ platform: 'youtube', quality: '1080p', format: 'mp4' });

@@ -68,7 +68,14 @@ const core = require('../../../tests/networkGuard/core.js');
 const registry = require('../../../tests/networkGuard/registry.js');
 const guard = require('../../../tests/networkGuard/vitestContext.js');
 const http = require('node:http');
-const jwt = require('jsonwebtoken');   // decode only, for local claim inspection
+// Claim inspection without a library. The middle segment of a JWS is
+// base64url-encoded JSON; this reads it and NOTHING MORE. It does not verify
+// the signature and must not be read as establishing one -- the refusal under
+// test is the server's, not this helper's. Previously jsonwebtoken.decode(),
+// a backend dependency that is not installed under frontend/ and only
+// resolved locally through the repository-root node_modules symlink.
+const decodeClaims = (token) =>
+  JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
 
 const SELF = 'frontend/src/services/exportService.transport.test.js';
 const ADMIN_GROUP = 'ADMIN';
@@ -318,7 +325,7 @@ describe('production export client — authentication and authorization', () => 
     take();
     const url = await mount();
     const raw = expiredToken();
-    const claims = jwt.decode(raw);               // local inspection, not a verifier
+    const claims = decodeClaims(raw);             // payload only, not a verifier
     expect(claims.exp).toBeLessThan(claims.iat);  // expired NumericDate
     expect(claims.exp).toBeLessThan(Math.floor(Date.now() / 1000));
     const client = rawClient(url, { token: raw });

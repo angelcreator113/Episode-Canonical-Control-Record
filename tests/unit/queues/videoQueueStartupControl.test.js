@@ -75,9 +75,13 @@ describe('videoQueue startup control: what is loaded', () => {
   test('the suite exercises the real module, not the global queue mock', () => {
     const mocked = require(MODULE);
     const real = loadWith(undefined);
-    // tests/setup.js's double has no isQueueEnabled; the real module does.
-    expect(typeof mocked.isQueueEnabled).toBe('undefined');
+    // Positive evidence rather than an omission: the global double's
+    // isQueueEnabled is a jest mock, the real module's is a plain function
+    // closing over the frozen QUEUE_ENABLED, and the two modules are distinct.
+    expect(jest.isMockFunction(mocked.isQueueEnabled)).toBe(true);
+    expect(jest.isMockFunction(real.isQueueEnabled)).toBe(false);
     expect(typeof real.isQueueEnabled).toBe('function');
+    expect(real.isQueueEnabled()).toBe(true);
     expect(real).not.toBe(mocked);
   });
 });
@@ -214,5 +218,42 @@ describe('videoQueue startup control: the enabled path is unchanged', () => {
     await expect(on.getQueueStats()).resolves.toEqual({
       waiting: 1, active: 2, completed: 3, failed: 4, delayed: 5,
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The shared contract itself. src/routes/queue-monitor.js destructures
+// isQueueEnabled from this module and calls it at MODULE SCOPE (:22, :48), so a
+// global double without it threw "isQueueEnabled is not a function" on load.
+//
+// WHAT THIS DOES NOT CLAIM. Restoring the interface does not make that route
+// load under the test doubles, and never did: on origin/main the module built
+// `new BullAdapter(videoQueue)` unconditionally, and tests/setup.js's stand-in
+// is not a Bull queue, so the load threw there too -- caught by src/app.js:1474
+// and logged as "Failed to load Queue Monitor routes". main passed all six CI
+// jobs in that state, so the backend suite's export outcomes do not depend on
+// this route loading. The candidate changed only which message is logged.
+// This case therefore asserts exactly that: the missing-interface failure is
+// gone, and what remains is the pre-existing non-Bull-queue condition.
+// ---------------------------------------------------------------------------
+describe('the contract src/routes/queue-monitor.js depends on', () => {
+  test('the module-scope gate runs, and the load no longer fails for a missing interface', () => {
+    const double = require(MODULE);
+    expect(jest.isMockFunction(double.isQueueEnabled)).toBe(true);
+    double.isQueueEnabled.mockClear();
+
+    let threw = null;
+    jest.isolateModules(() => {
+      try { require('../../../src/routes/queue-monitor'); } catch (e) { threw = e; }
+    });
+
+    // The gate really was consulted during load, and answered the real default.
+    expect(double.isQueueEnabled).toHaveBeenCalled();
+    expect(double.isQueueEnabled()).toBe(true);
+
+    // The failure this correction removes.
+    expect(String(threw && threw.message)).not.toContain('isQueueEnabled is not a function');
+    // The pre-existing condition it does not remove, stated rather than hidden.
+    expect(threw && threw.message).toContain('non-Bull queue');
   });
 });

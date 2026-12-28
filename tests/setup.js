@@ -43,6 +43,15 @@ jest.mock('../src/queues/videoQueue', () => {
   };
   return {
     videoQueue: mockQueue,
+    // The real module's default: QUEUE_ENABLED = VIDEO_QUEUE_ENABLED !== 'false'
+    // (src/queues/videoQueue.js:54), i.e. true. The double stands in for an
+    // ENABLED queue backed by mockQueue, so callers reach the same branch they
+    // would in production. src/routes/queue-monitor.js:12 destructures this and
+    // calls it at module scope: without it the load threw "isQueueEnabled is
+    // not a function". That route does not load under these doubles either way
+    // -- its Bull Board adapter rejects a non-Bull queue, as it did on main --
+    // so this entry restores the interface, not the route.
+    isQueueEnabled: jest.fn(() => true),
     addExportJob: jest.fn().mockResolvedValue({ id: 'mock-job-1' }),
     getQueueStats: jest.fn().mockResolvedValue({ waiting: 0, active: 0, completed: 0, failed: 0, delayed: 0 }),
     getExportJob: jest.fn().mockResolvedValue(null),

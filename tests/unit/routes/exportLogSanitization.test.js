@@ -30,6 +30,8 @@
 const express = require('express');
 const request = require('supertest');
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 const { Readable } = require('stream');
 // The guard's own registry and state, exactly as tests/unit/services/rawClipSource.test.js
 // uses them from a Jest suite. No Vitest adapter is involved.
@@ -1228,6 +1230,56 @@ describe('11 — the eight remaining logs say what happened and nothing else', (
     expect(text).not.toContain(PROVIDER_DETAIL);
     expect(text).not.toContain('at Object');
     expect(text).not.toContain('4242');
+  });
+
+  // The 500 above says only that an export could not be started, which is
+  // correct and which left CI unable to attribute the failure at all: the cause
+  // is nowhere in the logs. A stage label closes that gap without reopening the
+  // redaction: the label is chosen from a fixed list in the route, so it carries
+  // nothing from the exception even when the exception carries a bucket, a key,
+  // a statement, a bind parameter or a row.
+  const EXPORT_START_STAGES = [
+    'validate', 'episode-read', 'beat-scene-sync', 'scenes-read',
+    'omitted-beats-read', 'timeline-read', 'queue-submit', 'unknown',
+  ];
+
+  test('the failure names the stage it reached, from a fixed list, and nothing else', async () => {
+    models.sequelize.query.mockRejectedValue(new Error(PROVIDER_DETAIL));
+
+    const res = await request(app)
+      .post('/api/v1/episodes/4242/export')
+      .send({ platform: 'youtube', quality: '1080p', format: 'mp4' });
+
+    // The answer is byte-for-byte what it was: the diagnostic is log-only.
+    expect(res.status).toBe(500);
+    expect(res.body).toEqual({
+      error: 'Failed to start export',
+      message: 'The export could not be started.',
+    });
+
+    const text = consoleText();
+    const m = text.match(/An export could not be started\. stage=([a-z-]+)/);
+    expect(m).not.toBeNull();
+    // The first read is the episode, so that is where this failure stopped.
+    expect(m[1]).toBe('episode-read');
+    expect(EXPORT_START_STAGES).toContain(m[1]);
+    // And the label did not bring the exception with it.
+    expect(text).not.toContain(PROVIDER_DETAIL);
+    expect(text).not.toContain('at Object');
+    expectNothingIdentifying();
+  });
+
+  test('the route holds the stage list, frozen, and reports anything else as unknown', () => {
+    const src = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'src', 'routes', 'export.js'), 'utf8');
+    expect(src).toMatch(/const EXPORT_START_STAGES = Object\.freeze\(\[/);
+    expect(src).toMatch(/EXPORT_START_STAGES\.includes\(stage\) \? stage : 'unknown'/);
+    // Every label the handler sets is on the list.
+    for (const label of src.match(/stage = '([a-z-]+)'/g).map((l) => l.slice(9, -1))) {
+      expect(EXPORT_START_STAGES).toContain(label);
+    }
+    // The log line interpolates the checked label, never the stage variable.
+    expect(src).toContain('stage=${exportStartStage(stage)}');
+    expect(src).not.toMatch(/could not be started\.[^`']*\$\{stage\}/);
   });
 });
 

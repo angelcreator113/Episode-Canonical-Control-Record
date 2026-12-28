@@ -30,16 +30,17 @@
  */
 
 const http = require('http');
-const path = require('path');
 const { trustTestServer } = require('../networkGuard/registry');
 
-// Dependency seam 2 (D8-3W §1): the installed frontend client, by explicit
-// path. Its transitive dependencies (engine.io-client 6.6.4, socket.io-parser
-// 4.2.5, engine.io-parser 5.2.3, ws 8.18.3) resolve from frontend/node_modules
-// by ordinary upward lookup, so no resolver configuration changes and nothing
-// is installed or duplicated.
-const CLIENT = path.join(__dirname, '..', '..', 'frontend', 'node_modules', 'socket.io-client');
-const { io: ioClient } = require(CLIENT);
+// Dependency seam 2 (D8-3W §1): the real socket.io-client, resolved normally.
+// It was reached by an explicit path into frontend/node_modules, which the
+// Tests job never installs -- that job runs `npm ci` at the repository root
+// only -- so the suite could not load there at all. socket.io-client is now a
+// root devDependency pinned to 4.8.3, the same version frontend/package-lock
+// resolves and the version matching socket.io ^4.8.3 on the server side, so
+// ordinary resolution finds it and its transitive dependencies. Nothing is
+// added to the frontend, and no production dependency changes.
+const { io: ioClient } = require('socket.io-client');
 
 const mockAuth = { authenticateBearerToken: jest.fn() };
 jest.mock('../../src/middleware/auth', () => {

@@ -273,6 +273,7 @@ const RAW_REFERENCE_AMBIGUOUS = [
   /%2f/i,          // an encoded separator: decodes into a DIFFERENT literal key
   /%2e/i,          // an encoded dot segment, whether or not parsing resolves it
   /%25/i,          // an encoded percent: a double-encoded form of any of these
+  // eslint-disable-next-line no-control-regex -- matching control characters is the point: they are rejected, never emitted.
   /[\u0000-\u001F\u007F]/,   // raw control characters, which parsing may strip
 ];
 
@@ -334,6 +335,7 @@ const KEY_AMBIGUOUS_PATTERNS = [
   /\\/,                  // a backslash surviving as literal text (arrived as %5C)
   /%/,                   // a literal '%': indistinguishable from a double-encoded original
   /\/\//,                // an empty inner segment
+  // eslint-disable-next-line no-control-regex -- matching control characters is the point: they are rejected, never emitted.
   /[\u0000-\u001F\u007F]/, // control characters
 ];
 

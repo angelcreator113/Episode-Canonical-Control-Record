@@ -19,6 +19,7 @@
  */
 const fs = require('fs');
 const os = require('os');
+const crypto = require('crypto');
 const path = require('path');
 const yaml = require('js-yaml');
 const { spawnSync } = require('child_process');
@@ -212,6 +213,41 @@ describe('preflight-dev-deploy.sh: safe to install? (read-only)', () => {
       : `echo "psql called" >> "${home}/psql-calls"; echo "psql: error: connection refused" >&2; exit 2`);
     return { home, conf, b };
   }
+  /**
+   * The recovery prerequisites preflight-dev-deploy.sh:176-262 requires when,
+   * and only when, a migration would run. Every value is required there by
+   * design ("a guessed threshold is not a fail-closed control"), so a
+   * migration-bearing case has to supply them or be refused. Deterministic
+   * synthetic values, in this test's own temporary directory: nothing here
+   * touches a real checkpoint, database or box.
+   */
+  function recoveryEnv(home) {
+    const dir = path.join(home, 'checkpoints');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.chmodSync(dir, 0o700);
+    const script = path.join(home, 'checkpoint-local-db.sh');
+    fs.writeFileSync(script, '#!/usr/bin/env bash\n# synthetic stand-in for the reviewed checkpoint script\nexit 0\n');
+    const verified = path.join(home, 'verified');
+    fs.mkdirSync(verified, { recursive: true });
+    fs.writeFileSync(path.join(verified, 'manifest.txt'), 'synthetic manifest: one line, non-empty\n');
+    return {
+      CHECKPOINT_DIR: dir,
+      CHECKPOINT_OWNER: os.userInfo().username,
+      CHECKPOINT_SCRIPT: script,
+      CHECKPOINT_SCRIPT_SHA256: crypto.createHash('sha256').update(fs.readFileSync(script)).digest('hex'),
+      CHECKPOINT_MIN_FREE_MIB: '1',
+      CHECKPOINT_SIZE_FACTOR_PCT: '25',
+      EXPECT_DATABASE: 'synthetic_test_db',
+      EXPECT_DATABASE_OID: '16384',
+      EXPECT_DB_OWNER: 'synthetic_owner',
+      EXPECT_DB_PORT: '5432',
+      EXPECT_DB_HOST: '127.0.0.1',
+      RECOVERY_STATE_FILE: path.join(home, 'recovery-state'),
+      VERIFIED_CHECKPOINT_DIR: verified,
+      VERIFIED_CHECKPOINT_AUTHORIZATION: 'synthetic-test-authorization',
+    };
+  }
+
   function run(box, env = {}) {
     const r = spawnSync('bash', [PREFLIGHT], {
       encoding: 'utf8',
@@ -267,7 +303,8 @@ describe('preflight-dev-deploy.sh: safe to install? (read-only)', () => {
   });
 
   test('a forward deploy with migrations still to apply is not a refusal: they are counted for the installer', () => {
-    const r = run(setup({ applied: APPLIED, files: [...APPLIED, '20991231235959-new.js'] }));
+    const box = setup({ applied: APPLIED, files: [...APPLIED, '20991231235959-new.js'] });
+    const r = run(box, recoveryEnv(box.home));
     expect(r.status).toBe(0);
     expect(r.out).toContain("schema: 2 applied; 1 of this commit's still to apply");
   });
@@ -302,9 +339,36 @@ describe('preflight-dev-deploy.sh: safe to install? (read-only)', () => {
   });
 
   test('pending migrations are counted in both conventions', () => {
-    const r = run(setup({ applied: APPLIED, files: [...APPLIED, EIGHT, '20991231235959-new.js'] }));
+    const box = setup({ applied: APPLIED, files: [...APPLIED, EIGHT, '20991231235959-new.js'] });
+    const r = run(box, recoveryEnv(box.home));
     expect(r.status).toBe(0);
     expect(r.out).toContain("schema: 2 applied; 2 of this commit's still to apply");
+  });
+
+  test('a migration-bearing deploy with no recovery configuration is refused', () => {
+    const box = setup({ applied: APPLIED, files: [...APPLIED, '20991231235959-new.js'] });
+    const r = run(box);                       // deliberately without recoveryEnv
+    expect(r.status).toBe(1);
+    expect(r.out).toContain('recovery prerequisites (1 migration(s) would run)');
+    expect(r.out).toMatch(/PREFLIGHT REFUSED: \w+ is not configured, and this deploy would run a migration/);
+    expect(r.out).toContain(`PREFLIGHT FAILED for ${REF.slice(0, 12)}`);
+  });
+
+  test('one missing recovery value is enough to refuse it', () => {
+    const box = setup({ applied: APPLIED, files: [...APPLIED, '20991231235959-new.js'] });
+    const env = recoveryEnv(box.home);
+    delete env.CHECKPOINT_OWNER;
+    const r = run(box, { ...env, CHECKPOINT_OWNER: '' });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain('CHECKPOINT_OWNER is not configured, and this deploy would run a migration');
+  });
+
+  test('a deploy with nothing to migrate checks no recovery prerequisite at all', () => {
+    const r = run(setup());                   // PENDING = 0, no recovery values
+    expect(r.status).toBe(0);
+    expect(r.out).not.toContain('recovery prerequisites');
+    expect(r.out).not.toContain('is not configured');
+    expect(r.out).toContain(`PREFLIGHT OK for ${REF.slice(0, 12)}`);
   });
 
   test.each([
@@ -451,7 +515,12 @@ describe('preflight-dev-deploy.sh: safe to install? (read-only)', () => {
 // ── 3. The box script ──────────────────────────────────────────────────────
 describe('deploy-dev-box.sh: a refused preflight stops nothing', () => {
   const REF = 'b'.repeat(40);
-  function runBox(preflightBody) {
+  // deploy-dev-box.sh:123 now requires DEPLOY_ATTEMPT_ID (`${VAR:?...}`): the
+  // deploy directory is named after the revision, so without an identity of its
+  // own a previous attempt's recovery record sits exactly where this one's goes.
+  // Deterministic synthetic value; `attemptId: null` omits it, for the negative
+  // case below.
+  function runBox(preflightBody, { attemptId = 'test-attempt-0001' } = {}) {
     const b = path.join(tmp, 'bin');
     const calls = path.join(tmp, 'calls');
     for (const tool of ['sudo', 'pm2', 'curl', 'ss']) bin(b, tool, `echo "${tool} $*" >> "${calls}"; exit 0`);
@@ -462,10 +531,20 @@ describe('deploy-dev-box.sh: a refused preflight stops nothing', () => {
     fs.writeFileSync(path.join(tmp, 'migrations.txt'), '20260101000000-a.js\n');
     const r = spawnSync('bash', [DEPLOY_BOX], {
       encoding: 'utf8',
-      env: { ...process.env, PATH: `${b}:${process.env.PATH}`, REF, DIST_TARBALL: '/nonexistent', DIST_SHA256: 'x', MIGRATIONS_FILE: path.join(tmp, 'migrations.txt'), INSTALLER: installer, PREFLIGHT: pre, APP_USER: 'tester' },
+      env: { ...process.env, PATH: `${b}:${process.env.PATH}`, REF, DIST_TARBALL: '/nonexistent', DIST_SHA256: 'x', MIGRATIONS_FILE: path.join(tmp, 'migrations.txt'), INSTALLER: installer, PREFLIGHT: pre, APP_USER: 'tester',
+          ...(attemptId === null ? {} : { DEPLOY_ATTEMPT_ID: attemptId }) },
     });
     return { status: r.status, out: `${r.stdout}${r.stderr}`, calls: fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8') : '' };
   }
+
+  test('without a deployment-attempt identity nothing runs at all', () => {
+    const r = runBox('echo "PREFLIGHT OK"; exit 0', { attemptId: null });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('set DEPLOY_ATTEMPT_ID to a value unique to this execution');
+    // It refuses before the preflight, so nothing was stopped, installed or started.
+    expect(r.calls).toBe('');
+    expect(r.out).not.toContain('PREFLIGHT OK');
+  });
 
   test('preflight refuses: exit 1, and no command that stops, installs or starts anything was run', () => {
     const r = runBox('echo "PREFLIGHT REFUSED: 404 MiB free"; exit 1');
@@ -592,20 +671,53 @@ describe('deploy-dev.yml: same target, same credentials, one place that reads th
     expect(app.with.ref).toBe('${{ needs.select.outputs.sha }}');
     expect(tooling.with).toMatchObject({ ref: '${{ github.sha }}', path: 'tooling' });
     const pack = wf.jobs.build.steps.find((s) => s.id === 'pack').run;
-    expect(pack).toContain('cp tooling/scripts/dev-db/install-dev-app.sh tooling/scripts/dev-db/deploy-dev-box.sh tooling/scripts/dev-db/preflight-dev-deploy.sh out/');
+    // Six files are delivered now, not five: checkpoint-local-db.sh joined the
+    // three on-box scripts when the pre-migration recovery stage was added. It
+    // is staged from the tooling checkout (pinned to the workflow's own commit,
+    // not the revision being deployed) and its digest is computed with the rest.
+    expect(pack).toContain('cp tooling/scripts/dev-db/install-dev-app.sh tooling/scripts/dev-db/deploy-dev-box.sh tooling/scripts/dev-db/preflight-dev-deploy.sh tooling/scripts/dev-db/checkpoint-local-db.sh out/');
     expect(pack).toContain('( cd src/migrations && ls -1 *.js | LC_ALL=C sort ) > out/migrations.txt');
-    expect(pack).toContain('sha256sum dist.tar.gz install-dev-app.sh deploy-dev-box.sh preflight-dev-deploy.sh migrations.txt');
+    expect(pack).toContain('sha256sum dist.tar.gz install-dev-app.sh deploy-dev-box.sh preflight-dev-deploy.sh checkpoint-local-db.sh migrations.txt');
+    // restore-local-db.sh stays off the box: it is the owner's to run.
+    expect(pack).not.toContain('restore-local-db.sh');
     expect(wf.jobs.test.steps[0].with.ref).toBe('${{ needs.select.outputs.sha }}');
     // github.sha is left in two places only: what was dispatched, and the tooling.
     expect(text.match(/github\.sha/g)).toHaveLength(2);
   });
 
-  test('the box verifies all five files, then runs the box script with the preflight and the migration list', () => {
+  test('the box verifies all six files, then runs the box script with the preflight, the checkpoint script and the migration list', () => {
     const deploy = wf.jobs.deploy.steps.find((s) => s.name === 'Deploy via SSM RunCommand');
     expect(deploy.env.SHA).toBe('${{ needs.select.outputs.sha }}');
     expect(deploy.run).toContain('[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]');
-    expect(deploy.run).toContain("'$PRE_SHA' '$D/preflight-dev-deploy.sh' '$MIG_SHA' '$D/migrations.txt' | sha256sum -c -");
-    expect(deploy.run).toContain("MIGRATIONS_FILE='$D/migrations.txt' INSTALLER='$D/install-dev-app.sh' PREFLIGHT='$D/preflight-dev-deploy.sh' bash '$D/deploy-dev-box.sh'");
+
+    // Every one of the six is fetched to the box.
+    for (const f of ['dist.tar.gz', 'install-dev-app.sh', 'deploy-dev-box.sh',
+      'preflight-dev-deploy.sh', 'checkpoint-local-db.sh', 'migrations.txt']) {
+      expect(deploy.run).toContain(`-o '$D/${f}'`);
+    }
+
+    // And every one of the six is checked against its own digest, in one
+    // sha256sum -c -, the checkpoint script included.
+    const verify = "'$DIST_SHA' '$D/dist.tar.gz' '$INST_SHA' '$D/install-dev-app.sh'"
+      + " '$DEP_SHA' '$D/deploy-dev-box.sh' '$PRE_SHA' '$D/preflight-dev-deploy.sh'"
+      + " '$CKPT_SHA' '$D/checkpoint-local-db.sh' '$MIG_SHA' '$D/migrations.txt'"
+      + ' | sha256sum -c -';
+    expect(deploy.run).toContain(verify);
+
+    // The verification happens BEFORE the box script is run, so an unreviewed
+    // checkpoint script cannot be the one that takes the recovery point.
+    const invoke = "bash '$D/deploy-dev-box.sh'";
+    expect(deploy.run.indexOf(verify)).toBeGreaterThan(-1);
+    expect(deploy.run.indexOf(verify)).toBeLessThan(deploy.run.indexOf(invoke));
+
+    // What the box is given: the three original paths, unchanged, plus the
+    // checkpoint script and the digest the box re-checks it against.
+    expect(deploy.run).toContain("MIGRATIONS_FILE='$D/migrations.txt'");
+    expect(deploy.run).toContain("INSTALLER='$D/install-dev-app.sh'");
+    expect(deploy.run).toContain("PREFLIGHT='$D/preflight-dev-deploy.sh'");
+    expect(deploy.run).toContain("CHECKPOINT_SCRIPT='$D/checkpoint-local-db.sh'");
+    expect(deploy.run).toContain("CHECKPOINT_SCRIPT_SHA256='$CKPT_SHA'");
+    expect(deploy.run).toContain(invoke);
     expect(deploy.run).toContain('if [ "$STATUS" != "Success" ]; then');
     const cleanup = wf.jobs.deploy.steps.find((s) => s.name === 'Cleanup S3 deploy objects');
     expect(cleanup.run).toContain('aws s3 rm "s3://${DEPLOY_BUCKET}/${DEPLOY_PREFIX}/${SHA}/"');
