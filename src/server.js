@@ -6,6 +6,32 @@
 
 require('dotenv').config();
 
+// PRE-START CHECK. This must stay above the requires below: requiring ./app
+// authenticates to the database inside an import-time IIFE (src/app.js:55-59),
+// may synchronize schemas (:70-87), and starts four pulse schedulers
+// (:784-790), while ./models builds Sequelize and ./queues/videoQueue
+// constructs Bull. A check after any of those would be too late, which is why
+// it is not inside startServer().
+//
+// It does nothing unless the managed development selector is on the command
+// line, which only ecosystem.dev.config.js passes: ordinary local development,
+// the test run and production are unaffected. config/deploymentIdentity.js and
+// the resolver it uses require fs and path only -- no client, no queue.
+const { checkStartup, EXIT_CONFIG } = require('./config/deploymentIdentity');
+// No role is passed: DB_USER is not authoritative on its own, because
+// config/sequelize.js:140-144 prefers a held login and falls back to
+// DB_USERNAME. The check derives the effective role from the same sources the
+// ORM uses.
+const startupCheck = checkStartup({ processRole: 'api' });
+if (startupCheck.action === 'refuse') {
+  console.error(`[startup] ${startupCheck.message}`);
+  // 78 is EX_CONFIG, the code workerStartup.js already uses for a refusal and
+  // the one ecosystem.dev.config.js lists in stop_exit_codes, so pm2 stops the
+  // process instead of restarting it. The exit code alone does not stop a
+  // restart loop: that comes from stop_exit_codes being set for this app.
+  process.exit(EXIT_CONFIG);
+}
+
 const http = require('http');
 const app = require('./app');
 const { corsOptions } = require('./app');

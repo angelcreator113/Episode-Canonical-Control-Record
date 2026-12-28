@@ -11,30 +11,16 @@ require('dotenv').config();
 
 /**
  * Parse DATABASE_URL if provided (useful for Heroku, Railway, etc.)
+ *
+ * The parser itself now lives in config/resolveDbConfig.js, the one
+ * configuration-resolution contract this file shares with config/database.js,
+ * so that a pre-start check can read what each consumer WOULD connect to
+ * without building anything. Moved unchanged: same hostname and username
+ * requirement, same warning and error wording, same port default. The blocks
+ * below keep their own precedence, production's deliberate exclusion of
+ * DATABASE_URL included.
  */
-function parseDatabaseUrl(url) {
-  if (!url) return null;
-
-  try {
-    const parsed = new URL(url);
-
-    if (!parsed.hostname || !parsed.username) {
-      console.warn('⚠️  Invalid DATABASE_URL format');
-      return null;
-    }
-
-    return {
-      username: decodeURIComponent(parsed.username),
-      password: decodeURIComponent(parsed.password),
-      host: parsed.hostname,
-      port: parseInt(parsed.port || '5432'),
-      database: parsed.pathname.replace(/^\//, '').split('?')[0],
-    };
-  } catch (error) {
-    console.error('❌ Error parsing DATABASE_URL:', error.message);
-    return null;
-  }
-}
+const { parseDatabaseUrl } = require('./resolveDbConfig');
 
 /**
  * Base configuration shared across all environments
