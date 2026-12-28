@@ -76,12 +76,40 @@ const tableSet = async (client) => {
     const before = fs.existsSync(eventsFile) ? fs.readFileSync(eventsFile, 'utf8').length : 0;
     const net = require('net');
     const socket = new net.Socket();
+    let thrown = null;
     try {
-      // TEST-NET-2 (RFC 5737): not routable, and not on the allowlist.
-      socket.connect({ host: '198.51.100.9', port: 9 });
+      // TEST-NET-2 (RFC 5737): not routable, and not on the allowlist. The
+      // destination and port are exactly as before; what is added is a
+      // deliberately invalid localAddress, so that NOTHING is ever opened.
+      //
+      // Why that prevents a native connection: lookupAndConnect in Node's
+      // lib/net.js validates localAddress as its second statement, before the
+      // literal-IP connection branch and before any DNS --
+      //     if (localAddress && !isIP(localAddress)) {
+      //       throw new ERR_INVALID_IP_ADDRESS(localAddress);
+      //     }
+      // (v20.20.2, lines 1289-1291; the literal-IP branch is at 1323-1335, and
+      // blob 05239dacf3e6e0378870affd67dbaa6d211d3cd0 is shared with v20.x).
+      // Socket.prototype.connect calls lookupAndConnect with no try/catch, so
+      // the throw is synchronous and no handle connect is reached. Note that a
+      // custom `lookup` would NOT work here: options.lookup is read only after
+      // the literal-IP branch, which a literal address takes.
+      //
+      // The guard still sees the real destination: guardedConnect calls
+      // record('socket', target) BEFORE it calls through to Node
+      // (tests/networkGuard/core.js:533-549), and connectTarget() reads only
+      // host/hostname, port and path, so localAddress is invisible to the
+      // classification. The record asserted below is therefore the guard's own,
+      // produced by the real report-mode path -- this is a detection test, not
+      // a transport test and not an enforcement test.
+      socket.connect({ host: '198.51.100.9', port: 9, localAddress: 'not-an-ip' });
+    } catch (err) {
+      thrown = err;
     } finally {
       socket.destroy();
     }
+    expect(thrown).not.toBeNull();
+    expect(thrown.code).toBe('ERR_INVALID_IP_ADDRESS');
     const added = fs.readFileSync(eventsFile, 'utf8').slice(before)
       .split('\n').filter(Boolean).map((l) => JSON.parse(l));
     const mine = added.filter((e) => e.host === '198.51.100.9');

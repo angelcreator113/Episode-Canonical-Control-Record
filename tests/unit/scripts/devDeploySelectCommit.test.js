@@ -678,8 +678,19 @@ describe('deploy-dev.yml: same target, same credentials, one place that reads th
     expect(pack).toContain('cp tooling/scripts/dev-db/install-dev-app.sh tooling/scripts/dev-db/deploy-dev-box.sh tooling/scripts/dev-db/preflight-dev-deploy.sh tooling/scripts/dev-db/checkpoint-local-db.sh out/');
     expect(pack).toContain('( cd src/migrations && ls -1 *.js | LC_ALL=C sort ) > out/migrations.txt');
     expect(pack).toContain('sha256sum dist.tar.gz install-dev-app.sh deploy-dev-box.sh preflight-dev-deploy.sh checkpoint-local-db.sh migrations.txt');
-    // restore-local-db.sh stays off the box: it is the owner's to run.
-    expect(pack).not.toContain('restore-local-db.sh');
+    // restore-local-db.sh stays off the box: it is the owner's to run. The
+    // workflow says so in a comment, so the name does appear in the file --
+    // what must not appear is a COMMAND that stages, fetches, installs or runs
+    // it. Compare the executable lines only, across every run: block.
+    const commands = (run) => String(run || '').split('\n')
+      .filter((l) => !/^\s*#/.test(l)).join('\n');
+    const everyRun = Object.values(wf.jobs)
+      .flatMap((j) => j.steps || [])
+      .map((st) => commands(st.run)).join('\n');
+    expect(commands(pack)).not.toContain('restore-local-db.sh');
+    expect(everyRun).not.toContain('restore-local-db.sh');
+    // And the comment that promises it is still there, so the promise is pinned.
+    expect(pack).toContain('restore-local-db.sh is NOT copied');
     expect(wf.jobs.test.steps[0].with.ref).toBe('${{ needs.select.outputs.sha }}');
     // github.sha is left in two places only: what was dispatched, and the tooling.
     expect(text.match(/github\.sha/g)).toHaveLength(2);

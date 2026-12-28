@@ -30,7 +30,11 @@ function loadWith(env) {
   for (const k of KEYS) delete process.env[k];
   for (const [k, v] of Object.entries(env)) process.env[k] = v;
   let mod;
-  jest.isolateModules(() => { mod = require('../../../src/config/redis'); });
+  // requireActual: tests/setup.js now carries a partial double of this module,
+  // and this suite is the one that must see the real implementation. Safe here
+  // because the redis transport is already mocked above, so no load of the real
+  // module can reach a socket.
+  jest.isolateModules(() => { mod = jest.requireActual('../../../src/config/redis'); });
   return mod;
 }
 
@@ -84,6 +88,93 @@ describe('Redis startup probe: a consumer is deliberately enabled', () => {
     // createClient throws in this suite, so the probe must fail closed, not hang.
     await expect(testRedisConnection()).resolves.toBe(false);
     expect(mockCreateClient).toHaveBeenCalled();
+  });
+});
+
+describe('the AI response cache consults its gates before it builds a client', () => {
+  // getRedis() is private, so what can be exercised is exercised, and the
+  // ordering -- which is the correction -- is asserted on the source, the same
+  // STRUCTURAL convention tests/unit/app/schedulerStartupControls.test.js uses.
+  const CACHE_SRC = fs.readFileSync(path.join(__dirname, '../../../src/services/aiResponseCache.js'), 'utf8');
+
+  // The cache reaches a client only through config/redis.getRedisClient, which
+  // the shared partial double replaces with a jest.fn. Asserting on THAT is the
+  // real property -- "no client was requested"; asserting on redis.createClient
+  // here would pass whatever the cache did, because the double never reaches it.
+  const requestedClient = () => require('../../../src/config/redis').getRedisClient;
+
+  test('a disabled cache reports disabled and requests no client at load', () => {
+    let mod;
+    requestedClient().mockClear();
+    for (const k of KEYS) delete process.env[k];
+    process.env.AI_CACHE_ENABLED = 'false';
+    jest.isolateModules(() => { mod = require('../../../src/services/aiResponseCache'); });
+    expect(mod.CACHE_ENABLED).toBe(false);
+    expect(requestedClient()).not.toHaveBeenCalled();
+  });
+
+  test('an enabled cache still reports enabled, and still requests none until it is used', () => {
+    let mod;
+    requestedClient().mockClear();
+    for (const k of KEYS) delete process.env[k];
+    jest.isolateModules(() => { mod = require('../../../src/services/aiResponseCache'); });
+    expect(mod.CACHE_ENABLED).toBe(true);
+    // Lazy by design: the client is requested on first use, not at load.
+    expect(requestedClient()).not.toHaveBeenCalled();
+  });
+
+  test('both gates are read before getRedisClient(), and the cache gate first', () => {
+    // Executable lines only: the explanatory comment inside getRedis() names
+    // getRedisClient() too, and a comment is not a call.
+    const body = CACHE_SRC.slice(CACHE_SRC.indexOf('async function getRedis()'))
+      .split('\n').filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+    const cacheGate = body.indexOf('if (!CACHE_ENABLED)');
+    const aggregateGate = body.indexOf('if (!redisConsumersEnabled())');
+    const construct = body.indexOf('getRedisClient()');
+    expect(cacheGate).toBeGreaterThan(-1);
+    expect(aggregateGate).toBeGreaterThan(-1);
+    expect(construct).toBeGreaterThan(-1);
+    expect(cacheGate).toBeLessThan(aggregateGate);      // the cache's own control first
+    expect(aggregateGate).toBeLessThan(construct);      // and both before any client
+  });
+
+  test('the aggregate is not treated as proof that the cache itself is on', () => {
+    // AI_CACHE_ENABLED=false must disable this cache even while another
+    // consumer keeps the aggregate true.
+    const { redisConsumersEnabled } = loadWith({ AI_CACHE_ENABLED: 'false', VIDEO_QUEUE_ENABLED: 'true' });
+    expect(redisConsumersEnabled()).toBe(true);
+    let mod;
+    jest.isolateModules(() => { mod = require('../../../src/services/aiResponseCache'); });
+    expect(mod.CACHE_ENABLED).toBe(false);
+  });
+});
+
+describe('the shared test setup keeps both Bull queues off Redis', () => {
+  // Both real modules build their Bull clients at load when enabled, which is
+  // the default. The shared doubles are what keeps a test run off Redis; the
+  // real behaviour stays covered through jest.requireActual in the queues'
+  // own suites.
+  const SETUP = fs.readFileSync(path.join(__dirname, '../../setup.js'), 'utf8');
+
+  test.each([
+    ['../src/queues/videoQueue'],
+    ['../src/queues/sceneRefinementQueue'],
+  ])('%s is doubled in tests/setup.js', (mod) => {
+    expect(SETUP).toContain(`jest.mock('${mod}'`);
+  });
+
+  test('each double reports an ENABLED queue, matching the real default', () => {
+    expect(SETUP.match(/isQueueEnabled: jest\.fn\(\(\) => true\)/g)).toHaveLength(2);
+  });
+
+  test('the real modules are still reachable for the suites that need them', () => {
+    for (const f of [
+      '../queues/sceneRefinementQueueStartupControl.test.js',
+      '../queues/videoQueueStartupControl.test.js',
+    ]) {
+      const src = fs.readFileSync(path.join(__dirname, f), 'utf8');
+      expect(src).toContain('jest.requireActual');
+    }
   });
 });
 
