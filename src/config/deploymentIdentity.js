@@ -29,6 +29,11 @@
  */
 
 const fsDefault = require('fs');
+// One secure-file mechanism, not a second: the same lstat / O_NOFOLLOW / fstat
+// / dev-ino sequence the worker's credential reader uses, extracted there so
+// both callers share it. The identity document holds no secret, but it is an
+// authorization authority, so its integrity is mandatory.
+const { readVerifiedFile, CredentialFileError } = require('../workers/workerCredentials');
 const os = require('os');
 const path = require('path');
 const { resolveAll, resolveEffectiveRole } = require('./resolveDbConfig');
@@ -71,11 +76,29 @@ function loadIdentity(opts = {}) {
   const fs = opts.fs || fsDefault;
   const file = opts.file || identityPath(opts.env, opts.homedir);
 
+  // The directory that holds it must be trustworthy too: a file cannot be
+  // relied on inside a directory whose group or others may replace it.
+  const dir = path.dirname(file);
+  try {
+    const dirStat = fs.lstatSync(dir);
+    const uid = opts.uid !== undefined ? opts.uid : (typeof process.getuid === 'function' ? process.getuid() : null);
+    if (!dirStat.isDirectory()) return { ok: false, reason: 'the deployment configuration directory is not a directory' };
+    if (uid !== null && dirStat.uid !== uid) return { ok: false, reason: 'the deployment configuration directory is not owned by the user this process runs as' };
+    if ((dirStat.mode & 0o022) !== 0) return { ok: false, reason: 'the deployment configuration directory may be written by its group or by others' };
+  } catch (err) {
+    return { ok: false, reason: 'the deployment configuration directory cannot be found or read' };
+  }
+
   let raw;
   try {
-    raw = fs.readFileSync(file, 'utf8');
+    raw = readVerifiedFile(file, {
+      fs: opts.fs, uid: opts.uid,
+      label: 'deployment identity file',
+      ownerPhrase: 'the user this process runs as',
+    }).toString('utf8');
   } catch (err) {
-    return { ok: false, reason: 'the deployment identity file is missing or unreadable' };
+    if (err instanceof CredentialFileError) return { ok: false, reason: err.message };
+    return { ok: false, reason: 'the deployment identity file could not be checked' };
   }
 
   let parsed;
@@ -216,10 +239,24 @@ function checkStartup(opts = {}) {
   }
   // With no URL on this path both consumers read DB_USER, but assert it rather
   // than assume it, so a future divergence cannot pass unnoticed.
-  if (roles.pool && roles.pool !== declared.roles[processRole] && opts.role === undefined) {
+  // The pool is checked whatever the ORM resolved: an authorized Sequelize role
+  // does not authorize a different pool role. It may legitimately be either
+  // declared role, because the two consumers' logins are configured
+  // separately, but it may not be one this deployment never declared.
+  // Fail closed, not merely on a mismatch. With DB_USER unset the pool is given
+  // no user at all (src/config/database.js leaves it to pg), and pg's own
+  // defaults.js:5 then connects as process.env.USER — the operating system
+  // account. A truthiness guard would skip validation in exactly that case.
+  if (!roles.pool) {
     return {
       action: 'refuse',
-      message: `Refusing to start: the connection pool would connect as a role this deployment does not authorize for the ${processRole}.`,
+      message: 'Refusing to start: no database role is configured for the connection pool, which would otherwise connect as the operating system account.',
+    };
+  }
+  if (!Object.values(declared.roles).includes(roles.pool)) {
+    return {
+      action: 'refuse',
+      message: 'Refusing to start: the connection pool would connect as a role this deployment does not declare.',
     };
   }
 

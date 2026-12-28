@@ -110,6 +110,16 @@ describe('the accepting case\'s own import graph', () => {
     expect(required).toContain('./config/deploymentIdentity');
   });
 
+  test('the shared validator itself pulls in no service', () => {
+    const text = fs.readFileSync(require.resolve('../../../src/workers/workerCredentials'), 'utf8');
+    const reqs = [...new Set([...text.matchAll(/require\('([^']+)'\)/g)].map((m) => m[1]))].sort();
+    // fs and dotenv only: dotenv parses, and is given a buffer here rather than
+    // reading a file or the environment. No database, queue or network client.
+    expect(reqs).toEqual(['dotenv', 'fs']);
+    expect(text).not.toMatch(/dotenv\.config\(/);
+    expect(text).not.toMatch(/setInterval|setImmediate|new Bull|createClient|sequelize/i);
+  });
+
   test('neither configuration module reaches a service client at load', () => {
     for (const f of ['../../../src/config/deploymentIdentity', '../../../src/config/resolveDbConfig']) {
       const text = fs.readFileSync(require.resolve(f), 'utf8');
@@ -118,7 +128,10 @@ describe('the accepting case\'s own import graph', () => {
         expect(['fs', 'os', 'path', './resolveDbConfig', './dbCredentials']).toContain(r);
       }
       if (f.endsWith('resolveDbConfig')) expect(reqs).toEqual([]);
-      else expect(reqs).toEqual(['./dbCredentials', './resolveDbConfig', 'fs', 'os', 'path']);
+      // ../workers/workerCredentials is the authorized shared validator: one
+      // secure-file mechanism for the credential file and the identity file.
+      // The list stays exact, so a service import still breaks this case.
+      else expect(reqs).toEqual(['../workers/workerCredentials', './dbCredentials', './resolveDbConfig', 'fs', 'os', 'path']);
     }
   });
 });

@@ -21,13 +21,69 @@ const identity = (over = {}, dbOver = {}) => ({
   ...over,
 });
 
-const fsWith = (contents) => ({ readFileSync: () => (contents instanceof Error ? (() => { throw contents; })() : contents) });
-const fsFor = (obj) => fsWith(JSON.stringify(obj));
-const missingFs = { readFileSync: () => { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; } };
+// The identity file is now read through the worker's verified-file reader, so
+// a fixture must present file metadata as well as contents: lstat, then an
+// open, then fstat on the descriptor. Every fixture is synthetic; none of
+// these tests touches a real path.
+const UID = 1000;
+const DEV = 1;
+const INO = 2;
+
+const statFor = (o = {}) => ({
+  isFile: () => (o.kind || 'file') === 'file',
+  isDirectory: () => (o.kind || 'file') === 'dir',
+  isSymbolicLink: () => (o.kind || 'file') === 'symlink',
+  uid: o.uid !== undefined ? o.uid : UID,
+  mode: o.mode !== undefined ? o.mode : 0o640,
+  dev: o.dev !== undefined ? o.dev : DEV,
+  ino: o.ino !== undefined ? o.ino : INO,
+  size: o.size !== undefined ? o.size : 100,
+});
+
+const errWith = (code) => { const e = new Error(code); e.code = code; return e; };
+
+/**
+ * A synthetic file. `o` may set kind, uid, mode, the directory's own uid/mode,
+ * a different fstat result (substitution between check and read), or an open
+ * failure. `closed` records every descriptor closed, so the tests can prove
+ * cleanup on acceptance and on refusal.
+ */
+const fsWith = (contents, o = {}) => {
+  const fake = {
+    closed: [],
+    opens: 0,
+    lstatSync(target) {
+      if (!String(target).endsWith('.json')) {
+        if (o.dirMissing) throw errWith('ENOENT');
+        return statFor({ kind: o.dirKind || 'dir', uid: o.dirUid, mode: o.dirMode !== undefined ? o.dirMode : 0o700 });
+      }
+      if (o.missing) throw errWith('ENOENT');
+      return statFor(o);
+    },
+    openSync() {
+      // O_NOFOLLOW turns a symlink into ELOOP at open time.
+      if (o.openError) throw errWith(o.openError);
+      fake.opens += 1;
+      return 7;
+    },
+    fstatSync() {
+      return statFor({ ...o, ...(o.fstat || {}), size: contents.length });
+    },
+    readSync(fd, buf, offset) {
+      if (fake.readDone) return 0;
+      fake.readDone = true;
+      return Buffer.from(contents, 'utf8').copy(buf, offset);
+    },
+    closeSync(fd) { fake.closed.push(fd); },
+  };
+  return fake;
+};
+const fsFor = (obj, o) => fsWith(JSON.stringify(obj), o);
+const missingFs = fsWith('', { missing: true });
 
 const envFor = (over = {}) => ({
   NODE_ENV: 'production', DB_HOST: '127.0.0.1', DB_PORT: '5432',
-  DB_NAME: 'fixture_active', DB_SSL: 'false', ...over,
+  DB_NAME: 'fixture_active', DB_SSL: 'false', DB_USER: 'fixture_api_role', ...over,
 });
 
 const run = (over = {}) => checkStartup({
@@ -141,18 +197,37 @@ describe('the managed development deployment check', () => {
       expect(r.message).toMatch(/a connection URL is not supported here/);
     });
 
-    test('a blank DATABASE_URL is not treated as a URL', () => {
-      expect(run({ env: { DATABASE_URL: '   ' } }).action).toBe('allow');
+    // The four URL shapes are deliberately distinct, and only the first is a
+    // start. A whitespace-only value is NOT an absent one: pg receives whatever
+    // non-empty string it is given as a connection string.
+    test('no DATABASE_URL at all is the supported managed configuration', () => {
+      expect(run().action).toBe('allow');
+      expect(run({ env: { DATABASE_URL: '' } }).action).toBe('allow');
+    });
+
+    test('a whitespace-only DATABASE_URL refuses', () => {
+      const r = run({ env: { DATABASE_URL: '   ' } });
+      expect(r.action).toBe('refuse');
+      // It is refused for what it actually is: a value the pool would use and
+      // cannot parse, which is why it is not reported as a supported URL.
+      expect(r.message).toMatch(/resolve different databases|not supported here/);
+      expect(r.message).not.toMatch(/postgres|password|@/);
+    });
+
+    test('a nonempty malformed DATABASE_URL refuses', () => {
+      const r = run({ env: { DATABASE_URL: 'not-a-url' } });
+      expect(r.action).toBe('refuse');
+      expect(r.message).not.toMatch(/not-a-url/);
     });
 
     test('a role this deployment does not authorize for the process refuses', () => {
-      const r = checkStartup({ argv: ARGV, processRole: 'api', role: 'fixture_worker_role',
+      const r = checkStartup({ argv: ARGV, uid: UID, processRole: 'api', role: 'fixture_worker_role',
         env: envFor(), fs: fsFor(identity()), file: '/fixture/x.json' });
       expect(r.message).toMatch(/role this deployment does not authorize/);
     });
 
     test('the API and the worker may legitimately use different roles', () => {
-      const common = { argv: ARGV, env: envFor(), fs: fsFor(identity()), file: '/fixture/x.json' };
+      const common = { argv: ARGV, uid: UID, env: envFor(), fs: fsFor(identity()), file: '/fixture/x.json' };
       expect(checkStartup({ ...common, processRole: 'api', role: 'fixture_api_role' }).action).toBe('allow');
       expect(checkStartup({ ...common, processRole: 'worker', role: 'fixture_worker_role' }).action).toBe('allow');
     });
@@ -163,7 +238,7 @@ describe('the managed development deployment check', () => {
       const creds = require('../../../src/config/dbCredentials');
       try {
         creds.setDbCredentials({ user: 'fixture_worker_role', password: 'unused-in-this-check' });
-        const r = checkStartup({ argv: ARGV, processRole: 'api', env: envFor({ DB_USER: 'fixture_api_role' }),
+        const r = checkStartup({ argv: ARGV, uid: UID, processRole: 'api', env: envFor({ DB_USER: 'fixture_api_role' }),
           fs: fsFor(identity()), file: '/fixture/x.json' });
         expect(r.action).toBe('refuse');
         expect(r.message).toMatch(/role this deployment does not authorize/);
@@ -172,28 +247,71 @@ describe('the managed development deployment check', () => {
       }
     });
 
-    test('DB_USERNAME is honoured as the fallback the ORM itself uses', () => {
-      const base = { argv: ARGV, processRole: 'api', fs: fsFor(identity()), file: '/fixture/x.json' };
+    test('DB_USERNAME satisfies the ORM but does not configure the pool', () => {
+      // config/sequelize.js:141 falls back to DB_USERNAME, so the ORM is happy.
+      // The pool reads DB_USER only, so it would be left with no user and take
+      // pg's default. That must refuse, not start.
+      const base = { argv: ARGV, uid: UID, processRole: 'api', fs: fsFor(identity()), file: '/fixture/x.json' };
       const noUser = envFor(); delete noUser.DB_USER;
-      expect(checkStartup({ ...base, env: { ...noUser, DB_USERNAME: 'fixture_api_role' } }).action).toBe('allow');
+      const r = checkStartup({ ...base, env: { ...noUser, DB_USERNAME: 'fixture_api_role' } });
+      expect(r.action).toBe('refuse');
+      expect(r.message).toMatch(/no database role is configured for the connection pool/);
       expect(checkStartup({ ...base, env: { ...noUser, DB_USERNAME: 'fixture_worker_role' } }).message)
-        .toMatch(/role this deployment does not authorize/);
+        .toMatch(/role this deployment does not authorize|connection pool/);
+    });
+
+    test('an unconfigured pool role fails closed rather than passing silently', () => {
+      // pg/lib/defaults.js:5 supplies process.env.USER when none is given, so
+      // an absent DB_USER is not an absent consumer.
+      const noUser = envFor(); delete noUser.DB_USER;
+      const r = checkStartup({ argv: ARGV, uid: UID, processRole: 'api', role: 'fixture_api_role',
+        env: noUser, fs: fsFor(identity()), file: '/fixture/x.json' });
+      expect(r.action).toBe('refuse');
+      expect(r.message).toMatch(/no database role is configured for the connection pool/);
+      expect(r.message).toMatch(/operating system account/);
+    });
+
+    test('an empty-string pool role is treated as unconfigured, not as a role', () => {
+      const r = checkStartup({ argv: ARGV, uid: UID, processRole: 'api', role: 'fixture_api_role',
+        env: envFor({ DB_USER: '' }), fs: fsFor(identity()), file: '/fixture/x.json' });
+      expect(r.action).toBe('refuse');
+      expect(r.message).toMatch(/no database role is configured for the connection pool/);
+    });
+
+    test('a pool role the deployment never declared refuses even when the ORM is authorized', () => {
+      const creds = require('../../../src/config/dbCredentials');
+      try {
+        creds.setDbCredentials({ user: 'fixture_api_role', password: 'unused-in-this-check' });
+        const r = checkStartup({ argv: ARGV, uid: UID, processRole: 'api',
+          env: envFor({ DB_USER: 'some_other_role' }), fs: fsFor(identity()), file: '/fixture/x.json' });
+        expect(r.action).toBe('refuse');
+        expect(r.message).toMatch(/pool would connect as a role this deployment does not declare/);
+      } finally {
+        creds.clearDbCredentials();
+      }
+    });
+
+    test('either declared role is acceptable for the pool, since the two logins are configured apart', () => {
+      for (const u of ['fixture_api_role', 'fixture_worker_role']) {
+        expect(checkStartup({ argv: ARGV, uid: UID, processRole: 'api', role: 'fixture_api_role',
+          env: envFor({ DB_USER: u }), fs: fsFor(identity()), file: '/fixture/x.json' }).action).toBe('allow');
+      }
     });
 
     test('a process with no role configured at all refuses', () => {
       const noUser = envFor(); delete noUser.DB_USER;
-      expect(checkStartup({ argv: ARGV, processRole: 'api', env: noUser, fs: fsFor(identity()), file: '/fixture/x.json' }).message)
+      expect(checkStartup({ argv: ARGV, uid: UID, processRole: 'api', env: noUser, fs: fsFor(identity()), file: '/fixture/x.json' }).message)
         .toMatch(/no database role is configured/);
     });
 
     test('the worker\'s own resolved role is what is checked for the worker', () => {
-      const common = { argv: ARGV, processRole: 'worker', env: envFor({ DB_USER: 'fixture_api_role' }), fs: fsFor(identity()), file: '/fixture/x.json' };
+      const common = { argv: ARGV, uid: UID, processRole: 'worker', env: envFor({ DB_USER: 'fixture_api_role' }), fs: fsFor(identity()), file: '/fixture/x.json' };
       expect(checkStartup({ ...common, role: 'fixture_worker_role' }).action).toBe('allow');
       expect(checkStartup({ ...common, role: 'fixture_api_role' }).message).toMatch(/role this deployment does not authorize/);
     });
 
     test('an unknown process role refuses rather than defaulting', () => {
-      expect(checkStartup({ argv: ARGV, processRole: 'something', env: envFor(), fs: fsFor(identity()) }).message)
+      expect(checkStartup({ argv: ARGV, uid: UID, processRole: 'something', env: envFor(), fs: fsFor(identity()) }).message)
         .toMatch(/no known process role/);
     });
   });
@@ -217,6 +335,77 @@ describe('the managed development deployment check', () => {
 
     test('every refusal says it is refusing to start', () => {
       for (const m of messages()) expect(m).toMatch(/^Refusing to start: /);
+    });
+  });
+
+  describe('the identity file as an authority, not just a document', () => {
+    const at = (o) => checkStartup({ argv: ARGV, uid: UID, processRole: 'api', role: 'fixture_api_role',
+      env: envFor(), fs: fsFor(identity(), o), file: '/fixture/deployment-identity.json' });
+
+    test('a correctly owned regular file with permitted metadata is accepted', () => {
+      const fs = fsFor(identity(), { mode: 0o640, uid: UID });
+      const r = checkStartup({ argv: ARGV, uid: UID, processRole: 'api', role: 'fixture_api_role',
+        env: envFor(), fs, file: '/fixture/deployment-identity.json' });
+      expect(r.action).toBe('allow');
+      expect(fs.closed).toEqual([7]);
+    });
+
+    test('a missing file refuses', () => {
+      expect(at({ missing: true }).message).toMatch(/cannot be found or read|missing/);
+    });
+
+    test('a symlink refuses, both before and at open', () => {
+      expect(at({ kind: 'symlink' }).message).toMatch(/symlink/);
+      expect(at({ openError: 'ELOOP' }).message).toMatch(/cannot be opened \(ELOOP\)/);
+    });
+
+    test('a non-regular file refuses', () => {
+      expect(at({ kind: 'socket' }).message).toMatch(/not a regular file/);
+    });
+
+    test('an unexpected owner refuses', () => {
+      expect(at({ uid: UID + 1 }).message).toMatch(/not owned by/);
+    });
+
+    test('unsafe permissions refuse: group- or other-writable', () => {
+      expect(at({ mode: 0o660 }).message).toMatch(/must not be writable/);
+      expect(at({ mode: 0o666 }).message).toMatch(/must not be writable/);
+      expect(at({ mode: 0o604 }).action).toBe('allow');
+    });
+
+    test('a file substituted between the check and the read refuses', () => {
+      expect(at({ fstat: { ino: INO + 1 } }).message).toMatch(/changed while it was being opened/);
+    });
+
+    test('an untrustworthy containing directory refuses', () => {
+      expect(at({ dirMode: 0o777 }).message).toMatch(/directory may be written/);
+      expect(at({ dirUid: UID + 1 }).message).toMatch(/directory is not owned/);
+      expect(at({ dirKind: 'file' }).message).toMatch(/is not a directory/);
+      expect(at({ dirMissing: true }).message).toMatch(/directory cannot be found/);
+    });
+
+    test('malformed content is refused after metadata passes, and still closes', () => {
+      const fs = fsWith('{ not json', { mode: 0o640 });
+      const r = checkStartup({ argv: ARGV, uid: UID, processRole: 'api', role: 'fixture_api_role',
+        env: envFor(), fs, file: '/fixture/deployment-identity.json' });
+      expect(r.action).toBe('refuse');
+      expect(r.message).toMatch(/cannot be read as JSON|is not valid/);
+      expect(fs.closed).toEqual([7]);
+    });
+
+    test('the descriptor is closed on a metadata refusal too', () => {
+      const fs = fsFor(identity(), { mode: 0o666 });
+      checkStartup({ argv: ARGV, uid: UID, processRole: 'api', role: 'fixture_api_role',
+        env: envFor(), fs, file: '/fixture/deployment-identity.json' });
+      expect(fs.closed).toEqual([7]);
+      expect(fs.opens).toBe(1);
+    });
+
+    test('no refusal names the path or any file contents', () => {
+      for (const o of [{ missing: true }, { kind: 'symlink' }, { uid: UID + 1 }, { mode: 0o666 }, { dirMode: 0o777 }]) {
+        const m = at(o).message;
+        expect(m).not.toMatch(/fixture_api_role|fixture_active|fixture_verification/);
+      }
     });
   });
 });
