@@ -12,7 +12,7 @@ const { corsOptions } = require('./app');
 const db = require('./models');
 const sequelize = db.sequelize;
 const { initializeSocket, closeSockets } = require('./sockets');
-const { testRedisConnection, closeRedis } = require('./config/redis');
+const { testRedisConnection, closeRedis, redisConsumersEnabled } = require('./config/redis');
 const { closeQueue } = require('./queues/videoQueue');
 
 // Default to 3000 to match .env.example and production nginx config
@@ -207,12 +207,20 @@ async function startServer() {
       );
     }
 
-    // Test Redis connection (non-blocking)
-    console.log('🔌 Testing Redis connection...');
-    const redisAvailable = await testRedisConnection();
-    if (!redisAvailable) {
-      console.warn('⚠️  Redis not available - export queue will not function');
-      console.warn('   Install Redis or start Docker: docker run -d -p 6379:6379 redis:alpine');
+    // Test Redis connection (non-blocking), but only when something in this
+    // process needs Redis. With the export queue, the scene refinement queue
+    // and the AI response cache all switched off there is no consumer, so
+    // probing would be the only thing that opens a connection. The check is
+    // made before the client is built, not after a failure is caught.
+    if (redisConsumersEnabled()) {
+      console.log('🔌 Testing Redis connection...');
+      const redisAvailable = await testRedisConnection();
+      if (!redisAvailable) {
+        console.warn('⚠️  Redis not available - export queue will not function');
+        console.warn('   Install Redis or start Docker: docker run -d -p 6379:6379 redis:alpine');
+      }
+    } else {
+      console.log('🔌 Redis not probed: no Redis consumer is enabled');
     }
 
     // Create HTTP server (needed for Socket.io)

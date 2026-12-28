@@ -35,6 +35,33 @@ if (!redisConfig.password) {
   delete redisConfig.password;
 }
 
+/**
+ * Whether anything in this process actually needs Redis.
+ *
+ * Mirrors the three controls that own the Redis consumers, with the same
+ * comparison and — as here — the same once-at-load evaluation each of them
+ * uses, so a disabled configuration is read the same way here as it is there:
+ *   VIDEO_QUEUE_ENABLED            src/queues/videoQueue.js
+ *   SCENE_REFINEMENT_QUEUE_ENABLED src/queues/sceneRefinementQueue.js
+ *   AI_CACHE_ENABLED               src/services/aiResponseCache.js
+ * Each is on unless set to exactly 'false'. server.js loads dotenv before it
+ * requires this file, so the value read here is the configured one.
+ *
+ * The modules are deliberately not required back: videoQueue and
+ * sceneRefinementQueue require this file, so importing them would be a cycle,
+ * and requiring a queue is itself what builds its client.
+ * tests/unit/config/redisStartupProbe.test.js asserts this stays in step.
+ *
+ * src/server.js probes Redis only when this is true, so a fully disabled
+ * configuration never constructs a client and never opens a connection.
+ */
+const REDIS_CONSUMERS_ENABLED =
+  process.env.VIDEO_QUEUE_ENABLED !== 'false'
+  || process.env.SCENE_REFINEMENT_QUEUE_ENABLED !== 'false'
+  || process.env.AI_CACHE_ENABLED !== 'false';
+
+function redisConsumersEnabled() { return REDIS_CONSUMERS_ENABLED; }
+
 let redisClient = null;
 
 /**
@@ -113,6 +140,10 @@ async function closeRedis() {
  * Test Redis connectivity
  */
 async function testRedisConnection() {
+  // Nothing in this process needs Redis, so there is nothing to test and no
+  // reason to build a client. Checked before the client exists, so no
+  // connection is opened and no error has to be caught.
+  if (!redisConsumersEnabled()) return false;
   try {
     const client = getRedisClient();
     
@@ -150,4 +181,5 @@ module.exports = {
   getRedisClient,
   closeRedis,
   testRedisConnection,
+  redisConsumersEnabled,
 };
