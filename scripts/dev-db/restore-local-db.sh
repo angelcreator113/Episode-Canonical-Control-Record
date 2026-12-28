@@ -36,6 +36,28 @@ set +x
 PG_MAJOR="${PG_MAJOR:-17}"
 PGBIN="${PGBIN:-/usr/lib/postgresql/${PG_MAJOR}/bin}"
 PG_USER="${PG_USER:-postgres}"
+
+# The nine applied names that are in no selectable commit, copied EXACTLY from
+# RETIRED_APPLIED in scripts/dev-db/preflight-dev-deploy.sh, which has set the
+# same nine aside for every dev deploy since they were read on 2026-11-21. The
+# dev database is a copy of production's, so its ledger keeps names from before
+# the first commit this workflow can install. Verdict 6 would otherwise report
+# the restored copy as AHEAD of every revision, because no revision has them.
+# Exact names only: no prefix, pattern or near match, and nothing is added to
+# the revision list, so a retired name is never represented as a current file.
+# devDbRestoreVerification.test.js asserts this list equals the preflight's.
+RETIRED_APPLIED=(
+  "20260208000000-create-lala-formula.js"
+  "20260306100000-create-episode-orchestration-tables.js"
+  "20260307140000-create-franchise-knowledge.js"
+  "20260311200000-create-story-calendar-system.js"
+  "20260315000000-add-relationship-engine-columns.js"
+  "20260315100000-add-expanded-world-character-columns.js"
+  "20260320000000-create-scene-sets-and-angles.js"
+  "20260627000000-add-base-still-url.js"
+  "20260710000000-create-generation-jobs.js"
+)
+
 # The nominated target must carry this suffix. A typo then cannot land on a
 # real database: it lands on nothing and the run is refused.
 TARGET_SUFFIX="${TARGET_SUFFIX:-_recovery_verify}"
@@ -83,6 +105,17 @@ ACT_PORT="$(qd postgres 'select current_setting($$port$$)')" || refuse "the loca
 ACT_ADDR="$(qd postgres 'select coalesce(host(inet_server_addr()), $$unix$$)')" || refuse "the server address could not be read."
 [ "$ACT_PORT" = "$EXPECT_PORT" ] || refuse "this is not the nominated port."
 case "$ACT_ADDR" in 127.0.0.1|::1|unix) ;; *) refuse "the server is not local." ;; esac
+
+# The owner of a database always keeps CONNECT on it, and that cannot be
+# revoked. So an ordinary application login owning this copy would keep access
+# to production-derived data however PUBLIC is treated: the verification
+# database is owned by a superuser role instead, while the OBJECTS inside it
+# keep the owners and privileges the checkpoint recorded, which verdicts 4, 5
+# and 6 rely on. This is a deliberate difference between database ownership
+# and object ownership.
+OWNER_SUPER="$(qd postgres "select rolsuper::text from pg_roles where rolname = '${TARGET_OWNER}'")" || refuse "the nominated target owner could not be read."
+[ -n "$OWNER_SUPER" ] || refuse "TARGET_OWNER ${TARGET_OWNER} does not exist as a role." 2
+[ "$OWNER_SUPER" = "t" ] || refuse "TARGET_OWNER ${TARGET_OWNER} is an ordinary role, and a database's owner always keeps CONNECT, so it would retain access to production-derived data that revoking PUBLIC cannot remove. Nominate a superuser role, such as postgres; the restored objects keep their own owners regardless." 2
 
 # Nothing is replaced: if the target exists, this run stops.
 EXISTS="$(qd postgres "select count(*) from pg_database where datname = '${RESTORE_TARGET}'")" || refuse "the database list could not be read."
@@ -144,6 +177,15 @@ echo "   source database was ${SRC_MIB} MiB; free=${FREE_MIB} MiB; need at least
 step "verdict 3 of 6 — restoration into ${RESTORE_TARGET}"
 as_pg "$PGBIN/createdb" "${CONN[@]}" -O "$TARGET_OWNER" "$RESTORE_TARGET" || refuse "the verification database could not be created."
 echo "   created ${RESTORE_TARGET} owned by ${TARGET_OWNER}"
+# Before a single row of production-derived data is restored: a new database
+# inherits CONNECT for PUBLIC from template1, so without this every login role
+# on the cluster, the application's included, could open it. Done here rather
+# than after verification so that a FAILED or abandoned target is protected
+# too -- this script removes nothing, so an unprotected one would persist.
+as_pg "$PGBIN/psql" "${CONN[@]}" -X -v ON_ERROR_STOP=1 -Atq -d postgres \
+  -c "REVOKE CONNECT ON DATABASE \"${RESTORE_TARGET}\" FROM PUBLIC" \
+  || refuse "CONNECT could not be revoked from PUBLIC on ${RESTORE_TARGET}, so the restored copy would be reachable by ordinary roles. Nothing was restored."
+echo "   CONNECT revoked from PUBLIC on ${RESTORE_TARGET}, before any data was restored"
 # Owners and privileges are kept, matching the checkpoint. --exit-on-error so a
 # skipped object is a failure, not a quiet gap. Single transaction so a failed
 # restore leaves an empty database rather than half of one.
@@ -229,10 +271,20 @@ echo "   revision running at checkpoint time: ${M_REV}"
 echo "   previous tree revision: ${M_PREV_REV}"
 if [ -n "${REVISION_MIGRATIONS_FILE:-}" ] && [ -s "${REVISION_MIGRATIONS_FILE}" ]; then
   MISSING=0
+  RETIRED_SEEN=0
   while IFS= read -r name; do
     [ -n "$name" ] || continue
-    grep -qxF "$name" "${REVISION_MIGRATIONS_FILE}" || { echo "     applied but absent from the revision: ${name}"; MISSING=$((MISSING + 1)); }
+    grep -qxF "$name" "${REVISION_MIGRATIONS_FILE}" && continue
+    # Exact match against the preflight's nine, never a pattern.
+    if printf '%s\n' "${RETIRED_APPLIED[@]}" | grep -qxF "$name"; then
+      echo "     applied, set aside as retired (in no selectable commit): ${name}"
+      RETIRED_SEEN=$((RETIRED_SEEN + 1))
+      continue
+    fi
+    echo "     applied but absent from the revision: ${name}"
+    MISSING=$((MISSING + 1))
   done < "$R_MIG"
+  echo "   applied migrations set aside as retired: ${RETIRED_SEEN} of ${#RETIRED_APPLIED[@]} known"
   echo "   applied migrations absent from the nominated revision: ${MISSING}"
   if [ "$MISSING" -gt 0 ]; then
     echo "   VERDICT 6: the restored database is AHEAD of the nominated revision."

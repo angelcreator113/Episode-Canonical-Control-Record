@@ -255,3 +255,167 @@ describe('restore-local-db.sh: the refusal contract', () => {
     for (const line of utilityLines) expect(line).toContain('${CONN[@]}');
   });
 });
+
+// ---------------------------------------------------------------------------
+// Retired migration names, and verification-database isolation.
+//
+// Verdict 6 requires every applied migration to be a file of the nominated
+// revision. The dev ledger holds 419 entries, nine of which are in no
+// selectable commit, so a correct 410-name revision list would have been
+// reported as "AHEAD of the nominated revision" and refused. The preflight has
+// always set the same nine aside; the restore script now does too.
+//
+// Behavioural proof of verdict 6 over a full 419-entry ledger needs the
+// standalone synthetic-checkpoint harness, which is not reproduced here: in
+// this file the classification is STRUCTURAL, as verdicts 3 to 6 already are.
+// ---------------------------------------------------------------------------
+const PREFLIGHT = fs.readFileSync(path.join(ROOT, 'scripts/dev-db/preflight-dev-deploy.sh'), 'utf8');
+
+/** The exact names inside a RETIRED_APPLIED=( ... ) block. */
+function retiredNames(source) {
+  const open = source.indexOf('RETIRED_APPLIED=(');
+  if (open === -1) return null;
+  const close = source.indexOf('\n)', open);
+  return source
+    .slice(open, close)
+    .split('\n')
+    .slice(1)
+    .map((l) => l.trim().replace(/^"|",?$|"$/g, ''))
+    .filter((l) => l.length > 0);
+}
+
+describe('restore-local-db.sh: the nine retired names (EXECUTED comparison)', () => {
+  test('its list is exactly the preflight list, in the same order', () => {
+    const mine = retiredNames(SRC);
+    const theirs = retiredNames(PREFLIGHT);
+    expect(theirs).toHaveLength(9);
+    expect(mine).toEqual(theirs);
+  });
+
+  test('every name is a concrete .js filename, not a pattern', () => {
+    for (const n of retiredNames(SRC)) {
+      expect(n).toMatch(/^\d{14}-[a-z0-9-]+\.js$/);
+      expect(n).not.toMatch(/[*?[\]]/);
+    }
+  });
+
+  test('the list is code, not only a comment', () => {
+    expect(CODE).toContain('RETIRED_APPLIED=(');
+  });
+});
+
+describe('restore-local-db.sh: verdict 6 sets retired names aside (STRUCTURAL)', () => {
+  const v6 = CODE.slice(CODE.indexOf('REVISION_MIGRATIONS_FILE:-'));
+
+  test('it matches whole names exactly, with no pattern matching', () => {
+    expect(v6).toContain('grep -qxF "$name"');
+    expect(v6).toMatch(/printf '%s\\n' "\$\{RETIRED_APPLIED\[@\]\}" \| grep -qxF "\$name"/);
+  });
+
+  test('retired names are counted and reported apart from missing ones', () => {
+    expect(v6).toContain('RETIRED_SEEN=$((RETIRED_SEEN + 1))');
+    expect(v6).toContain('set aside as retired');
+    expect(v6).toContain('applied migrations absent from the nominated revision');
+  });
+
+  test('an applied name that is neither current nor retired is still a refusal', () => {
+    expect(v6).toContain('MISSING=$((MISSING + 1))');
+    expect(v6).toMatch(/if \[ "\$MISSING" -gt 0 \]; then/);
+    expect(v6).toContain('AHEAD of the nominated revision');
+    expect(v6.slice(v6.indexOf('AHEAD of the nominated revision'))).toContain('exit 1');
+  });
+
+  test('nothing is added to the nominated revision list', () => {
+    // A retired name must never be presented as a file of the revision.
+    expect(CODE).not.toMatch(/>>\s*"?\$\{?REVISION_MIGRATIONS_FILE/);
+  });
+
+  test('verdict 6 is still NOT ESTABLISHED without a nominated revision', () => {
+    expect(CODE).toContain('VERDICT 6: NOT ESTABLISHED');
+  });
+});
+
+describe('restore-local-db.sh: the verification database is isolated (STRUCTURAL)', () => {
+  test('CONNECT is revoked from PUBLIC', () => {
+    expect(CODE).toContain('REVOKE CONNECT ON DATABASE');
+    expect(CODE).toContain('FROM PUBLIC');
+  });
+
+  test('the revoke happens BEFORE any data is restored, and refuses if it cannot', () => {
+    const revoke = CODE.indexOf('REVOKE CONNECT ON DATABASE');
+    const restore = CODE.indexOf('--single-transaction');
+    expect(revoke).toBeGreaterThan(-1);
+    expect(restore).toBeGreaterThan(revoke);
+    expect(CODE).toContain('CONNECT could not be revoked from PUBLIC');
+  });
+
+  test('restored objects keep their own owners and privileges', () => {
+    // Database ownership is deliberately different; object ownership is not.
+    expect(CODE).not.toContain('--no-owner');
+    expect(CODE).not.toContain('--no-acl');
+  });
+});
+
+describe('restore-local-db.sh: an ordinary role may not own the copy (EXECUTED)', () => {
+  // A database's owner always keeps CONNECT, so revoking PUBLIC cannot shut out
+  // an owner. These cases reach the check by answering the script's reads with
+  // a stand-in psql; no server is contacted and nothing is created.
+  let n = 0;
+  function runAnswering(rolsuper, overrides = {}) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `rst-own-${process.pid}-${n++}-`));
+    const stub = path.join(dir, 'stub');
+    const pgbin = path.join(dir, 'pgbin');
+    fs.mkdirSync(stub); fs.mkdirSync(pgbin);
+    const runDir = path.join(dir, 'ckpt-run'); fs.mkdirSync(runDir);
+    const log = path.join(dir, 'calls');
+    // sudo -u <user> -H <cmd...> : drop the two options and run the command.
+    fs.writeFileSync(path.join(stub, 'sudo'),
+      '#!/bin/sh\nwhile [ "$1" = "-u" ] || [ "$1" = "-H" ]; do [ "$1" = "-u" ] && shift 2 || shift; done\nexec "$@"\n',
+      { mode: 0o755 });
+    fs.writeFileSync(path.join(pgbin, 'psql'),
+      `#!/bin/sh\nq="$*"\ncase "$q" in\n  *rolsuper*) echo '${rolsuper}' ;;\n  *current_setting*port*) echo 5599 ;;\n  *inet_server_addr*) echo unix ;;\n  *pg_database*) echo 0 ;;\n  *) : ;;\nesac\nexit 0\n`,
+      { mode: 0o755 });
+    for (const c of ['createdb', 'pg_restore']) {
+      fs.writeFileSync(path.join(pgbin, c), `#!/bin/sh\nprintf '${c} %s\\n' "$*" >> "${log}"\nexit 0\n`, { mode: 0o755 });
+    }
+    for (const c of ['df', 'sync', 'stat']) {
+      fs.writeFileSync(path.join(stub, c), `#!/bin/sh\nprintf '${c} %s\\n' "$*" >> "${log}"\nexit 0\n`, { mode: 0o755 });
+    }
+    const env = {
+      PATH: `${stub}:/usr/bin:/bin`, HOME: dir, PGBIN: pgbin, PG_MAJOR: '16',
+      CHECKPOINT_RUN_DIR: runDir, RESTORE_TARGET: 'devdb_recovery_verify',
+      LIVE_DATABASE: 'devdb', EXPECT_PORT: '5599', TARGET_OWNER: 'devowner',
+      EXPECT_HOST: '/var/run/postgresql',
+      AUTHORIZATION_REFERENCE: 'owner authorization, this session', MIN_FREE_MIB: '1024',
+      ...overrides,
+    };
+    const r = spawnSync('bash', [SCRIPT], { env, encoding: 'utf8', timeout: 30000 });
+    return {
+      status: r.status,
+      out: `${r.stdout || ''}${r.stderr || ''}`,
+      calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : [],
+    };
+  }
+
+  test('a non-superuser owner is refused, and nothing is created', () => {
+    const r = runAnswering('f');
+    expect(r.out).toContain('always keeps CONNECT');
+    expect(r.out).toContain('Nothing was');
+    expect(r.calls.filter((c) => c.startsWith('createdb'))).toEqual([]);
+    expect(r.calls.filter((c) => c.startsWith('pg_restore'))).toEqual([]);
+    expect(r.status).not.toBe(0);
+  });
+
+  test('an owner that does not exist as a role is refused', () => {
+    const r = runAnswering('');
+    expect(r.out).toContain('does not exist as a role');
+    expect(r.calls.filter((c) => c.startsWith('createdb'))).toEqual([]);
+  });
+
+  test('a superuser owner passes the check and stops later, on the checkpoint', () => {
+    const r = runAnswering('t');
+    expect(r.out).not.toContain('always keeps CONNECT');
+    expect(r.out).toMatch(/checkpoint is incomplete|manifest/i);
+    expect(r.calls.filter((c) => c.startsWith('pg_restore'))).toEqual([]);
+  });
+});
