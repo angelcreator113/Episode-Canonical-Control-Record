@@ -24,6 +24,57 @@ const path = require('path');
 const yaml = require('js-yaml');
 const { spawnSync } = require('child_process');
 
+const UID = process.getuid();
+const APP_UID = UID + 4242;         // the application user, distinct from the privileged one
+
+/**
+ * The stat double. It answers for paths the fixture lists and ONLY those: a
+ * path inside the fixture root that is not listed fails loudly, and a path
+ * outside it is answered by the real stat, so path, symlink, existence and
+ * containment conditions keep using the real filesystem. The predicate it
+ * feeds is untouched -- what is modelled is the filesystem, not the verdict.
+ */
+const STAT_DOUBLE = `
+      REAL=/usr/bin/stat; [ -x "$REAL" ] || REAL=/bin/stat
+      fmt=""
+      if [ "$1" = "-c" ]; then fmt="$2"; shift 2; fi
+      target="$1"
+      if [ -n "\${FS_META_MAP:-}" ] && [ -f "\${FS_META_MAP}" ]; then
+        line="$(awk -F'\\t' -v p="$target" '$1==p{print; exit}' "\${FS_META_MAP}")"
+        if [ -n "$line" ]; then
+          case "$fmt" in
+            '%u') printf '%s\\n' "$(printf '%s' "$line" | cut -f2)" ;;
+            '%G') printf '%s\\n' "$(printf '%s' "$line" | cut -f3)" ;;
+            '%a') printf '%s\\n' "$(printf '%s' "$line" | cut -f4)" ;;
+            *) echo "fs-meta fixture: unsupported format '$fmt' for $target" >&2; exit 64 ;;
+          esac
+          exit 0
+        fi
+        case "$target" in
+          "\${FS_META_ROOT}"|"\${FS_META_ROOT}"/*)
+            echo "fs-meta fixture: unexpected metadata request for $target" >&2; exit 64 ;;
+        esac
+      fi
+      exec "$REAL" \${fmt:+-c "$fmt"} "$target"`;
+
+/** Ownership and permissions for a store and every ancestor up to `/`. */
+const fsRows = (tmpDir, store, over = {}) => {
+  const rows = {
+    '/': [UID, 'root', '755'],
+    '/tmp': [UID, 'root', '755'],
+    [tmpDir]: [UID, 'root', '755'],
+    [store]: [UID, 'root', '700'],
+    [path.join(store, 'delivered')]: [UID, 'root', '600'],
+    ...over,
+  };
+  let cur = path.dirname(tmpDir);
+  while (cur !== '/' && cur !== path.dirname(cur)) {
+    if (!rows[cur]) rows[cur] = [UID, 'root', '755'];
+    cur = path.dirname(cur);
+  }
+  return Object.entries(rows).map(([k, v]) => [k, ...v].join('\t')).join('\n') + '\n';
+};
+
 const ROOT = path.resolve(__dirname, '../../..');
 const SELECT = path.join(ROOT, 'scripts/dev-db/select-deploy-commit.sh');
 const PREFLIGHT = path.join(ROOT, 'scripts/dev-db/preflight-dev-deploy.sh');
@@ -101,7 +152,11 @@ describe('select-deploy-commit.sh: which commit a run installs', () => {
       cwd: repo, encoding: 'utf8',
       env: { ...process.env, PATH: `${path.join(tmp, 'bin')}:${process.env.PATH}`, COMMIT: commit, HEAD_SHA: head, REF_NAME: ref, REPO: 'o/r', MAIN_REF: 'main', GITHUB_OUTPUT: outFile, ISOLATION_FLOOR_SHA: floor },
     });
-    const outputs = Object.fromEntries(fs.readFileSync(outFile, 'utf8').split('\n').filter(Boolean).map((l) => l.split('=')));
+    // GitHub splits an output line at the FIRST '=' only; required_checks
+    // carries further '=' characters in its value, and splitting on each one
+    // silently truncated it to "Tests".
+    const outputs = Object.fromEntries(fs.readFileSync(outFile, 'utf8').split('\n').filter(Boolean)
+      .map((l) => { const i = l.indexOf('='); return [l.slice(0, i), l.slice(i + 1)]; }));
     return { status: r.status, out: `${r.stdout}${r.stderr}`, outputs };
   };
   const ghCalls = () => (fs.existsSync(path.join(state, 'calls')) ? fs.readFileSync(path.join(state, 'calls'), 'utf8') : '');
@@ -664,6 +719,12 @@ describe('deploy-dev-box.sh: a refused preflight stops nothing', () => {
     const b = path.join(tmp, 'bin');
     const calls = path.join(tmp, 'calls');
     for (const tool of ['sudo', 'pm2', 'curl', 'ss']) bin(b, tool, `echo "${tool} $*" >> "${calls}"; exit 0`);
+    bin(b, 'stat', STAT_DOUBLE);
+    const boxStore = path.join(tmp, 'box-eligibility-store');
+    fs.mkdirSync(boxStore, { recursive: true, mode: 0o700 });
+    fs.chmodSync(boxStore, 0o700);
+    const boxMeta = path.join(tmp, 'box-fs-meta.tsv');
+    fs.writeFileSync(boxMeta, fsRows(tmp, boxStore));
     const pre = path.join(tmp, 'preflight.sh');
     if (preflightBody !== null) fs.writeFileSync(pre, `#!/usr/bin/env bash\n${preflightBody}\n`, { mode: 0o755 });
     const installer = path.join(tmp, 'installer.sh');
@@ -690,7 +751,14 @@ describe('deploy-dev-box.sh: a refused preflight stops nothing', () => {
       encoding: 'utf8',
       env: { ...process.env, PATH: `${b}:${process.env.PATH}`, REF, DIST_TARBALL: '/nonexistent', DIST_SHA256: 'x', MIGRATIONS_FILE: path.join(tmp, 'migrations.txt'), INSTALLER: installer, PREFLIGHT: pre, APP_USER: 'tester',
           ISOLATION_FLOOR_SHA: floor,
-          ...(evidence === null ? {} : { ELIGIBILITY_EVIDENCE: path.join(tmp, 'eligibility.txt') }),
+          ...(evidence === null ? {} : {
+            ELIGIBILITY_EVIDENCE: path.join(tmp, 'eligibility.txt'),
+            ELIGIBILITY_SHA256: crypto.createHash('sha256')
+              .update(fs.readFileSync(path.join(tmp, 'eligibility.txt'))).digest('hex'),
+            ELIGIBILITY_DIR: boxStore,
+            FS_META_MAP: boxMeta,
+            FS_META_ROOT: tmp,
+          }),
           ...(attemptId === null ? {} : { DEPLOY_ATTEMPT_ID: attemptId }) },
     });
     return { status: r.status, out: `${r.stdout}${r.stderr}`, calls: fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8') : '' };
@@ -823,7 +891,14 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     // Stand-ins. `sudo` runs the command itself rather than elevating, with
     // -lc rewritten to -c so a login profile cannot replace PATH and hide
     // these; `id` reports root; `pm2` reports an empty process list.
-    bin(binDir, 'id', 'echo 0');
+    // `id -u` reports root for the installer's own root check; `id -u <user>`
+    // reports the synthetic application uid, so the predicate's
+    // application-user comparison has something real to compare against.
+    bin(binDir, 'id', `
+      if [ "$1" = "-u" ] && [ -n "$2" ]; then echo ${APP_UID}; exit 0; fi
+      echo 0`);
+    // Filesystem metadata for the fixture paths, and only those.
+    bin(binDir, 'stat', STAT_DOUBLE);
     bin(binDir, 'pm2', 'echo "[]"');
     bin(binDir, 'node', 'echo v20.0.0');
     bin(binDir, 'npm', 'echo 10.0.0');
@@ -873,6 +948,33 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
 
   // A directory the harness owns, standing in for the owner-provisioned,
   // privileged-user-owned one. Created fresh per case so a test can break it.
+  // ── Synthetic filesystem metadata ────────────────────────────────────────
+  //
+  // The installer's ownership predicate walks every directory from the
+  // evidence store up to `/` and requires each to be owned by the privileged
+  // user running it and not group- or world-writable. That is satisfiable
+  // only by root on a real filesystem -- `/` is root-owned and `/tmp` is
+  // world-writable -- so an unprivileged test process can never reach the
+  // installer's evidence step. That is a property of the production contract,
+  // not a defect in it, and it is not relaxed here.
+  //
+  // Instead the `stat` command double answers for explicitly listed fixture
+  // paths and their necessary ancestors, and ONLY those: a path inside the
+  // fixture root that is not listed fails the request loudly, and a path
+  // outside it is answered by the real stat. Ownership and permissions are
+  // modelled separately, so a case can vary one without the other. The
+  // predicate itself, and its control flow, are untouched -- what is
+  // simulated is the filesystem it reads, not its verdict.
+  //
+  // This establishes that the predicate accepts and refuses the conditions it
+  // is meant to. It establishes NOTHING about any real deployment filesystem.
+  /** Write the metadata map for this fixture; `over` varies specific paths. */
+  const fsMeta = (over = {}) => {
+    const f = path.join(tmp, 'fs-meta.tsv');
+    fs.writeFileSync(f, fsRows(tmp, path.join(tmp, 'eligibility-store'), over));
+    return f;
+  };
+
   const evDir = () => {
     const d = path.join(tmp, 'eligibility-store');
     fs.mkdirSync(d, { recursive: true, mode: 0o700 });
@@ -881,7 +983,7 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
   };
   const recordPath = (name) => path.join(tmp, 'eligibility-store', name);
 
-  function runInstaller({ ref, floor, rounds = '10', step = '50', evidence, eligDir, evidencePath }) {
+  function runInstaller({ ref, floor, rounds = '10', step = '50', evidence, eligDir, evidencePath, meta, checkpointDir }) {
     const r = spawnSync('bash', [INSTALLER], {
       encoding: 'utf8',
       env: {
@@ -892,6 +994,7 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
         ELIGIBILITY_EVIDENCE: evidence === undefined ? evidenceFile({ ref, floor }) : evidence,
         ...(eligDir === null ? {} : { ELIGIBILITY_DIR: eligDir === undefined ? evDir() : eligDir }),
         ...(evidencePath === undefined ? {} : { ELIGIBILITY_EVIDENCE: evidencePath }),
+        ...(meta === null ? {} : { FS_META_MAP: meta === undefined ? fsMeta() : meta, FS_META_ROOT: tmp }),
         REPO_URL: up,
         HOME_DIR: home,
         APP_USER: 'tester',
@@ -903,6 +1006,7 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
         FLOOR_DEEPEN_STEP: step,
         DEPLOY_ATTEMPT_ID: 'attempt-1',
         EXECUTION_ID: 'exec-1',
+        ...(checkpointDir === undefined ? {} : { CHECKPOINT_DIR: checkpointDir }),
       },
     });
     return { status: r.status, out: `${r.stdout}${r.stderr}` };
@@ -1182,10 +1286,25 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
 
     test('a group- or world-writable input refuses', () => {
       const f = evidenceFile({ ref: f3, floor: f1 });
-      fs.chmodSync(f, 0o666);
-      const r = runInstaller({ ref: f3, floor: f1 });
+      const r = runInstaller({ ref: f3, floor: f1, meta: fsMeta({ [f]: [UID, 'root', '666'] }) });
       expect(r.status).not.toBe(0);
-      expect(r.out).toContain('group- or world-writable');
+      expect(r.out).toContain('is group- or world-writable (mode 666)');
+    });
+
+    test('an input owned by the application user refuses', () => {
+      const f = evidenceFile({ ref: f3, floor: f1 });
+      const r = runInstaller({ ref: f3, floor: f1, meta: fsMeta({ [f]: [APP_UID, 'root', '600'] }) });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('is not owned by the privileged installer user');
+    });
+
+    test('valid evidence in the protected location is accepted', () => {
+      // The positive counterpart: correct location, ownership and mode, so
+      // the installer reads it and reports what it found.
+      const r = runInstaller({ ref: f3, floor: f1 });
+      expect(r.out).toContain('read from the protected directory, owned by the privileged user, not group- or world-writable, not a symlink');
+      expect(r.out).toContain('validate.yml run 4242 (push on main)');
+      expect(r.out).toContain('Tests=success,Route Validation=success,Cost Exposure Audit=success');
     });
 
     test('a matching attempt id does not make application-supplied evidence an approval', () => {
@@ -1223,50 +1342,98 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     });
   });
 
-  // §H — the evidence record's location must be beyond the app runtime.
+  // §C — the ownership predicate, exercised against modelled metadata.
   describe('the eligibility record location is validated before it is used', () => {
-    test('an application-writable location refuses', () => {
-      const before = liveTrees();
-      // home itself: the application user owns it.
-      const r = runInstaller({ ref: f3, floor: f1, eligDir: home });
+    test('valid privileged ownership and safe parent permissions is accepted', () => {
+      // The one positive case: the whole ancestor chain is owned by the
+      // privileged user and none of it is group- or world-writable, so the
+      // installer gets past the location check to the evidence step.
+      const r = runInstaller({ ref: f3, floor: f1 });
+      expect(r.out).toContain('eligibility record location:');
+      expect(r.out).toContain('root-owned at every level, not group- or world-writable, no symlink on the path');
+      expect(r.out).not.toContain('ELIGIBILITY REFUSED');
+    });
+
+    test('incorrect leaf ownership refuses', () => {
+      const store = path.join(tmp, 'eligibility-store');
+      const r = runInstaller({ ref: f3, floor: f1, meta: fsMeta({ [store]: [UID + 1, 'root', '700'] }) });
       expect(r.status).not.toBe(0);
+      expect(r.out).toContain('is not owned by the privileged installer user');
+      expect(r.out).toContain(store);
+    });
+
+    test('incorrect parent ownership refuses', () => {
+      // The leaf is correct; an ancestor is not. The walk must still refuse.
+      const r = runInstaller({ ref: f3, floor: f1, meta: fsMeta({ [tmp]: [UID + 1, 'root', '755'] }) });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('is not owned by the privileged installer user');
+      expect(r.out).toContain(tmp);
+    });
+
+    test('a group-writable parent refuses', () => {
+      const r = runInstaller({ ref: f3, floor: f1, meta: fsMeta({ [tmp]: [UID, 'root', '775'] }) });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('is group- or world-writable (mode 775)');
+    });
+
+    test('a world-writable parent refuses', () => {
+      const r = runInstaller({ ref: f3, floor: f1, meta: fsMeta({ [tmp]: [UID, 'root', '777'] }) });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('is group- or world-writable (mode 777)');
+    });
+
+    test('an evidence directory owned by the application user refuses', () => {
+      const store = path.join(tmp, 'eligibility-store');
+      const r = runInstaller({ ref: f3, floor: f1, meta: fsMeta({ [store]: [APP_UID, 'root', '700'] }) });
+      expect(r.status).not.toBe(0);
+      // Refused on ownership: the application user is not the privileged one.
       expect(r.out).toContain('ELIGIBILITY REFUSED');
-      expect(r.out).toContain(`is inside ${home}`);
-      expect(snapshot(home)).toEqual(before);
+      expect(r.out).toContain(store);
     });
 
-    test('a group- or world-writable location refuses', () => {
-      const d = path.join(tmp, 'loose-store');
-      fs.mkdirSync(d, { recursive: true });
-      fs.chmodSync(d, 0o777);
-      const r = runInstaller({ ref: f3, floor: f1, eligDir: d });
+    test('a directory group-owned by the application user refuses', () => {
+      const store = path.join(tmp, 'eligibility-store');
+      const r = runInstaller({ ref: f3, floor: f1, meta: fsMeta({ [store]: [UID, 'tester', '700'] }) });
       expect(r.status).not.toBe(0);
-      expect(r.out).toContain('group- or world-writable');
+      expect(r.out).toContain('is group-owned by the application user');
     });
 
+    // Path, symlink and existence conditions use the REAL filesystem: the
+    // predicate reads them with bash's own test operators, not with stat.
     test('a symlinked location refuses rather than being resolved', () => {
       const real = path.join(tmp, 'real-store');
       fs.mkdirSync(real, { recursive: true, mode: 0o700 });
       const link = path.join(tmp, 'linked-store');
-      fs.symlinkSync(real, link);
-      const r = runInstaller({ ref: f3, floor: f1, eligDir: link });
+      if (!fs.existsSync(link)) fs.symlinkSync(real, link);
+      const r = runInstaller({ ref: f3, floor: f1, eligDir: link, meta: fsMeta({ [real]: [UID, 'root', '700'], [link]: [UID, 'root', '700'] }) });
       expect(r.status).not.toBe(0);
       expect(r.out).toContain('is a symlink');
     });
 
     test('a record that is itself a symlink refuses', () => {
       const d = evDir();
-      fs.symlinkSync(path.join(tmp, 'elsewhere'), path.join(d, 'staged'));
-      const r = runInstaller({ ref: f3, floor: f1, eligDir: d });
+      const rec = path.join(d, 'staged');
+      fs.rmSync(rec, { force: true });
+      fs.symlinkSync(path.join(tmp, 'elsewhere'), rec);
+      const r = runInstaller({ ref: f3, floor: f1 });
       expect(r.status).not.toBe(0);
       expect(r.out).toContain('is a symlink');
-      fs.unlinkSync(path.join(d, 'staged'));
+      fs.rmSync(rec, { force: true });
     });
 
     test('a location that does not exist refuses: the owner provisions it', () => {
-      const r = runInstaller({ ref: f3, floor: f1, eligDir: path.join(tmp, 'absent-store') });
+      const absent = path.join(tmp, 'absent-store');
+      const r = runInstaller({ ref: f3, floor: f1, eligDir: absent, meta: fsMeta({ [absent]: [UID, 'root', '700'] }) });
       expect(r.status).not.toBe(0);
       expect(r.out).toContain('is not an existing directory');
+    });
+
+    test('an application-writable location refuses', () => {
+      const before = liveTrees();
+      const r = runInstaller({ ref: f3, floor: f1, eligDir: home });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain(`is inside ${home}`);
+      expect(snapshot(home)).toEqual(before);
     });
 
     test('no location at all refuses before anything is staged', () => {
@@ -1282,6 +1449,18 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
         .toContain('is not an absolute path');
       expect(runInstaller({ ref: f3, floor: f1, eligDir: `${tmp}/eligibility-store/../eligibility-store` }).out)
         .toContain('is not a normalized path');
+    });
+
+    test('the fixture refuses to answer for an unlisted path inside its root', () => {
+      // The double is not a blanket approval: a metadata request the fixture
+      // did not model fails loudly rather than being invented.
+      const store = path.join(tmp, 'eligibility-store');
+      const partial = path.join(tmp, 'partial-meta.tsv');
+      fs.writeFileSync(partial, `/\t${UID}\troot\t755\n`);
+      const r = runInstaller({ ref: f3, floor: f1, meta: partial });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('fs-meta fixture: unexpected metadata request for');
+      expect(r.out).toContain(store);
     });
   });
 
@@ -1301,6 +1480,39 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     expect(sel).toContain('VALIDATE_WORKFLOW=".github/workflows/validate.yml"');
     expect(sel).toContain('VALIDATE_EVENT="push"');
     expect(sel).toContain('VALIDATE_BRANCH="main"');
+  });
+
+  describe('staging cleanup, behaviourally', () => {
+    test('the intended staging target IS removed when every safety condition holds', () => {
+      // A refusal after the clone: the staged tree exists, and cleanup must
+      // actually remove it. This is the positive case -- the function is not
+      // merely safe, it works.
+      const staged = path.join(home, 'episode-metadata.next');
+      const r = runInstaller({ ref: f3, floor: f1, evidence: evidenceFile({ ref: f3, floor: f1, fields: { required_checks: 'Lint=success' } }) });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('EVIDENCE REFUSED');
+      expect(r.out).not.toContain('cleanup skipped');
+      expect(fs.existsSync(staged)).toBe(false);
+    });
+
+    test('an unsafe target is NOT removed: a protected path inside the staging tree', () => {
+      // A checkpoint directory configured inside the staging location makes
+      // the target unsafe, so the staged tree is left where it is rather
+      // than taking the checkpoints with it.
+      const staged = path.join(home, 'episode-metadata.next');
+      const r = runInstaller({
+        ref: f3,
+        floor: f1,
+        checkpointDir: path.join(staged, 'checkpoints'),
+        evidence: evidenceFile({ ref: f3, floor: f1, fields: { required_checks: 'Lint=success' } }),
+      });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('EVIDENCE REFUSED');
+      expect(r.out).toContain('cleanup skipped');
+      expect(r.out).toContain('is inside');
+      expect(fs.existsSync(staged)).toBe(true);
+      fs.rmSync(staged, { recursive: true, force: true });
+    });
   });
 
   test('the intended staging target is eligible for cleanup', () => {
@@ -1455,18 +1667,31 @@ describe('deploy-dev.yml: same target, same credentials, one place that reads th
     expect(wf.jobs.select.steps.find((s) => s.id === 'select').run).toContain('exit "${PIPESTATUS[0]}"');
   });
 
-  test('the application is the selected commit; the on-box scripts are always this workflow\'s own commit', () => {
-    const [app, tooling] = wf.jobs.build.steps.filter((s) => String(s.uses || '').startsWith('actions/checkout'));
-    expect(app.with.ref).toBe('${{ needs.select.outputs.sha }}');
-    expect(tooling.with).toMatchObject({ ref: '${{ github.sha }}', path: 'tooling' });
-    const pack = wf.jobs.build.steps.find((s) => s.id === 'pack').run;
-    // Six files are delivered now, not five: checkpoint-local-db.sh joined the
-    // three on-box scripts when the pre-migration recovery stage was added. It
-    // is staged from the tooling checkout (pinned to the workflow's own commit,
-    // not the revision being deployed) and its digest is computed with the rest.
-    expect(pack).toContain('cp tooling/scripts/dev-db/install-dev-app.sh tooling/scripts/dev-db/deploy-dev-box.sh tooling/scripts/dev-db/preflight-dev-deploy.sh tooling/scripts/dev-db/checkpoint-local-db.sh out/');
-    expect(pack).toContain('( cd src/migrations && ls -1 *.js | LC_ALL=C sort ) > out/migrations.txt');
-    expect(pack).toContain('sha256sum dist.tar.gz install-dev-app.sh deploy-dev-box.sh preflight-dev-deploy.sh checkpoint-local-db.sh migrations.txt');
+  test('the application is the selected commit; trusted control code is the dispatched commit, in the deploy job', () => {
+    // The tooling checkout moved out of the build job: that job runs the
+    // selected revision's own npm scripts, so nothing it writes is trusted.
+    const buildCheckouts = wf.jobs.build.steps.filter((s) => String(s.uses || '').startsWith('actions/checkout'));
+    expect(buildCheckouts).toHaveLength(1);
+    expect(buildCheckouts[0].with.ref).toBe('${{ needs.select.outputs.sha }}');
+    expect(JSON.stringify(wf.jobs.build)).not.toContain('tooling');
+
+    // The deploy job takes trusted control code from the dispatched commit,
+    // and the selected revision only for its migration filenames.
+    const deployCheckouts = wf.jobs.deploy.steps.filter((s) => String(s.uses || '').startsWith('actions/checkout'));
+    expect(deployCheckouts.find((c) => c.with.path === 'tooling').with)
+      .toMatchObject({ ref: '${{ github.sha }}', 'sparse-checkout': 'scripts/dev-db' });
+    expect(deployCheckouts.find((c) => c.with.path === 'app').with)
+      .toMatchObject({ ref: '${{ needs.select.outputs.sha }}', 'sparse-checkout': 'src/migrations' });
+
+    const asm = wf.jobs.deploy.steps.find((s) => s.id === 'assemble').run;
+    // Six files are delivered plus the evidence: checkpoint-local-db.sh joined
+    // the three on-box scripts when the pre-migration recovery stage was
+    // added. All are staged from the tooling checkout, and every digest the
+    // box checks is computed here, in the deploy job.
+    expect(asm).toContain('cp tooling/scripts/dev-db/install-dev-app.sh tooling/scripts/dev-db/deploy-dev-box.sh tooling/scripts/dev-db/preflight-dev-deploy.sh tooling/scripts/dev-db/checkpoint-local-db.sh out/');
+    expect(asm).toContain('( cd app/src/migrations && ls -1 *.js | LC_ALL=C sort ) > out/migrations.txt');
+    expect(asm).toContain('sha256sum dist.tar.gz install-dev-app.sh deploy-dev-box.sh preflight-dev-deploy.sh checkpoint-local-db.sh migrations.txt eligibility.txt');
+
     // restore-local-db.sh stays off the box: it is the owner's to run. The
     // workflow says so in a comment, so the name does appear in the file --
     // what must not appear is a COMMAND that stages, fetches, installs or runs
@@ -1476,23 +1701,23 @@ describe('deploy-dev.yml: same target, same credentials, one place that reads th
     const everyRun = Object.values(wf.jobs)
       .flatMap((j) => j.steps || [])
       .map((st) => commands(st.run)).join('\n');
-    expect(commands(pack)).not.toContain('restore-local-db.sh');
+    expect(commands(asm)).not.toContain('restore-local-db.sh');
     expect(everyRun).not.toContain('restore-local-db.sh');
-    // And the comment that promises it is still there, so the promise is pinned.
-    expect(pack).toContain('restore-local-db.sh is NOT copied');
+    expect(asm).toContain('restore-local-db.sh is NOT copied');
     expect(wf.jobs.test.steps[0].with.ref).toBe('${{ needs.select.outputs.sha }}');
-    // github.sha is left in two places only: what was dispatched, and the tooling.
+    // github.sha is left in two places only: what was dispatched, and the
+    // tooling checkout -- now in the deploy job rather than the build job.
     expect(text.match(/github\.sha/g)).toHaveLength(2);
   });
 
-  test('the box verifies all six files, then runs the box script with the preflight, the checkpoint script and the migration list', () => {
+  test('the box verifies all seven delivered files, then runs the box script with the preflight, the checkpoint script, the migration list and the evidence', () => {
     const deploy = wf.jobs.deploy.steps.find((s) => s.name === 'Deploy via SSM RunCommand');
     expect(deploy.env.SHA).toBe('${{ needs.select.outputs.sha }}');
     expect(deploy.run).toContain('[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]');
 
-    // Every one of the six is fetched to the box.
+    // Every one of the seven is fetched to the box.
     for (const f of ['dist.tar.gz', 'install-dev-app.sh', 'deploy-dev-box.sh',
-      'preflight-dev-deploy.sh', 'checkpoint-local-db.sh', 'migrations.txt']) {
+      'preflight-dev-deploy.sh', 'checkpoint-local-db.sh', 'migrations.txt', 'eligibility.txt']) {
       expect(deploy.run).toContain(`-o '$D/${f}'`);
     }
 
@@ -1501,6 +1726,7 @@ describe('deploy-dev.yml: same target, same credentials, one place that reads th
     const verify = "'$DIST_SHA' '$D/dist.tar.gz' '$INST_SHA' '$D/install-dev-app.sh'"
       + " '$DEP_SHA' '$D/deploy-dev-box.sh' '$PRE_SHA' '$D/preflight-dev-deploy.sh'"
       + " '$CKPT_SHA' '$D/checkpoint-local-db.sh' '$MIG_SHA' '$D/migrations.txt'"
+      + " '$ELIG_SHA' '$D/eligibility.txt'"
       + ' | sha256sum -c -';
     expect(deploy.run).toContain(verify);
 

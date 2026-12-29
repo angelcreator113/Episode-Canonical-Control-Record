@@ -166,8 +166,14 @@ describe('install-dev-app.sh: a failed migration activates nothing', () => {
   const recoveryHelpers = installer.slice(helpersFrom, helpersTo);
 
   /** The installer's own text from the migration step to its end, run on scratch directories. */
-  function runInstallerTail({ pending, migrate }) {
+  function runInstallerTail({ pending, migrate, stagedRecord = 'staged-record\n', currentRecord = 'previous-live-record\n' }) {
     const home = path.join(tmp, 'home');
+    // A privileged-side store, outside the application tree.
+    const evStore = path.join(tmp, 'eligibility-store');
+    fs.rmSync(evStore, { recursive: true, force: true });
+    fs.mkdirSync(evStore, { recursive: true, mode: 0o700 });
+    if (stagedRecord !== null) fs.writeFileSync(path.join(evStore, 'staged'), stagedRecord, { mode: 0o600 });
+    if (currentRecord !== null) fs.writeFileSync(path.join(evStore, 'current'), currentRecord, { mode: 0o600 });
     const stage = makeTree(path.join(home, 'episode-metadata.next'), { pending, migrate });
     for (const [name, marker] of [['episode-metadata', 'LIVE'], ['episode-metadata.prev', 'ROLLBACK']]) {
       fs.mkdirSync(path.join(home, name), { recursive: true });
@@ -178,6 +184,11 @@ describe('install-dev-app.sh: a failed migration activates nothing', () => {
       'set -euo pipefail',
       `APP_USER=tester; HOME_DIR='${home}'; APP_DIR="$HOME_DIR/episode-metadata"; STAGE="$HOME_DIR/episode-metadata.next"; PREV="$HOME_DIR/episode-metadata.prev"`,
       `DEV_ENV="$STAGE/dev.env"; REF=${'a'.repeat(40)}`,
+      // The eligibility record store the swap rotates. A real directory with
+      // a real staged record, so the rotation is exercised rather than
+      // stubbed: the installer refuses outright if EV_DIR is unset, which is
+      // what it should do, and is why these fixtures needed updating.
+      `EV_DIR='${evStore}'; ELIGIBILITY_DIR="$EV_DIR"`,
       'step() { echo "== $*"; }',
       'as_app() { bash -c "$1"; }',
       'free() { echo "n/a"; }',
@@ -189,6 +200,7 @@ describe('install-dev-app.sh: a failed migration activates nothing', () => {
     return {
       status: r.status, out: r.stdout, err: r.stderr,
       live: marker('episode-metadata'), prev: marker('episode-metadata.prev'),
+      record: (name) => (fs.existsSync(path.join(evStore, name)) ? fs.readFileSync(path.join(evStore, name), 'utf8') : null),
       liveIsStage: fs.existsSync(path.join(home, 'episode-metadata', 'scripts/dev-db/migrate-local-db.sh')),
       stageKept: fs.existsSync(stage),
     };
@@ -216,6 +228,20 @@ describe('install-dev-app.sh: a failed migration activates nothing', () => {
     expect(r.out).toContain('== MIGRATION FAILED: aaaaaaaaaaaa is NOT installed.');
     expect(r.err).toContain('MIGRATION FAILED: aaaaaaaaaaaa is not installed; the live tree was not changed');
     expect(r.out).not.toContain('== swap trees');
+    // The record does not move either: what describes the live tree still does.
+    expect(r.record('current')).toBe('previous-live-record\n');
+    expect(r.record('staged')).toBe('staged-record\n');
+    expect(r.record('previous')).toBeNull();
+  });
+
+  test('the swap refuses outright when no record store is configured', () => {
+    // The strengthened installer will not swap trees without somewhere to put
+    // the eligibility record. This is the prerequisite these fixtures had to
+    // satisfy, asserted rather than assumed.
+    const text = fs.readFileSync(INSTALLER, 'utf8');
+    expect(text).toContain('ELIGIBILITY_DIR="${ELIGIBILITY_DIR:?');
+    expect(steps).toContain('mv -f "${EV_DIR}/current" "${EV_DIR}/previous"');
+    expect(steps).toContain('mv -f "${EV_DIR}/staged" "${EV_DIR}/current"');
   });
 
   test('migrations left pending: exit 1, nothing swapped', () => {
@@ -242,12 +268,19 @@ describe('install-dev-app.sh: a failed migration activates nothing', () => {
     expect(r.liveIsStage).toBe(true);
     expect(r.prev).toBe('LIVE');
     expect(r.stageKept).toBe(false);
+    expect(r.record('current')).toBe('staged-record\n');
+    expect(r.record('previous')).toBe('previous-live-record\n');
   });
 
   test('nothing pending: exit 0 and the swap happens', () => {
     const r = runInstallerTail({ pending: 0, migrate: 'ok' });
     expect(r.status).toBe(0);
     expect(r.liveIsStage).toBe(true);
+    // The record follows its tree: the staged record becomes current, and the
+    // record that described the outgoing live tree becomes previous.
+    expect(r.record('current')).toBe('staged-record\n');
+    expect(r.record('previous')).toBe('previous-live-record\n');
+    expect(r.record('staged')).toBeNull();
   });
 
   test('a commit without migrate-local-db.sh is not installed', () => {

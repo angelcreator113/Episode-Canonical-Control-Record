@@ -32,6 +32,58 @@ const ROOT = path.resolve(__dirname, '../../..');
 const INSTALLER = path.join(ROOT, 'scripts/dev-db/install-dev-app.sh');
 const DEPLOY_BOX = path.join(ROOT, 'scripts/dev-db/deploy-dev-box.sh');
 const SRC = fs.readFileSync(INSTALLER, 'utf8');
+const UID = process.getuid();
+
+/**
+ * The stat double, and the ownership rows it answers from. Duplicated in each
+ * deployment harness rather than shared through a fourth file, which is out of
+ * the authorized scope. It answers for listed paths and ONLY those: a path
+ * inside the fixture root that is not listed fails loudly, and a path outside
+ * it goes to the real stat, so symlink, existence and containment conditions
+ * keep using the real filesystem. The predicate under test is untouched --
+ * what is modelled is the filesystem it reads, never its verdict. This
+ * establishes nothing about a real deployment filesystem.
+ */
+const STAT_DOUBLE = `
+      REAL=/usr/bin/stat; [ -x "$REAL" ] || REAL=/bin/stat
+      fmt=""
+      if [ "$1" = "-c" ]; then fmt="$2"; shift 2; fi
+      target="$1"
+      if [ -n "\${FS_META_MAP:-}" ] && [ -f "\${FS_META_MAP}" ]; then
+        line="$(awk -F'\\t' -v p="$target" '$1==p{print; exit}' "\${FS_META_MAP}")"
+        if [ -n "$line" ]; then
+          case "$fmt" in
+            '%u') printf '%s\\n' "$(printf '%s' "$line" | cut -f2)" ;;
+            '%G') printf '%s\\n' "$(printf '%s' "$line" | cut -f3)" ;;
+            '%a') printf '%s\\n' "$(printf '%s' "$line" | cut -f4)" ;;
+            *) echo "fs-meta fixture: unsupported format '$fmt' for $target" >&2; exit 64 ;;
+          esac
+          exit 0
+        fi
+        case "$target" in
+          "\${FS_META_ROOT}"|"\${FS_META_ROOT}"/*)
+            echo "fs-meta fixture: unexpected metadata request for $target" >&2; exit 64 ;;
+        esac
+      fi
+      exec "$REAL" \${fmt:+-c "$fmt"} "$target"`;
+
+/** Ownership and permissions for a store and every ancestor up to `/`. */
+const fsRows = (rootDir, store, over = {}) => {
+  const rows = {
+    '/': [UID, 'root', '755'],
+    '/tmp': [UID, 'root', '755'],
+    [rootDir]: [UID, 'root', '755'],
+    [store]: [UID, 'root', '700'],
+    ...over,
+  };
+  let cur = path.dirname(rootDir);
+  while (cur !== '/' && cur !== path.dirname(cur)) {
+    if (!rows[cur]) rows[cur] = [UID, 'root', '755'];
+    cur = path.dirname(cur);
+  }
+  return Object.entries(rows).map(([k, v]) => [k, ...v].join('\t')).join('\n') + '\n';
+};
+
 const BOX = fs.readFileSync(DEPLOY_BOX, 'utf8');
 
 const REF = 'aaaaaaaabbbbbbbbccccccccddddddddeeeeeeee';
@@ -266,14 +318,29 @@ describe('automatic rollback: the previous application tree must be eligible', (
     const extra = f.extra || ''; delete f.extra;
     return Object.entries(f).map(([k, v]) => `${k}=${v}`).join('\n') + '\n' + (complete ? 'record_complete=1\n' : '') + extra;
   };
-  // The record now lives in the privileged store, not beside the tree.
-  const store = path.join(tmp, 'eligibility-store');
+  // The record lives in the privileged store, not beside the tree. The store
+  // is derived from the per-case fixture root, which exists only once
+  // beforeEach has run -- reading it at module scope is what broke the suite.
+  const storeDir = () => path.join(dir, 'eligibility-store');
+  const metaMap = (over = {}) => {
+    const f = path.join(dir, 'fs-meta.tsv');
+    fs.writeFileSync(f, fsRows(dir, storeDir(), over));
+    return f;
+  };
   const writeEvidence = (body) => {
+    const store = storeDir();
     fs.mkdirSync(store, { recursive: true, mode: 0o700 });
     fs.chmodSync(store, 0o700);
     const f = path.join(store, 'previous');
-    if (fs.existsSync(f) || fs.lstatSync(f, { throwIfNoEntry: false })) fs.rmSync(f, { force: true });
+    if (fs.lstatSync(f, { throwIfNoEntry: false })) fs.rmSync(f, { force: true });
     if (body !== null) fs.writeFileSync(f, body);
+  };
+  /** The stat double, for the ownership walk the predicate really performs. */
+  const metaBin = () => {
+    const b = path.join(dir, 'bin');
+    fs.mkdirSync(b, { recursive: true });
+    fs.writeFileSync(path.join(b, 'stat'), `#!/usr/bin/env bash\n${STAT_DOUBLE}\n`, { mode: 0o755 });
+    return b;
   };
 
   /**
@@ -281,9 +348,9 @@ describe('automatic rollback: the previous application tree must be eligible', (
    * body; the default is a valid NOT_BEGUN for this revision, attempt and
    * execution, so each case isolates the previous-tree conditions.
    */
-  function safe({ evidenceBody = evidence(), stateBody, floorCfg, removeTree = false, dirty = false, eligDir, storeMode } = {}) {
-    writeEvidence(evidenceBody);
-    if (storeMode !== undefined) fs.chmodSync(store, storeMode);
+  function safe({ evidenceBody = evidence(), stateBody, floorCfg, removeTree = false, dirty = false, eligDir, meta } = {}) {
+    if (evidenceBody !== null) writeEvidence(evidenceBody);
+    const store = storeDir();
     if (dirty) fs.writeFileSync(path.join(prev, 'a'), 'edited after install');
     if (removeTree) fs.rmSync(prev, { recursive: true, force: true });
     const stateFile = path.join(dir, 'migration-state.txt');
@@ -297,6 +364,9 @@ PREV='${prev}'
 ISOLATION_FLOOR_SHA='${floorCfg === undefined ? floor : floorCfg}'
 REQUIRED_CHECKS=("Tests" "Route Validation" "Cost Exposure Audit")
 ELIGIBILITY_DIR='${eligDir === undefined ? store : eligDir}'
+export PATH='${metaBin()}':"$PATH"
+export FS_META_MAP='${meta === undefined ? metaMap() : meta}'
+export FS_META_ROOT='${dir}'
 record_dir_is_protected() { dir_is_protected "previous tree"; }
 PREV_RECORD="$ELIGIBILITY_DIR/previous"
 EXPECT_WORKFLOW='.github/workflows/validate.yml'
@@ -497,41 +567,77 @@ if previous_tree_is_safe; then echo RESTART_ALLOWED; else echo RESTART_REFUSED; 
 
   // §H — the record is only read from a location the app runtime cannot reach.
   describe('the record location is validated before the record is believed', () => {
-    test('a group- or world-writable store refuses', () => {
-      const r = safe({ storeMode: 0o777 });
+    test('valid privileged ownership and safe parent permissions is accepted this far', () => {
+      // The location check passes, so refusal comes from the runtime-integrity
+      // conjunct rather than from the directory -- which is what the next
+      // describe establishes. Here it proves the walk can succeed at all.
+      const r = safe();
+      expect(r.out).not.toContain('is not owned by the privileged user reading it');
+      expect(r.out).not.toContain('group- or world-writable');
+      expect(r.out).toContain('tracked files unmodified');
+    });
+
+    test('incorrect leaf ownership refuses', () => {
+      const r = safe({ meta: metaMap({ [storeDir()]: [UID + 1, 'root', '700'] }) });
+      expect(r.out).toContain('is not owned by the privileged user reading it');
+      expect(r.out).toContain('RESTART_REFUSED');
+    });
+
+    test('incorrect parent ownership refuses', () => {
+      const r = safe({ meta: metaMap({ [dir]: [UID + 1, 'root', '755'] }) });
+      expect(r.out).toContain('is not owned by the privileged user reading it');
+      expect(r.out).toContain('RESTART_REFUSED');
+    });
+
+    test('a group-writable parent refuses', () => {
+      const r = safe({ meta: metaMap({ [dir]: [UID, 'root', '775'] }) });
+      expect(r.out).toContain('group- or world-writable');
+      expect(r.out).toContain('RESTART_REFUSED');
+    });
+
+    test('a world-writable parent refuses', () => {
+      const r = safe({ meta: metaMap({ [dir]: [UID, 'root', '777'] }) });
       expect(r.out).toContain('group- or world-writable');
       expect(r.out).toContain('RESTART_REFUSED');
     });
 
     test('a store that does not exist refuses', () => {
-      const r = safe({ eligDir: path.join(tmp, 'absent-store') });
+      const absent = path.join(dir, 'absent-store');
+      const r = safe({ eligDir: absent, meta: metaMap({ [absent]: [UID, 'root', '700'] }) });
       expect(r.out).toContain('the record directory does not exist');
       expect(r.out).toContain('RESTART_REFUSED');
     });
 
     test('a symlinked store refuses rather than being resolved', () => {
-      const real = path.join(tmp, 'real-prev-store');
+      const real = path.join(dir, 'real-prev-store');
       fs.mkdirSync(real, { recursive: true, mode: 0o700 });
-      const link = path.join(tmp, 'linked-prev-store');
-      if (!fs.existsSync(link)) fs.symlinkSync(real, link);
-      const r = safe({ eligDir: link });
+      const link = path.join(dir, 'linked-prev-store');
+      fs.symlinkSync(real, link);
+      const r = safe({ eligDir: link, meta: metaMap({ [real]: [UID, 'root', '700'], [link]: [UID, 'root', '700'] }) });
       expect(r.out).toContain('is a symlink');
       expect(r.out).toContain('RESTART_REFUSED');
     });
 
     test('a record that is itself a symlink refuses', () => {
       writeEvidence(null);
-      const target = path.join(tmp, 'forged-record');
+      const target = path.join(dir, 'forged-record');
       fs.writeFileSync(target, evidence());
-      fs.symlinkSync(target, path.join(store, 'previous'));
-      const r = safe({ evidenceBody: undefined, eligDir: store });
+      fs.symlinkSync(target, path.join(storeDir(), 'previous'));
+      const r = safe({ evidenceBody: null });
       expect(r.out).toContain('RESTART_REFUSED');
-      fs.rmSync(path.join(store, 'previous'), { force: true });
     });
 
     test('the location is checked before the record is read', () => {
       expect(BOX.indexOf('record_dir_is_protected || return 1'))
         .toBeLessThan(BOX.indexOf('[ -r "$PREV_RECORD" ]'));
+    });
+
+    test('the fixture refuses to answer for an unlisted path inside its root', () => {
+      const partial = path.join(dir, 'partial-meta.tsv');
+      fs.writeFileSync(partial, `/\t${UID}\troot\t755\n`);
+      const r = safe({ meta: partial });
+      expect(r.out).toContain('fs-meta fixture: unexpected metadata request for');
+      expect(r.out).toContain('RESTART_REFUSED');
     });
   });
 
