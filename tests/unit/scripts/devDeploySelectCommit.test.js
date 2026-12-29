@@ -25,7 +25,9 @@ const yaml = require('js-yaml');
 const { spawnSync } = require('child_process');
 
 const UID = process.getuid();
+const GID = process.getgid();       // the privileged group, as getegid() reports it
 const APP_UID = UID + 4242;         // the application user, distinct from the privileged one
+const APP_GID = GID + 4242;         // and its group, likewise distinct
 
 /**
  * The stat double. It answers for paths the fixture lists and ONLY those: a
@@ -46,6 +48,7 @@ const STAT_DOUBLE = `
             '%u') printf '%s\\n' "$(printf '%s' "$line" | cut -f2)" ;;
             '%G') printf '%s\\n' "$(printf '%s' "$line" | cut -f3)" ;;
             '%a') printf '%s\\n' "$(printf '%s' "$line" | cut -f4)" ;;
+            '%g') printf '%s\\n' "$(printf '%s' "$line" | cut -f5)" ;;
             *) echo "fs-meta fixture: unsupported format '$fmt' for $target" >&2; exit 64 ;;
           esac
           exit 0
@@ -59,12 +62,17 @@ const STAT_DOUBLE = `
 
 /** Ownership and permissions for a store and every ancestor up to `/`. */
 const fsRows = (tmpDir, store, over = {}) => {
+  // path -> [uid, group name, octal mode, gid]. The gid column is what the
+  // ownership-assignment read-back compares against the resolved privileged
+  // group; it defaults to this process's own, which is what a successful
+  // numeric chown to (EUID, getegid()) leaves behind.
   const rows = {
     '/': [UID, 'root', '755'],
     '/tmp': [UID, 'root', '755'],
     [tmpDir]: [UID, 'root', '755'],
     [store]: [UID, 'root', '700'],
-    [path.join(store, 'delivered')]: [UID, 'root', '600'],
+    ...Object.fromEntries(['delivered', 'staged', 'staged.new', 'current', 'previous']
+      .map((n) => [path.join(store, n), [UID, 'root', '600']])),
     ...over,
   };
   let cur = path.dirname(tmpDir);
@@ -72,7 +80,8 @@ const fsRows = (tmpDir, store, over = {}) => {
     if (!rows[cur]) rows[cur] = [UID, 'root', '755'];
     cur = path.dirname(cur);
   }
-  return Object.entries(rows).map(([k, v]) => [k, ...v].join('\t')).join('\n') + '\n';
+  return Object.entries(rows)
+    .map(([k, v]) => [k, v[0], v[1], v[2], v.length > 3 ? v[3] : GID].join('\t')).join('\n') + '\n';
 };
 
 const ROOT = path.resolve(__dirname, '../../..');
@@ -894,8 +903,16 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     // `id -u` reports root for the installer's own root check; `id -u <user>`
     // reports the synthetic application uid, so the predicate's
     // application-user comparison has something real to compare against.
+    // `id` answers four ways: the application user's uid and gid are
+    // synthetic and distinct from the privileged ones, `id -u` reports the
+    // privileged user the installer requires, and `id -g` reports this
+    // process's REAL group so a numeric chown to it is a no-op the test
+    // process is permitted to make. The group is resolved on its own, never
+    // inferred from the user.
     bin(binDir, 'id', `
       if [ "$1" = "-u" ] && [ -n "$2" ]; then echo ${APP_UID}; exit 0; fi
+      if [ "$1" = "-g" ] && [ -n "$2" ]; then echo ${APP_GID}; exit 0; fi
+      if [ "$1" = "-g" ]; then echo ${GID}; exit 0; fi
       echo 0`);
     // Filesystem metadata for the fixture paths, and only those.
     bin(binDir, 'stat', STAT_DOUBLE);
@@ -1085,13 +1102,121 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     expect(runInstaller({ ref: f3, floor: f1 }).out).toContain('descends from');
   });
 
+  // ── The record's own ownership, group and mode ─────────────────────────
+  describe('the eligibility record is given privileged ownership before it counts', () => {
+    test('owner and group are assigned numerically, with no passwd entry needed for the effective uid', () => {
+      // The whole point of the correction: the assignment resolves the group
+      // on its own, from getegid(), instead of asking chown to look the
+      // owner's login group up in a password database that need not have an
+      // entry for this uid at all.
+      const text = fs.readFileSync(INSTALLER, 'utf8');
+      expect(text).toContain('gid="$(id -g 2>/dev/null || true)"');
+      expect(text).toContain('chown -- "${EUID}:${gid}" "$f"');
+      // The old password-database form is gone from the executable lines. It
+      // survives in the comment that explains why, so the comparison is of
+      // code, not of prose.
+      const code = text.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+      expect(code).not.toContain('chown "$EUID:"');
+      // And it is a real numeric assignment the installer then reads back.
+      expect(text).toContain("group=\"$(stat -c '%g' \"$f\" 2>/dev/null || true)\"");
+    });
+
+    test('the privileged group is established separately, and is never the application group', () => {
+      const text = fs.readFileSync(INSTALLER, 'utf8');
+      const fn = text.slice(text.indexOf('privileged_gid() {'), text.indexOf('assign_privileged_record() {'));
+      expect(fn).toContain("appgid=\"$(id -g \"$APP_USER\" 2>/dev/null || true)\"");
+      expect(fn).toContain('[ "$gid" != "$appgid" ]');
+      // A non-numeric or unresolvable group refuses rather than defaulting.
+      expect(fn).toContain('could not be resolved numerically');
+    });
+
+    test('a successful install leaves the record owned, grouped and moded as the policy requires', () => {
+      const r = runInstaller({ ref: f3, floor: f1 });
+      expect(r.out).toContain('descends from');
+      const rec = recordPath('staged');
+      expect(fs.existsSync(rec)).toBe(true);
+      const st = fs.statSync(rec);
+      expect(st.uid).toBe(UID);
+      expect(st.gid).toBe(GID);
+      expect(st.mode & 0o777).toBe(0o600);
+      expect(st.uid).not.toBe(APP_UID);
+      expect(st.gid).not.toBe(APP_GID);
+    });
+
+    test('an ownership assignment that cannot be verified refuses, and no record is accepted', () => {
+      // The read-back is told the file ended up owned by someone else. The
+      // installer must refuse rather than rotate it into place.
+      const r = runInstaller({
+        ref: f3,
+        floor: f1,
+        meta: fsMeta({ [recordPath('staged.new')]: [APP_UID, 'root', '600'] }),
+      });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('OWNERSHIP REFUSED');
+      expect(r.out).toContain('not the privileged installer user');
+      expect(r.out).toContain('EVIDENCE REFUSED: the eligibility record could not be given privileged ownership');
+      expect(fs.existsSync(recordPath('staged'))).toBe(false);
+      expect(fs.existsSync(recordPath('staged.new'))).toBe(false);
+    });
+
+    test('a record left in the wrong group refuses', () => {
+      const r = runInstaller({
+        ref: f3,
+        floor: f1,
+        meta: fsMeta({ [recordPath('staged.new')]: [UID, 'root', '600', APP_GID] }),
+      });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain(`is in group ${APP_GID}, not the privileged group ${GID}`);
+      expect(fs.existsSync(recordPath('staged'))).toBe(false);
+    });
+
+    test('a record left readable beyond the privileged user refuses', () => {
+      const r = runInstaller({
+        ref: f3,
+        floor: f1,
+        meta: fsMeta({ [recordPath('staged.new')]: [UID, 'root', '644'] }),
+      });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('has mode 644, not 600');
+      expect(fs.existsSync(recordPath('staged'))).toBe(false);
+    });
+
+    test('the orchestrator stops rather than ignoring a failed assignment', () => {
+      // It used to swallow the failure and rely on the digest. A digest
+      // establishes content, not who may rewrite it.
+      const text = fs.readFileSync(DEPLOY_BOX, 'utf8');
+      expect(text).not.toContain('chown "$EUID:"');
+      expect(text).toContain('assign_privileged_record "${ELIGIBILITY_DIR}/delivered.new"');
+      expect(text).toContain('could not be given privileged ownership');
+      // And the assignment is established BEFORE the copy becomes the record.
+      expect(text.indexOf('assign_privileged_record "${ELIGIBILITY_DIR}/delivered.new"'))
+        .toBeLessThan(text.indexOf('mv -f "${ELIGIBILITY_DIR}/delivered.new"'));
+    });
+  });
+
   // ── The delivered CI evidence ──────────────────────────────────────────
   test('no delivered evidence refuses, and the staged tree is not left behind', () => {
+    // The record is where it must be, and empty: nothing was delivered. The
+    // location and ownership gates are satisfied, so this reaches the
+    // emptiness refusal rather than stopping short of it.
     const before = liveTrees();
-    const missing = path.join(tmp, 'no-such-evidence.txt');
-    const r = runInstaller({ ref: f3, floor: f1, evidence: missing });
+    const r = runInstaller({ ref: f3, floor: f1, evidence: evidenceFile({ ref: f3, floor: f1, empty: true }) });
     expect(r.status).not.toBe(0);
     expect(r.out).toContain('EVIDENCE REFUSED: no eligibility evidence was delivered');
+    expect(r.out).toContain('nothing was migrated or changed');
+    expect(fs.existsSync(path.join(home, 'episode-metadata.next'))).toBe(false);
+    expect(snapshot(home)).toEqual(before);
+  });
+
+  test('evidence offered from anywhere but the protected path refuses, whatever it says', () => {
+    // A DIFFERENT property from the one above: the contents are valid and
+    // complete, and it is refused for where it came from.
+    const before = liveTrees();
+    const elsewhere = path.join(tmp, 'no-such-evidence.txt');
+    fs.writeFileSync(elsewhere, fs.readFileSync(evidenceFile({ ref: f3, floor: f1 }), 'utf8'), { mode: 0o600 });
+    const r = runInstaller({ ref: f3, floor: f1, evidence: elsewhere });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('EVIDENCE REFUSED: eligibility evidence must be read from');
     expect(r.out).toContain('nothing was migrated or changed');
     expect(fs.existsSync(path.join(home, 'episode-metadata.next'))).toBe(false);
     expect(snapshot(home)).toEqual(before);
@@ -1100,16 +1225,27 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
   test.each([
     ['empty evidence', { empty: true }, 'no eligibility evidence was delivered'],
     ['an incomplete record', { complete: false }, 'the delivered evidence is incomplete, duplicated or unreadable'],
-    ['a contradictory duplicated field', { extra: `selected_revision=${'9'.repeat(40)}\n` }, 'the delivered evidence is incomplete'],
+    // A duplicated completeness marker is not a marker: the field has two
+    // values, so it has none, and the record is refused as unreadable.
+    ['a duplicated completeness marker', { extra: 'evidence_complete=1\n' }, 'the delivered evidence is incomplete, duplicated or unreadable'],
+    // A duplicated revision is the same property applied to a different
+    // field. The field yields NO value, which is why the refusal names an
+    // empty revision rather than either of the two that were written.
+    // (the table is built before the fixture revisions exist, so the expected
+    // text asserts the empty value without naming the revision)
+    ['a contradictory duplicated revision', { extra: `selected_revision=${'9'.repeat(40)}\n` }, 'the evidence is for , not '],
     ['no qualifying run', { fields: { validation_run_id: '' } }, 'names no qualifying validation run'],
     ['a non-numeric run id', { fields: { validation_run_id: 'latest' } }, 'names no qualifying validation run'],
-    ['no workflow', { fields: { validation_workflow: '' } }, 'names no validation workflow'],
-    ['no event', { fields: { validation_event: '' } }, 'names no validation event'],
-    ['no branch', { fields: { validation_branch: '' } }, 'names no validation branch'],
+    ['no workflow', { fields: { validation_workflow: '' } }, "names validation workflow '', not .github/workflows/validate.yml"],
+    ['no event', { fields: { validation_event: '' } }, "names validation event '', not push"],
+    ['no branch', { fields: { validation_branch: '' } }, "names validation branch '', not main"],
     ['no check conclusions', { fields: { required_checks: '' } }, 'records no required-check conclusions'],
-    ['a failed check', { fields: { required_checks: 'Tests=failure,Route Validation=success' } }, 'which is not a pass'],
-    ['a cancelled check', { fields: { required_checks: 'Tests=cancelled' } }, 'which is not a pass'],
-    ['a check with no conclusion', { fields: { required_checks: 'Tests=none' } }, 'which is not a pass'],
+    // Each of these supplies the COMPLETE required set, with only the
+    // intended check not a pass, so the refusal is about that check and not
+    // about the size of the list. The short-list case is its own test below.
+    ['a failed check', { fields: { required_checks: 'Tests=failure,Route Validation=success,Cost Exposure Audit=success' } }, "does not record exactly one 'Tests=success'"],
+    ['a cancelled check', { fields: { required_checks: 'Tests=cancelled,Route Validation=success,Cost Exposure Audit=success' } }, "does not record exactly one 'Tests=success'"],
+    ['a check with no conclusion', { fields: { required_checks: 'Tests=none,Route Validation=success,Cost Exposure Audit=success' } }, "does not record exactly one 'Tests=success'"],
   ])('evidence that does not establish CI refuses: %s', (_label, over, expected) => {
     const before = liveTrees();
     const r = runInstaller({ ref: f3, floor: f1, evidence: evidenceFile({ ref: f3, floor: f1, ...over }) });
@@ -1128,7 +1264,7 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     expect(runInstaller({ ref: f3, floor: f1, evidence: evidenceFile({ ref: f3, floor: f2 }) }).out)
       .toContain(`produced against floor ${f2.slice(0, 12)}, not the configured ${f1.slice(0, 12)}`);
     expect(runInstaller({ ref: f3, floor: f1, evidence: evidenceFile({ ref: f3, floor: f1, fields: { deploy_attempt_id: 'someone-elses-attempt' } }) }).out)
-      .toContain('belongs to deployment attempt someone-elses-attempt, not attempt-1');
+      .toContain("belongs to deployment attempt 'someone-elses-attempt', not attempt-1");
   });
 
   test.each([
@@ -1136,7 +1272,9 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     ['three unrelated successful checks', 'Lint=success,Build=success,Docs=success', "does not record exactly one 'Tests=success'"],
     ['a substituted check', 'Tests=success,Route Validation=success,ESLint=success', "does not record exactly one 'Cost Exposure Audit=success'"],
     ['a missing check', 'Tests=success,Route Validation=success', 'not the 3 this deployment requires'],
-    ['a duplicated check', 'Tests=success,Tests=success,Route Validation=success', "does not record exactly one 'Cost Exposure Audit=success'"],
+    // Checked name by name in order, so a doubled Tests is caught at Tests --
+    // the list is the right length, and still not the required set.
+    ['a duplicated check', 'Tests=success,Tests=success,Route Validation=success', "does not record exactly one 'Tests=success'"],
     ['an extra check beside the three', 'Tests=success,Route Validation=success,Cost Exposure Audit=success,Lint=success', 'not the 3 this deployment requires'],
   ])('a list that is not exactly the required check set is refused: %s', (_label, checks, expected) => {
     const before = liveTrees();
@@ -1253,18 +1391,24 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
       expect(copies).toHaveLength(2);
       expect(copies[1]).toContain('tooling/scripts/dev-db/');
       expect(copies[1]).not.toContain('artifact/');
-      expect(asm.run).not.toContain('restore-local-db.sh');
+      // The restore script is still not delivered. The step NAMES it, in the
+      // comment that promises it is not copied, so the executable lines are
+      // what must be free of it -- the same comparison the delivery test
+      // makes, rather than a text search that the promise itself defeats.
+      const executable = asm.run.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+      expect(executable).not.toContain('restore-local-db.sh');
+      expect(asm.run).toContain('restore-local-db.sh is NOT copied');
     });
   });
 
   // §C — the delivered evidence INPUT, as distinct from the stored record.
   describe('the delivered evidence input must itself be protected', () => {
     test('an application-writable input path refuses', () => {
-      const before = liveTrees();
       // A file the application user could replace: in its own home, not in
       // the protected directory. Its contents are perfectly valid.
       const loose = path.join(home, 'eligibility.txt');
       fs.writeFileSync(loose, fs.readFileSync(evidenceFile({ ref: f3, floor: f1 }), 'utf8'));
+      const before = liveTrees();
       const r = runInstaller({ ref: f3, floor: f1, evidencePath: loose });
       expect(r.status).not.toBe(0);
       expect(r.out).toContain('eligibility evidence must be read from');
@@ -1274,14 +1418,20 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     });
 
     test('a symlinked input refuses rather than being followed', () => {
-      const real = evidenceFile({ ref: f3, floor: f1 });
-      const d = path.join(tmp, 'eligibility-store');
-      fs.rmSync(path.join(d, 'delivered'), { force: true });
-      fs.symlinkSync(real, path.join(d, 'delivered'));
-      const r = runInstaller({ ref: f3, floor: f1 });
+      // The link's target is valid evidence, kept outside the store. Passing
+      // the path explicitly stops the fixture from replacing the link with a
+      // real file, which is what previously made this case vacuous.
+      const delivered = evidenceFile({ ref: f3, floor: f1 });
+      const target = path.join(tmp, 'real-evidence.txt');
+      fs.copyFileSync(delivered, target);
+      fs.rmSync(delivered, { force: true });
+      fs.symlinkSync(target, delivered);
+      expect(fs.lstatSync(delivered).isSymbolicLink()).toBe(true);
+      const r = runInstaller({ ref: f3, floor: f1, evidence: delivered });
       expect(r.status).not.toBe(0);
       expect(r.out).toContain('is a symlink');
-      fs.rmSync(path.join(d, 'delivered'), { force: true });
+      expect(fs.existsSync(recordPath('staged'))).toBe(false);
+      fs.rmSync(delivered, { force: true });
     });
 
     test('a group- or world-writable input refuses', () => {
@@ -1451,16 +1601,32 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
         .toContain('is not a normalized path');
     });
 
-    test('the fixture refuses to answer for an unlisted path inside its root', () => {
-      // The double is not a blanket approval: a metadata request the fixture
-      // did not model fails loudly rather than being invented.
+    test('the fixture refuses to answer for an unlisted path, and the refusal fails closed', () => {
+      // Two things, together: the double does not invent metadata, and the
+      // predicate treats an unanswerable request as a refusal rather than as
+      // a pass.
       const store = path.join(tmp, 'eligibility-store');
       const partial = path.join(tmp, 'partial-meta.tsv');
-      fs.writeFileSync(partial, `/\t${UID}\troot\t755\n`);
+      fs.writeFileSync(partial, `/\t${UID}\troot\t755\t${GID}\n`);
+
+      // Asked directly, it refuses and says so.
+      const direct = spawnSync('stat', ['-c', '%u', store], {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${binDir}:${process.env.PATH}`, FS_META_MAP: partial, FS_META_ROOT: tmp },
+      });
+      expect(direct.status).toBe(64);
+      expect(direct.stderr).toContain(`fs-meta fixture: unexpected metadata request for ${store}`);
+      expect(direct.stdout).toBe('');
+
+      // The installer reads metadata with stderr discarded, so what reaches
+      // it is an ABSENT owner -- and an absent owner is refused, not waved
+      // through. That is the property this case exists to establish.
       const r = runInstaller({ ref: f3, floor: f1, meta: partial });
       expect(r.status).not.toBe(0);
-      expect(r.out).toContain('fs-meta fixture: unexpected metadata request for');
+      expect(r.out).toContain('ELIGIBILITY REFUSED');
+      expect(r.out).toContain('is not owned by the privileged installer user (uid unknown)');
       expect(r.out).toContain(store);
+      expect(fs.existsSync(recordPath('staged'))).toBe(false);
     });
   });
 
@@ -1537,9 +1703,12 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
   test('the staging cleanup can only reach the staging tree', () => {
     const text = fs.readFileSync(INSTALLER, 'utf8');
     const fn = text.slice(text.indexOf('clean_stage() {'), text.indexOf('free() {'));
-    // It refuses anything that is not a .next path, and anything that is also
-    // one of the protected paths.
-    expect(fn).toContain('[ "${t%.next}" != "$t" ]');
+    // The target is established by identity, not by how it is spelled: it
+    // must BE the intended staging location, nothing on the path to it may
+    // be a symlink, and its resolved parent must be the resolved home.
+    expect(fn).toContain('[ "$t" = "${HOME_DIR}/episode-metadata.next" ]');
+    expect(fn).toContain('[ ! -L "$parent" ]');
+    expect(fn).toContain('[ "$rp" = "$rk" ]');
     for (const keep of ['"$APP_DIR"', '"$PREV"', '"$CONF"', '"$HOME_DIR"', 'CHECKPOINT_DIR', 'VERIFIED_CHECKPOINT_DIR']) {
       expect(fn).toContain(keep);
     }

@@ -33,6 +33,7 @@ const INSTALLER = path.join(ROOT, 'scripts/dev-db/install-dev-app.sh');
 const DEPLOY_BOX = path.join(ROOT, 'scripts/dev-db/deploy-dev-box.sh');
 const SRC = fs.readFileSync(INSTALLER, 'utf8');
 const UID = process.getuid();
+const GID = process.getgid();       // the privileged group, as getegid() reports it
 
 /**
  * The stat double, and the ownership rows it answers from. Duplicated in each
@@ -56,6 +57,7 @@ const STAT_DOUBLE = `
             '%u') printf '%s\\n' "$(printf '%s' "$line" | cut -f2)" ;;
             '%G') printf '%s\\n' "$(printf '%s' "$line" | cut -f3)" ;;
             '%a') printf '%s\\n' "$(printf '%s' "$line" | cut -f4)" ;;
+            '%g') printf '%s\\n' "$(printf '%s' "$line" | cut -f5)" ;;
             *) echo "fs-meta fixture: unsupported format '$fmt' for $target" >&2; exit 64 ;;
           esac
           exit 0
@@ -74,6 +76,8 @@ const fsRows = (rootDir, store, over = {}) => {
     '/tmp': [UID, 'root', '755'],
     [rootDir]: [UID, 'root', '755'],
     [store]: [UID, 'root', '700'],
+    ...Object.fromEntries(['delivered', 'staged', 'staged.new', 'current', 'previous']
+      .map((n) => [path.join(store, n), [UID, 'root', '600']])),
     ...over,
   };
   let cur = path.dirname(rootDir);
@@ -81,7 +85,8 @@ const fsRows = (rootDir, store, over = {}) => {
     if (!rows[cur]) rows[cur] = [UID, 'root', '755'];
     cur = path.dirname(cur);
   }
-  return Object.entries(rows).map(([k, v]) => [k, ...v].join('\t')).join('\n') + '\n';
+  return Object.entries(rows)
+    .map(([k, v]) => [k, v[0], v[1], v[2], v.length > 3 ? v[3] : GID].join('\t')).join('\n') + '\n';
 };
 
 const BOX = fs.readFileSync(DEPLOY_BOX, 'utf8');
@@ -348,8 +353,8 @@ describe('automatic rollback: the previous application tree must be eligible', (
    * body; the default is a valid NOT_BEGUN for this revision, attempt and
    * execution, so each case isolates the previous-tree conditions.
    */
-  function safe({ evidenceBody = evidence(), stateBody, floorCfg, removeTree = false, dirty = false, eligDir, meta } = {}) {
-    if (evidenceBody !== null) writeEvidence(evidenceBody);
+  function safe({ evidenceBody = evidence(), stateBody, floorCfg, removeTree = false, dirty = false, eligDir, meta, keepRecord = false } = {}) {
+    if (!keepRecord) writeEvidence(evidenceBody);
     const store = storeDir();
     if (dirty) fs.writeFileSync(path.join(prev, 'a'), 'edited after install');
     if (removeTree) fs.rmSync(prev, { recursive: true, force: true });
@@ -412,7 +417,8 @@ if previous_tree_is_safe; then echo RESTART_ALLOWED; else echo RESTART_REFUSED; 
     ['three unrelated successful checks', 'Lint=success,Build=success,Docs=success', "does not record exactly one 'Tests=success'"],
     ['a substituted check', 'Tests=success,Route Validation=success,ESLint=success', "does not record exactly one 'Cost Exposure Audit=success'"],
     ['a missing check', 'Tests=success,Route Validation=success', 'not the 3 required'],
-    ['a duplicated check', 'Tests=success,Tests=success,Route Validation=success', "does not record exactly one 'Cost Exposure Audit=success'"],
+    // Checked name by name in order, so a doubled Tests is caught at Tests.
+    ['a duplicated check', 'Tests=success,Tests=success,Route Validation=success', "does not record exactly one 'Tests=success'"],
     ['an extra check beside the three', 'Tests=success,Route Validation=success,Cost Exposure Audit=success,Lint=success', 'not the 3 required'],
   ])('a record whose check list is not exactly the required set refuses: %s', (_label, checks, expected) => {
     const r = safe({ evidenceBody: evidence({ required_checks: checks }) });
@@ -431,8 +437,11 @@ if previous_tree_is_safe; then echo RESTART_ALLOWED; else echo RESTART_REFUSED; 
   });
 
   test('a previous tree that is missing refuses', () => {
-    const r = safe({ removeTree: true });
-    expect(r.out).toContain('previous tree: absent at');
+    // Neither tree nor record: there is nothing to roll back TO, which is a
+    // different condition from a record whose tree has gone.
+    const r = safe({ removeTree: true, evidenceBody: null });
+    expect(r.out).toContain(`previous tree: absent at ${prev}`);
+    expect(r.out).not.toContain('the pair did not survive');
     expect(r.out).toContain('RESTART_REFUSED');
   });
 
@@ -449,9 +458,11 @@ if previous_tree_is_safe; then echo RESTART_ALLOWED; else echo RESTART_REFUSED; 
     expect(r.out).toContain('RESTART_REFUSED');
   });
 
-  test('no eligibility evidence beside the tree refuses: an older install is not restarted', () => {
+  test('no eligibility evidence for the tree refuses: an older install is not restarted', () => {
+    // The tree is there and clean; the record is not. An install from before
+    // these controls existed is not eligible, and nothing invents a record.
     const r = safe({ evidenceBody: null });
-    expect(r.out).toContain('no eligibility evidence beside');
+    expect(r.out).toContain('previous tree: no eligibility record for');
     expect(r.out).toContain('RESTART_REFUSED');
   });
 
@@ -509,14 +520,22 @@ if previous_tree_is_safe; then echo RESTART_ALLOWED; else echo RESTART_REFUSED; 
   });
 
   test('a record with contradictory duplicated fields refuses rather than taking the last', () => {
+    // A duplicated deploy_ref yields NO value for that field, so the refusal
+    // names an empty recorded revision rather than either of the two written.
     const r = safe({ evidenceBody: evidence({ extra: `deploy_ref=${'9'.repeat(40)}\n` }) });
-    expect(r.out).toContain('incomplete, duplicated or contradictory');
+    expect(r.out).toContain('previous tree: the evidence names , the tree is');
     expect(r.out).toContain('RESTART_REFUSED');
+    // And a duplicated completeness marker is refused as unreadable.
+    expect(safe({ evidenceBody: evidence({ extra: 'record_complete=1\n' }) }).out)
+      .toContain('its eligibility evidence is incomplete, duplicated or contradictory');
   });
 
   test('an empty or malformed record refuses', () => {
-    expect(safe({ evidenceBody: '' }).out).toContain('eligibility evidence is empty');
-    expect(safe({ evidenceBody: 'not a record at all\n' }).out).toContain('incomplete, duplicated or contradictory');
+    // Empty and unparseable are distinct: one has no content, the other has
+    // content that establishes nothing.
+    expect(safe({ evidenceBody: '' }).out).toContain('previous tree: its eligibility record is empty');
+    expect(safe({ evidenceBody: 'not a record at all\n' }).out)
+      .toContain('its eligibility evidence is incomplete, duplicated or contradictory');
     expect(safe({ evidenceBody: '' }).out).toContain('RESTART_REFUSED');
   });
 
@@ -535,29 +554,17 @@ if previous_tree_is_safe; then echo RESTART_ALLOWED; else echo RESTART_REFUSED; 
   });
 
   test('a record present without its tree refuses: the pair did not survive', () => {
-    writeEvidence(evidence());
-    fs.rmSync(prev, { recursive: true, force: true });
-    const stateFile = path.join(dir, 'migration-state.txt');
-    fs.writeFileSync(stateFile, record('NOT_BEGUN'));
-    const script = `set -uo pipefail
-REF='${REF}'
-DEPLOY_ATTEMPT_ID='9001-1'
-EXECUTION_ID='exec-1'
-RECOVERY_STATE_FILE='${stateFile}'
-PREV='${prev}'
-ISOLATION_FLOOR_SHA='${floor}'
-pm2u() { bash -c "$1"; }
-${BOX_EXTRACTED}
-if previous_tree_is_safe; then echo RESTART_ALLOWED; else echo RESTART_REFUSED; fi
-`;
-    const r = spawnSync('bash', ['-c', script], { encoding: 'utf8', timeout: 20000 });
-    expect(`${r.stdout}${r.stderr}`).toContain('an eligibility record is present but its tree is not');
-    expect(`${r.stdout}${r.stderr}`).toContain('RESTART_REFUSED');
+    // A valid record describing a tree that is gone. Run through the same
+    // harness as every other case, so it carries the same protected store,
+    // metadata fixture and required-check configuration.
+    const r = safe({ removeTree: true });
+    expect(r.out).toContain('an eligibility record is present but its tree is not');
+    expect(r.out).toContain('RESTART_REFUSED');
   });
 
   test('a tree present without its record refuses, and no record is manufactured for it', () => {
     const r = safe({ evidenceBody: null });
-    expect(r.out).toContain('no eligibility evidence beside');
+    expect(r.out).toContain('previous tree: no eligibility record for');
     expect(r.out).toContain('RESTART_REFUSED');
     expect(fs.existsSync(`${prev}.eligibility`)).toBe(false);
     // Nothing in the predicate writes a record: it only reads.
@@ -618,13 +625,16 @@ if previous_tree_is_safe; then echo RESTART_ALLOWED; else echo RESTART_REFUSED; 
       expect(r.out).toContain('RESTART_REFUSED');
     });
 
-    test('a record that is itself a symlink refuses', () => {
+    test('a record that is itself a symlink is not followed into a rollback', () => {
+      // The link's target is a perfectly valid record. What must not happen
+      // is that it is believed.
       writeEvidence(null);
       const target = path.join(dir, 'forged-record');
       fs.writeFileSync(target, evidence());
       fs.symlinkSync(target, path.join(storeDir(), 'previous'));
-      const r = safe({ evidenceBody: null });
+      const r = safe({ keepRecord: true });
       expect(r.out).toContain('RESTART_REFUSED');
+      expect(r.out).not.toContain('RESTART_ALLOWED');
     });
 
     test('the location is checked before the record is read', () => {
@@ -632,12 +642,26 @@ if previous_tree_is_safe; then echo RESTART_ALLOWED; else echo RESTART_REFUSED; 
         .toBeLessThan(BOX.indexOf('[ -r "$PREV_RECORD" ]'));
     });
 
-    test('the fixture refuses to answer for an unlisted path inside its root', () => {
+    test('the fixture refuses to answer for an unlisted path, and the refusal fails closed', () => {
+      const store = storeDir();
+      writeEvidence(evidence());
       const partial = path.join(dir, 'partial-meta.tsv');
-      fs.writeFileSync(partial, `/\t${UID}\troot\t755\n`);
-      const r = safe({ meta: partial });
-      expect(r.out).toContain('fs-meta fixture: unexpected metadata request for');
+      fs.writeFileSync(partial, `/\t${UID}\troot\t755\t${GID}\n`);
+
+      // Asked directly, the double refuses and says so.
+      const direct = spawnSync('stat', ['-c', '%u', store], {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${metaBin()}:${process.env.PATH}`, FS_META_MAP: partial, FS_META_ROOT: dir },
+      });
+      expect(direct.status).toBe(64);
+      expect(direct.stderr).toContain(`fs-meta fixture: unexpected metadata request for ${store}`);
+
+      // The predicate discards that stderr, so what reaches it is an absent
+      // owner -- and an absent owner refuses the restart.
+      const r = safe({ meta: partial, keepRecord: true });
+      expect(r.out).toContain('is not owned by the privileged user reading it');
       expect(r.out).toContain('RESTART_REFUSED');
+      expect(r.out).not.toContain('RESTART_ALLOWED');
     });
   });
 

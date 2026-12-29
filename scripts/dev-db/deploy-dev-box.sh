@@ -56,6 +56,45 @@ EXPECT_BRANCH="main"
 
 step() { echo "== $*"; }
 pm2u() { sudo -u "$APP_USER" -H bash -lc "$1"; }
+
+# The group the protected evidence copy must belong to, resolved NUMERICALLY
+# and separately -- see install-dev-app.sh for why the password-database form
+# was wrong. The effective group is not assumed to be the intended privileged
+# group: it is accepted only once established numeric and established not to
+# be the application user's group.
+privileged_gid() {
+  local gid appgid
+  gid="$(id -g 2>/dev/null || true)"
+  case "$gid" in
+    ''|*[!0-9]*) echo "   ownership: the privileged group id could not be resolved numerically (got '${gid:-}')"; return 1 ;;
+  esac
+  appgid="$(id -g "$APP_USER" 2>/dev/null || true)"
+  case "$appgid" in
+    ''|*[!0-9]*) ;;
+    *) [ "$gid" != "$appgid" ] || { echo "   ownership: the privileged group (gid ${gid}) is the application user's own group"; return 1; } ;;
+  esac
+  printf '%s' "$gid"
+}
+
+# Assign owner and group numerically, then read back owner, group and mode.
+# The digest is re-verified afterwards, but a digest establishes CONTENT, not
+# who may rewrite it -- so ownership is established here, by looking, and the
+# caller stops the deployment if it was not.
+assign_privileged_record() {
+  local f="$1" gid owner group mode appuid
+  gid="$(privileged_gid)" || return 1
+  chown -- "${EUID}:${gid}" "$f" || { echo "   ownership: could not assign ${EUID}:${gid} to '$f'"; return 1; }
+  chmod 600 -- "$f" || { echo "   ownership: could not set mode 600 on '$f'"; return 1; }
+  owner="$(stat -c '%u' "$f" 2>/dev/null || true)"
+  group="$(stat -c '%g' "$f" 2>/dev/null || true)"
+  mode="$(stat -c '%a' "$f" 2>/dev/null || true)"
+  [ "$owner" = "$EUID" ] || { echo "   ownership: '$f' is owned by uid ${owner:-unknown}, not the privileged user"; return 1; }
+  [ "$group" = "$gid" ] || { echo "   ownership: '$f' is in group ${group:-unknown}, not the privileged group ${gid}"; return 1; }
+  [ "$mode" = "600" ] || { echo "   ownership: '$f' has mode ${mode:-unknown}, not 600"; return 1; }
+  appuid="$(id -u "$APP_USER" 2>/dev/null || true)"
+  [ -z "$appuid" ] || [ "$owner" != "$appuid" ] || { echo "   ownership: '$f' is owned by the application user"; return 1; }
+  return 0
+}
 start_apps() { pm2u "cd '$APP_DIR' && pm2 startOrRestart ecosystem.dev.config.js --only episode-api,episode-worker --update-env 2>&1 | grep -E '\[PM2\]' | tail -4"; }
 
 verify() {
@@ -326,8 +365,8 @@ dir_is_protected "delivered evidence" || ev_stop "the protected evidence directo
 echo "$ELIGIBILITY_SHA256  $ELIGIBILITY_EVIDENCE" | sha256sum -c --quiet - \
   || ev_stop "the delivered evidence does not match the digest the workflow computed."
 cp -f "$ELIGIBILITY_EVIDENCE" "${ELIGIBILITY_DIR}/delivered.new" || ev_stop "the delivered evidence could not be protected."
-chown "$EUID:" "${ELIGIBILITY_DIR}/delivered.new" 2>/dev/null || true
-chmod 600 "${ELIGIBILITY_DIR}/delivered.new"
+assign_privileged_record "${ELIGIBILITY_DIR}/delivered.new" \
+  || { rm -f "${ELIGIBILITY_DIR}/delivered.new"; ev_stop "the protected copy of the evidence could not be given privileged ownership."; }
 sync
 mv -f "${ELIGIBILITY_DIR}/delivered.new" "${ELIGIBILITY_DIR}/delivered"
 sync

@@ -154,6 +154,52 @@ validate_eligibility_dir() {
   return 0
 }
 
+# The group the evidence must belong to, resolved NUMERICALLY and separately.
+#
+# `chown "$EUID:"` asked chown to look the owner's login group up in the
+# password database, so on a host where the effective uid has no passwd entry
+# the whole spec is rejected and the assignment never happens. The group is
+# therefore resolved here, on its own, from getegid() -- a syscall, not a
+# database lookup -- and the result is checked before it is used.
+#
+# The effective group is NOT assumed to be the intended privileged group: it
+# is accepted as that group only after it is established to be numeric and
+# established NOT to be the application user's group. Where those differ the
+# assignment refuses rather than guessing, because a record in the
+# application's group is a record the application can be given.
+privileged_gid() {
+  local gid appgid
+  gid="$(id -g 2>/dev/null || true)"
+  case "$gid" in
+    ''|*[!0-9]*) echo "OWNERSHIP REFUSED: the privileged group id could not be resolved numerically (got '${gid:-}')" >&2; return 1 ;;
+  esac
+  appgid="$(id -g "$APP_USER" 2>/dev/null || true)"
+  case "$appgid" in
+    ''|*[!0-9]*) ;;  # unresolvable application group: the name checks still apply
+    *) [ "$gid" != "$appgid" ] || { echo "OWNERSHIP REFUSED: the privileged group (gid ${gid}) is the application user's own group" >&2; return 1; } ;;
+  esac
+  printf '%s' "$gid"
+}
+
+# Assign owner and group numerically, then READ BACK owner, group and mode and
+# refuse unless all three are what the policy requires. The assignment is not
+# trusted because the command exited 0: it is established by looking.
+assign_privileged_record() {
+  local f="$1" gid owner group mode appuid
+  gid="$(privileged_gid)" || return 1
+  chown -- "${EUID}:${gid}" "$f" || { echo "OWNERSHIP REFUSED: could not assign ${EUID}:${gid} to '$f'" >&2; return 1; }
+  chmod 600 -- "$f" || { echo "OWNERSHIP REFUSED: could not set mode 600 on '$f'" >&2; return 1; }
+  owner="$(stat -c '%u' "$f" 2>/dev/null || true)"
+  group="$(stat -c '%g' "$f" 2>/dev/null || true)"
+  mode="$(stat -c '%a' "$f" 2>/dev/null || true)"
+  [ "$owner" = "$EUID" ] || { echo "OWNERSHIP REFUSED: '$f' is owned by uid ${owner:-unknown}, not the privileged installer user" >&2; return 1; }
+  [ "$group" = "$gid" ] || { echo "OWNERSHIP REFUSED: '$f' is in group ${group:-unknown}, not the privileged group ${gid}" >&2; return 1; }
+  [ "$mode" = "600" ] || { echo "OWNERSHIP REFUSED: '$f' has mode ${mode:-unknown}, not 600" >&2; return 1; }
+  appuid="$(id -u "$APP_USER" 2>/dev/null || true)"
+  [ -z "$appuid" ] || [ "$owner" != "$appuid" ] || { echo "OWNERSHIP REFUSED: '$f' is owned by the application user" >&2; return 1; }
+  return 0
+}
+
 step() { echo "== $*"; }
 as_app() { sudo -u "$APP_USER" -H bash -lc "$1"; }
 # Remove the staged tree and its own temporary evidence files, and nothing
@@ -392,9 +438,15 @@ echo "   ${EV_WF} run ${EV_RUN} (${EV_EVENT} on ${EV_BRANCH}) validated ${EV_HEA
   printf 'record_complete=1\n'; } > "${EV_DIR}/staged.new"
 # Root-owned, readable only by root, in a directory validated above as being
 # outside the application user's reach at every level. Mode is the last layer
-# here, not the only one.
-chown "$EUID:" "${EV_DIR}/staged.new"
-chmod 600 "${EV_DIR}/staged.new"
+# here, not the only one. The assignment is established before the record is
+# rotated into place: a record whose ownership could not be set is not a
+# record, so the installer refuses here rather than carrying on with one the
+# application might be able to reach.
+if ! assign_privileged_record "${EV_DIR}/staged.new"; then
+  rm -f "${EV_DIR}/staged.new"
+  echo "EVIDENCE REFUSED: the eligibility record could not be given privileged ownership; ${REF:0:12} is NOT installed; nothing was migrated or changed." >&2
+  exit 1
+fi
 sync
 mv -f "${EV_DIR}/staged.new" "${EV_DIR}/staged"
 sync
