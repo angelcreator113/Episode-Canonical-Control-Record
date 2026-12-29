@@ -52,6 +52,7 @@ const fsWith = (contents, o = {}) => {
   const fake = {
     closed: [],
     opens: 0,
+    position: 0,
     lstatSync(target) {
       if (!String(target).endsWith('.json')) {
         if (o.dirMissing) throw errWith('ENOENT');
@@ -64,15 +65,27 @@ const fsWith = (contents, o = {}) => {
       // O_NOFOLLOW turns a symlink into ELOOP at open time.
       if (o.openError) throw errWith(o.openError);
       fake.opens += 1;
+      // A newly opened file starts at its beginning. The position is reset
+      // HERE and not per read, so that a second read within one open still
+      // reaches end of file, while closing and reopening reads afresh. The
+      // previous flag was never reset, so a fixture reused for a second
+      // startup decision read zero bytes and looked like malformed content.
+      fake.position = 0;
       return 7;
     },
     fstatSync() {
       return statFor({ ...o, ...(o.fstat || {}), size: contents.length });
     },
-    readSync(fd, buf, offset) {
-      if (fake.readDone) return 0;
-      fake.readDone = true;
-      return Buffer.from(contents, 'utf8').copy(buf, offset);
+    readSync(fd, buf, offset, length) {
+      // The reader calls readSync(fd, buf, total, buf.length - total, null) in
+      // a loop until it gets 0, so honour both the destination offset and the
+      // requested length, and advance the position by what was copied.
+      const bytes = Buffer.from(contents, 'utf8');
+      if (fake.position >= bytes.length) return 0;
+      const end = length === undefined ? bytes.length : Math.min(bytes.length, fake.position + length);
+      const n = bytes.copy(buf, offset, fake.position, end);
+      fake.position += n;
+      return n;
     },
     closeSync(fd) { fake.closed.push(fd); },
   };
@@ -95,6 +108,40 @@ const run = (over = {}) => checkStartup({
 describe('the managed development deployment check', () => {
   test('the exit code is the one PM2 is told to stop on', () => {
     expect(EXIT_CONFIG).toBe(78);
+  });
+
+  describe('the synthetic file fixture itself', () => {
+    test('each open starts at the beginning, and a repeat read within one open hits end of file', () => {
+      const fs = fsWith('abcdef');
+      const buf = Buffer.alloc(16);
+
+      expect(fs.openSync()).toBe(7);
+      expect(fs.readSync(7, buf, 0, 16, null)).toBe(6);
+      expect(buf.subarray(0, 6).toString()).toBe('abcdef');
+      // Same open, nothing left.
+      expect(fs.readSync(7, buf, 6, 10, null)).toBe(0);
+      fs.closeSync(7);
+
+      // Reopened: the same bytes again, from the start.
+      const second = Buffer.alloc(16);
+      fs.openSync();
+      expect(fs.readSync(7, second, 0, 16, null)).toBe(6);
+      expect(second.subarray(0, 6).toString()).toBe('abcdef');
+      fs.closeSync(7);
+
+      expect(fs.opens).toBe(2);
+      expect(fs.closed).toEqual([7, 7]);
+    });
+
+    test('a short read is resumed from where it stopped, not restarted', () => {
+      const fs = fsWith('abcdef');
+      const buf = Buffer.alloc(16);
+      fs.openSync();
+      expect(fs.readSync(7, buf, 0, 4, null)).toBe(4);
+      expect(fs.readSync(7, buf, 4, 4, null)).toBe(2);
+      expect(fs.readSync(7, buf, 6, 4, null)).toBe(0);
+      expect(buf.subarray(0, 6).toString()).toBe('abcdef');
+    });
   });
 
   describe('what selects it', () => {
