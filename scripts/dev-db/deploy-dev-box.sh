@@ -31,6 +31,28 @@ APP_USER="${APP_USER:-ubuntu}"
 # Overridable so the mock harness can drive this script without a real box.
 APP_DIR="${APP_DIR:-/home/${APP_USER}/episode-metadata}"
 PREV="${PREV:-${APP_DIR}.prev}"
+# The owner-configured isolation revision floor, passed through to the
+# installer. Checked for shape here, before anything is stopped, so a missing
+# or malformed floor costs nothing: the dev app keeps running. Whether a
+# revision actually descends from it is decided where the object graph is --
+# the selector on the runner, and the installer in the staged tree.
+ISOLATION_FLOOR_SHA="${ISOLATION_FLOOR_SHA:?set ISOLATION_FLOOR_SHA to the owner-configured isolation revision floor}"
+# The selector's CI verification, delivered and digest-checked by the caller
+# and handed to the installer. Required here so a deploy without it refuses
+# before the dev app is stopped rather than after.
+ELIGIBILITY_EVIDENCE="${ELIGIBILITY_EVIDENCE:?set ELIGIBILITY_EVIDENCE to the delivered eligibility evidence file}"
+# Must agree with REQUIRED_JOBS in select-deploy-commit.sh and REQUIRED_CHECKS
+# in install-dev-app.sh; a test asserts the three files agree.
+ELIGIBILITY_DIR="${ELIGIBILITY_DIR:?set ELIGIBILITY_DIR to the root-owned directory the eligibility record is kept in}"
+PREV_RECORD="${ELIGIBILITY_DIR}/previous"
+# The digest the workflow computed for the delivered evidence. Required: the
+# protected copy below is checked against it, so the evidence cannot be
+# swapped between the delivery directory's own verification and the read.
+ELIGIBILITY_SHA256="${ELIGIBILITY_SHA256:?set ELIGIBILITY_SHA256 to the delivered evidence digest}"
+REQUIRED_CHECKS=("Tests" "Route Validation" "Cost Exposure Audit")
+EXPECT_WORKFLOW=".github/workflows/validate.yml"
+EXPECT_EVENT="push"
+EXPECT_BRANCH="main"
 
 step() { echo "== $*"; }
 pm2u() { sudo -u "$APP_USER" -H bash -lc "$1"; }
@@ -75,12 +97,152 @@ migration_state() {
   esac
 }
 
+# Is the previous application tree a known, unmodified, eligible revision?
+# Conditions 3 to 6 of the rollback policy, read from the tree itself and from
+# the eligibility record the installer wrote beside it. The record alone is
+# never enough: the tree's actual HEAD, its cleanliness and its ancestry are
+# re-read here, so a record that has outlived or outgrown its tree fails.
+#
+# A tree installed before these controls existed has no record, and its
+# depth-1 clone has no floor in its object store, so it cannot be shown
+# eligible and is not restarted. That is the intended outcome and not an
+# oversight: a strengthened installer cannot make an older install eligible
+# after the fact. Such a case reaches the existing fail-closed path.
+# Exactly one value for a field, or nothing. A record with the same key twice
+# and two different values is contradictory, and reading the last one is how a
+# contradiction quietly becomes an approval.
+prev_field() {
+  local vals n
+  vals="$(sed -n "s/^$1=//p" "$PREV_RECORD" || true)"
+  n="$(printf '%s\n' "$vals" | grep -c . || true)"
+  [ "$n" = "1" ] || return 1
+  printf '%s' "$vals"
+}
+
+# The record is only worth reading if the place it sits in is still beyond the
+# application runtime's reach. Checked here as well as in the installer,
+# because the rollback path can run when the installer never got that far.
+# Root and other privileged operators are outside what this establishes.
+record_dir_is_protected() { dir_is_protected "previous tree"; }
+dir_is_protected() {
+  local label="$1" cur owner mode
+  case "$ELIGIBILITY_DIR" in /*) ;; *) echo "   ${label}: the record directory is not an absolute path"; return 1 ;; esac
+  [ ! -L "$ELIGIBILITY_DIR" ] || { echo "   ${label}: the record directory is a symlink"; return 1; }
+  [ -d "$ELIGIBILITY_DIR" ] || { echo "   ${label}: the record directory does not exist"; return 1; }
+  [ ! -L "$PREV_RECORD" ] || { echo "   ${label}: its record is a symlink"; return 1; }
+  cur="$ELIGIBILITY_DIR"
+  while : ; do
+    [ ! -L "$cur" ] || { echo "   ${label}: '$cur' on the path to its record is a symlink"; return 1; }
+    owner="$(stat -c '%u' "$cur" 2>/dev/null || true)"
+    mode="$(stat -c '%a' "$cur" 2>/dev/null || true)"
+    [ "$owner" = "$EUID" ] || { echo "   ${label}: '$cur' is not owned by the privileged user reading it"; return 1; }
+    case "$mode" in *[2367]|*[2367]?) echo "   ${label}: '$cur' is group- or world-writable"; return 1 ;; esac
+    [ "$cur" != "/" ] || break
+    cur="$(dirname "$cur")"
+  done
+  return 0
+}
+
+prev_tree_is_eligible() {
+  local rev rec floor_rec c n want
+  # A record with no tree is not a rollback target: there is nothing to start.
+  record_dir_is_protected || return 1
+  if [ ! -d "$PREV" ] && [ -e "$PREV_RECORD" ]; then
+    echo "   previous tree: an eligibility record is present but its tree is not; the pair did not survive"
+    return 1
+  fi
+  [ -d "$PREV" ] || { echo "   previous tree: absent at ${PREV}"; return 1; }
+  rev="$(pm2u "git -C '$PREV' rev-parse HEAD" 2>/dev/null || true)"
+  [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "   previous tree: its revision could not be established"; return 1; }
+  # Any difference from the recorded revision is an unexplained modification.
+  # An unreadable status is reported as dirty, never as clean.
+  [ -z "$(pm2u "git -C '$PREV' status --porcelain" 2>/dev/null || echo unreadable)" ] \
+    || { echo "   previous tree: ${rev:0:12} is modified, or its state could not be read"; return 1; }
+  # A tree with no record: an install from before these controls existed, or
+  # one whose record did not survive. Either way it cannot be shown eligible,
+  # and no record is ever manufactured for it.
+  [ -r "$PREV_RECORD" ] || { echo "   previous tree: no eligibility record for ${rev:0:12}"; return 1; }
+  [ -s "$PREV_RECORD" ] || { echo "   previous tree: its eligibility record is empty"; return 1; }
+  [ "$(prev_field record_complete || true)" = "1" ] \
+    || { echo "   previous tree: its eligibility evidence is incomplete, duplicated or contradictory"; return 1; }
+  rec="$(prev_field deploy_ref || true)"
+  [ "$rec" = "$rev" ] \
+    || { echo "   previous tree: the evidence names ${rec:0:12}, the tree is ${rev:0:12}"; return 1; }
+  floor_rec="$(prev_field isolation_floor || true)"
+  [ "$floor_rec" = "$ISOLATION_FLOOR_SHA" ] \
+    || { echo "   previous tree: checked against floor ${floor_rec:0:12}, not the configured ${ISOLATION_FLOOR_SHA:0:12}"; return 1; }
+  # The CI verification that was delivered when this tree was installed. Its
+  # absence means the tree was installed without that evidence, which is
+  # exactly the condition this check exists to catch.
+  [ "$(prev_field validated_head || true)" = "$rev" ] \
+    || { echo "   previous tree: its evidence records no validated head matching ${rev:0:12}"; return 1; }
+  [[ "$(prev_field validation_run_id || true)" =~ ^[0-9]+$ ]] \
+    || { echo "   previous tree: its evidence names no qualifying validation run"; return 1; }
+  [ "$(prev_field validation_workflow || true)" = "$EXPECT_WORKFLOW" ] \
+    || { echo "   previous tree: its evidence names the wrong validation workflow"; return 1; }
+  [ "$(prev_field validation_event || true)" = "$EXPECT_EVENT" ] \
+    || { echo "   previous tree: its evidence names the wrong validation event"; return 1; }
+  [ "$(prev_field validation_branch || true)" = "$EXPECT_BRANCH" ] \
+    || { echo "   previous tree: its evidence names the wrong validation branch"; return 1; }
+  c="$(prev_field required_checks || true)"
+  [ -n "$c" ] || { echo "   previous tree: its evidence records no required-check conclusions"; return 1; }
+  # The exact set, each exactly once, each success, and nothing else.
+  n="$(printf '%s\n' "$c" | tr ',' '\n' | grep -c . || true)"
+  [ "$n" = "${#REQUIRED_CHECKS[@]}" ] \
+    || { echo "   previous tree: its evidence records ${n} check conclusion(s), not the ${#REQUIRED_CHECKS[@]} required: ${c}"; return 1; }
+  for want in "${REQUIRED_CHECKS[@]}"; do
+    [ "$(printf '%s\n' "$c" | tr ',' '\n' | grep -cxF "${want}=success" || true)" = "1" ] \
+      || { echo "   previous tree: its evidence does not record exactly one '${want}=success': ${c}"; return 1; }
+  done
+  pm2u "git -C '$PREV' merge-base --is-ancestor '$ISOLATION_FLOOR_SHA' HEAD" 2>/dev/null \
+    || { echo "   previous tree: ${rev:0:12} does not descend from the isolation floor, or its ancestry cannot be established here"; return 1; }
+  echo "   previous tree: ${rev:0:12}, tracked files unmodified, descends from ${ISOLATION_FLOOR_SHA:0:12}, validated by run $(prev_field validation_run_id || true)"
+  echo "   (tracked content only: ignored and generated files are not covered)"
+}
+
+# Runtime integrity of the previous tree -- and the honest answer today is that
+# none of the available mechanisms establishes it.
+#
+# What the checks above DO establish is the tracked content: git's own view of
+# the revision. What runs is more than that. The installed node_modules has no
+# digest of any kind. frontend/dist is unpacked from a tarball whose sha256 was
+# checked at install time, but the digest is of the ARCHIVE, not of the files
+# on disk afterwards, so it cannot be re-verified against them. The .env
+# symlink points outside the tree entirely.
+#
+# So none of these is runtime integrity evidence, and this function refuses to
+# treat them as such: a clean git status, an install-time tarball digest, a
+# numeric CI run identifier, a record completeness marker. Each was considered
+# and each answers a different question.
+#
+# The consequence, stated rather than hidden: AUTOMATIC application rollback is
+# retained in a fail-closed condition. It is wired, it is gated by every check
+# above, and it then refuses here, so no automatic restart happens. Refusing it
+# recovers nothing -- it does not restore the database, reverse a migration or
+# bring the service back. It only declines to start a tree whose running
+# contents nobody has established. Putting a previous tree back remains the
+# owner's action, under separate authorization.
+#
+# When an authorized tranche supplies a mechanism that does cover the runtime
+# files, this is the one place that changes.
+prev_tree_runtime_integrity() {
+  echo "   previous tree: runtime integrity is NOT established -- the installed node_modules has no digest, and frontend/dist cannot be re-verified against the install-time archive digest."
+  echo "   Automatic restart is refused for that reason alone, whatever the checks above found. This refusal restores nothing; it declines to start an unverified tree."
+  return 1
+}
+
 # Is it safe to put the previous application tree back and start it?
 # Only when migration execution never began. COMPLETED means the schema moved
 # forward; FAILED and BEGUN mean it may have moved part-way; UNKNOWN means we
 # cannot say. In all four the previous tree would run against a database it was
-# not written for, so it is not started.
-previous_tree_is_safe() { [ "$(migration_state)" = "NOT_BEGUN" ]; }
+# not written for, so it is not started. And only when that tree is itself a
+# revision this deployment would be allowed to install: an automatic rollback
+# must not reach a revision a deploy could not reach.
+previous_tree_is_safe() {
+  [ "$(migration_state)" = "NOT_BEGUN" ] || return 1
+  prev_tree_is_eligible || return 1
+  prev_tree_runtime_integrity
+}
 
 # Leave the deployment off rather than up against a database state nobody has
 # verified. Stops what is running, then checks that it actually stopped, and
@@ -95,6 +257,10 @@ fail_closed() {
     BEGUN)     echo "   A migration started and reported no outcome. The schema may be part-way." ;;
     UNKNOWN)   echo "   No usable state record for this revision and attempt: it is absent, incomplete, unreadable, or belongs to another revision, attempt or execution. This is NOT evidence that no migration ran." ;;
   esac
+  if [ "$st" = "NOT_BEGUN" ]; then
+    echo "   Migration execution never began, so the database is as the previous tree left it."
+    echo "   The previous tree itself is what cannot be restarted: see the previous-tree line above."
+  fi
   step "stop the application and verify it is stopped"
   pm2u "pm2 stop episode-api episode-worker >/dev/null 2>&1 || true"
   local jl; jl="$(pm2u 'pm2 jlist' 2>/dev/null || true)"
@@ -127,6 +293,68 @@ DEPLOY_ATTEMPT_ID="${DEPLOY_ATTEMPT_ID:?set DEPLOY_ATTEMPT_ID to a value unique 
 EXECUTION_ID="${EXECUTION_ID:-$$-$(date -u +%s)}"
 export DEPLOY_ATTEMPT_ID EXECUTION_ID
 echo "== deployment attempt ${DEPLOY_ATTEMPT_ID} of ${REF:0:12}"
+
+# Everything about the delivered evidence that can be judged WITHOUT the staged
+# tree is judged here, before the dev app is stopped. What cannot be judged here
+# is the staged tree itself -- its checked-out revision and its ancestry from
+# the floor -- because the tree does not exist until the installer clones it,
+# and the installer runs after the stop. The installer repeats all of this on
+# its own account: it can be invoked by hand, where there is no earlier gate.
+step "delivered eligibility evidence (read-only; the dev app keeps running)"
+ev_box() {
+  local vals n
+  vals="$(sed -n "s/^$1=//p" "$ELIGIBILITY_EVIDENCE" || true)"
+  n="$(printf '%s\n' "$vals" | grep -c . || true)"
+  [ "$n" = "1" ] || return 1
+  printf '%s' "$vals"
+}
+ev_stop() {
+  echo "== EVIDENCE REFUSED: $*"
+  echo "   The dev app was NOT stopped. The live and rollback trees, the database and every checkpoint are as they were."
+  exit 1
+}
+[ -s "$ELIGIBILITY_EVIDENCE" ] || ev_stop "no eligibility evidence was delivered at ${ELIGIBILITY_EVIDENCE}."
+[ ! -L "$ELIGIBILITY_EVIDENCE" ] || ev_stop "the delivered evidence path is a symlink."
+# The delivery directory belongs to the application user, so a file read from
+# it is a file the application runtime can replace. Verify the digest the
+# workflow computed, copy into the protected directory as root, verify it
+# again there, and read only that copy from here on -- the installer accepts
+# no other path. This is the owner-trusted administrative channel doing the
+# protecting; it does not defend against a privileged operator who can change
+# both the authority and its evidence, and it does not claim to.
+dir_is_protected "delivered evidence" || ev_stop "the protected evidence directory is not usable."
+echo "$ELIGIBILITY_SHA256  $ELIGIBILITY_EVIDENCE" | sha256sum -c --quiet - \
+  || ev_stop "the delivered evidence does not match the digest the workflow computed."
+cp -f "$ELIGIBILITY_EVIDENCE" "${ELIGIBILITY_DIR}/delivered.new" || ev_stop "the delivered evidence could not be protected."
+chown "$EUID:" "${ELIGIBILITY_DIR}/delivered.new" 2>/dev/null || true
+chmod 600 "${ELIGIBILITY_DIR}/delivered.new"
+sync
+mv -f "${ELIGIBILITY_DIR}/delivered.new" "${ELIGIBILITY_DIR}/delivered"
+sync
+ELIGIBILITY_EVIDENCE="${ELIGIBILITY_DIR}/delivered"
+echo "$ELIGIBILITY_SHA256  $ELIGIBILITY_EVIDENCE" | sha256sum -c --quiet - \
+  || ev_stop "the protected copy of the evidence does not match its digest."
+echo "   verified against the workflow's digest and copied into ${ELIGIBILITY_DIR}, root-owned, mode 600"
+[ -s "$ELIGIBILITY_EVIDENCE" ] || ev_stop "the protected evidence copy is empty."
+[ "$(ev_box evidence_complete || true)" = "1" ] || ev_stop "the delivered evidence is incomplete, duplicated or unreadable."
+[ "$(ev_box selected_revision || true)" = "$REF" ] || ev_stop "the evidence is not for ${REF:0:12}."
+[ "$(ev_box validated_head || true)" = "$REF" ] || ev_stop "the validated head in the evidence is not ${REF:0:12}."
+[ "$(ev_box isolation_floor || true)" = "$ISOLATION_FLOOR_SHA" ] || ev_stop "the evidence was produced against a different isolation floor."
+[ "$(ev_box validation_workflow || true)" = "$EXPECT_WORKFLOW" ] || ev_stop "the evidence names the wrong validation workflow."
+[ "$(ev_box validation_event || true)" = "$EXPECT_EVENT" ] || ev_stop "the evidence names the wrong validation event."
+[ "$(ev_box validation_branch || true)" = "$EXPECT_BRANCH" ] || ev_stop "the evidence names the wrong validation branch."
+[[ "$(ev_box validation_run_id || true)" =~ ^[0-9]+$ ]] || ev_stop "the evidence names no qualifying validation run."
+[ "$(ev_box deploy_attempt_id || true)" = "$DEPLOY_ATTEMPT_ID" ] || ev_stop "the evidence belongs to another deployment attempt."
+EV_BOX_CHECKS="$(ev_box required_checks || true)"
+[ -n "$EV_BOX_CHECKS" ] || ev_stop "the evidence records no required-check conclusions."
+[ "$(printf '%s\n' "$EV_BOX_CHECKS" | tr ',' '\n' | grep -c . || true)" = "${#REQUIRED_CHECKS[@]}" ] \
+  || ev_stop "the evidence does not record exactly the ${#REQUIRED_CHECKS[@]} required check conclusions: ${EV_BOX_CHECKS}"
+for want in "${REQUIRED_CHECKS[@]}"; do
+  [ "$(printf '%s\n' "$EV_BOX_CHECKS" | tr ',' '\n' | grep -cxF "${want}=success" || true)" = "1" ] \
+    || ev_stop "the evidence does not record exactly one '${want}=success': ${EV_BOX_CHECKS}"
+done
+echo "   $(ev_box validation_workflow) run $(ev_box validation_run_id) ($(ev_box validation_event) on $(ev_box validation_branch)) validated ${REF:0:12}: ${EV_BOX_CHECKS}"
+echo "   not yet established here: the staged tree's own revision and its descent from the floor (the installer, after the stop)"
 
 # Nothing above this line changes the box, and neither does the preflight.
 step "preflight (read-only; the dev app keeps running)"
@@ -193,6 +421,8 @@ esac
 step "install ${REF:0:12}"
 if ! REF="$REF" DIST_TARBALL="$DIST_TARBALL" DIST_SHA256="$DIST_SHA256" MIGRATIONS_FILE="$MIGRATIONS_FILE" \
      RECOVERY_REQUIRED="${RECOVERY_REQUIRED:-}" RECOVERY_STATE_FILE="${RECOVERY_STATE_FILE:-}" \
+     ISOLATION_FLOOR_SHA="$ISOLATION_FLOOR_SHA" ELIGIBILITY_EVIDENCE="$ELIGIBILITY_EVIDENCE" \
+     ELIGIBILITY_DIR="$ELIGIBILITY_DIR" \
      CHECKPOINT_SCRIPT="${CHECKPOINT_SCRIPT:-}" CHECKPOINT_DIR="${CHECKPOINT_DIR:-}" \
      CHECKPOINT_MIN_FREE_MIB="${CHECKPOINT_MIN_FREE_MIB:-}" CHECKPOINT_SIZE_FACTOR_PCT="${CHECKPOINT_SIZE_FACTOR_PCT:-}" \
      PG_MAJOR="${PG_MAJOR:-}" \

@@ -11,8 +11,9 @@
 # DIST_TARBALL. Building it on this 2 GB box exhausted memory and hung the
 # instance on 2026-11-05.
 #
-# 1. Clones the public repository at REF into a staging folder and checks
-#    the checked-out SHA equals REF.
+# 1. Clones the public repository at REF into a staging folder, checks the
+#    checked-out SHA equals REF, and checks REF descends from the
+#    owner-configured isolation revision floor before anything else happens.
 # 2. npm ci (all dependencies: migrations need sequelize-cli; sharp and canvas
 #    need their install scripts), then unpacks DIST_TARBALL into
 #    frontend/dist after checking its sha256. Refuses with less than
@@ -50,13 +51,181 @@ MIN_MEM_MIB="${MIN_MEM_MIB:-2800}"
 # One install adds a tree of about 700 MiB while the live and rollback trees
 # both stay (measured 2026-11-11 and 2026-11-12); the rest is margin.
 MIN_FREE_MIB="${MIN_FREE_MIB:-2048}"
+# The owner-configured isolation revision floor. No default and no inference:
+# an installer that cannot be told the floor cannot establish eligibility.
+FLOOR="${ISOLATION_FLOOR_SHA:?set ISOLATION_FLOOR_SHA to the owner-configured isolation revision floor}"
+# How far back the staged clone may be deepened looking for the floor, and in
+# what steps. Bounded on purpose: an unbounded deepen is a full-history clone
+# on a 2 GB box, and an unanswerable ancestry question must end in a refusal
+# rather than in an ever-growing fetch.
+FLOOR_DEEPEN_STEP="${FLOOR_DEEPEN_STEP:-50}"
+FLOOR_DEEPEN_ROUNDS="${FLOOR_DEEPEN_ROUNDS:-10}"
+# Overridable so the harness can drive the bound itself, but clamped, so that
+# an override cannot turn a bounded search into an unbounded one. Lowering it
+# only makes the search refuse sooner, which is the safe direction.
+#
+# What the clamp bounds, exactly: the NUMBER OF DEEPENING REQUESTS this script
+# will make (at most 20) and the commit count asked for in each (at most 200).
+# It is not a bound on objects or bytes transferred. How much a deepening
+# request actually fetches depends on the commit graph -- merges, branch
+# fan-in, tree and blob churn between the commits it reaches -- so on an
+# arbitrary history the same 20 rounds of 200 can mean very different
+# transfers. No transfer size, disk use or peak memory has been measured here,
+# and none is claimed.
+[[ "$FLOOR_DEEPEN_STEP" =~ ^[0-9]+$ ]] && [ "$FLOOR_DEEPEN_STEP" -ge 1 ] && [ "$FLOOR_DEEPEN_STEP" -le 200 ] \
+  || { echo "FLOOR_DEEPEN_STEP must be 1..200" >&2; exit 1; }
+[[ "$FLOOR_DEEPEN_ROUNDS" =~ ^[0-9]+$ ]] && [ "$FLOOR_DEEPEN_ROUNDS" -ge 1 ] && [ "$FLOOR_DEEPEN_ROUNDS" -le 20 ] \
+  || { echo "FLOOR_DEEPEN_ROUNDS must be 1..20" >&2; exit 1; }
+# The CI verification the selector performed, delivered by the workflow over
+# the same sha256-verified channel as this script. Required: the installer
+# does not certify that CI passed, it checks what it was given.
+ELIGIBILITY_EVIDENCE="${ELIGIBILITY_EVIDENCE:?set ELIGIBILITY_EVIDENCE to the delivered eligibility evidence file}"
+# The exact check set, workflow, event and branch the evidence must name. These
+# must agree with REQUIRED_JOBS, VALIDATE_WORKFLOW, VALIDATE_EVENT and
+# VALIDATE_BRANCH in scripts/dev-db/select-deploy-commit.sh, and a test asserts
+# the three files agree. A nonempty list of arbitrary passing checks is NOT a
+# pass: the named checks are the deployment contract, and a substitution is a
+# different contract wearing the same shape.
+REQUIRED_CHECKS=("Tests" "Route Validation" "Cost Exposure Audit")
+EXPECT_WORKFLOW=".github/workflows/validate.yml"
+EXPECT_EVENT="push"
+EXPECT_BRANCH="main"
+# An execution identity is required here too, not only in the orchestrator. The
+# installer cannot tell a delivered evidence file from a hand-written one by
+# inspecting it; what it can do is refuse unless the evidence names the attempt
+# it was invoked for. An unsupported manual invocation that cannot produce
+# matching evidence therefore refuses rather than approving itself.
+DEPLOY_ATTEMPT_ID="${DEPLOY_ATTEMPT_ID:?set DEPLOY_ATTEMPT_ID to the authorized deployment attempt this install belongs to}"
+# Where the eligibility record is kept. NOT beside the tree: ${HOME_DIR} belongs
+# to the application user, and a file in a directory you own can be unlinked and
+# replaced whatever its own mode says -- so a record kept there is a record the
+# application runtime can rewrite. This is an owner-provisioned directory with
+# no default, validated below before anything is written to it.
+ELIGIBILITY_DIR="${ELIGIBILITY_DIR:?set ELIGIBILITY_DIR to the root-owned directory the eligibility record is kept in}"
+# And the delivered evidence must be read from inside it. The SSM delivery
+# directory is chowned to the application user so the app can read the
+# tarball, which makes every file in it replaceable by the application
+# runtime -- so the orchestrator copies the digest-verified evidence into the
+# protected directory first, and this is the only path accepted here. An
+# installer handed an application-writable file refuses instead of reading it.
+EVIDENCE_EXPECTED="${ELIGIBILITY_DIR}/delivered"
+
+# The evidence directory, and every directory above it, must be beyond the
+# application user's reach. Ownership and the write bits are both checked, at
+# every level: a root-owned directory inside a user-writable one is not
+# protected, because the parent's owner can replace it wholesale. Mode alone is
+# never enough, and a symlink anywhere on the path is refused outright rather
+# than resolved, because what it points at can change after the check.
+#
+# This does not protect against root, or against another privileged operator:
+# nothing here can, and nothing here claims to. What it establishes is that the
+# ORDINARY APPLICATION RUNTIME -- the unprivileged user the API and worker run
+# as -- cannot modify, unlink or replace the record.
+validate_eligibility_dir() {
+  local d="$1" cur owner group mode appuid
+  case "$d" in /*) ;; *) echo "ELIGIBILITY REFUSED: '$d' is not an absolute path" >&2; return 1 ;; esac
+  case "$d" in *//*|*/.|*/..|*/./*|*/../*) echo "ELIGIBILITY REFUSED: '$d' is not a normalized path" >&2; return 1 ;; esac
+  [ ! -L "$d" ] || { echo "ELIGIBILITY REFUSED: '$d' is a symlink" >&2; return 1; }
+  [ -d "$d" ] || { echo "ELIGIBILITY REFUSED: '$d' is not an existing directory; the owner provisions it" >&2; return 1; }
+  # Never inside the application user's home, however it is spelled.
+  case "$d" in "$HOME_DIR"|"$HOME_DIR"/*) echo "ELIGIBILITY REFUSED: '$d' is inside ${HOME_DIR}, which the application user owns" >&2; return 1 ;; esac
+  cur="$d"
+  while : ; do
+    [ ! -L "$cur" ] || { echo "ELIGIBILITY REFUSED: '$cur' on the path to the record is a symlink" >&2; return 1; }
+    owner="$(stat -c '%u' "$cur" 2>/dev/null || true)"
+    group="$(stat -c '%G' "$cur" 2>/dev/null || true)"
+    mode="$(stat -c '%a' "$cur" 2>/dev/null || true)"
+    # Owned by the privileged user this installer runs as -- root in the
+    # supported path, enforced by the root check above. Compared by uid
+    # against the real effective uid, which no stubbed command can change.
+    [ "$owner" = "$EUID" ] || { echo "ELIGIBILITY REFUSED: '$cur' is not owned by the privileged installer user (uid ${owner:-unknown})" >&2; return 1; }
+    case "$mode" in
+      *[2367]|*[2367]?) echo "ELIGIBILITY REFUSED: '$cur' is group- or world-writable (mode ${mode})" >&2; return 1 ;;
+    esac
+    [ "$group" != "$APP_USER" ] || { echo "ELIGIBILITY REFUSED: '$cur' is group-owned by the application user" >&2; return 1; }
+    appuid="$(id -u "$APP_USER" 2>/dev/null || true)"
+    [ -z "$appuid" ] || [ "$owner" != "$appuid" ] || { echo "ELIGIBILITY REFUSED: '$cur' is owned by the application user" >&2; return 1; }
+    [ "$cur" != "/" ] || break
+    cur="$(dirname "$cur")"
+  done
+  for n in current previous staged staged.new; do
+    [ ! -L "${d}/${n}" ] || { echo "ELIGIBILITY REFUSED: ${d}/${n} is a symlink" >&2; return 1; }
+  done
+  return 0
+}
 
 step() { echo "== $*"; }
 as_app() { sudo -u "$APP_USER" -H bash -lc "$1"; }
+# Remove the staged tree and its own temporary evidence files, and nothing
+# else, ever.
+#
+# The target is not trusted because of how it is spelled. A suffix check and a
+# string comparison against the protected paths are both defeated by the same
+# things: an alias for the same directory (a trailing slash, a doubled slash,
+# a /./ or a /../ segment), and a symlinked parent that makes a safe-looking
+# path resolve somewhere else. So the target is established by IDENTITY:
+#
+#   1. It must be exactly the intended staging location, ${HOME_DIR}/episode-metadata.next.
+#   2. Nothing on the path to it may be a symlink -- refused, not resolved,
+#      because what a link points at can change between the check and the rm.
+#   3. Its resolved parent must be the resolved HOME_DIR, so a staging path
+#      reached through a relinked parent is not the staging path.
+#   4. Its resolved self must not equal, contain or sit inside any protected
+#      path, which catches an overlap introduced by configuration rather than
+#      by spelling.
+#
+# A cleanup that cannot establish all four does not run. Leaving a staged tree
+# behind costs disk; removing the wrong directory costs the rollback.
+clean_stage() {
+  local t="$STAGE" parent rp rk
+  [ -n "$t" ] || { echo "cleanup skipped: no staging path" >&2; return 0; }
+  [ "$t" = "${HOME_DIR}/episode-metadata.next" ] \
+    || { echo "cleanup skipped: '$t' is not the intended staging location" >&2; return 0; }
+  # No symlink anywhere on the path, including the target itself.
+  parent="$t"
+  while : ; do
+    [ ! -L "$parent" ] || { echo "cleanup skipped: '$parent' on the staging path is a symlink" >&2; return 0; }
+    [ "$parent" != "/" ] || break
+    parent="$(dirname "$parent")"
+  done
+  # The resolved parent must be the resolved home directory.
+  rp="$(cd "$(dirname "$t")" 2>/dev/null && pwd -P || true)"
+  rk="$(cd "$HOME_DIR" 2>/dev/null && pwd -P || true)"
+  [ -n "$rp" ] && [ -n "$rk" ] && [ "$rp" = "$rk" ] \
+    || { echo "cleanup skipped: '$t' does not resolve inside ${HOME_DIR}" >&2; return 0; }
+  # Resolved, the target must not touch a protected path in either direction.
+  local target="${rp}/episode-metadata.next" keep rkeep
+  for keep in "$APP_DIR" "$PREV" "$CONF" "$HOME_DIR" "${EV_DIR:-}" "${ELIGIBILITY_DIR:-}" \
+              "${CHECKPOINT_DIR:-}" "${VERIFIED_CHECKPOINT_DIR:-}" /; do
+    [ -n "$keep" ] || continue
+    rkeep="$(cd "$keep" 2>/dev/null && pwd -P || printf '%s' "$keep")"
+    # Never a protected path itself -- root and the home directory included.
+    [ "$target" != "$rkeep" ] || { echo "cleanup skipped: '$target' is also a protected path" >&2; return 0; }
+    # / and the home directory are the staging location's OWN ancestors: the
+    # target is expected to sit beneath them, and the containment rule would
+    # otherwise refuse the one directory this function exists to remove.
+    # Named here rather than left to depend on how a pattern happens to match.
+    case "$rkeep" in
+      /|"$rk") ;;
+      *) case "$target" in "$rkeep"/*) echo "cleanup skipped: '$target' is inside the protected path '$rkeep'" >&2; return 0 ;; esac ;;
+    esac
+    # No protected path may sit inside the target, whatever it is.
+    case "$rkeep" in "$target"/*) echo "cleanup skipped: the protected path '$rkeep' is inside '$target'" >&2; return 0 ;; esac
+  done
+  rm -rf "$target"
+  # The staging tree's own temporary evidence, by exact name. current and
+  # previous are never touched here: a refusal must not disturb what the
+  # rollback path reads.
+  if [ -n "${EV_DIR:-}" ] && [ -d "${EV_DIR}" ] && [ ! -L "${EV_DIR}" ]; then
+    rm -f "${EV_DIR}/staged" "${EV_DIR}/staged.new"
+  fi
+}
+
 free() { df -h / | awk 'NR==2{print $4" free ("$5" used)"}'; }
 
 [ "$(id -u)" -eq 0 ] || { echo "must run as root" >&2; exit 1; }
 [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "REF must be a full 40-character commit sha" >&2; exit 1; }
+[[ "$FLOOR" =~ ^[0-9a-f]{40}$ ]] || { echo "ISOLATION_FLOOR_SHA must be a full, lowercase, 40-character commit sha" >&2; exit 1; }
 for f in "$CONF/app.env" "$CONF/local-db.env" "$DIST_TARBALL"; do [ -s "$f" ] || { echo "missing $f" >&2; exit 1; }; done
 echo "$DIST_SHA256  $DIST_TARBALL" | sha256sum -c --quiet - || { echo "DIST_TARBALL sha256 mismatch" >&2; exit 1; }
 
@@ -94,6 +263,142 @@ GOT="$(as_app "git -C '$STAGE' rev-parse HEAD")"
 [ "$GOT" = "$REF" ] || { echo "checked out $GOT, expected $REF" >&2; exit 1; }
 echo "HEAD $GOT  $(as_app "git -C '$STAGE' log -1 --format=%s" | cut -c1-90)"
 
+# --- Isolation revision eligibility, re-established here ------------------
+# The selector already checked this on the runner, against main's full
+# history. It is checked AGAIN here, in the staged tree's own repository,
+# because the installer must not take the selector's word for it: this is the
+# last point before the recovery stage, the migration and the tree swap, and
+# the only one that sees the tree that will actually run. The check reads
+# git's object graph, not a file the staged revision supplies, so a revision
+# cannot assert its own eligibility.
+#
+# A depth-1 fetch carries no ancestry, so the history is deepened in bounded
+# steps until the floor is present and reachable. Three outcomes, and only the
+# first installs: reachable (eligible); the repository is no longer shallow and
+# the floor still is not an ancestor (definitively ineligible); the rounds run
+# out (undetermined). Undetermined refuses -- ancestry that cannot be
+# established is not eligibility.
+#
+# The deepening has a second purpose. It leaves the floor commit in the
+# installed tree's own object store, which is what lets a later automatic
+# rollback re-check this tree's eligibility locally, with no network.
+step "eligibility: ${REF:0:12} must descend from the isolation floor ${FLOOR:0:12}"
+ELIGIBLE=no
+for _ in $(seq 1 "$FLOOR_DEEPEN_ROUNDS"); do
+  if as_app "git -C '$STAGE' cat-file -e '${FLOOR}^{commit}'" 2>/dev/null \
+     && as_app "git -C '$STAGE' merge-base --is-ancestor '$FLOOR' HEAD" 2>/dev/null; then
+    ELIGIBLE=yes; break
+  fi
+  [ "$(as_app "git -C '$STAGE' rev-parse --is-shallow-repository" 2>/dev/null || echo true)" = "true" ] || break
+  as_app "git -C '$STAGE' fetch -q --deepen=$FLOOR_DEEPEN_STEP origin '$REF'" 2>/dev/null || break
+done
+if [ "$ELIGIBLE" != yes ]; then
+  echo "== ELIGIBILITY REFUSED: ${REF:0:12} could not be shown to descend from the isolation floor ${FLOOR:0:12}." >&2
+  echo "   Either it predates the floor, or it was branched before it, or its ancestry could not be established within ${FLOOR_DEEPEN_ROUNDS} deepening round(s)." >&2
+  echo "   ${REF:0:12} is NOT installed. Nothing was migrated, checkpointed or swapped; the live and rollback trees are as they were." >&2
+  # The staged clone is removed, so a refusal leaves no partial tree occupying
+  # the disk the next attempt's guard measures. Guarded: see clean_stage.
+  clean_stage
+  exit 1
+fi
+echo "   ${REF:0:12} descends from ${FLOOR:0:12} (checked in the staged tree's own repository)"
+
+# --- The delivered CI evidence -------------------------------------------
+# This is what the installer is NOT able to establish for itself: the box has
+# no GitHub credential and no path to the API, so it cannot ask whether CI
+# passed. What it can do is refuse to proceed unless it has been handed
+# evidence that the selector did ask, and unless that evidence binds to this
+# revision, this floor and this deployment attempt. A record the installer
+# wrote out of its own confidence would certify nothing; this one is checked.
+#
+# Its integrity across the wire is the delivery channel's: the workflow
+# computes the sha256 and the box verifies file against digest before this
+# script runs, the same way this script itself is verified. See the report's
+# trust boundary: this is verified install-time evidence of a past
+# verification, NOT live CI verification by the box.
+step "eligibility record location: ${ELIGIBILITY_DIR}"
+validate_eligibility_dir "$ELIGIBILITY_DIR" || { clean_stage; exit 1; }
+EV_DIR="$ELIGIBILITY_DIR"
+echo "   root-owned at every level, not group- or world-writable, no symlink on the path"
+
+step "delivered eligibility evidence input"
+[ "$ELIGIBILITY_EVIDENCE" = "$EVIDENCE_EXPECTED" ] \
+  || { echo "== EVIDENCE REFUSED: eligibility evidence must be read from ${EVIDENCE_EXPECTED}, not '${ELIGIBILITY_EVIDENCE}'. ${REF:0:12} is NOT installed; nothing was migrated or changed." >&2; clean_stage; exit 1; }
+[ ! -L "$ELIGIBILITY_EVIDENCE" ] \
+  || { echo "== EVIDENCE REFUSED: ${ELIGIBILITY_EVIDENCE} is a symlink." >&2; clean_stage; exit 1; }
+EV_OWNER="$(stat -c '%u' "$ELIGIBILITY_EVIDENCE" 2>/dev/null || true)"
+EV_MODE="$(stat -c '%a' "$ELIGIBILITY_EVIDENCE" 2>/dev/null || true)"
+[ "$EV_OWNER" = "$EUID" ] \
+  || { echo "== EVIDENCE REFUSED: ${ELIGIBILITY_EVIDENCE} is not owned by the privileged installer user (uid ${EV_OWNER:-unknown})." >&2; clean_stage; exit 1; }
+case "$EV_MODE" in
+  *[2367]|*[2367]?) echo "== EVIDENCE REFUSED: ${ELIGIBILITY_EVIDENCE} is group- or world-writable (mode ${EV_MODE})." >&2; clean_stage; exit 1 ;;
+esac
+echo "   read from the protected directory, owned by the privileged user, not group- or world-writable, not a symlink"
+
+step "eligibility evidence for ${REF:0:12}"
+[ -s "$ELIGIBILITY_EVIDENCE" ] || { echo "== EVIDENCE REFUSED: no eligibility evidence was delivered at ${ELIGIBILITY_EVIDENCE}. ${REF:0:12} is NOT installed; nothing was migrated or changed." >&2; clean_stage; exit 1; }
+# Exactly one value per field: a duplicated or contradictory field is not a
+# field, and "the last one wins" is how a contradiction becomes an approval.
+ev() {
+  local vals n
+  vals="$(sed -n "s/^$1=//p" "$ELIGIBILITY_EVIDENCE" || true)"
+  n="$(printf '%s\n' "$vals" | grep -c . || true)"
+  [ "$n" = "1" ] || return 1
+  printf '%s' "$vals"
+}
+ev_refuse() { echo "== EVIDENCE REFUSED: $*. ${REF:0:12} is NOT installed; nothing was migrated or changed." >&2; clean_stage; exit 1; }
+[ "$(ev evidence_complete || true)" = "1" ] || ev_refuse "the delivered evidence is incomplete, duplicated or unreadable"
+EV_REV="$(ev selected_revision || true)";      [ "$EV_REV" = "$REF" ]   || ev_refuse "the evidence is for ${EV_REV:0:12}, not ${REF:0:12}"
+EV_HEAD="$(ev validated_head || true)";        [ "$EV_HEAD" = "$REF" ]  || ev_refuse "the validated head in the evidence is ${EV_HEAD:0:12}, not ${REF:0:12}"
+EV_FLOOR="$(ev isolation_floor || true)";      [ "$EV_FLOOR" = "$FLOOR" ] || ev_refuse "the evidence was produced against floor ${EV_FLOOR:0:12}, not the configured ${FLOOR:0:12}"
+EV_RUN="$(ev validation_run_id || true)";      [[ "$EV_RUN" =~ ^[0-9]+$ ]] || ev_refuse "the evidence names no qualifying validation run"
+EV_WF="$(ev validation_workflow || true)";     [ "$EV_WF" = "$EXPECT_WORKFLOW" ]   || ev_refuse "the evidence names validation workflow '${EV_WF}', not ${EXPECT_WORKFLOW}"
+EV_EVENT="$(ev validation_event || true)";     [ "$EV_EVENT" = "$EXPECT_EVENT" ]   || ev_refuse "the evidence names validation event '${EV_EVENT}', not ${EXPECT_EVENT}"
+EV_BRANCH="$(ev validation_branch || true)";   [ "$EV_BRANCH" = "$EXPECT_BRANCH" ] || ev_refuse "the evidence names validation branch '${EV_BRANCH}', not ${EXPECT_BRANCH}"
+EV_CHECKS="$(ev required_checks || true)";     [ -n "$EV_CHECKS" ]      || ev_refuse "the evidence records no required-check conclusions"
+# The EXACT set, each exactly once, each success, and nothing else. Checked
+# name by name rather than by shape: a list of unrelated passing checks, a
+# substituted name, a duplicate or an extra entry are each a different claim
+# from the one the deployment contract requires.
+EV_COUNT="$(printf '%s\n' "$EV_CHECKS" | tr ',' '\n' | grep -c . || true)"
+[ "$EV_COUNT" = "${#REQUIRED_CHECKS[@]}" ] \
+  || ev_refuse "the evidence records ${EV_COUNT} check conclusion(s), not the ${#REQUIRED_CHECKS[@]} this deployment requires: ${EV_CHECKS}"
+for want in "${REQUIRED_CHECKS[@]}"; do
+  n="$(printf '%s\n' "$EV_CHECKS" | tr ',' '\n' | grep -cxF "${want}=success" || true)"
+  [ "$n" = "1" ] || ev_refuse "the evidence does not record exactly one '${want}=success': ${EV_CHECKS}"
+done
+EV_ATTEMPT="$(ev deploy_attempt_id || true)"
+[ -n "$EV_ATTEMPT" ] && [ "$EV_ATTEMPT" = "$DEPLOY_ATTEMPT_ID" ] \
+  || ev_refuse "the evidence belongs to deployment attempt '${EV_ATTEMPT}', not ${DEPLOY_ATTEMPT_ID}"
+echo "   ${EV_WF} run ${EV_RUN} (${EV_EVENT} on ${EV_BRANCH}) validated ${EV_HEAD:0:12}: ${EV_CHECKS}"
+
+# The record beside the tree, built FROM the delivered evidence rather than
+# from this script's own say-so. record_complete last, as everywhere else: a
+# half-written record is not a record. It is evidence ABOUT this tree and
+# never a substitute for looking at the tree -- the rollback check re-reads
+# the tree's actual HEAD, its cleanliness and its ancestry as well.
+{ printf 'deploy_ref=%s\n' "$REF"
+  printf 'isolation_floor=%s\n' "$FLOOR"
+  printf 'attempt_id=%s\n' "${DEPLOY_ATTEMPT_ID:-}"
+  printf 'execution_id=%s\n' "${EXECUTION_ID:-}"
+  printf 'validation_workflow=%s\n' "$EV_WF"
+  printf 'validation_event=%s\n' "$EV_EVENT"
+  printf 'validation_branch=%s\n' "$EV_BRANCH"
+  printf 'validation_run_id=%s\n' "$EV_RUN"
+  printf 'validated_head=%s\n' "$EV_HEAD"
+  printf 'required_checks=%s\n' "$EV_CHECKS"
+  printf 'dist_sha256=%s\n' "$DIST_SHA256"
+  printf 'verified_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  printf 'record_complete=1\n'; } > "${EV_DIR}/staged.new"
+# Root-owned, readable only by root, in a directory validated above as being
+# outside the application user's reach at every level. Mode is the last layer
+# here, not the only one.
+chown "$EUID:" "${EV_DIR}/staged.new"
+chmod 600 "${EV_DIR}/staged.new"
+sync
+mv -f "${EV_DIR}/staged.new" "${EV_DIR}/staged"
+sync
+
 step "npm ci"
 T0=$(date +%s)
 as_app "cd '$STAGE' && npm ci --no-audit --no-fund --loglevel=error"
@@ -101,7 +406,14 @@ echo "done in $(( $(date +%s) - T0 ))s; node_modules $(du -sh "$STAGE/node_modul
 
 step "frontend/dist from the off-box build"
 rm -rf "$STAGE/frontend/dist"; install -d -o "$APP_USER" -g "$APP_USER" "$STAGE/frontend/dist"
-as_app "tar -C '$STAGE/frontend/dist' -xzf '$DIST_TARBALL'"
+# The archive is application content: its sha256 proves it is the one the
+# build produced, not that its member names are safe. Absolute paths and any
+# .. segment are refused BEFORE extraction, so a crafted archive cannot reach
+# the trusted scripts, the configuration or the evidence. --no-same-owner and
+# --no-same-permissions keep its stored metadata from being applied.
+BAD_MEMBERS="$(tar -tzf "$DIST_TARBALL" | grep -E '^/|(^|/)\.\.(/|$)' | head -5 || true)"
+[ -z "$BAD_MEMBERS" ] || { echo "DIST_TARBALL refused: it contains absolute or traversing member names" >&2; exit 1; }
+as_app "tar -C '$STAGE/frontend/dist' --no-same-owner --no-same-permissions -xzf '$DIST_TARBALL'"
 [ -s "$STAGE/frontend/dist/index.html" ] || { echo "frontend/dist/index.html missing after unpack" >&2; exit 1; }
 echo "dist $(du -sh "$STAGE/frontend/dist" | cut -f1); disk: $(free)"
 
@@ -354,7 +666,17 @@ if [ "${RECOVERY_REQUIRED:-}" = "1" ]; then recovery_state COMPLETED; fi
 
 step "swap trees"
 rm -rf "$PREV"
-[ -d "$APP_DIR" ] && mv "$APP_DIR" "$PREV"
+rm -f "${EV_DIR}/previous"
+# The eligibility record moves with its tree, both ways, so that what sits
+# beside a tree always describes that tree and not its predecessor.
+if [ -d "$APP_DIR" ]; then
+  mv "$APP_DIR" "$PREV"
+  if [ -f "${EV_DIR}/current" ]; then mv -f "${EV_DIR}/current" "${EV_DIR}/previous"; fi
+fi
+if [ -f "${EV_DIR}/staged" ]; then
+  mv -f "${EV_DIR}/staged" "${EV_DIR}/current"
+fi
 mv "$STAGE" "$APP_DIR"
+sync
 as_app "ln -sfn '$DEV_ENV' '$APP_DIR/.env'"
 echo "installed $(as_app "git -C '$APP_DIR' rev-parse --short=12 HEAD") at $APP_DIR; previous tree at $PREV; disk: $(free)"

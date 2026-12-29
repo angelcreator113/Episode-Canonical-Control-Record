@@ -90,31 +90,74 @@ describe('select-deploy-commit.sh: which commit a run installs', () => {
       fs.writeFileSync(path.join(state, `jobs-${id}`), `${Object.entries(jobs).map(([n, c]) => `${n}\t${c}`).join('\n')}\n`);
     }
   };
-  const select = ({ commit = '', ref = 'refs/heads/main', head = c3 } = {}) => {
+  // ISOLATION_FLOOR_SHA is required by the script. The default here is the
+  // oldest commit in the fixture repository, so every case written before the
+  // floor existed keeps its original meaning: each of c1, c2, c3 and side
+  // descends from c1, and c1 is itself the floor.
+  const select = ({ commit = '', ref = 'refs/heads/main', head = c3, floor = c1 } = {}) => {
     const outFile = path.join(tmp, `out-${Math.random().toString(36).slice(2)}`);
     fs.writeFileSync(outFile, '');
     const r = spawnSync('bash', [SELECT], {
       cwd: repo, encoding: 'utf8',
-      env: { ...process.env, PATH: `${path.join(tmp, 'bin')}:${process.env.PATH}`, COMMIT: commit, HEAD_SHA: head, REF_NAME: ref, REPO: 'o/r', MAIN_REF: 'main', GITHUB_OUTPUT: outFile },
+      env: { ...process.env, PATH: `${path.join(tmp, 'bin')}:${process.env.PATH}`, COMMIT: commit, HEAD_SHA: head, REF_NAME: ref, REPO: 'o/r', MAIN_REF: 'main', GITHUB_OUTPUT: outFile, ISOLATION_FLOOR_SHA: floor },
     });
     const outputs = Object.fromEntries(fs.readFileSync(outFile, 'utf8').split('\n').filter(Boolean).map((l) => l.split('=')));
     return { status: r.status, out: `${r.stdout}${r.stderr}`, outputs };
   };
   const ghCalls = () => (fs.existsSync(path.join(state, 'calls')) ? fs.readFileSync(path.join(state, 'calls'), 'utf8') : '');
 
-  test('no commit given: the dispatched commit, as before, from any ref, with no lookup here', () => {
-    const r = select({ ref: 'refs/heads/some-branch', head: side });
+  test('no commit given: the dispatched commit is selected, under the SAME contract', () => {
+    ci(c3, { 103: ALL_GREEN });
+    const r = select({ head: c3 });
     expect(r.status).toBe(0);
-    expect(r.outputs).toEqual({ sha: side, explicit: 'false' });
-    expect(ghCalls()).toBe('');
+    expect(r.outputs).toMatchObject({ sha: c3, explicit: 'false', validation_run_id: '103', validated_head: c3 });
+    // The CI lookup now happens on this path too: it used to short-circuit
+    // before any of it, which let an unverified dispatched commit deploy.
+    expect(ghCalls()).toContain(`head_sha=${c3}`);
+  });
+
+  test('a dispatched commit with no qualifying CI run is refused, not deployed', () => {
+    const r = select({ head: c2 });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(`No Validate push run on main for ${c2.slice(0, 12)}.`);
+    expect(r.out).toContain("main's CI did not pass");
+    expect(r.outputs).toEqual({});
+  });
+
+  test('a dispatched commit outside the authorized main relationship is refused', () => {
+    ci(side, { 9: ALL_GREEN });
+    // Dispatched on a branch, not main.
+    const offRef = select({ head: side, ref: 'refs/heads/some-branch' });
+    expect(offRef.status).toBe(1);
+    expect(offRef.out).toContain('a revision is deployed only from a run dispatched on main');
+    expect(offRef.outputs).toEqual({});
+    // Dispatched on main, but the commit itself is not on main.
+    const offMain = select({ head: side });
+    expect(offMain.status).toBe(1);
+    expect(offMain.out).toContain(`${side.slice(0, 12)} is not on main`);
+    expect(offMain.outputs).toEqual({});
+  });
+
+  test('both selection paths apply one contract, with one CI implementation', () => {
+    const text = fs.readFileSync(SELECT, 'utf8');
+    // One definition of each, and the implicit path calls them rather than
+    // carrying a second, laxer copy.
+    expect((text.match(/^ci_verified\(\) \{/gm) || []).length).toBe(1);
+    expect((text.match(/^eligible\(\) \{/gm) || []).length).toBe(1);
+    expect((text.match(/eligible "\$HEAD_SHA"/g) || []).length).toBe(1);
+    expect((text.match(/eligible "\$COMMIT"/g) || []).length).toBe(1);
+    // And the same refusals reach both: a floor failure on the dispatched path.
+    ci(c1, { 101: ALL_GREEN });
+    expect(select({ head: c1, floor: c3 }).out).toContain('does not descend from the isolation floor');
   });
 
   test('an earlier commit on main that CI verified is accepted: this is the rollback', () => {
     ci(c1, { 101: ALL_GREEN });
     const r = select({ commit: c1 });
     expect(r.status).toBe(0);
-    expect(r.outputs).toEqual({ sha: c1, explicit: 'true' });
-    expect(r.out).toContain(`Accepted: ${c1.slice(0, 12)} is on main and CI-verified.`);
+    expect(r.outputs).toMatchObject({ sha: c1, explicit: 'true', isolation_floor: c1, validation_run_id: '101', validated_head: c1 });
+    expect(r.outputs.required_checks).toBe('Tests=success,Route Validation=success,Cost Exposure Audit=success');
+    expect(r.out).toContain(`Accepted: ${c1.slice(0, 12)} is on main, descends from ${c1.slice(0, 12)}, and Validate run 101 passed`);
     // Main has a migration this commit does not: said here, decided on the box.
     expect(r.out).toContain(`Note: main has 1 migration file(s) that ${c1.slice(0, 12)} does not.`);
   });
@@ -137,7 +180,7 @@ describe('select-deploy-commit.sh: which commit a run installs', () => {
     ci(c1, { 101: ALL_GREEN });
     const r = select({ commit: value() });
     expect(r.status).toBe(1);
-    expect(r.out).toContain('SELECT REFUSED: the commit must be a full, lowercase, 40-character sha.');
+    expect(r.out).toContain('SELECT REFUSED: the revision must be a full, lowercase, 40-character sha.');
     expect(r.outputs).toEqual({});
     expect(ghCalls()).toBe('');
     expect(fs.existsSync(path.join(tmp, 'pwned'))).toBe(false);
@@ -148,7 +191,7 @@ describe('select-deploy-commit.sh: which commit a run installs', () => {
     ci(c1, { 101: ALL_GREEN });
     const r = select({ commit: c1, ref: 'refs/heads/side' });
     expect(r.status).toBe(1);
-    expect(r.out).toContain('SELECT REFUSED: a selected commit is deployed only from a run dispatched on main.');
+    expect(r.out).toContain('SELECT REFUSED: a revision is deployed only from a run dispatched on main.');
     expect(r.outputs).toEqual({});
   });
 
@@ -168,6 +211,7 @@ describe('select-deploy-commit.sh: which commit a run installs', () => {
     expect(r.status).toBe(1);
     expect(r.out).toContain(`No Validate push run on main for ${c2.slice(0, 12)}.`);
     expect(r.out).toContain("SELECT REFUSED: main's CI did not pass Tests Route Validation Cost Exposure Audit");
+    expect(r.out).toContain('in one qualifying run');
     expect(r.outputs).toEqual({});
   });
 
@@ -188,6 +232,98 @@ describe('select-deploy-commit.sh: which commit a run installs', () => {
     expect(select({ commit: c1 }).status).toBe(1);
     ci(c1, { 101: { ...ALL_GREEN, Tests: 'failure' }, 102: ALL_GREEN });
     expect(select({ commit: c1 }).status).toBe(0);
+  });
+
+  // ── The isolation revision floor ─────────────────────────────────────────
+  // A revision is eligible only if it is the floor or descends from it. The
+  // fixture history is c1 -> c2 -> c3 on main, with `side` branched off c3.
+  // Every assertion below is on a real run of the shipped script against a
+  // real git repository: the ancestry is git's answer, not a stand-in's.
+  describe('the isolation revision floor', () => {
+    test('an unconfigured floor refuses, and nothing is selected', () => {
+      ci(c3, { 103: ALL_GREEN });
+      const r = select({ commit: c3, floor: '' });
+      expect(r.status).toBe(1);
+      expect(r.out).toContain('ISOLATION_FLOOR_SHA is not configured');
+      expect(r.out).toContain('Nothing was deployed.');
+      expect(r.outputs).toEqual({});
+    });
+
+    test.each([
+      ['a short sha', 'abc1234'],
+      ['an uppercase sha', 'A'.repeat(40)],
+      ['41 characters', 'a'.repeat(41)],
+      ['a branch name', 'main'],
+      ['whitespace', '  '],
+      ['a padded sha', ` ${'a'.repeat(40)}`],
+    ])('a malformed floor refuses: %s', (_label, floor) => {
+      ci(c3, { 103: ALL_GREEN });
+      const r = select({ commit: c3, floor });
+      expect(r.status).toBe(1);
+      expect(r.out).toMatch(/ISOLATION_FLOOR_SHA (is not configured|must be a full, lowercase, 40-character sha)/);
+      expect(r.outputs).toEqual({});
+    });
+
+    test('a well-formed floor that is not a commit here refuses rather than passing', () => {
+      ci(c3, { 103: ALL_GREEN });
+      const r = select({ commit: c3, floor: 'f'.repeat(40) });
+      expect(r.status).toBe(1);
+      expect(r.out).toContain('is not a commit in this repository');
+      expect(r.out).toContain('eligibility cannot be established');
+      expect(r.outputs).toEqual({});
+    });
+
+    test('a floor that is not on main refuses: it identifies no merged revision', () => {
+      ci(c3, { 103: ALL_GREEN });
+      const r = select({ commit: c3, floor: side });
+      expect(r.status).toBe(1);
+      expect(r.out).toContain('is not on main');
+      expect(r.outputs).toEqual({});
+    });
+
+    test('a revision older than the floor is refused even with every check green', () => {
+      ci(c1, { 101: ALL_GREEN });
+      const r = select({ commit: c1, floor: c3 });
+      expect(r.status).toBe(1);
+      expect(r.out).toContain(`${c1.slice(0, 12)} does not descend from the isolation floor ${c3.slice(0, 12)}`);
+      expect(r.outputs).toEqual({});
+    });
+
+    test('a descendant of the floor is accepted, and so is the floor itself', () => {
+      ci(c3, { 103: ALL_GREEN });
+      const descendant = select({ commit: c3, floor: c1 });
+      expect(descendant.status).toBe(0);
+      expect(descendant.outputs.sha).toBe(c3);
+      expect(descendant.out).toContain(`Isolation floor ${c1.slice(0, 12)}: ${c3.slice(0, 12)} is the floor or descends from it.`);
+
+      const itself = select({ commit: c3, floor: c3 });
+      expect(itself.status).toBe(0);
+      expect(itself.outputs.sha).toBe(c3);
+    });
+
+    test('the floor does not stand in for CI: a green floor check with no CI run still refuses', () => {
+      const r = select({ commit: c2, floor: c1 });
+      expect(r.status).toBe(1);
+      expect(r.out).toContain(`Isolation floor ${c1.slice(0, 12)}: ${c2.slice(0, 12)} is the floor or descends from it.`);
+      expect(r.out).toContain("main's CI did not pass");
+      expect(r.outputs).toEqual({});
+    });
+
+    test('the dispatched-commit path is gated too, so an unconfigured floor deploys nothing', () => {
+      const refused = select({ floor: '' });
+      expect(refused.status).toBe(1);
+      expect(refused.outputs).toEqual({});
+      // And a dispatched commit that does not descend from the floor.
+      const offFloor = select({ head: c1, floor: c3 });
+      expect(offFloor.status).toBe(1);
+      expect(offFloor.out).toContain('does not descend from the isolation floor');
+      expect(offFloor.outputs).toEqual({});
+      // And an eligible dispatched commit is accepted, now with its CI run.
+      ci(c3, { 103: ALL_GREEN });
+      const ok = select({ head: c3, floor: c1 });
+      expect(ok.status).toBe(0);
+      expect(ok.outputs).toMatchObject({ sha: c3, explicit: 'false', isolation_floor: c1 });
+    });
   });
 });
 
@@ -520,7 +656,11 @@ describe('deploy-dev-box.sh: a refused preflight stops nothing', () => {
   // own a previous attempt's recovery record sits exactly where this one's goes.
   // Deterministic synthetic value; `attemptId: null` omits it, for the negative
   // case below.
-  function runBox(preflightBody, { attemptId = 'test-attempt-0001' } = {}) {
+  // ISOLATION_FLOOR_SHA is required by the script, and its shape is checked
+  // before anything is stopped. A well-formed synthetic value keeps the cases
+  // written before the floor existed meaning exactly what they meant.
+  const FLOOR = 'c'.repeat(40);
+  function runBox(preflightBody, { attemptId = 'test-attempt-0001', floor = FLOOR, evidence = 'present' } = {}) {
     const b = path.join(tmp, 'bin');
     const calls = path.join(tmp, 'calls');
     for (const tool of ['sudo', 'pm2', 'curl', 'ss']) bin(b, tool, `echo "${tool} $*" >> "${calls}"; exit 0`);
@@ -528,14 +668,83 @@ describe('deploy-dev-box.sh: a refused preflight stops nothing', () => {
     if (preflightBody !== null) fs.writeFileSync(pre, `#!/usr/bin/env bash\n${preflightBody}\n`, { mode: 0o755 });
     const installer = path.join(tmp, 'installer.sh');
     fs.writeFileSync(installer, `#!/usr/bin/env bash\necho "installer ran" >> "${calls}"; exit 1\n`, { mode: 0o755 });
+    // Evidence the pre-stop check accepts, so these cases still exercise what
+    // they were written for. `evidence` overrides it for the negative cases.
+    if (evidence !== null) {
+      const body = typeof evidence === 'string' && evidence !== 'present' ? evidence : [
+        `selected_revision=${REF}`,
+        `isolation_floor=${floor}`,
+        'validation_workflow=.github/workflows/validate.yml',
+        'validation_event=push',
+        'validation_branch=main',
+        'validation_run_id=4242',
+        `validated_head=${REF}`,
+        'required_checks=Tests=success,Route Validation=success,Cost Exposure Audit=success',
+        `deploy_attempt_id=${attemptId}`,
+        'evidence_complete=1',
+      ].join('\n') + '\n';
+      fs.writeFileSync(path.join(tmp, 'eligibility.txt'), body);
+    }
     fs.writeFileSync(path.join(tmp, 'migrations.txt'), '20260101000000-a.js\n');
     const r = spawnSync('bash', [DEPLOY_BOX], {
       encoding: 'utf8',
       env: { ...process.env, PATH: `${b}:${process.env.PATH}`, REF, DIST_TARBALL: '/nonexistent', DIST_SHA256: 'x', MIGRATIONS_FILE: path.join(tmp, 'migrations.txt'), INSTALLER: installer, PREFLIGHT: pre, APP_USER: 'tester',
+          ISOLATION_FLOOR_SHA: floor,
+          ...(evidence === null ? {} : { ELIGIBILITY_EVIDENCE: path.join(tmp, 'eligibility.txt') }),
           ...(attemptId === null ? {} : { DEPLOY_ATTEMPT_ID: attemptId }) },
     });
     return { status: r.status, out: `${r.stdout}${r.stderr}`, calls: fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8') : '' };
   }
+
+  test('without delivered eligibility evidence nothing runs at all', () => {
+    const r = runBox('echo "PREFLIGHT OK"; exit 0', { evidence: null });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('set ELIGIBILITY_EVIDENCE to the delivered eligibility evidence file');
+    expect(r.calls).toBe('');
+    expect(r.out).not.toContain('== stop the dev app');
+  });
+
+  // ── Pre-stop evidence verification ─────────────────────────────────────
+  // Everything judgeable without the staged tree is judged before the stop.
+  test.each([
+    ['an empty file', '', 'no eligibility evidence was delivered'],
+    ['an incomplete record', 'selected_revision=x\n', 'incomplete, duplicated or unreadable'],
+    ['another revision', `selected_revision=${'9'.repeat(40)}\nvalidated_head=${'9'.repeat(40)}\nevidence_complete=1\n`, 'is not for'],
+    ['another floor', `selected_revision=${'b'.repeat(40)}\nvalidated_head=${'b'.repeat(40)}\nisolation_floor=${'7'.repeat(40)}\nevidence_complete=1\n`, 'different isolation floor'],
+  ])('delivered evidence that is %s refuses BEFORE the dev app is stopped', (_label, body, expected) => {
+    const r = runBox('echo "PREFLIGHT OK"; exit 0', { evidence: body });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain(expected);
+    expect(r.out).toContain('The dev app was NOT stopped');
+    // Nothing was run at all: no stop, no preflight, no install, no start.
+    expect(r.calls).toBe('');
+    expect(r.out).not.toContain('PREFLIGHT OK');
+    expect(r.out).not.toContain('== stop the dev app');
+  });
+
+  test('the pre-stop check names what it cannot yet establish', () => {
+    const r = runBox('echo "PREFLIGHT OK"; exit 0');
+    expect(r.out).toContain('validated ' + REF.slice(0, 12));
+    expect(r.out).toContain("not yet established here: the staged tree's own revision and its descent from the floor");
+  });
+
+  test('without an isolation floor nothing runs at all: the dev app is never stopped', () => {
+    const r = runBox('echo "PREFLIGHT OK"; exit 0', { floor: '' });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('set ISOLATION_FLOOR_SHA to the owner-configured isolation revision floor');
+    // Before the preflight, so nothing was stopped, installed or started.
+    expect(r.calls).toBe('');
+    expect(r.out).not.toContain('PREFLIGHT OK');
+    expect(r.out).not.toContain('== stop the dev app');
+  });
+
+  test('the floor is passed through to the installer, not re-derived on the box', () => {
+    const text = fs.readFileSync(DEPLOY_BOX, 'utf8');
+    expect(text).toContain('ISOLATION_FLOOR_SHA="$ISOLATION_FLOOR_SHA"');
+    // Required, with no default: an unset floor cannot become an empty string
+    // that silently satisfies a later comparison.
+    expect(text).toMatch(/ISOLATION_FLOOR_SHA="\$\{ISOLATION_FLOOR_SHA:\?/);
+  });
 
   test('without a deployment-attempt identity nothing runs at all', () => {
     const r = runBox('echo "PREFLIGHT OK"; exit 0', { attemptId: null });
@@ -576,6 +785,586 @@ describe('deploy-dev-box.sh: a refused preflight stops nothing', () => {
     expect(text).toContain('MIGRATIONS_FILE="${MIGRATIONS_FILE:?');
     const r = spawnSync('bash', [DEPLOY_BOX], { encoding: 'utf8', env: { ...process.env, REF, DIST_TARBALL: 'x', DIST_SHA256: 'x', MIGRATIONS_FILE: '' } });
     expect(r.status).not.toBe(0);
+  });
+});
+
+// ── 3b. The installer's own eligibility check ──────────────────────────────
+// The selector checked eligibility on the runner. The installer checks it
+// AGAIN, in the staged tree's own repository, and these cases drive the real
+// shipped script against real git repositories to prove it. The upstream is a
+// local repository reached through REPO_URL, exactly as a remote would be, so
+// the ancestry is git's own answer. Nothing here touches a network, a
+// database or pm2 beyond the stand-ins named below.
+describe('install-dev-app.sh: the staged tree must descend from the isolation floor', () => {
+  let up; let home; let f1; let f2; let f3; let tarball; let tarSha; let binDir;
+
+  beforeEach(() => {
+    up = path.join(tmp, 'upstream');
+    home = path.join(tmp, 'home');
+    binDir = path.join(tmp, 'ibin');
+    fs.mkdirSync(up); fs.mkdirSync(home, { recursive: true });
+    const git = (cmd) => sh(up, `git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false ${cmd}`);
+    git('init -q -b main');
+    const commit = (name) => { fs.writeFileSync(path.join(up, name), name); git('add -A'); git(`commit -q -m ${name}`); return git('rev-parse HEAD'); };
+    f1 = commit('one'); f2 = commit('two'); f3 = commit('three');
+    // A fetch of an arbitrary sha needs this on the upstream side.
+    sh(up, 'git config uploadpack.allowAnySHA1InWant true');
+
+    // What the installer insists on before it clones, so that these cases
+    // reach the eligibility step and not an earlier guard.
+    const conf = path.join(home, '.config/episode-dev');
+    fs.mkdirSync(conf, { recursive: true });
+    fs.writeFileSync(path.join(conf, 'app.env'), 'X=1\n');
+    fs.writeFileSync(path.join(conf, 'local-db.env'), 'Y=1\n');
+    tarball = path.join(tmp, 'dist.tar.gz');
+    fs.writeFileSync(tarball, 'not-really-a-tarball');
+    tarSha = crypto.createHash('sha256').update(fs.readFileSync(tarball)).digest('hex');
+
+    // Stand-ins. `sudo` runs the command itself rather than elevating, with
+    // -lc rewritten to -c so a login profile cannot replace PATH and hide
+    // these; `id` reports root; `pm2` reports an empty process list.
+    bin(binDir, 'id', 'echo 0');
+    bin(binDir, 'pm2', 'echo "[]"');
+    bin(binDir, 'node', 'echo v20.0.0');
+    bin(binDir, 'npm', 'echo 10.0.0');
+    bin(binDir, 'sudo', `
+      while [ "$1" != "bash" ] && [ "$#" -gt 0 ]; do shift; done
+      shift
+      if [ "$1" = "-lc" ] || [ "$1" = "-c" ]; then shift; fi
+      exec bash -c "$1"`);
+  });
+
+  /** The live and rollback trees, so a refusal can be shown to leave them alone. */
+  const liveTrees = () => {
+    for (const d of ['episode-metadata', 'episode-metadata.prev']) {
+      fs.mkdirSync(path.join(home, d), { recursive: true });
+      fs.writeFileSync(path.join(home, d, 'MARKER'), d);
+    }
+    return snapshot(home);
+  };
+
+  /** The evidence file the workflow delivers, over the digest-checked channel. */
+  // Written where the installer insists on reading it from: the protected
+  // directory, as `delivered`. A case that wants an application-writable or
+  // symlinked input passes evidencePath instead.
+  const evidenceFile = (over = {}) => {
+    const f = {
+      selected_revision: over.ref === undefined ? f3 : over.ref,
+      isolation_floor: over.floor === undefined ? f1 : over.floor,
+      validation_workflow: '.github/workflows/validate.yml',
+      validation_event: 'push',
+      validation_branch: 'main',
+      validation_run_id: '4242',
+      validated_head: over.head === undefined ? (over.ref === undefined ? f3 : over.ref) : over.head,
+      required_checks: 'Tests=success,Route Validation=success,Cost Exposure Audit=success',
+      deploy_attempt_id: 'attempt-1',
+      ...over.fields,
+    };
+    const body = Object.entries(f).map(([k, v]) => `${k}=${v}`).join('\n') + '\n'
+      + (over.complete === false ? '' : 'evidence_complete=1\n') + (over.extra || '');
+    // Delivered where the installer requires it: inside the protected
+    // directory, as `delivered`, owned by whoever runs the tests.
+    const d = evDir();
+    const file = path.join(d, 'delivered');
+    if (fs.lstatSync(file, { throwIfNoEntry: false })) fs.rmSync(file, { force: true });
+    fs.writeFileSync(file, over.empty ? '' : body, { mode: 0o600 });
+    return file;
+  };
+
+  // A directory the harness owns, standing in for the owner-provisioned,
+  // privileged-user-owned one. Created fresh per case so a test can break it.
+  const evDir = () => {
+    const d = path.join(tmp, 'eligibility-store');
+    fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+    fs.chmodSync(d, 0o700);
+    return d;
+  };
+  const recordPath = (name) => path.join(tmp, 'eligibility-store', name);
+
+  function runInstaller({ ref, floor, rounds = '10', step = '50', evidence, eligDir, evidencePath }) {
+    const r = spawnSync('bash', [INSTALLER], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        REF: ref,
+        ISOLATION_FLOOR_SHA: floor,
+        ELIGIBILITY_EVIDENCE: evidence === undefined ? evidenceFile({ ref, floor }) : evidence,
+        ...(eligDir === null ? {} : { ELIGIBILITY_DIR: eligDir === undefined ? evDir() : eligDir }),
+        ...(evidencePath === undefined ? {} : { ELIGIBILITY_EVIDENCE: evidencePath }),
+        REPO_URL: up,
+        HOME_DIR: home,
+        APP_USER: 'tester',
+        DIST_TARBALL: tarball,
+        DIST_SHA256: tarSha,
+        MIN_MEM_MIB: '0',
+        MIN_FREE_MIB: '0',
+        FLOOR_DEEPEN_ROUNDS: rounds,
+        FLOOR_DEEPEN_STEP: step,
+        DEPLOY_ATTEMPT_ID: 'attempt-1',
+        EXECUTION_ID: 'exec-1',
+      },
+    });
+    return { status: r.status, out: `${r.stdout}${r.stderr}` };
+  }
+
+  test('an unconfigured floor refuses before the root check, so nothing is inspected at all', () => {
+    const before = liveTrees();
+    const r = spawnSync('bash', [INSTALLER], {
+      encoding: 'utf8',
+      env: { ...process.env, REF: f3, REPO_URL: up, HOME_DIR: home, DIST_TARBALL: tarball, DIST_SHA256: tarSha, ISOLATION_FLOOR_SHA: '' },
+    });
+    expect(r.status).not.toBe(0);
+    expect(`${r.stdout}${r.stderr}`).toContain('set ISOLATION_FLOOR_SHA to the owner-configured isolation revision floor');
+    expect(snapshot(home)).toEqual(before);
+  });
+
+  test.each([
+    ['a short sha', 'abc1234'],
+    ['an uppercase sha', 'A'.repeat(40)],
+    ['a branch name', 'main'],
+  ])('a malformed floor refuses before the clone: %s', (_label, floor) => {
+    const before = liveTrees();
+    const r = runInstaller({ ref: f3, floor });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('ISOLATION_FLOOR_SHA must be a full, lowercase, 40-character commit sha');
+    expect(r.out).not.toContain('== clone');
+    expect(snapshot(home)).toEqual(before);
+  });
+
+  test('a staged revision that descends from the floor passes, and the evidence is written', () => {
+    const r = runInstaller({ ref: f3, floor: f1 });
+    expect(r.out).toContain(`== eligibility: ${f3.slice(0, 12)} must descend from the isolation floor ${f1.slice(0, 12)}`);
+    expect(r.out).toContain(`${f3.slice(0, 12)} descends from ${f1.slice(0, 12)}`);
+    expect(r.out).toContain('.github/workflows/validate.yml run 4242 (push on main) validated');
+    const rec = fs.readFileSync(recordPath('staged'), 'utf8');
+    expect(rec).toContain(`deploy_ref=${f3}`);
+    expect(rec).toContain(`isolation_floor=${f1}`);
+    expect(rec).toContain('attempt_id=attempt-1');
+    expect(rec).toContain('execution_id=exec-1');
+    // The CI verification is copied from the delivered evidence, not invented.
+    expect(rec).toContain('validation_run_id=4242');
+    expect(rec).toContain(`validated_head=${f3}`);
+    expect(rec).toContain('required_checks=Tests=success,Route Validation=success,Cost Exposure Audit=success');
+    // record_complete is written last, so its presence means the whole record is there.
+    expect(rec.trim().split('\n').pop()).toBe('record_complete=1');
+  });
+
+  test('the floor itself is eligible', () => {
+    const r = runInstaller({ ref: f1, floor: f1 });
+    expect(r.out).toContain(`${f1.slice(0, 12)} descends from ${f1.slice(0, 12)}`);
+    expect(fs.existsSync(recordPath('staged'))).toBe(true);
+  });
+
+  test('a staged revision older than the floor is refused, and no tree is swapped or recorded', () => {
+    const before = liveTrees();
+    const r = runInstaller({ ref: f1, floor: f3 });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain(`ELIGIBILITY REFUSED: ${f1.slice(0, 12)} could not be shown to descend from the isolation floor ${f3.slice(0, 12)}`);
+    expect(r.out).toContain('is NOT installed. Nothing was migrated, checkpointed or swapped');
+    expect(r.out).not.toContain('== swap trees');
+    expect(fs.existsSync(recordPath('staged'))).toBe(false);
+    // The live tree and the rollback tree are exactly as they were.
+    expect(snapshot(home)).toEqual(before);
+  });
+
+  test('ancestry that cannot be established within the bounded rounds refuses rather than passing', () => {
+    const before = liveTrees();
+    const r = runInstaller({ ref: f3, floor: f1, rounds: '1', step: '1' });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('ELIGIBILITY REFUSED');
+    expect(r.out).toContain('within 1 deepening round(s)');
+    expect(fs.existsSync(recordPath('staged'))).toBe(false);
+    expect(snapshot(home)).toEqual(before);
+    // And the same revision and floor DO pass once the rounds are enough,
+    // so this case is about the bound and not about the ancestry.
+    expect(runInstaller({ ref: f3, floor: f1 }).out).toContain('descends from');
+  });
+
+  // ── The delivered CI evidence ──────────────────────────────────────────
+  test('no delivered evidence refuses, and the staged tree is not left behind', () => {
+    const before = liveTrees();
+    const missing = path.join(tmp, 'no-such-evidence.txt');
+    const r = runInstaller({ ref: f3, floor: f1, evidence: missing });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('EVIDENCE REFUSED: no eligibility evidence was delivered');
+    expect(r.out).toContain('nothing was migrated or changed');
+    expect(fs.existsSync(path.join(home, 'episode-metadata.next'))).toBe(false);
+    expect(snapshot(home)).toEqual(before);
+  });
+
+  test.each([
+    ['empty evidence', { empty: true }, 'no eligibility evidence was delivered'],
+    ['an incomplete record', { complete: false }, 'the delivered evidence is incomplete, duplicated or unreadable'],
+    ['a contradictory duplicated field', { extra: `selected_revision=${'9'.repeat(40)}\n` }, 'the delivered evidence is incomplete'],
+    ['no qualifying run', { fields: { validation_run_id: '' } }, 'names no qualifying validation run'],
+    ['a non-numeric run id', { fields: { validation_run_id: 'latest' } }, 'names no qualifying validation run'],
+    ['no workflow', { fields: { validation_workflow: '' } }, 'names no validation workflow'],
+    ['no event', { fields: { validation_event: '' } }, 'names no validation event'],
+    ['no branch', { fields: { validation_branch: '' } }, 'names no validation branch'],
+    ['no check conclusions', { fields: { required_checks: '' } }, 'records no required-check conclusions'],
+    ['a failed check', { fields: { required_checks: 'Tests=failure,Route Validation=success' } }, 'which is not a pass'],
+    ['a cancelled check', { fields: { required_checks: 'Tests=cancelled' } }, 'which is not a pass'],
+    ['a check with no conclusion', { fields: { required_checks: 'Tests=none' } }, 'which is not a pass'],
+  ])('evidence that does not establish CI refuses: %s', (_label, over, expected) => {
+    const before = liveTrees();
+    const r = runInstaller({ ref: f3, floor: f1, evidence: evidenceFile({ ref: f3, floor: f1, ...over }) });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain(expected);
+    expect(fs.existsSync(recordPath('staged'))).toBe(false);
+    expect(snapshot(home)).toEqual(before);
+  });
+
+  test('evidence for another revision, head, floor or attempt refuses', () => {
+    const other = '7'.repeat(40);
+    expect(runInstaller({ ref: f3, floor: f1, evidence: evidenceFile({ ref: other, floor: f1 }) }).out)
+      .toContain(`the evidence is for ${other.slice(0, 12)}, not ${f3.slice(0, 12)}`);
+    expect(runInstaller({ ref: f3, floor: f1, evidence: evidenceFile({ ref: f3, floor: f1, head: other }) }).out)
+      .toContain(`the validated head in the evidence is ${other.slice(0, 12)}, not ${f3.slice(0, 12)}`);
+    expect(runInstaller({ ref: f3, floor: f1, evidence: evidenceFile({ ref: f3, floor: f2 }) }).out)
+      .toContain(`produced against floor ${f2.slice(0, 12)}, not the configured ${f1.slice(0, 12)}`);
+    expect(runInstaller({ ref: f3, floor: f1, evidence: evidenceFile({ ref: f3, floor: f1, fields: { deploy_attempt_id: 'someone-elses-attempt' } }) }).out)
+      .toContain('belongs to deployment attempt someone-elses-attempt, not attempt-1');
+  });
+
+  test.each([
+    ['only an unrelated successful check', 'Lint=success', 'not the 3 this deployment requires'],
+    ['three unrelated successful checks', 'Lint=success,Build=success,Docs=success', "does not record exactly one 'Tests=success'"],
+    ['a substituted check', 'Tests=success,Route Validation=success,ESLint=success', "does not record exactly one 'Cost Exposure Audit=success'"],
+    ['a missing check', 'Tests=success,Route Validation=success', 'not the 3 this deployment requires'],
+    ['a duplicated check', 'Tests=success,Tests=success,Route Validation=success', "does not record exactly one 'Cost Exposure Audit=success'"],
+    ['an extra check beside the three', 'Tests=success,Route Validation=success,Cost Exposure Audit=success,Lint=success', 'not the 3 this deployment requires'],
+  ])('a list that is not exactly the required check set is refused: %s', (_label, checks, expected) => {
+    const before = liveTrees();
+    const r = runInstaller({ ref: f3, floor: f1, evidence: evidenceFile({ ref: f3, floor: f1, fields: { required_checks: checks } }) });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain(expected);
+    expect(fs.existsSync(recordPath('staged'))).toBe(false);
+    expect(snapshot(home)).toEqual(before);
+  });
+
+  test.each([
+    ['the wrong workflow', { validation_workflow: '.github/workflows/other.yml' }, 'names validation workflow'],
+    ['the wrong event', { validation_event: 'workflow_dispatch' }, 'names validation event'],
+    ['the wrong branch', { validation_branch: 'dev' }, 'names validation branch'],
+  ])('evidence with %s is refused', (_label, fields, expected) => {
+    const r = runInstaller({ ref: f3, floor: f1, evidence: evidenceFile({ ref: f3, floor: f1, fields }) });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain(expected);
+  });
+
+  test('without an attempt identity the installer refuses rather than approving itself', () => {
+    const before = liveTrees();
+    const r = spawnSync('bash', [INSTALLER], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        REF: f3,
+        ISOLATION_FLOOR_SHA: f1,
+        ELIGIBILITY_EVIDENCE: evidenceFile({ ref: f3, floor: f1 }),
+        REPO_URL: up,
+        HOME_DIR: home,
+        APP_USER: 'tester',
+        DIST_TARBALL: tarball,
+        DIST_SHA256: tarSha,
+        MIN_MEM_MIB: '0',
+        MIN_FREE_MIB: '0',
+      },
+    });
+    expect(r.status).not.toBe(0);
+    expect(`${r.stdout}${r.stderr}`).toContain('set DEPLOY_ATTEMPT_ID to the authorized deployment attempt');
+    expect(snapshot(home)).toEqual(before);
+  });
+
+  // §H — the build job cannot determine what is packaged as trusted code.
+  describe('trusted control code is separated from the selected application', () => {
+    const WF = fs.readFileSync(path.join(ROOT, '.github/workflows/deploy-dev.yml'), 'utf8');
+    const wf = () => yaml.load(WF);
+
+    test('the build job neither checks out nor packages trusted control code', () => {
+      const build = wf().jobs.build;
+      const text = JSON.stringify(build);
+      // No tooling checkout, no script copy, no evidence, no digest manifest.
+      expect(text).not.toContain('tooling');
+      expect(text).not.toContain('install-dev-app.sh');
+      expect(text).not.toContain('deploy-dev-box.sh');
+      expect(text).not.toContain('checkpoint-local-db.sh');
+      expect(text).not.toContain('eligibility');
+      expect(text).not.toContain('SHA256SUMS');
+      // It uploads the frontend artifact and nothing else.
+      const upload = build.steps.find((x) => x.uses && x.uses.includes('upload-artifact'));
+      expect(upload.with.path).toBe('out/dist.tar.gz');
+    });
+
+    test('the deploy job obtains control code from the dispatched revision, not the selected one', () => {
+      const deploy = wf().jobs.deploy;
+      const checkouts = deploy.steps.filter((x) => x.uses && x.uses.includes('actions/checkout'));
+      const tooling = checkouts.find((x) => x.with.path === 'tooling');
+      expect(tooling.with.ref).toBe('${{ github.sha }}');
+      expect(tooling.with['sparse-checkout']).toBe('scripts/dev-db');
+      // The selected revision is present for its migration filenames only.
+      const app = checkouts.find((x) => x.with.path === 'app');
+      expect(app.with.ref).toBe('${{ needs.select.outputs.sha }}');
+      expect(app.with['sparse-checkout']).toBe('src/migrations');
+      // And the deploy job runs none of the application's own tooling.
+      expect(deploy.steps.some((x) => x.uses && x.uses.includes('setup-node'))).toBe(false);
+      for (const st of deploy.steps) {
+        if (st.run) expect(st.run).not.toMatch(/(^|[^a-z])(npm|yarn|pnpm|npx) /);
+      }
+      // Checkouts precede the download: checkout cleans the path it targets.
+      const idx = (f) => deploy.steps.findIndex(f);
+      expect(idx((x) => x.with && x.with.path === 'tooling'))
+        .toBeLessThan(idx((x) => x.uses && x.uses.includes('download-artifact')));
+    });
+
+    test('the eligibility evidence is constructed from the approved Select outputs', () => {
+      const deploy = wf().jobs.deploy;
+      const asm = deploy.steps.find((x) => x.id === 'assemble');
+      // Every evidence value comes from the select job.
+      for (const k of ['SEL_SHA', 'SEL_FLOOR', 'SEL_WORKFLOW', 'SEL_EVENT', 'SEL_BRANCH', 'SEL_RUN_ID', 'SEL_VALIDATED_HEAD', 'SEL_CHECKS']) {
+        expect(asm.env[k]).toMatch(/^\$\{\{ needs\.select\.outputs\./);
+      }
+      expect(asm.run).toContain('> out/eligibility.txt');
+      // ...and the digests the box verifies are computed in this job too.
+      expect(asm.run).toContain('| tee SHA256SUMS');
+      expect(asm.run).toContain("echo \"dist_sha=$(sha256sum out/dist.tar.gz");
+      expect(WF).toContain('DIST_SHA: ${{ steps.assemble.outputs.dist_sha }}');
+      expect(WF).not.toContain('needs.build.outputs');
+    });
+
+    test('unexpected artifact contents cannot substitute a trusted control file', () => {
+      const asm = wf().jobs.deploy.steps.find((x) => x.id === 'assemble');
+      // The artifact lands apart from the delivery set...
+      const dl = wf().jobs.deploy.steps.find((x) => x.uses && x.uses.includes('download-artifact'));
+      expect(dl.with.path).toBe('artifact');
+      // ...anything but the tarball refuses...
+      expect(asm.run).toContain('ARTIFACT REFUSED');
+      expect(asm.run).toContain("! -name dist.tar.gz");
+      // ...exactly one file is taken from it, by name, and never extracted...
+      expect(asm.run).toContain('cp artifact/dist.tar.gz out/dist.tar.gz');
+      expect(asm.run).not.toMatch(/tar .*-x/);
+      // ...and the trusted scripts are copied only from the tooling checkout.
+      const copies = asm.run.split('\n').filter((l) => /^\s*cp /.test(l));
+      expect(copies).toHaveLength(2);
+      expect(copies[1]).toContain('tooling/scripts/dev-db/');
+      expect(copies[1]).not.toContain('artifact/');
+      expect(asm.run).not.toContain('restore-local-db.sh');
+    });
+  });
+
+  // §C — the delivered evidence INPUT, as distinct from the stored record.
+  describe('the delivered evidence input must itself be protected', () => {
+    test('an application-writable input path refuses', () => {
+      const before = liveTrees();
+      // A file the application user could replace: in its own home, not in
+      // the protected directory. Its contents are perfectly valid.
+      const loose = path.join(home, 'eligibility.txt');
+      fs.writeFileSync(loose, fs.readFileSync(evidenceFile({ ref: f3, floor: f1 }), 'utf8'));
+      const r = runInstaller({ ref: f3, floor: f1, evidencePath: loose });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('eligibility evidence must be read from');
+      expect(r.out).toContain('delivered');
+      expect(snapshot(home)).toEqual(before);
+      fs.rmSync(loose, { force: true });
+    });
+
+    test('a symlinked input refuses rather than being followed', () => {
+      const real = evidenceFile({ ref: f3, floor: f1 });
+      const d = path.join(tmp, 'eligibility-store');
+      fs.rmSync(path.join(d, 'delivered'), { force: true });
+      fs.symlinkSync(real, path.join(d, 'delivered'));
+      const r = runInstaller({ ref: f3, floor: f1 });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('is a symlink');
+      fs.rmSync(path.join(d, 'delivered'), { force: true });
+    });
+
+    test('a group- or world-writable input refuses', () => {
+      const f = evidenceFile({ ref: f3, floor: f1 });
+      fs.chmodSync(f, 0o666);
+      const r = runInstaller({ ref: f3, floor: f1 });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('group- or world-writable');
+    });
+
+    test('a matching attempt id does not make application-supplied evidence an approval', () => {
+      // Everything about this evidence is correct, the attempt included. It
+      // is refused on where it came from, not on what it says.
+      const loose = path.join(home, 'forged-but-correct.txt');
+      fs.writeFileSync(loose, fs.readFileSync(evidenceFile({ ref: f3, floor: f1 }), 'utf8'));
+      const r = runInstaller({ ref: f3, floor: f1, evidencePath: loose });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('eligibility evidence must be read from');
+      expect(r.out).not.toContain('record_complete');
+      fs.rmSync(loose, { force: true });
+    });
+
+    test('the orchestrator verifies the delivered digest and reads only its protected copy', () => {
+      const box = fs.readFileSync(DEPLOY_BOX, 'utf8');
+      expect(box).toContain('ELIGIBILITY_SHA256="${ELIGIBILITY_SHA256:?');
+      expect(box).toContain('the delivered evidence does not match the digest the workflow computed');
+      expect(box).toContain('ELIGIBILITY_EVIDENCE="${ELIGIBILITY_DIR}/delivered"');
+      expect(box).toContain('the protected copy of the evidence does not match its digest');
+      // The digest is checked before the copy, and the copy before the read.
+      expect(box.indexOf('the delivered evidence does not match the digest'))
+        .toBeLessThan(box.indexOf('ELIGIBILITY_EVIDENCE="${ELIGIBILITY_DIR}/delivered"'));
+      // And the workflow supplies that digest from the deploy job's own sums.
+      expect(fs.readFileSync(path.join(ROOT, '.github/workflows/deploy-dev.yml'), 'utf8'))
+        .toContain("ELIGIBILITY_SHA256='$ELIG_SHA'");
+    });
+
+    test('a crafted archive cannot reach outside the frontend tree', () => {
+      const text = fs.readFileSync(INSTALLER, 'utf8');
+      // Member names are checked before extraction, not after.
+      expect(text).toContain('DIST_TARBALL refused: it contains absolute or traversing member names');
+      expect(text.indexOf('BAD_MEMBERS=')).toBeLessThan(text.indexOf("-xzf '$DIST_TARBALL'"));
+      expect(text).toContain('--no-same-owner --no-same-permissions');
+    });
+  });
+
+  // §H — the evidence record's location must be beyond the app runtime.
+  describe('the eligibility record location is validated before it is used', () => {
+    test('an application-writable location refuses', () => {
+      const before = liveTrees();
+      // home itself: the application user owns it.
+      const r = runInstaller({ ref: f3, floor: f1, eligDir: home });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('ELIGIBILITY REFUSED');
+      expect(r.out).toContain(`is inside ${home}`);
+      expect(snapshot(home)).toEqual(before);
+    });
+
+    test('a group- or world-writable location refuses', () => {
+      const d = path.join(tmp, 'loose-store');
+      fs.mkdirSync(d, { recursive: true });
+      fs.chmodSync(d, 0o777);
+      const r = runInstaller({ ref: f3, floor: f1, eligDir: d });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('group- or world-writable');
+    });
+
+    test('a symlinked location refuses rather than being resolved', () => {
+      const real = path.join(tmp, 'real-store');
+      fs.mkdirSync(real, { recursive: true, mode: 0o700 });
+      const link = path.join(tmp, 'linked-store');
+      fs.symlinkSync(real, link);
+      const r = runInstaller({ ref: f3, floor: f1, eligDir: link });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('is a symlink');
+    });
+
+    test('a record that is itself a symlink refuses', () => {
+      const d = evDir();
+      fs.symlinkSync(path.join(tmp, 'elsewhere'), path.join(d, 'staged'));
+      const r = runInstaller({ ref: f3, floor: f1, eligDir: d });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('is a symlink');
+      fs.unlinkSync(path.join(d, 'staged'));
+    });
+
+    test('a location that does not exist refuses: the owner provisions it', () => {
+      const r = runInstaller({ ref: f3, floor: f1, eligDir: path.join(tmp, 'absent-store') });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('is not an existing directory');
+    });
+
+    test('no location at all refuses before anything is staged', () => {
+      const before = liveTrees();
+      const r = runInstaller({ ref: f3, floor: f1, eligDir: null });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('set ELIGIBILITY_DIR to the root-owned directory');
+      expect(snapshot(home)).toEqual(before);
+    });
+
+    test('a relative or unnormalized path refuses', () => {
+      expect(runInstaller({ ref: f3, floor: f1, eligDir: 'eligibility-store' }).out)
+        .toContain('is not an absolute path');
+      expect(runInstaller({ ref: f3, floor: f1, eligDir: `${tmp}/eligibility-store/../eligibility-store` }).out)
+        .toContain('is not a normalized path');
+    });
+  });
+
+  test('the three files agree on the required check set, workflow, event and branch', () => {
+    const sel = fs.readFileSync(SELECT, 'utf8');
+    const inst = fs.readFileSync(INSTALLER, 'utf8');
+    const box = fs.readFileSync(DEPLOY_BOX, 'utf8');
+    const set = '("Tests" "Route Validation" "Cost Exposure Audit")';
+    expect(sel).toContain(`REQUIRED_JOBS=${set}`);
+    expect(inst).toContain(`REQUIRED_CHECKS=${set}`);
+    expect(box).toContain(`REQUIRED_CHECKS=${set}`);
+    for (const text of [inst, box]) {
+      expect(text).toContain('EXPECT_WORKFLOW=".github/workflows/validate.yml"');
+      expect(text).toContain('EXPECT_EVENT="push"');
+      expect(text).toContain('EXPECT_BRANCH="main"');
+    }
+    expect(sel).toContain('VALIDATE_WORKFLOW=".github/workflows/validate.yml"');
+    expect(sel).toContain('VALIDATE_EVENT="push"');
+    expect(sel).toContain('VALIDATE_BRANCH="main"');
+  });
+
+  test('the intended staging target is eligible for cleanup', () => {
+    // The negative cases below establish what cleanup refuses. This one
+    // establishes that it does not refuse everything: the one directory the
+    // function exists to remove must survive every safety condition.
+    // Asserted against the predicate's source -- it is not executed here.
+    const text = fs.readFileSync(INSTALLER, 'utf8');
+    const fn = text.slice(text.indexOf('clean_stage() {'), text.indexOf('free() {'));
+    // / and the home directory are named as the staging location's own
+    // ancestors and exempted from the containment rule, rather than being
+    // left to depend on how a glob happens to match.
+    expect(fn).toContain('case "$rkeep" in\n      /|"$rk") ;;');
+    // Everything else is still refused in both directions.
+    expect(fn).toContain('is inside the protected path');
+    expect(fn).toContain('is inside \'$target\'');
+    // The target the function removes is the resolved intended location.
+    expect(fn).toContain('local target="${rp}/episode-metadata.next"');
+    expect(fn).toContain('rm -rf "$target"');
+  });
+
+  test('the staging cleanup can only reach the staging tree', () => {
+    const text = fs.readFileSync(INSTALLER, 'utf8');
+    const fn = text.slice(text.indexOf('clean_stage() {'), text.indexOf('free() {'));
+    // It refuses anything that is not a .next path, and anything that is also
+    // one of the protected paths.
+    expect(fn).toContain('[ "${t%.next}" != "$t" ]');
+    for (const keep of ['"$APP_DIR"', '"$PREV"', '"$CONF"', '"$HOME_DIR"', 'CHECKPOINT_DIR', 'VERIFIED_CHECKPOINT_DIR']) {
+      expect(fn).toContain(keep);
+    }
+    expect(fn).toMatch(/rm -rf "\$target"/);
+    // And every refusal path uses it rather than removing anything directly.
+    expect(text).not.toMatch(/ev_refuse\(\)[^\n]*rm -rf/);
+    expect((text.match(/clean_stage$/gm) || []).length).toBeGreaterThanOrEqual(2);
+  });
+
+  test('the installer does not certify CI itself: the evidence is an input it requires', () => {
+    const text = fs.readFileSync(INSTALLER, 'utf8');
+    expect(text).toContain('ELIGIBILITY_EVIDENCE="${ELIGIBILITY_EVIDENCE:?');
+    // Every CI field in the record it writes is copied from the evidence.
+    for (const field of ['validation_run_id=%s', 'validated_head=%s', 'required_checks=%s']) {
+      expect(text).toContain(field);
+    }
+    expect(text).toContain('"$EV_RUN"');
+    expect(text).toContain('"$EV_CHECKS"');
+    // And the evidence check sits before the recovery stage and the swap.
+    expect(text.indexOf('step "eligibility evidence for')).toBeLessThan(text.indexOf('recovery_state BEGUN'));
+    expect(text.indexOf('step "eligibility evidence for')).toBeLessThan(text.indexOf('step "swap trees"'));
+  });
+
+  test('the deepening bounds are clamped, so an override cannot make the fetch unbounded', () => {
+    expect(runInstaller({ ref: f3, floor: f1, rounds: '999' }).out).toContain('FLOOR_DEEPEN_ROUNDS must be 1..20');
+    expect(runInstaller({ ref: f3, floor: f1, step: '0' }).out).toContain('FLOOR_DEEPEN_STEP must be 1..200');
+    expect(runInstaller({ ref: f3, floor: f1, step: 'all' }).out).toContain('FLOOR_DEEPEN_STEP must be 1..200');
+  });
+
+  test('a staged tree whose checkout is not the nominated revision is refused by its own identity check', () => {
+    const text = fs.readFileSync(INSTALLER, 'utf8');
+    expect(text).toContain('[ "$GOT" = "$REF" ] || { echo "checked out $GOT, expected $REF"');
+    // And that check comes before the eligibility step, which comes before
+    // the recovery stage, the migration and the swap.
+    expect(text.indexOf('expected $REF')).toBeLessThan(text.indexOf('step "eligibility:'));
+    expect(text.indexOf('step "eligibility:')).toBeLessThan(text.indexOf('recovery_state BEGUN'));
+    expect(text.indexOf('step "eligibility:')).toBeLessThan(text.indexOf('step "swap trees"'));
   });
 });
 

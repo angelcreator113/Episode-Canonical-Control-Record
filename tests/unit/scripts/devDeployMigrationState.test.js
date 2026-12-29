@@ -211,6 +211,360 @@ describe('migration state: the attempt identity comes from the workflow', () => 
   });
 });
 
+// ── The previous tree must itself be eligible ──────────────────────────────
+// Conditions 3 to 6 of the rollback policy. prev_tree_is_eligible() and
+// previous_tree_is_safe() are lifted out of deploy-dev-box.sh by name, the
+// same technique the cases above use, and driven against REAL git working
+// trees in a temporary directory, with pm2u() standing in for sudo by running
+// the command itself. git's own answers decide: no stand-in supplies them.
+describe('automatic rollback: the previous application tree must be eligible', () => {
+  const BOX_FUNCTIONS = ['migration_state', 'prev_field', 'dir_is_protected', 'prev_tree_is_eligible', 'prev_tree_runtime_integrity', 'previous_tree_is_safe'];
+
+  function extractBox() {
+    const expr = BOX_FUNCTIONS.map((f) => `/^${f}()/,/^}$/p`).join(';');
+    const r = spawnSync('sed', ['-n', expr, DEPLOY_BOX], { encoding: 'utf8' });
+    expect(r.status).toBe(0);
+    for (const f of BOX_FUNCTIONS) expect(r.stdout).toContain(`${f}()`);
+    return r.stdout;
+  }
+  const BOX_EXTRACTED = extractBox();
+
+  let dir; let floor; let tip; let prev;
+  const git = (cwd, cmd) => spawnSync('bash', ['-c', `git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false ${cmd}`], { cwd, encoding: 'utf8' });
+  const rev = (cwd, what = 'HEAD') => git(cwd, `rev-parse ${what}`).stdout.trim();
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), `prevtree-${process.pid}-`));
+    prev = path.join(dir, 'episode-metadata.prev');
+    fs.mkdirSync(prev);
+    git(prev, 'init -q -b main');
+    fs.writeFileSync(path.join(prev, 'a'), 'one'); git(prev, 'add -A'); git(prev, 'commit -q -m one');
+    floor = rev(prev);
+    fs.writeFileSync(path.join(prev, 'b'), 'two'); git(prev, 'add -A'); git(prev, 'commit -q -m two');
+    tip = rev(prev);
+  });
+  afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
+
+  /** The eligibility record the installer writes beside a tree. */
+  const evidence = (over = {}) => {
+    const f = {
+      deploy_ref: tip,
+      isolation_floor: floor,
+      attempt_id: 'attempt-1',
+      execution_id: 'exec-1',
+      validation_workflow: '.github/workflows/validate.yml',
+      validation_event: 'push',
+      validation_branch: 'main',
+      validation_run_id: '4242',
+      validated_head: over.deploy_ref === undefined ? tip : over.deploy_ref,
+      required_checks: 'Tests=success,Route Validation=success,Cost Exposure Audit=success',
+      verified_at: '2026-12-29T00:00:00Z',
+      ...over,
+    };
+    const complete = f.record_complete === undefined ? true : f.record_complete;
+    delete f.record_complete;
+    const extra = f.extra || ''; delete f.extra;
+    return Object.entries(f).map(([k, v]) => `${k}=${v}`).join('\n') + '\n' + (complete ? 'record_complete=1\n' : '') + extra;
+  };
+  // The record now lives in the privileged store, not beside the tree.
+  const store = path.join(tmp, 'eligibility-store');
+  const writeEvidence = (body) => {
+    fs.mkdirSync(store, { recursive: true, mode: 0o700 });
+    fs.chmodSync(store, 0o700);
+    const f = path.join(store, 'previous');
+    if (fs.existsSync(f) || fs.lstatSync(f, { throwIfNoEntry: false })) fs.rmSync(f, { force: true });
+    if (body !== null) fs.writeFileSync(f, body);
+  };
+
+  /**
+   * Run previous_tree_is_safe() for real. `state` is the migration-state record
+   * body; the default is a valid NOT_BEGUN for this revision, attempt and
+   * execution, so each case isolates the previous-tree conditions.
+   */
+  function safe({ evidenceBody = evidence(), stateBody, floorCfg, removeTree = false, dirty = false, eligDir, storeMode } = {}) {
+    writeEvidence(evidenceBody);
+    if (storeMode !== undefined) fs.chmodSync(store, storeMode);
+    if (dirty) fs.writeFileSync(path.join(prev, 'a'), 'edited after install');
+    if (removeTree) fs.rmSync(prev, { recursive: true, force: true });
+    const stateFile = path.join(dir, 'migration-state.txt');
+    fs.writeFileSync(stateFile, stateBody === undefined ? record('NOT_BEGUN') : stateBody);
+    const script = `set -uo pipefail
+REF='${REF}'
+DEPLOY_ATTEMPT_ID='9001-1'
+EXECUTION_ID='exec-1'
+RECOVERY_STATE_FILE='${stateFile}'
+PREV='${prev}'
+ISOLATION_FLOOR_SHA='${floorCfg === undefined ? floor : floorCfg}'
+REQUIRED_CHECKS=("Tests" "Route Validation" "Cost Exposure Audit")
+ELIGIBILITY_DIR='${eligDir === undefined ? store : eligDir}'
+record_dir_is_protected() { dir_is_protected "previous tree"; }
+PREV_RECORD="$ELIGIBILITY_DIR/previous"
+EXPECT_WORKFLOW='.github/workflows/validate.yml'
+EXPECT_EVENT='push'
+EXPECT_BRANCH='main'
+pm2u() { bash -c "$1"; }
+${BOX_EXTRACTED}
+if previous_tree_is_safe; then echo RESTART_ALLOWED; else echo RESTART_REFUSED; fi
+`;
+    const r = spawnSync('bash', ['-c', script], { encoding: 'utf8', timeout: 20000 });
+    return { out: `${r.stdout || ''}${r.stderr || ''}` };
+  }
+
+  test('every eligibility condition satisfied, and automatic restart is STILL refused', () => {
+    const r = safe();
+    // Each eligibility condition passes and says so...
+    expect(r.out).toContain(`previous tree: ${tip.slice(0, 12)}, tracked files unmodified, descends from ${floor.slice(0, 12)}`);
+    expect(r.out).toContain('(tracked content only: ignored and generated files are not covered)');
+    // ...and then runtime integrity, which nothing available establishes,
+    // refuses anyway. A clean git status is not runtime integrity.
+    expect(r.out).toContain('runtime integrity is NOT established');
+    expect(r.out).toContain('the installed node_modules has no digest');
+    expect(r.out).toContain('frontend/dist cannot be re-verified against the install-time archive digest');
+    expect(r.out).toContain('This refusal restores nothing');
+    expect(r.out).toContain('RESTART_REFUSED');
+    expect(r.out).not.toContain('RESTART_ALLOWED');
+  });
+
+  test('automatic rollback is retained but fail-closed: no input makes it restart', () => {
+    // The eligibility checks still discriminate -- they are not dead code --
+    // but the predicate's answer is refusal in every case.
+    expect(safe().out).toContain('RESTART_REFUSED');
+    expect(safe({ dirty: true }).out).toContain('RESTART_REFUSED');
+    expect(safe({ evidenceBody: null }).out).toContain('RESTART_REFUSED');
+    expect(safe({ removeTree: true }).out).toContain('RESTART_REFUSED');
+    expect(safe({ stateBody: record('BEGUN') }).out).toContain('RESTART_REFUSED');
+    // And the refusal is the existing fail-closed path, which claims no recovery.
+    expect(BOX).toContain('No database was restored, reversed, replaced or refreshed');
+  });
+
+  test.each([
+    ['only an unrelated successful check', 'Lint=success', 'not the 3 required'],
+    ['three unrelated successful checks', 'Lint=success,Build=success,Docs=success', "does not record exactly one 'Tests=success'"],
+    ['a substituted check', 'Tests=success,Route Validation=success,ESLint=success', "does not record exactly one 'Cost Exposure Audit=success'"],
+    ['a missing check', 'Tests=success,Route Validation=success', 'not the 3 required'],
+    ['a duplicated check', 'Tests=success,Tests=success,Route Validation=success', "does not record exactly one 'Cost Exposure Audit=success'"],
+    ['an extra check beside the three', 'Tests=success,Route Validation=success,Cost Exposure Audit=success,Lint=success', 'not the 3 required'],
+  ])('a record whose check list is not exactly the required set refuses: %s', (_label, checks, expected) => {
+    const r = safe({ evidenceBody: evidence({ required_checks: checks }) });
+    expect(r.out).toContain(expected);
+    expect(r.out).toContain('RESTART_REFUSED');
+  });
+
+  test.each([
+    ['the wrong workflow', { validation_workflow: '.github/workflows/other.yml' }],
+    ['the wrong event', { validation_event: 'workflow_dispatch' }],
+    ['the wrong branch', { validation_branch: 'dev' }],
+  ])('a record naming %s refuses', (_label, over) => {
+    const r = safe({ evidenceBody: evidence(over) });
+    expect(r.out).toContain('wrong validation');
+    expect(r.out).toContain('RESTART_REFUSED');
+  });
+
+  test('a previous tree that is missing refuses', () => {
+    const r = safe({ removeTree: true });
+    expect(r.out).toContain('previous tree: absent at');
+    expect(r.out).toContain('RESTART_REFUSED');
+  });
+
+  test('a previous tree whose revision cannot be established refuses', () => {
+    fs.rmSync(path.join(prev, '.git'), { recursive: true, force: true });
+    const r = safe();
+    expect(r.out).toContain('its revision could not be established');
+    expect(r.out).toContain('RESTART_REFUSED');
+  });
+
+  test('a previous tree modified after install refuses', () => {
+    const r = safe({ dirty: true });
+    expect(r.out).toContain(`${tip.slice(0, 12)} is modified, or its state could not be read`);
+    expect(r.out).toContain('RESTART_REFUSED');
+  });
+
+  test('no eligibility evidence beside the tree refuses: an older install is not restarted', () => {
+    const r = safe({ evidenceBody: null });
+    expect(r.out).toContain('no eligibility evidence beside');
+    expect(r.out).toContain('RESTART_REFUSED');
+  });
+
+  test('incomplete evidence refuses, exactly as a half-written state record does', () => {
+    const r = safe({ evidenceBody: evidence({ record_complete: false }) });
+    expect(r.out).toContain('eligibility evidence is incomplete');
+    expect(r.out).toContain('RESTART_REFUSED');
+  });
+
+  test('evidence naming a different revision refuses: the record must describe this tree', () => {
+    const other = 'd'.repeat(40);
+    const r = safe({ evidenceBody: evidence({ deploy_ref: other }) });
+    expect(r.out).toContain(`the evidence names ${other.slice(0, 12)}, the tree is ${tip.slice(0, 12)}`);
+    expect(r.out).toContain('RESTART_REFUSED');
+  });
+
+  test('evidence checked against a different floor refuses: a stale verdict is not reused', () => {
+    const r = safe({ evidenceBody: evidence({ isolation_floor: 'e'.repeat(40) }) });
+    expect(r.out).toContain('not the configured');
+    expect(r.out).toContain('RESTART_REFUSED');
+  });
+
+  test('a previous revision that does not descend from the configured floor refuses', () => {
+    // The floor is configured as the tip's own child-less sibling: a commit on
+    // another branch, present in the repository but not an ancestor of HEAD.
+    git(prev, 'checkout -q --detach');
+    git(prev, 'checkout -q -b other');
+    fs.writeFileSync(path.join(prev, 'c'), 'three'); git(prev, 'add -A'); git(prev, 'commit -q -m three');
+    const offLine = rev(prev);
+    git(prev, 'checkout -q main');
+    const r = safe({ evidenceBody: evidence({ isolation_floor: offLine }), floorCfg: offLine });
+    expect(r.out).toContain('does not descend from the isolation floor, or its ancestry cannot be established here');
+    expect(r.out).toContain('RESTART_REFUSED');
+  });
+
+  test('a floor absent from the previous tree refuses: ancestry it cannot answer is not eligibility', () => {
+    const absent = 'f'.repeat(40);
+    const r = safe({ evidenceBody: evidence({ isolation_floor: absent }), floorCfg: absent });
+    expect(r.out).toContain('or its ancestry cannot be established here');
+    expect(r.out).toContain('RESTART_REFUSED');
+  });
+
+  test.each([['BEGUN'], ['COMPLETED'], ['FAILED']])(
+    'a recovery state of %s refuses even when the previous tree is perfectly eligible', (state) => {
+      const r = safe({ stateBody: record(state) });
+      expect(r.out).toContain('RESTART_REFUSED');
+    },
+  );
+
+  test('an unreadable or foreign recovery record refuses even with an eligible tree', () => {
+    expect(safe({ stateBody: '' }).out).toContain('RESTART_REFUSED');
+    expect(safe({ stateBody: record('NOT_BEGUN', { attempt: 'someone-else' }) }).out).toContain('RESTART_REFUSED');
+    expect(safe({ stateBody: record('NOT_BEGUN', { execId: 'another-exec' }) }).out).toContain('RESTART_REFUSED');
+    expect(safe({ stateBody: record('NOT_BEGUN', { ref: 'a'.repeat(40) }) }).out).toContain('RESTART_REFUSED');
+  });
+
+  test('a record with contradictory duplicated fields refuses rather than taking the last', () => {
+    const r = safe({ evidenceBody: evidence({ extra: `deploy_ref=${'9'.repeat(40)}\n` }) });
+    expect(r.out).toContain('incomplete, duplicated or contradictory');
+    expect(r.out).toContain('RESTART_REFUSED');
+  });
+
+  test('an empty or malformed record refuses', () => {
+    expect(safe({ evidenceBody: '' }).out).toContain('eligibility evidence is empty');
+    expect(safe({ evidenceBody: 'not a record at all\n' }).out).toContain('incomplete, duplicated or contradictory');
+    expect(safe({ evidenceBody: '' }).out).toContain('RESTART_REFUSED');
+  });
+
+  test.each([
+    ['no validated head', { validated_head: '' }, 'records no validated head matching'],
+    ['a validated head for another revision', { validated_head: '8'.repeat(40) }, 'records no validated head matching'],
+    ['no qualifying run', { validation_run_id: '' }, 'names no qualifying validation run'],
+    ['a non-numeric run id', { validation_run_id: 'latest' }, 'names no qualifying validation run'],
+    ['no check conclusions', { required_checks: '' }, 'records no required-check conclusions'],
+    ['a failed check', { required_checks: 'Tests=failure,Route Validation=success,Cost Exposure Audit=success' }, "does not record exactly one 'Tests=success'"],
+    ['a cancelled check', { required_checks: 'Tests=success,Route Validation=cancelled,Cost Exposure Audit=success' }, "does not record exactly one 'Route Validation=success'"],
+  ])('a record without established CI verification refuses: %s', (_label, over, expected) => {
+    const r = safe({ evidenceBody: evidence(over) });
+    expect(r.out).toContain(expected);
+    expect(r.out).toContain('RESTART_REFUSED');
+  });
+
+  test('a record present without its tree refuses: the pair did not survive', () => {
+    writeEvidence(evidence());
+    fs.rmSync(prev, { recursive: true, force: true });
+    const stateFile = path.join(dir, 'migration-state.txt');
+    fs.writeFileSync(stateFile, record('NOT_BEGUN'));
+    const script = `set -uo pipefail
+REF='${REF}'
+DEPLOY_ATTEMPT_ID='9001-1'
+EXECUTION_ID='exec-1'
+RECOVERY_STATE_FILE='${stateFile}'
+PREV='${prev}'
+ISOLATION_FLOOR_SHA='${floor}'
+pm2u() { bash -c "$1"; }
+${BOX_EXTRACTED}
+if previous_tree_is_safe; then echo RESTART_ALLOWED; else echo RESTART_REFUSED; fi
+`;
+    const r = spawnSync('bash', ['-c', script], { encoding: 'utf8', timeout: 20000 });
+    expect(`${r.stdout}${r.stderr}`).toContain('an eligibility record is present but its tree is not');
+    expect(`${r.stdout}${r.stderr}`).toContain('RESTART_REFUSED');
+  });
+
+  test('a tree present without its record refuses, and no record is manufactured for it', () => {
+    const r = safe({ evidenceBody: null });
+    expect(r.out).toContain('no eligibility evidence beside');
+    expect(r.out).toContain('RESTART_REFUSED');
+    expect(fs.existsSync(`${prev}.eligibility`)).toBe(false);
+    // Nothing in the predicate writes a record: it only reads.
+    expect(BOX.slice(BOX.indexOf('prev_tree_is_eligible()'), BOX.indexOf('# Is it safe to put the previous')))
+      .not.toMatch(/>\s*"\$\{PREV\}\.eligibility"/);
+  });
+
+  // §H — the record is only read from a location the app runtime cannot reach.
+  describe('the record location is validated before the record is believed', () => {
+    test('a group- or world-writable store refuses', () => {
+      const r = safe({ storeMode: 0o777 });
+      expect(r.out).toContain('group- or world-writable');
+      expect(r.out).toContain('RESTART_REFUSED');
+    });
+
+    test('a store that does not exist refuses', () => {
+      const r = safe({ eligDir: path.join(tmp, 'absent-store') });
+      expect(r.out).toContain('the record directory does not exist');
+      expect(r.out).toContain('RESTART_REFUSED');
+    });
+
+    test('a symlinked store refuses rather than being resolved', () => {
+      const real = path.join(tmp, 'real-prev-store');
+      fs.mkdirSync(real, { recursive: true, mode: 0o700 });
+      const link = path.join(tmp, 'linked-prev-store');
+      if (!fs.existsSync(link)) fs.symlinkSync(real, link);
+      const r = safe({ eligDir: link });
+      expect(r.out).toContain('is a symlink');
+      expect(r.out).toContain('RESTART_REFUSED');
+    });
+
+    test('a record that is itself a symlink refuses', () => {
+      writeEvidence(null);
+      const target = path.join(tmp, 'forged-record');
+      fs.writeFileSync(target, evidence());
+      fs.symlinkSync(target, path.join(store, 'previous'));
+      const r = safe({ evidenceBody: undefined, eligDir: store });
+      expect(r.out).toContain('RESTART_REFUSED');
+      fs.rmSync(path.join(store, 'previous'), { force: true });
+    });
+
+    test('the location is checked before the record is read', () => {
+      expect(BOX.indexOf('record_dir_is_protected || return 1'))
+        .toBeLessThan(BOX.indexOf('[ -r "$PREV_RECORD" ]'));
+    });
+  });
+
+  test('none of the four rejected signals is treated as runtime integrity', () => {
+    const fn = BOX.slice(BOX.indexOf('# Runtime integrity of the previous tree'), BOX.indexOf('previous_tree_is_safe()'));
+    // Each was considered and each is named as answering a different question.
+    expect(fn).toContain('clean git status');
+    expect(fn).toContain('install-time tarball digest');
+    expect(fn).toContain('numeric CI run identifier');
+    expect(fn).toContain('record completeness marker');
+    // And the predicate's last word is the integrity conjunct, not eligibility.
+    expect(BOX).toMatch(/prev_tree_is_eligible \|\| return 1\n {2}prev_tree_runtime_integrity/);
+  });
+
+  test('the NOT_BEGUN requirement is still the first conjunct, unchanged', () => {
+    expect(BOX).toMatch(/\[ "\$\(migration_state\)" = "NOT_BEGUN" \] \|\| return 1/);
+  });
+
+  test('both automatic rollback paths use the strengthened predicate', () => {
+    const gates = BOX.match(/previous_tree_is_safe/g) || [];
+    expect(gates.length).toBeGreaterThanOrEqual(3);
+    const install = BOX.indexOf('== install FAILED before or during the tree swap');
+    const verifyFail = BOX.indexOf('verification FAILED: putting the previous tree back');
+    expect(install).toBeGreaterThan(0);
+    expect(verifyFail).toBeGreaterThan(install);
+    // Each path consults the predicate before it moves or starts anything.
+    const afterInstall = BOX.slice(install, verifyFail);
+    expect(afterInstall.indexOf('previous_tree_is_safe')).toBeLessThan(afterInstall.indexOf('mv "$PREV" "$APP_DIR"'));
+    const afterVerify = BOX.slice(verifyFail);
+    expect(BOX.slice(0, verifyFail).lastIndexOf('previous_tree_is_safe')).toBeLessThan(verifyFail + afterVerify.indexOf('mv "$PREV" "$APP_DIR"'));
+  });
+});
+
 describe('migration state: an unreadable process list fails closed', () => {
   test('the initial shutdown interprets pm2 jlist and refuses on UNREADABLE', () => {
     expect(BOX).toMatch(/UNREADABLE/);
