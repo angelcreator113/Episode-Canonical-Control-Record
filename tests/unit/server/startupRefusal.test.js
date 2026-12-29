@@ -125,7 +125,7 @@ describe('the accepting case\'s own import graph', () => {
       const text = fs.readFileSync(require.resolve(f), 'utf8');
       const reqs = [...new Set([...text.matchAll(/require\('([^']+)'\)/g)].map((m) => m[1]))].sort();
       for (const r of reqs) {
-        expect(['fs', 'os', 'path', './resolveDbConfig', './dbCredentials']).toContain(r);
+        expect(['fs', 'os', 'path', './resolveDbConfig', './dbCredentials', '../workers/workerCredentials']).toContain(r);
       }
       if (f.endsWith('resolveDbConfig')) expect(reqs).toEqual([]);
       // ../workers/workerCredentials is the authorized shared validator: one

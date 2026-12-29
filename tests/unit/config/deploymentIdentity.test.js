@@ -87,7 +87,7 @@ const envFor = (over = {}) => ({
 });
 
 const run = (over = {}) => checkStartup({
-  argv: ARGV, processRole: 'api', role: 'fixture_api_role',
+  argv: ARGV, processRole: 'api', role: 'fixture_api_role', uid: UID,
   env: envFor(over.env), fs: over.fs || fsFor(identity(over.identity, over.db)), file: '/fixture/deployment-identity.json',
   ...(over.extra || {}),
 });
@@ -105,10 +105,11 @@ describe('the managed development deployment check', () => {
     });
 
     test('without the argument startup is allowed and nothing is read', () => {
-      const fs = { readFileSync: jest.fn() };
-      const r = checkStartup({ argv: ['node', 'server.js'], processRole: 'api', env: envFor(), fs });
+      const fs = { readFileSync: jest.fn(), lstatSync: jest.fn(), openSync: jest.fn(), fstatSync: jest.fn(), readSync: jest.fn(), closeSync: jest.fn() };
+      const r = checkStartup({ argv: ['node', 'server.js'], processRole: 'api', env: envFor(), fs, uid: UID });
       expect(r.action).toBe('allow');
-      expect(fs.readFileSync).not.toHaveBeenCalled();
+      // Nothing is stat-ed, opened or read when the path is not selected.
+      for (const fn of Object.values(fs)) expect(fn).not.toHaveBeenCalled();
     });
 
     test('a production process, which carries no such argument, is unaffected', () => {
@@ -126,7 +127,7 @@ describe('the managed development deployment check', () => {
     test('a missing file refuses', () => {
       const r = run({ fs: missingFs });
       expect(r.action).toBe('refuse');
-      expect(r.message).toMatch(/missing or unreadable/);
+      expect(r.message).toMatch(/the deployment identity file cannot be found or read \(ENOENT\)/);
     });
 
     test('malformed JSON refuses', () => {
@@ -156,7 +157,7 @@ describe('the managed development deployment check', () => {
     });
 
     test('loadIdentity returns no file contents when it refuses', () => {
-      const r = loadIdentity({ fs: fsWith('{ broken'), file: '/fixture/x.json' });
+      const r = loadIdentity({ fs: fsWith('{ broken'), file: '/fixture/x.json', uid: UID });
       expect(r.ok).toBe(false);
       expect(r.identity).toBeUndefined();
     });
