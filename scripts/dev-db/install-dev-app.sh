@@ -121,8 +121,53 @@ EVIDENCE_EXPECTED="${ELIGIBILITY_DIR}/delivered"
 # nothing here can, and nothing here claims to. What it establishes is that the
 # ORDINARY APPLICATION RUNTIME -- the unprivileged user the API and worker run
 # as -- cannot modify, unlink or replace the record.
+# ── The application's numeric identity ─────────────────────────────────────
+#
+# Resolved once, numerically, and required to resolve. Previously an
+# unresolvable application identity made the exclusions INERT: the comparison
+# was skipped and the record was accepted anyway. A lookup that cannot
+# establish who the application is cannot establish that the application is
+# excluded, so it refuses.
+#
+# The group list covers the primary group AND the supplementary groups: a
+# record in any group the application belongs to is a record the application
+# can be given.
+APP_UID_N=""
+APP_GID_N=""
+APP_GIDS=""
+resolve_app_identity() {
+  local u g gs one
+  [ -z "$APP_UID_N" ] || return 0
+  u="$(id -u "$APP_USER" 2>/dev/null || true)"
+  case "$u" in
+    ''|*[!0-9]*) echo "IDENTITY REFUSED: the application user '${APP_USER}' has no resolvable numeric uid (got '${u:-}')" >&2; return 1 ;;
+  esac
+  g="$(id -g "$APP_USER" 2>/dev/null || true)"
+  case "$g" in
+    ''|*[!0-9]*) echo "IDENTITY REFUSED: the application user '${APP_USER}' has no resolvable numeric primary gid (got '${g:-}')" >&2; return 1 ;;
+  esac
+  gs="$(id -G "$APP_USER" 2>/dev/null || true)"
+  [ -n "$gs" ] || { echo "IDENTITY REFUSED: the application user '${APP_USER}' has no resolvable group list" >&2; return 1; }
+  for one in $gs; do
+    case "$one" in
+      ''|*[!0-9]*) echo "IDENTITY REFUSED: the application user '${APP_USER}' has a non-numeric group list ('${gs}')" >&2; return 1 ;;
+    esac
+  done
+  # The primary group is always part of the set, whatever `id -G` reported.
+  case " $gs " in *" $g "*) ;; *) gs="$g $gs" ;; esac
+  APP_UID_N="$u"; APP_GID_N="$g"; APP_GIDS="$gs"
+  return 0
+}
+
+# Is this numeric gid one the application belongs to?
+is_app_group() {
+  case " ${APP_GIDS} " in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
 validate_eligibility_dir() {
-  local d="$1" cur owner group mode appuid
+  local d="$1" cur owner gidnum mode
+  resolve_app_identity || return 1
   case "$d" in /*) ;; *) echo "ELIGIBILITY REFUSED: '$d' is not an absolute path" >&2; return 1 ;; esac
   case "$d" in *//*|*/.|*/..|*/./*|*/../*) echo "ELIGIBILITY REFUSED: '$d' is not a normalized path" >&2; return 1 ;; esac
   [ ! -L "$d" ] || { echo "ELIGIBILITY REFUSED: '$d' is a symlink" >&2; return 1; }
@@ -133,7 +178,7 @@ validate_eligibility_dir() {
   while : ; do
     [ ! -L "$cur" ] || { echo "ELIGIBILITY REFUSED: '$cur' on the path to the record is a symlink" >&2; return 1; }
     owner="$(stat -c '%u' "$cur" 2>/dev/null || true)"
-    group="$(stat -c '%G' "$cur" 2>/dev/null || true)"
+    gidnum="$(stat -c '%g' "$cur" 2>/dev/null || true)"
     mode="$(stat -c '%a' "$cur" 2>/dev/null || true)"
     # Owned by the privileged user this installer runs as -- root in the
     # supported path, enforced by the root check above. Compared by uid
@@ -142,9 +187,15 @@ validate_eligibility_dir() {
     case "$mode" in
       *[2367]|*[2367]?) echo "ELIGIBILITY REFUSED: '$cur' is group- or world-writable (mode ${mode})" >&2; return 1 ;;
     esac
-    [ "$group" != "$APP_USER" ] || { echo "ELIGIBILITY REFUSED: '$cur' is group-owned by the application user" >&2; return 1; }
-    appuid="$(id -u "$APP_USER" 2>/dev/null || true)"
-    [ -z "$appuid" ] || [ "$owner" != "$appuid" ] || { echo "ELIGIBILITY REFUSED: '$cur' is owned by the application user" >&2; return 1; }
+    # By numeric gid against the application's whole group set, not by
+    # comparing a group NAME with the application's USERNAME -- which only
+    # ever held under the convention that the two are spelled the same.
+    case "$gidnum" in
+      ''|*[!0-9]*) echo "ELIGIBILITY REFUSED: '$cur' has no readable numeric group (got '${gidnum:-}')" >&2; return 1 ;;
+    esac
+    ! is_app_group "$gidnum" \
+      || { echo "ELIGIBILITY REFUSED: '$cur' is group-owned by an application group (gid ${gidnum})" >&2; return 1; }
+    [ "$owner" != "$APP_UID_N" ] || { echo "ELIGIBILITY REFUSED: '$cur' is owned by the application user" >&2; return 1; }
     [ "$cur" != "/" ] || break
     cur="$(dirname "$cur")"
   done
@@ -167,17 +218,33 @@ validate_eligibility_dir() {
 # established NOT to be the application user's group. Where those differ the
 # assignment refuses rather than guessing, because a record in the
 # application's group is a record the application can be given.
+# WHICH group is the privileged one, and on what authority:
+#
+#   - This script refuses to run unless `id -u` is 0 (see the root check
+#     below), and the deployment authority that invokes it is SSM
+#     AWS-RunShellScript, which runs as root. The privileged IDENTITY is
+#     therefore established by the architecture, not chosen here.
+#   - Every ancestor of the record directory must already be owned by that
+#     same effective user ($EUID). The privileged group the filesystem policy
+#     establishes is that user's own primary group, read from getegid().
+#   - Nothing in the deployment authority, the workflow variables or the
+#     filesystem policy names any other group. A group is therefore not
+#     selected because it differs from the application's -- it is the
+#     privileged user's own, and it is then CHECKED against the application's
+#     whole group set.
+#
+# What this does NOT establish: a dedicated deployment group distinct from
+# root's. That would require a new group on the box, which is outside this
+# correction.
 privileged_gid() {
-  local gid appgid
+  local gid
+  resolve_app_identity || return 1
   gid="$(id -g 2>/dev/null || true)"
   case "$gid" in
     ''|*[!0-9]*) echo "OWNERSHIP REFUSED: the privileged group id could not be resolved numerically (got '${gid:-}')" >&2; return 1 ;;
   esac
-  appgid="$(id -g "$APP_USER" 2>/dev/null || true)"
-  case "$appgid" in
-    ''|*[!0-9]*) ;;  # unresolvable application group: the name checks still apply
-    *) [ "$gid" != "$appgid" ] || { echo "OWNERSHIP REFUSED: the privileged group (gid ${gid}) is the application user's own group" >&2; return 1; } ;;
-  esac
+  ! is_app_group "$gid" \
+    || { echo "OWNERSHIP REFUSED: the privileged group (gid ${gid}) is one of the application user's groups" >&2; return 1; }
   printf '%s' "$gid"
 }
 
@@ -185,9 +252,12 @@ privileged_gid() {
 # refuse unless all three are what the policy requires. The assignment is not
 # trusted because the command exited 0: it is established by looking.
 assign_privileged_record() {
-  local f="$1" gid owner group mode appuid
+  local f="$1" gid owner group mode
   gid="$(privileged_gid)" || return 1
-  chown -- "${EUID}:${gid}" "$f" || { echo "OWNERSHIP REFUSED: could not assign ${EUID}:${gid} to '$f'" >&2; return 1; }
+  # The leading '+' on each operand forces NUMERIC interpretation. Without
+  # it chown resolves each operand as a NAME first, so an account or group
+  # literally named "0" would take precedence over the id.
+  chown -- "+${EUID}:+${gid}" "$f" || { echo "OWNERSHIP REFUSED: could not assign +${EUID}:+${gid} to '$f'" >&2; return 1; }
   chmod 600 -- "$f" || { echo "OWNERSHIP REFUSED: could not set mode 600 on '$f'" >&2; return 1; }
   owner="$(stat -c '%u' "$f" 2>/dev/null || true)"
   group="$(stat -c '%g' "$f" 2>/dev/null || true)"
@@ -195,8 +265,9 @@ assign_privileged_record() {
   [ "$owner" = "$EUID" ] || { echo "OWNERSHIP REFUSED: '$f' is owned by uid ${owner:-unknown}, not the privileged installer user" >&2; return 1; }
   [ "$group" = "$gid" ] || { echo "OWNERSHIP REFUSED: '$f' is in group ${group:-unknown}, not the privileged group ${gid}" >&2; return 1; }
   [ "$mode" = "600" ] || { echo "OWNERSHIP REFUSED: '$f' has mode ${mode:-unknown}, not 600" >&2; return 1; }
-  appuid="$(id -u "$APP_USER" 2>/dev/null || true)"
-  [ -z "$appuid" ] || [ "$owner" != "$appuid" ] || { echo "OWNERSHIP REFUSED: '$f' is owned by the application user" >&2; return 1; }
+  [ "$owner" != "$APP_UID_N" ] || { echo "OWNERSHIP REFUSED: '$f' is owned by the application user" >&2; return 1; }
+  ! is_app_group "$group" \
+    || { echo "OWNERSHIP REFUSED: '$f' is in an application group (gid ${group})" >&2; return 1; }
   return 0
 }
 
@@ -444,7 +515,16 @@ echo "   ${EV_WF} run ${EV_RUN} (${EV_EVENT} on ${EV_BRANCH}) validated ${EV_HEA
 # application might be able to reach.
 if ! assign_privileged_record "${EV_DIR}/staged.new"; then
   rm -f "${EV_DIR}/staged.new"
-  echo "EVIDENCE REFUSED: the eligibility record could not be given privileged ownership; ${REF:0:12} is NOT installed; nothing was migrated or changed." >&2
+  # The same validated cleanup every other refusal on this path uses -- not a
+  # second deletion mechanism, and no protected-path exclusion relaxed. It
+  # refuses rather than removing when any safety condition does not hold, so
+  # the diagnostic says which of the two happened.
+  clean_stage
+  if [ -e "$STAGE" ]; then
+    echo "== EVIDENCE REFUSED: the eligibility record could not be given privileged ownership. ${REF:0:12} is NOT installed: the database was not migrated and the staged tree was not activated. The staged tree at ${STAGE} was NOT removed -- cleanup refused it. The live and rollback trees are unchanged." >&2
+  else
+    echo "== EVIDENCE REFUSED: the eligibility record could not be given privileged ownership. ${REF:0:12} is NOT installed: the database was not migrated and the staged tree was not activated. The staged tree was removed. The live and rollback trees are unchanged." >&2
+  fi
   exit 1
 fi
 sync

@@ -28,6 +28,7 @@ const UID = process.getuid();
 const GID = process.getgid();       // the privileged group, as getegid() reports it
 const APP_UID = UID + 4242;         // the application user, distinct from the privileged one
 const APP_GID = GID + 4242;         // and its group, likewise distinct
+const APP_SUPP_GID = GID + 4343;    // a supplementary group of the application user
 
 /**
  * The stat double. It answers for paths the fixture lists and ONLY those: a
@@ -60,6 +61,36 @@ const STAT_DOUBLE = `
       fi
       exec "$REAL" \${fmt:+-c "$fmt"} "$target"`;
 
+/**
+ * The `id` double. It answers the four lookups the ownership policy makes:
+ * the application user's uid, primary gid and full group list, and the
+ * privileged user's own uid and gid. Each application answer can be
+ * suppressed or corrupted through the environment, so a RESOLUTION FAILURE
+ * is a condition a case can model -- which is the whole point, since a
+ * failed lookup used to make the exclusions inert.
+ *
+ * `id -u` reports 0 because the installer requires root; `id -g` reports
+ * this process's real group, so a numeric chown to it is a no-op the test
+ * process is permitted to make. The double never performs or fakes an
+ * ownership CHANGE: chown and chmod are the real commands throughout.
+ */
+const idDouble = (dir) => bin(dir, 'id', `
+    if [ "$1" = "-u" ] && [ -n "$2" ]; then
+      [ -z "\${ID_NO_APP_UID:-}" ] || { echo "id: '$2': no such user" >&2; exit 1; }
+      echo "\${ID_APP_UID:-${APP_UID}}"; exit 0
+    fi
+    if [ "$1" = "-g" ] && [ -n "$2" ]; then
+      [ -z "\${ID_NO_APP_GID:-}" ] || { echo "id: '$2': no such user" >&2; exit 1; }
+      echo "\${ID_APP_GID:-${APP_GID}}"; exit 0
+    fi
+    if [ "$1" = "-G" ] && [ -n "$2" ]; then
+      [ -z "\${ID_NO_APP_GROUPS:-}" ] || { echo "id: '$2': no such user" >&2; exit 1; }
+      echo "\${ID_APP_GROUPS:-${APP_GID} ${APP_SUPP_GID}}"; exit 0
+    fi
+    if [ "$1" = "-g" ]; then echo "\${ID_PRIV_GID:-${GID}}"; exit 0; fi
+    echo 0`);
+
+
 /** Ownership and permissions for a store and every ancestor up to `/`. */
 const fsRows = (tmpDir, store, over = {}) => {
   // path -> [uid, group name, octal mode, gid]. The gid column is what the
@@ -71,7 +102,10 @@ const fsRows = (tmpDir, store, over = {}) => {
     '/tmp': [UID, 'root', '755'],
     [tmpDir]: [UID, 'root', '755'],
     [store]: [UID, 'root', '700'],
-    ...Object.fromEntries(['delivered', 'staged', 'staged.new', 'current', 'previous']
+    // Named one by one, including delivered.new -- the file the orchestrator
+    // assigns and reads back. Any path NOT in this list is still refused: no
+    // wildcard, no default privileged metadata, no blanket double.
+    ...Object.fromEntries(['delivered', 'delivered.new', 'staged', 'staged.new', 'current', 'previous']
       .map((n) => [path.join(store, n), [UID, 'root', '600']])),
     ...over,
   };
@@ -729,6 +763,7 @@ describe('deploy-dev-box.sh: a refused preflight stops nothing', () => {
     const calls = path.join(tmp, 'calls');
     for (const tool of ['sudo', 'pm2', 'curl', 'ss']) bin(b, tool, `echo "${tool} $*" >> "${calls}"; exit 0`);
     bin(b, 'stat', STAT_DOUBLE);
+    idDouble(b);
     const boxStore = path.join(tmp, 'box-eligibility-store');
     fs.mkdirSync(boxStore, { recursive: true, mode: 0o700 });
     fs.chmodSync(boxStore, 0o700);
@@ -900,20 +935,7 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     // Stand-ins. `sudo` runs the command itself rather than elevating, with
     // -lc rewritten to -c so a login profile cannot replace PATH and hide
     // these; `id` reports root; `pm2` reports an empty process list.
-    // `id -u` reports root for the installer's own root check; `id -u <user>`
-    // reports the synthetic application uid, so the predicate's
-    // application-user comparison has something real to compare against.
-    // `id` answers four ways: the application user's uid and gid are
-    // synthetic and distinct from the privileged ones, `id -u` reports the
-    // privileged user the installer requires, and `id -g` reports this
-    // process's REAL group so a numeric chown to it is a no-op the test
-    // process is permitted to make. The group is resolved on its own, never
-    // inferred from the user.
-    bin(binDir, 'id', `
-      if [ "$1" = "-u" ] && [ -n "$2" ]; then echo ${APP_UID}; exit 0; fi
-      if [ "$1" = "-g" ] && [ -n "$2" ]; then echo ${APP_GID}; exit 0; fi
-      if [ "$1" = "-g" ]; then echo ${GID}; exit 0; fi
-      echo 0`);
+    idDouble(binDir);  // see its definition for what it answers and why
     // Filesystem metadata for the fixture paths, and only those.
     bin(binDir, 'stat', STAT_DOUBLE);
     bin(binDir, 'pm2', 'echo "[]"');
@@ -1000,7 +1022,7 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
   };
   const recordPath = (name) => path.join(tmp, 'eligibility-store', name);
 
-  function runInstaller({ ref, floor, rounds = '10', step = '50', evidence, eligDir, evidencePath, meta, checkpointDir }) {
+  function runInstaller({ ref, floor, rounds = '10', step = '50', evidence, eligDir, evidencePath, meta, checkpointDir, ids = {} }) {
     const r = spawnSync('bash', [INSTALLER], {
       encoding: 'utf8',
       env: {
@@ -1024,6 +1046,7 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
         DEPLOY_ATTEMPT_ID: 'attempt-1',
         EXECUTION_ID: 'exec-1',
         ...(checkpointDir === undefined ? {} : { CHECKPOINT_DIR: checkpointDir }),
+        ...ids,   // ID_NO_APP_UID, ID_APP_GROUPS, ID_PRIV_GID, ... see idDouble
       },
     });
     return { status: r.status, out: `${r.stdout}${r.stderr}` };
@@ -1179,6 +1202,141 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
       expect(r.status).not.toBe(0);
       expect(r.out).toContain('has mode 644, not 600');
       expect(fs.existsSync(recordPath('staged'))).toBe(false);
+    });
+
+    // §D -- application identity, each failure mode on its own.
+    test('an unresolvable application uid refuses: the exclusion is not skipped', () => {
+      const r = runInstaller({ ref: f3, floor: f1, ids: { ID_NO_APP_UID: '1' } });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain("IDENTITY REFUSED: the application user 'tester' has no resolvable numeric uid");
+      expect(fs.existsSync(recordPath('staged'))).toBe(false);
+    });
+
+    test('an unresolvable application primary gid refuses', () => {
+      const r = runInstaller({ ref: f3, floor: f1, ids: { ID_NO_APP_GID: '1' } });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain("has no resolvable numeric primary gid");
+      expect(fs.existsSync(recordPath('staged'))).toBe(false);
+    });
+
+    test('an unresolvable supplementary group list refuses', () => {
+      const r = runInstaller({ ref: f3, floor: f1, ids: { ID_NO_APP_GROUPS: '1' } });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('has no resolvable group list');
+      expect(fs.existsSync(recordPath('staged'))).toBe(false);
+    });
+
+    test('a malformed group list refuses rather than being parsed loosely', () => {
+      const r = runInstaller({ ref: f3, floor: f1, ids: { ID_APP_GROUPS: `${APP_GID} wheel` } });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('has a non-numeric group list');
+      expect(fs.existsSync(recordPath('staged'))).toBe(false);
+    });
+
+    test('a non-numeric application uid refuses', () => {
+      const r = runInstaller({ ref: f3, floor: f1, ids: { ID_APP_UID: 'tester' } });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('has no resolvable numeric uid');
+    });
+
+    test("the application's PRIMARY group cannot be the privileged group", () => {
+      // The privileged user's own group is reported as the application's
+      // primary group, so the two coincide and the assignment refuses.
+      const r = runInstaller({ ref: f3, floor: f1, ids: { ID_APP_GID: String(GID), ID_APP_GROUPS: `${GID}` } });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain(`the privileged group (gid ${GID}) is one of the application user's groups`);
+      expect(fs.existsSync(recordPath('staged'))).toBe(false);
+    });
+
+    test("the application's SUPPLEMENTARY group cannot be the privileged group either", () => {
+      // The gap the name-based check missed entirely: the application's
+      // primary group differs, and it still belongs to the privileged group.
+      const r = runInstaller({ ref: f3, floor: f1, ids: { ID_APP_GROUPS: `${APP_GID} ${GID}` } });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain(`the privileged group (gid ${GID}) is one of the application user's groups`);
+      expect(fs.existsSync(recordPath('staged'))).toBe(false);
+    });
+
+    test('a directory in an application supplementary group refuses', () => {
+      const store = path.join(tmp, 'eligibility-store');
+      const r = runInstaller({
+        ref: f3,
+        floor: f1,
+        meta: fsMeta({ [store]: [UID, 'root', '700', APP_SUPP_GID] }),
+      });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain(`is group-owned by an application group (gid ${APP_SUPP_GID})`);
+    });
+
+    test('the group check does not depend on the group being NAMED like the user', () => {
+      // The old check compared stat %G with $APP_USER, so it only ever fired
+      // under the ubuntu:ubuntu convention. Here the application's group is
+      // named nothing like the user, and the numeric check still fires.
+      const store = path.join(tmp, 'eligibility-store');
+      const r = runInstaller({
+        ref: f3,
+        floor: f1,
+        meta: fsMeta({ [store]: [UID, 'webdata', '700', APP_GID] }),
+      });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain(`is group-owned by an application group (gid ${APP_GID})`);
+      // And the refusal is NOT the old name comparison.
+      expect(r.out).not.toContain('group-owned by the application user');
+    });
+
+    test('a directory owned by the application user refuses by numeric uid', () => {
+      const store = path.join(tmp, 'eligibility-store');
+      const r = runInstaller({
+        ref: f3,
+        floor: f1,
+        meta: fsMeta({ [store]: [UID, 'root', '700'] }),
+        ids: { ID_APP_UID: String(UID) },
+      });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('is owned by the application user');
+    });
+
+    test('the chown operands are explicitly numeric in both paths', () => {
+      for (const f of [INSTALLER, DEPLOY_BOX]) {
+        const text = fs.readFileSync(f, 'utf8');
+        expect(text).toContain('chown -- "+${EUID}:+${gid}" "$f"');
+        const code = text.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+        expect(code).not.toMatch(/chown "\$EUID:"/);
+        expect(code).not.toMatch(/chown -- "\$\{EUID\}:\$\{gid\}"/);
+      }
+    });
+
+    test('a failed ownership assignment cleans the staged tree through clean_stage', () => {
+      // §C.4: the same validated mechanism, and a diagnostic that says which
+      // of removal or refusal happened -- not that nothing changed.
+      const staged = path.join(home, 'episode-metadata.next');
+      const r = runInstaller({
+        ref: f3,
+        floor: f1,
+        meta: fsMeta({ [recordPath('staged.new')]: [APP_UID, 'root', '600'] }),
+      });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('OWNERSHIP REFUSED');
+      expect(r.out).toContain('the database was not migrated and the staged tree was not activated');
+      expect(r.out).toContain('The staged tree was removed.');
+      expect(r.out).not.toContain('nothing was migrated or changed');
+      expect(fs.existsSync(staged)).toBe(false);
+      expect(fs.existsSync(recordPath('staged'))).toBe(false);
+    });
+
+    test('a failed ownership assignment with an unsafe cleanup target keeps the protected location', () => {
+      const staged = path.join(home, 'episode-metadata.next');
+      const r = runInstaller({
+        ref: f3,
+        floor: f1,
+        checkpointDir: path.join(staged, 'checkpoints'),
+        meta: fsMeta({ [recordPath('staged.new')]: [APP_UID, 'root', '600'] }),
+      });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('cleanup skipped');
+      expect(r.out).toContain('was NOT removed -- cleanup refused it');
+      expect(fs.existsSync(staged)).toBe(true);
+      fs.rmSync(staged, { recursive: true, force: true });
     });
 
     test('the orchestrator stops rather than ignoring a failed assignment', () => {
@@ -1429,7 +1587,18 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
       expect(fs.lstatSync(delivered).isSymbolicLink()).toBe(true);
       const r = runInstaller({ ref: f3, floor: f1, evidence: delivered });
       expect(r.status).not.toBe(0);
-      expect(r.out).toContain('is a symlink');
+      // The DELIVERED-EVIDENCE refusal specifically. `is a symlink` alone
+      // appears at five sites in the installer, so name the one that must
+      // fire -- the input gate, by its full message and its path.
+      expect(r.out).toContain(`== EVIDENCE REFUSED: ${delivered} is a symlink.`);
+      // ...and prove it is not one of the other four. The directory walk
+      // does not cover `delivered`, so if it had refused, it would have said
+      // so before the input step was even announced.
+      expect(r.out).toContain('== delivered eligibility evidence input');
+      expect(r.out).not.toContain('on the path to the record is a symlink');
+      expect(r.out).not.toContain(`ELIGIBILITY REFUSED: '${path.join(tmp, 'eligibility-store')}' is a symlink`);
+      // The link's target was valid evidence and was NOT read: no record.
+      expect(r.out).not.toContain('validated');
       expect(fs.existsSync(recordPath('staged'))).toBe(false);
       fs.rmSync(delivered, { force: true });
     });
@@ -1715,7 +1884,34 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     expect(fn).toMatch(/rm -rf "\$target"/);
     // And every refusal path uses it rather than removing anything directly.
     expect(text).not.toMatch(/ev_refuse\(\)[^\n]*rm -rf/);
-    expect((text.match(/clean_stage$/gm) || []).length).toBeGreaterThanOrEqual(2);
+    // What that count was reaching for: the staged tree is only ever removed
+    // THROUGH clean_stage. Assert that directly -- every `rm -rf` of the
+    // staging tree is inside the function, and the refusal paths call it --
+    // rather than counting how many call sites happen to end a line.
+    const body = text.slice(text.indexOf('clean_stage() {'), text.indexOf('free() {'));
+    const outside = text.replace(body, '');
+    expect(body).toMatch(/rm -rf "\$target"/);
+    // Outside the function, the staging tree is removed in exactly one place
+    // and for one reason: cleared immediately before the clone. Nothing else
+    // removes it, and no refusal path removes it directly.
+    const removals = (outside.match(/^\s*rm -rf [^\n]*$/gm) || [])
+      .map((l) => l.trim())
+      .filter((l) => l.includes('$STAGE') || l.includes('episode-metadata.next'));
+    expect(removals).toEqual(['rm -rf "$STAGE"', 'rm -rf "$STAGE/frontend/dist"; install -d -o "$APP_USER" -g "$APP_USER" "$STAGE/frontend/dist"']);
+    expect(text).toMatch(/step "clone \$\{REF:0:12\} into \$\{STAGE\}"\nrm -rf "\$STAGE"/);
+    // The refusal paths that must clean up all do, by name.
+    for (const site of [
+      'validate_eligibility_dir "$ELIGIBILITY_DIR" || { clean_stage; exit 1; }',
+      'ev_refuse() { echo "== EVIDENCE REFUSED: $*. ${REF:0:12} is NOT installed; nothing was migrated or changed." >&2; clean_stage; exit 1; }',
+    ]) {
+      expect(text).toContain(site);
+    }
+    // Including the ownership-assignment path, which previously did not.
+    const own = text.slice(text.indexOf('if ! assign_privileged_record'), text.indexOf('\nsync', text.indexOf('if ! assign_privileged_record')));
+    expect(own).toContain('clean_stage');
+    expect(own).toContain('was NOT removed -- cleanup refused it');
+    expect(own).toContain('The staged tree was removed.');
+    expect(own).toContain('the database was not migrated and the staged tree was not activated');
   });
 
   test('the installer does not certify CI itself: the evidence is an input it requires', () => {

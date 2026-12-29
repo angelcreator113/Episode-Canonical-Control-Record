@@ -34,6 +34,26 @@ const DEPLOY_BOX = path.join(ROOT, 'scripts/dev-db/deploy-dev-box.sh');
 const SRC = fs.readFileSync(INSTALLER, 'utf8');
 const UID = process.getuid();
 const GID = process.getgid();       // the privileged group, as getegid() reports it
+const APP_UID = UID + 4242;         // the application user, distinct from the privileged one
+const APP_GID = GID + 4242;         // its primary group
+const APP_SUPP_GID = GID + 4343;    // and a supplementary group
+
+/** The `id` double; see devDeploySelectCommit.test.js for the same answers. */
+const ID_DOUBLE = `
+      if [ "$1" = "-u" ] && [ -n "$2" ]; then
+        [ -z "\${ID_NO_APP_UID:-}" ] || { echo "id: '$2': no such user" >&2; exit 1; }
+        echo "\${ID_APP_UID:-${APP_UID}}"; exit 0
+      fi
+      if [ "$1" = "-g" ] && [ -n "$2" ]; then
+        [ -z "\${ID_NO_APP_GID:-}" ] || { echo "id: '$2': no such user" >&2; exit 1; }
+        echo "\${ID_APP_GID:-${APP_GID}}"; exit 0
+      fi
+      if [ "$1" = "-G" ] && [ -n "$2" ]; then
+        [ -z "\${ID_NO_APP_GROUPS:-}" ] || { echo "id: '$2': no such user" >&2; exit 1; }
+        echo "\${ID_APP_GROUPS:-${APP_GID} ${APP_SUPP_GID}}"; exit 0
+      fi
+      if [ "$1" = "-g" ]; then echo "\${ID_PRIV_GID:-${GID}}"; exit 0; fi
+      echo 0`;
 
 /**
  * The stat double, and the ownership rows it answers from. Duplicated in each
@@ -275,7 +295,10 @@ describe('migration state: the attempt identity comes from the workflow', () => 
 // trees in a temporary directory, with pm2u() standing in for sudo by running
 // the command itself. git's own answers decide: no stand-in supplies them.
 describe('automatic rollback: the previous application tree must be eligible', () => {
-  const BOX_FUNCTIONS = ['migration_state', 'prev_field', 'dir_is_protected', 'prev_tree_is_eligible', 'prev_tree_runtime_integrity', 'previous_tree_is_safe'];
+  // dir_is_protected now resolves the application's numeric identity before it
+  // trusts anything, so the real resolver and the real group test come across
+  // with it. Lifted, not stubbed: a stub would decide the answer.
+  const BOX_FUNCTIONS = ['resolve_app_identity', 'is_app_group', 'migration_state', 'prev_field', 'dir_is_protected', 'prev_tree_is_eligible', 'prev_tree_runtime_integrity', 'previous_tree_is_safe'];
 
   function extractBox() {
     const expr = BOX_FUNCTIONS.map((f) => `/^${f}()/,/^}$/p`).join(';');
@@ -345,6 +368,7 @@ describe('automatic rollback: the previous application tree must be eligible', (
     const b = path.join(dir, 'bin');
     fs.mkdirSync(b, { recursive: true });
     fs.writeFileSync(path.join(b, 'stat'), `#!/usr/bin/env bash\n${STAT_DOUBLE}\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(b, 'id'), `#!/usr/bin/env bash\n${ID_DOUBLE}\n`, { mode: 0o755 });
     return b;
   };
 
@@ -353,7 +377,7 @@ describe('automatic rollback: the previous application tree must be eligible', (
    * body; the default is a valid NOT_BEGUN for this revision, attempt and
    * execution, so each case isolates the previous-tree conditions.
    */
-  function safe({ evidenceBody = evidence(), stateBody, floorCfg, removeTree = false, dirty = false, eligDir, meta, keepRecord = false } = {}) {
+  function safe({ evidenceBody = evidence(), stateBody, floorCfg, removeTree = false, dirty = false, eligDir, meta, keepRecord = false, ids = {} } = {}) {
     if (!keepRecord) writeEvidence(evidenceBody);
     const store = storeDir();
     if (dirty) fs.writeFileSync(path.join(prev, 'a'), 'edited after install');
@@ -372,6 +396,8 @@ ELIGIBILITY_DIR='${eligDir === undefined ? store : eligDir}'
 export PATH='${metaBin()}':"$PATH"
 export FS_META_MAP='${meta === undefined ? metaMap() : meta}'
 export FS_META_ROOT='${dir}'
+APP_USER='tester'
+${Object.entries(ids).map(([k, v]) => `export ${k}='${v}'`).join('\n')}
 record_dir_is_protected() { dir_is_protected "previous tree"; }
 PREV_RECORD="$ELIGIBILITY_DIR/previous"
 EXPECT_WORKFLOW='.github/workflows/validate.yml'
@@ -635,6 +661,40 @@ if previous_tree_is_safe; then echo RESTART_ALLOWED; else echo RESTART_REFUSED; 
       const r = safe({ keepRecord: true });
       expect(r.out).toContain('RESTART_REFUSED');
       expect(r.out).not.toContain('RESTART_ALLOWED');
+    });
+
+    test('an unresolvable application identity refuses the restart', () => {
+      // The rollback side resolves the same identity. A lookup that cannot
+      // establish who the application is cannot establish that the record is
+      // beyond its reach, so the restart is refused rather than allowed.
+      for (const [label, ids] of [
+        ['uid', { ID_NO_APP_UID: '1' }],
+        ['primary gid', { ID_NO_APP_GID: '1' }],
+        ['group list', { ID_NO_APP_GROUPS: '1' }],
+      ]) {
+        const r = safe({ ids });
+        expect(`${label}: ${r.out}`).toContain('identity: the application user');
+        expect(r.out).toContain('RESTART_REFUSED');
+        expect(r.out).not.toContain('RESTART_ALLOWED');
+      }
+    });
+
+    test('a record directory in an application group refuses, by numeric gid', () => {
+      const r = safe({ meta: metaMap({ [storeDir()]: [UID, 'root', '700', APP_GID] }) });
+      expect(r.out).toContain(`is group-owned by an application group (gid ${APP_GID})`);
+      expect(r.out).toContain('RESTART_REFUSED');
+    });
+
+    test('a record directory in an application SUPPLEMENTARY group refuses', () => {
+      const r = safe({ meta: metaMap({ [storeDir()]: [UID, 'root', '700', APP_SUPP_GID] }) });
+      expect(r.out).toContain(`is group-owned by an application group (gid ${APP_SUPP_GID})`);
+      expect(r.out).toContain('RESTART_REFUSED');
+    });
+
+    test('a record directory owned by the application user refuses, by numeric uid', () => {
+      const r = safe({ ids: { ID_APP_UID: String(UID) } });
+      expect(r.out).toContain('is owned by the application user');
+      expect(r.out).toContain('RESTART_REFUSED');
     });
 
     test('the location is checked before the record is read', () => {

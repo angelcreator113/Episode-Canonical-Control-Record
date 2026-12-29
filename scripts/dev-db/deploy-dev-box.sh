@@ -62,17 +62,53 @@ pm2u() { sudo -u "$APP_USER" -H bash -lc "$1"; }
 # was wrong. The effective group is not assumed to be the intended privileged
 # group: it is accepted only once established numeric and established not to
 # be the application user's group.
+# The application's numeric identity: resolved once, and REQUIRED to resolve.
+# An unresolvable identity cannot establish that the application is excluded,
+# so it refuses rather than skipping the exclusion. The group list covers the
+# primary AND supplementary groups.
+APP_UID_N=""
+APP_GID_N=""
+APP_GIDS=""
+resolve_app_identity() {
+  local u g gs one
+  [ -z "$APP_UID_N" ] || return 0
+  u="$(id -u "$APP_USER" 2>/dev/null || true)"
+  case "$u" in
+    ''|*[!0-9]*) echo "   identity: the application user '${APP_USER}' has no resolvable numeric uid (got '${u:-}')"; return 1 ;;
+  esac
+  g="$(id -g "$APP_USER" 2>/dev/null || true)"
+  case "$g" in
+    ''|*[!0-9]*) echo "   identity: the application user '${APP_USER}' has no resolvable numeric primary gid (got '${g:-}')"; return 1 ;;
+  esac
+  gs="$(id -G "$APP_USER" 2>/dev/null || true)"
+  [ -n "$gs" ] || { echo "   identity: the application user '${APP_USER}' has no resolvable group list"; return 1; }
+  for one in $gs; do
+    case "$one" in
+      ''|*[!0-9]*) echo "   identity: the application user '${APP_USER}' has a non-numeric group list ('${gs}')"; return 1 ;;
+    esac
+  done
+  case " $gs " in *" $g "*) ;; *) gs="$g $gs" ;; esac
+  APP_UID_N="$u"; APP_GID_N="$g"; APP_GIDS="$gs"
+  return 0
+}
+
+is_app_group() {
+  case " ${APP_GIDS} " in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
+# The privileged group, on the same authority as the installer's: the
+# effective user this runs as under SSM AWS-RunShellScript, whose own primary
+# group is what the filesystem policy establishes. Checked, never assumed.
 privileged_gid() {
-  local gid appgid
+  local gid
+  resolve_app_identity || return 1
   gid="$(id -g 2>/dev/null || true)"
   case "$gid" in
     ''|*[!0-9]*) echo "   ownership: the privileged group id could not be resolved numerically (got '${gid:-}')"; return 1 ;;
   esac
-  appgid="$(id -g "$APP_USER" 2>/dev/null || true)"
-  case "$appgid" in
-    ''|*[!0-9]*) ;;
-    *) [ "$gid" != "$appgid" ] || { echo "   ownership: the privileged group (gid ${gid}) is the application user's own group"; return 1; } ;;
-  esac
+  ! is_app_group "$gid" \
+    || { echo "   ownership: the privileged group (gid ${gid}) is one of the application user's groups"; return 1; }
   printf '%s' "$gid"
 }
 
@@ -81,9 +117,10 @@ privileged_gid() {
 # who may rewrite it -- so ownership is established here, by looking, and the
 # caller stops the deployment if it was not.
 assign_privileged_record() {
-  local f="$1" gid owner group mode appuid
+  local f="$1" gid owner group mode
   gid="$(privileged_gid)" || return 1
-  chown -- "${EUID}:${gid}" "$f" || { echo "   ownership: could not assign ${EUID}:${gid} to '$f'"; return 1; }
+  # '+' forces numeric interpretation of each operand; without it a name wins.
+  chown -- "+${EUID}:+${gid}" "$f" || { echo "   ownership: could not assign +${EUID}:+${gid} to '$f'"; return 1; }
   chmod 600 -- "$f" || { echo "   ownership: could not set mode 600 on '$f'"; return 1; }
   owner="$(stat -c '%u' "$f" 2>/dev/null || true)"
   group="$(stat -c '%g' "$f" 2>/dev/null || true)"
@@ -91,8 +128,8 @@ assign_privileged_record() {
   [ "$owner" = "$EUID" ] || { echo "   ownership: '$f' is owned by uid ${owner:-unknown}, not the privileged user"; return 1; }
   [ "$group" = "$gid" ] || { echo "   ownership: '$f' is in group ${group:-unknown}, not the privileged group ${gid}"; return 1; }
   [ "$mode" = "600" ] || { echo "   ownership: '$f' has mode ${mode:-unknown}, not 600"; return 1; }
-  appuid="$(id -u "$APP_USER" 2>/dev/null || true)"
-  [ -z "$appuid" ] || [ "$owner" != "$appuid" ] || { echo "   ownership: '$f' is owned by the application user"; return 1; }
+  [ "$owner" != "$APP_UID_N" ] || { echo "   ownership: '$f' is owned by the application user"; return 1; }
+  ! is_app_group "$group" || { echo "   ownership: '$f' is in an application group (gid ${group})"; return 1; }
   return 0
 }
 start_apps() { pm2u "cd '$APP_DIR' && pm2 startOrRestart ecosystem.dev.config.js --only episode-api,episode-worker --update-env 2>&1 | grep -E '\[PM2\]' | tail -4"; }
@@ -164,7 +201,8 @@ prev_field() {
 # Root and other privileged operators are outside what this establishes.
 record_dir_is_protected() { dir_is_protected "previous tree"; }
 dir_is_protected() {
-  local label="$1" cur owner mode
+  local label="$1" cur owner gidnum mode
+  resolve_app_identity || return 1
   case "$ELIGIBILITY_DIR" in /*) ;; *) echo "   ${label}: the record directory is not an absolute path"; return 1 ;; esac
   [ ! -L "$ELIGIBILITY_DIR" ] || { echo "   ${label}: the record directory is a symlink"; return 1; }
   [ -d "$ELIGIBILITY_DIR" ] || { echo "   ${label}: the record directory does not exist"; return 1; }
@@ -173,9 +211,16 @@ dir_is_protected() {
   while : ; do
     [ ! -L "$cur" ] || { echo "   ${label}: '$cur' on the path to its record is a symlink"; return 1; }
     owner="$(stat -c '%u' "$cur" 2>/dev/null || true)"
+    gidnum="$(stat -c '%g' "$cur" 2>/dev/null || true)"
     mode="$(stat -c '%a' "$cur" 2>/dev/null || true)"
     [ "$owner" = "$EUID" ] || { echo "   ${label}: '$cur' is not owned by the privileged user reading it"; return 1; }
     case "$mode" in *[2367]|*[2367]?) echo "   ${label}: '$cur' is group- or world-writable"; return 1 ;; esac
+    # By numeric gid against the application's whole group set.
+    case "$gidnum" in
+      ''|*[!0-9]*) echo "   ${label}: '$cur' has no readable numeric group (got '${gidnum:-}')"; return 1 ;;
+    esac
+    ! is_app_group "$gidnum" || { echo "   ${label}: '$cur' is group-owned by an application group (gid ${gidnum})"; return 1; }
+    [ "$owner" != "$APP_UID_N" ] || { echo "   ${label}: '$cur' is owned by the application user"; return 1; }
     [ "$cur" != "/" ] || break
     cur="$(dirname "$cur")"
   done
