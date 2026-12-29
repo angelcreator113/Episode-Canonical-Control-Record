@@ -164,6 +164,17 @@ describe('the managed development deployment check', () => {
         env: { NODE_ENV: 'production', DB_HOST: 'rds.example.test', DB_NAME: 'canon' } }).action).toBe('allow');
     });
 
+    // The mandatory verification declaration belongs to the managed path only.
+    // An unselected process is allowed even where a file that would now refuse
+    // is sitting right there, because such a process never reads it.
+    test('the mandatory verification declaration does not reach an unselected process', () => {
+      const fs = fsFor(identity({ verificationDatabase: undefined }));
+      const r = checkStartup({ argv: ['node', 'server.js'], processRole: 'api', env: envFor(), fs, uid: UID });
+      expect(r.action).toBe('allow');
+      expect(fs.opens).toBe(0);
+      expect(fs.closed).toEqual([]);
+    });
+
     test('the identity file is looked for outside the application tree', () => {
       expect(identityPath({}, '/home/someone')).toBe('/home/someone/.config/episode-dev/deployment-identity.json');
       expect(identityPath({ EPISODE_DEV_CONF: '/elsewhere' })).toBe('/elsewhere/deployment-identity.json');
@@ -201,6 +212,52 @@ describe('the managed development deployment check', () => {
     test('a contradictory file, naming one database as both active and verification, refuses', () => {
       expect(run({ db: { name: 'fixture_verification' }, env: { DB_NAME: 'fixture_verification' } }).message)
         .toMatch(/same name for the active development and verification/);
+    });
+
+    // The declaration is what the runtime refusal compares against, so a file
+    // that omits it is not a lesser version of a valid file: it is a file with
+    // no verification-database protection at all. It refuses.
+    test('an omitted verification database section refuses', () => {
+      const r = run({ identity: { verificationDatabase: undefined } });
+      expect(r.action).toBe('refuse');
+      expect(r.message).toMatch(/declares no verification database, which this deployment requires/);
+    });
+
+    test('a malformed, empty or absent verification name refuses, in each shape', () => {
+      expect(run({ identity: { verificationDatabase: 'fixture_verification' } }).message)
+        .toMatch(/verification database section is malformed/);
+      expect(run({ identity: { verificationDatabase: null } }).message)
+        .toMatch(/verification database section is malformed/);
+      expect(run({ identity: { verificationDatabase: {} } }).message)
+        .toMatch(/verification database section is malformed/);
+      expect(run({ identity: { verificationDatabase: { name: 5432 } } }).message)
+        .toMatch(/verification database section is malformed/);
+      expect(run({ identity: { verificationDatabase: { name: '' } } }).message)
+        .toMatch(/verification database section is malformed/);
+      expect(run({ identity: { verificationDatabase: { name: '   ' } } }).message)
+        .toMatch(/verification database section is malformed/);
+    });
+
+    // A padded name would satisfy a trimmed test and then match nothing in the
+    // exact runtime comparison, so the refusal it exists to raise would never
+    // fire. The padding itself is refused rather than quietly trimmed away.
+    test('a padded verification name refuses rather than silently matching nothing', () => {
+      expect(run({ identity: { verificationDatabase: { name: ' fixture_verification' } } }).message)
+        .toMatch(/verification database name has leading or trailing whitespace/);
+      expect(run({ identity: { verificationDatabase: { name: 'fixture_verification\t' } } }).message)
+        .toMatch(/verification database name has leading or trailing whitespace/);
+      // And the padded form of the ACTIVE name is caught by the same rule, so
+      // it cannot be used to slip past the identical-names refusal above.
+      expect(run({ identity: { verificationDatabase: { name: 'fixture_active ' } } }).message)
+        .toMatch(/verification database name has leading or trailing whitespace/);
+    });
+
+    test('a well-formed declaration is still accepted, whatever the name', () => {
+      expect(run().action).toBe('allow');
+      expect(run({ identity: { verificationDatabase: { name: 'something_else_entirely' } } }).action).toBe('allow');
+      // Extra keys beside the name are not the validator's business.
+      expect(run({ identity: { verificationDatabase: { name: 'fixture_verification', note: 'owner-nominated' } } }).action)
+        .toBe('allow');
     });
 
     test('loadIdentity returns no file contents when it refuses', () => {

@@ -13,7 +13,8 @@
  *
  * WHAT IT CHECKS. On the managed development path an external identity file is
  * mandatory and declares the expected local host, port, database name, SSL
- * setting and the role each process may use. Missing, malformed, contradictory
+ * setting, the role each process may use, and the name of the verification
+ * database it must not run against. Missing, malformed, contradictory
  * or mismatching: refuse. The file lives outside the replaceable application
  * tree, in the directory the existing scripts already treat as authoritative
  * (install-dev-app.sh:44, preflight-dev-deploy.sh:40), so it survives a tree
@@ -134,15 +135,29 @@ function loadIdentity(opts = {}) {
 
   // The verification database is a different database, used for authorized
   // rehearsal and recovery verification. Declaring its name here is what lets
-  // this check refuse when a process would start against it by mistake.
+  // this check refuse when a process would start against it by mistake, so on
+  // the managed development path the declaration is MANDATORY. An identity
+  // file that simply omitted it used to pass validation and leave the runtime
+  // refusal further down with nothing to compare against: the protection was
+  // only as good as the file the owner happened to write. Only this path is
+  // affected -- production and ordinary unmanaged startup never reach here.
   const verification = parsed.verificationDatabase;
-  if (verification !== undefined) {
-    if (!isPlainObject(verification) || typeof verification.name !== 'string' || verification.name.trim() === '') {
-      return { ok: false, reason: 'the declared verification database section is malformed' };
-    }
-    if (verification.name === db.name) {
-      return { ok: false, reason: 'the identity file declares the same name for the active development and verification databases' };
-    }
+  if (verification === undefined) {
+    return { ok: false, reason: 'the deployment identity file declares no verification database, which this deployment requires' };
+  }
+  if (!isPlainObject(verification) || typeof verification.name !== 'string' || verification.name.trim() === '') {
+    return { ok: false, reason: 'the declared verification database section is malformed' };
+  }
+  // The runtime comparison further down is exact, against the name the ORM
+  // resolves, so a padded name would be accepted here and match nothing there:
+  // the refusal it exists to raise would silently never fire. Refusing the
+  // padding keeps that comparison honest without normalizing anything, which
+  // is also how the declared active name is treated.
+  if (verification.name !== verification.name.trim()) {
+    return { ok: false, reason: 'the declared verification database name has leading or trailing whitespace' };
+  }
+  if (verification.name === db.name) {
+    return { ok: false, reason: 'the identity file declares the same name for the active development and verification databases' };
   }
 
   return { ok: true, identity: parsed };
