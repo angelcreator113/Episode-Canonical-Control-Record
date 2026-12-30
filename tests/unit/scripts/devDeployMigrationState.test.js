@@ -300,12 +300,54 @@ describe('automatic rollback: the previous application tree must be eligible', (
   // with it. Lifted, not stubbed: a stub would decide the answer.
   const BOX_FUNCTIONS = ['resolve_app_identity', 'is_app_group', 'migration_state', 'prev_field', 'dir_is_protected', 'prev_tree_is_eligible', 'prev_tree_runtime_integrity', 'previous_tree_is_safe'];
 
+  // The module-level state the extracted functions read. resolve_app_identity
+  // memoizes through APP_UID_N and is_app_group reads APP_GIDS, and both are
+  // initialised at the script's top level -- OUTSIDE any function, so lifting
+  // function bodies alone left them unbound under `set -u` and aborted the
+  // harness before any decision was reached.
+  //
+  // Taken from the implementation itself rather than restated here, so the
+  // harness cannot drift from it: if a name is renamed, added or dropped on
+  // the box, this extraction changes with it or fails loudly. Nothing is
+  // assigned a value the script does not assign -- these are the real empty
+  // initialisers, so an identity that fails to resolve still refuses.
+  const BOX_STATE = ['APP_UID_N', 'APP_GID_N', 'APP_GIDS'];
+
+  function extractState() {
+    const expr = BOX_STATE.map((v) => `/^${v}=/p`).join(';');
+    const r = spawnSync('sed', ['-n', expr, DEPLOY_BOX], { encoding: 'utf8' });
+    expect(r.status).toBe(0);
+    const lines = r.stdout.trim().split('\n').filter(Boolean);
+    // Exactly one top-level initialiser each, and no value invented here.
+    expect(lines).toEqual(BOX_STATE.map((v) => `${v}=""`));
+    return `${lines.join('\n')}\n`;
+  }
+
+  // One-line functions, which the range extraction cannot take: its `/^}$/`
+  // end never matches a body that closes on its own line. Lifted whole, by
+  // name, so the harness runs the box's own wrapper instead of a local
+  // restatement of it -- the stub it replaces was identical today and had no
+  // guarantee of staying so.
+  const BOX_ONELINERS = ['record_dir_is_protected'];
+
+  function extractOneLiners() {
+    const expr = BOX_ONELINERS.map((f) => `/^${f}() {.*}$/p`).join(';');
+    const r = spawnSync('sed', ['-n', expr, DEPLOY_BOX], { encoding: 'utf8' });
+    expect(r.status).toBe(0);
+    const lines = r.stdout.trim().split('\n').filter(Boolean);
+    expect(lines).toHaveLength(BOX_ONELINERS.length);
+    for (const f of BOX_ONELINERS) expect(r.stdout).toContain(`${f}() {`);
+    return `${lines.join('\n')}\n`;
+  }
+
   function extractBox() {
     const expr = BOX_FUNCTIONS.map((f) => `/^${f}()/,/^}$/p`).join(';');
     const r = spawnSync('sed', ['-n', expr, DEPLOY_BOX], { encoding: 'utf8' });
     expect(r.status).toBe(0);
     for (const f of BOX_FUNCTIONS) expect(r.stdout).toContain(`${f}()`);
-    return r.stdout;
+    // State first: the initialisers must precede every dependent function.
+    // The one-line wrappers come last; they only call what precedes them.
+    return `${extractState()}${r.stdout}${extractOneLiners()}`;
   }
   const BOX_EXTRACTED = extractBox();
 
@@ -398,11 +440,20 @@ export FS_META_MAP='${meta === undefined ? metaMap() : meta}'
 export FS_META_ROOT='${dir}'
 APP_USER='tester'
 ${Object.entries(ids).map(([k, v]) => `export ${k}='${v}'`).join('\n')}
-record_dir_is_protected() { dir_is_protected "previous tree"; }
 PREV_RECORD="$ELIGIBILITY_DIR/previous"
 EXPECT_WORKFLOW='.github/workflows/validate.yml'
 EXPECT_EVENT='push'
 EXPECT_BRANCH='main'
+# The ONE substitution, stated rather than left implicit. The box's own
+# pm2u runs its argument as the application user through sudo, which an
+# unprivileged harness cannot do and must not pretend to: faking privileged
+# execution is exactly what these cases exist to rule out. So the command
+# string is run in the harness's own identity instead.
+#
+# What this does NOT touch: every ownership, group and identity decision
+# reads through the stat and id doubles above, never through pm2u. pm2u
+# only launches the git queries that establish the previous tree's revision
+# and cleanliness, and those answers come from a real repository on disk.
 pm2u() { bash -c "$1"; }
 ${BOX_EXTRACTED}
 if previous_tree_is_safe; then echo RESTART_ALLOWED; else echo RESTART_REFUSED; fi

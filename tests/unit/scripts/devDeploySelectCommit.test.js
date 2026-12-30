@@ -29,6 +29,13 @@ const GID = process.getgid();       // the privileged group, as getegid() report
 const APP_UID = UID + 4242;         // the application user, distinct from the privileged one
 const APP_GID = GID + 4242;         // and its group, likewise distinct
 const APP_SUPP_GID = GID + 4343;    // a supplementary group of the application user
+// A group that is neither the privileged group nor any application group. It
+// exists so the PRIVILEGED-RECORD-group decision can be reached: the record
+// directory must satisfy the directory predicates first, and those refuse any
+// application group -- including the privileged group itself once a case puts
+// it into the application's set. Explicitly enumerated per path below; it is
+// never a default, and it changes no ownership operation.
+const NON_APP_GID = GID + 5454;
 
 /**
  * The stat double. It answers for paths the fixture lists and ONLY those: a
@@ -1014,6 +1021,27 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     return f;
   };
 
+  /**
+   * Every directory validate_eligibility_dir walks, in a group that is not an
+   * application group and not the privileged group -- each path written out,
+   * not applied by a rule. The directory gate still runs unchanged and still
+   * refuses an application group; it simply has nothing to refuse here, so a
+   * case can go on to the privileged-record-group decision behind it.
+   *
+   * The record files keep the privileged group, because that is what a
+   * successful numeric chown leaves behind; only the directories move.
+   */
+  const dirsInNonAppGroup = (over = {}) => {
+    const store = path.join(tmp, 'eligibility-store');
+    return fsMeta({
+      '/': [UID, 'other', '755', NON_APP_GID],
+      '/tmp': [UID, 'other', '755', NON_APP_GID],
+      [tmp]: [UID, 'other', '755', NON_APP_GID],
+      [store]: [UID, 'other', '700', NON_APP_GID],
+      ...over,
+    });
+  };
+
   const evDir = () => {
     const d = path.join(tmp, 'eligibility-store');
     fs.mkdirSync(d, { recursive: true, mode: 0o700 });
@@ -1134,12 +1162,16 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
       // entry for this uid at all.
       const text = fs.readFileSync(INSTALLER, 'utf8');
       expect(text).toContain('gid="$(id -g 2>/dev/null || true)"');
-      expect(text).toContain('chown -- "${EUID}:${gid}" "$f"');
-      // The old password-database form is gone from the executable lines. It
-      // survives in the comment that explains why, so the comparison is of
-      // code, not of prose.
+      // Both operands explicitly numeric. The leading + forces chown to read
+      // each as an id: without it chown resolves a name first, so an account
+      // or group literally named "0" would take precedence over the id.
+      expect(text).toContain('chown -- "+${EUID}:+${gid}" "$f"');
+      // Neither older form survives in the executable lines -- not the
+      // password-database colon, and not the bare unprefixed pair. Both
+      // survive in the comments that explain why, so this compares code.
       const code = text.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
       expect(code).not.toContain('chown "$EUID:"');
+      expect(code).not.toContain('chown -- "${EUID}:${gid}"');
       // And it is a real numeric assignment the installer then reads back.
       expect(text).toContain("group=\"$(stat -c '%g' \"$f\" 2>/dev/null || true)\"");
     });
@@ -1147,8 +1179,14 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     test('the privileged group is established separately, and is never the application group', () => {
       const text = fs.readFileSync(INSTALLER, 'utf8');
       const fn = text.slice(text.indexOf('privileged_gid() {'), text.indexOf('assign_privileged_record() {'));
-      expect(fn).toContain("appgid=\"$(id -g \"$APP_USER\" 2>/dev/null || true)\"");
-      expect(fn).toContain('[ "$gid" != "$appgid" ]');
+      // The identity is resolved before the group is accepted, and the
+      // exclusion runs over the application's WHOLE group set -- primary and
+      // supplementary -- not against a single primary gid as it once did.
+      expect(fn).toContain('resolve_app_identity');
+      expect(fn).toContain('is_app_group "$gid"');
+      expect(fn).not.toContain('appgid=');
+      const ident = text.slice(text.indexOf('resolve_app_identity() {'), text.indexOf('is_app_group() {'));
+      expect(ident).toContain('gs="$(id -G "$APP_USER" 2>/dev/null || true)"');
       // A non-numeric or unresolvable group refuses rather than defaulting.
       expect(fn).toContain('could not be resolved numerically');
     });
@@ -1240,20 +1278,57 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     });
 
     test("the application's PRIMARY group cannot be the privileged group", () => {
-      // The privileged user's own group is reported as the application's
-      // primary group, so the two coincide and the assignment refuses.
-      const r = runInstaller({ ref: f3, floor: f1, ids: { ID_APP_GID: String(GID), ID_APP_GROUPS: `${GID}` } });
+      // D.2(2). The privileged user's own group IS the application's primary
+      // group here, so privileged_gid must refuse its own getegid().
+      //
+      // The record directory sits in a non-application group so the directory
+      // gate -- which refuses any application group, this one included -- has
+      // nothing to refuse and the decision behind it is reached. The gate is
+      // not disabled, weakened or bypassed: it runs and passes.
+      const r = runInstaller({
+        ref: f3,
+        floor: f1,
+        meta: dirsInNonAppGroup(),
+        ids: { ID_APP_GID: String(GID), ID_APP_GROUPS: `${GID}` },
+      });
       expect(r.status).not.toBe(0);
-      expect(r.out).toContain(`the privileged group (gid ${GID}) is one of the application user's groups`);
+      expect(r.out).toContain(`OWNERSHIP REFUSED: the privileged group (gid ${GID}) is one of the application user's groups`);
+      // Reached the record, and refused there -- not short-circuited earlier.
+      expect(r.out).toContain('== eligibility record location');
+      expect(r.out).not.toContain('ELIGIBILITY REFUSED');
       expect(fs.existsSync(recordPath('staged'))).toBe(false);
     });
 
     test("the application's SUPPLEMENTARY group cannot be the privileged group either", () => {
-      // The gap the name-based check missed entirely: the application's
-      // primary group differs, and it still belongs to the privileged group.
-      const r = runInstaller({ ref: f3, floor: f1, ids: { ID_APP_GROUPS: `${APP_GID} ${GID}` } });
+      // D.2(3). The gap the name-based check missed completely: the
+      // application's PRIMARY group differs from the privileged group, and the
+      // application is still a member of it through a supplementary group.
+      const r = runInstaller({
+        ref: f3,
+        floor: f1,
+        meta: dirsInNonAppGroup(),
+        ids: { ID_APP_GROUPS: `${APP_GID} ${GID}` },
+      });
       expect(r.status).not.toBe(0);
-      expect(r.out).toContain(`the privileged group (gid ${GID}) is one of the application user's groups`);
+      expect(r.out).toContain(`OWNERSHIP REFUSED: the privileged group (gid ${GID}) is one of the application user's groups`);
+      expect(r.out).toContain('== eligibility record location');
+      expect(r.out).not.toContain('ELIGIBILITY REFUSED');
+      expect(fs.existsSync(recordPath('staged'))).toBe(false);
+    });
+
+    test('the directory gate is still live in that configuration', () => {
+      // The companion to the two above: with the SAME non-application
+      // directory group, putting that group into the application's set makes
+      // the gate refuse again. So the two cases above pass the gate because
+      // it accepted them, not because anything switched it off.
+      const r = runInstaller({
+        ref: f3,
+        floor: f1,
+        meta: dirsInNonAppGroup(),
+        ids: { ID_APP_GROUPS: `${APP_GID} ${NON_APP_GID}` },
+      });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain(`is group-owned by an application group (gid ${NON_APP_GID})`);
       expect(fs.existsSync(recordPath('staged'))).toBe(false);
     });
 
@@ -1710,11 +1785,17 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
       expect(r.out).toContain(store);
     });
 
-    test('a directory group-owned by the application user refuses', () => {
+    test('a directory in the application PRIMARY group refuses, by numeric gid', () => {
+      // D.2(1): the directory-group exclusion, on its own. The group is named
+      // 'tester' here only so the row is realistic; the decision is the
+      // numeric gid, which is why the diagnostic quotes the gid.
       const store = path.join(tmp, 'eligibility-store');
-      const r = runInstaller({ ref: f3, floor: f1, meta: fsMeta({ [store]: [UID, 'tester', '700'] }) });
+      const r = runInstaller({ ref: f3, floor: f1, meta: fsMeta({ [store]: [UID, 'tester', '700', APP_GID] }) });
       expect(r.status).not.toBe(0);
-      expect(r.out).toContain('is group-owned by the application user');
+      expect(r.out).toContain(`ELIGIBILITY REFUSED: '${store}' is group-owned by an application group (gid ${APP_GID})`);
+      // Not the old name-vs-username comparison.
+      expect(r.out).not.toContain('is group-owned by the application user');
+      expect(fs.existsSync(recordPath('staged'))).toBe(false);
     });
 
     // Path, symlink and existence conditions use the REAL filesystem: the
