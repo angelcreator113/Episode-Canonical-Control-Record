@@ -343,8 +343,13 @@ free() { df -h / | awk 'NR==2{print $4" free ("$5" used)"}'; }
 [ "$(id -u)" -eq 0 ] || { echo "must run as root" >&2; exit 1; }
 [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "REF must be a full 40-character commit sha" >&2; exit 1; }
 [[ "$FLOOR" =~ ^[0-9a-f]{40}$ ]] || { echo "ISOLATION_FLOOR_SHA must be a full, lowercase, 40-character commit sha" >&2; exit 1; }
-for f in "$CONF/app.env" "$CONF/local-db.env" "$DIST_TARBALL"; do [ -s "$f" ] || { echo "missing $f" >&2; exit 1; }; done
-echo "$DIST_SHA256  $DIST_TARBALL" | sha256sum -c --quiet - || { echo "DIST_TARBALL sha256 mismatch" >&2; exit 1; }
+[ -s "$DIST_TARBALL" ] || { echo "missing $DIST_TARBALL" >&2; exit 1; }
+# The application's own configuration is checked on the normal install path, not
+# here: an archive-only inspection has no business requiring it, and requiring it
+# made the pre-stop check refuse for a reason that has nothing to do with the
+# archive. The digest is verified inside archive_preconditions, AFTER the file's
+# type, ownership, permissions and ancestors are established -- reading a file as
+# root is itself an access, so it comes after the checks, not before them.
 
 # ── The frontend archive ──────────────────────────────────────────────────
 # Inspection is SEPARATE from member filtering, and a failed inspection is not
@@ -370,7 +375,7 @@ archive_check() {
   local src="$1" dest="${2:-}"
   command -v python3 >/dev/null 2>&1 || { echo "ARCHIVE REFUSED: python3 is required to inspect '${src}' and is not available" >&2; return 1; }
   ARCHIVE_SRC="$src" ARCHIVE_DEST="$dest" python3 - <<'PYEOF'
-import os, sys, tarfile, posixpath
+import gzip, os, sys, tarfile, posixpath
 src = os.environ["ARCHIVE_SRC"]
 dest = os.environ.get("ARCHIVE_DEST") or ""
 
@@ -417,8 +422,8 @@ try:
         # to extract.
         norm = posixpath.join(*parts) if parts else ""
         if norm == "":
-            if not (m.isdir() or m.isreg()):
-                refuse("the archive root entry is not a plain directory entry")
+            if not m.isdir():
+                refuse("the archive root entry '%s' is not an ordinary directory entry" % name)
             continue
         # Types. Only what a frontend build produces.
         if m.issym():
@@ -444,6 +449,43 @@ try:
             if seen.get(anc) == "f":
                 refuse("'%s' would be written through '%s', which the archive declares a file" % (norm, anc))
             anc = posixpath.dirname(anc)
+
+    # THE WHOLE STREAM. getmembers() stops at the end-of-archive marker, so it
+    # never reaches the gzip CRC32/ISIZE trailer: a corrupt or truncated tail
+    # went entirely unseen, and a matching SHA-256 says these are the bytes the
+    # workflow built, not that those bytes are a well-formed archive.
+    #
+    # The supported policy for tar termination, stated rather than assumed: the
+    # last member's data is followed by at least two 512-byte zero blocks, and
+    # every byte after the last member must be NUL. Anything else -- a short
+    # tail, a second concatenated archive, appended junk -- is unsupported and
+    # refused. The end offset is computed from the last member rather than read
+    # out of tarfile's internal position, so it does not depend on how far
+    # getmembers() happened to advance.
+    end = 0
+    for m in members:
+        if m.isreg():
+            end = max(end, m.offset_data + ((m.size + 511) // 512) * 512)
+        else:
+            end = max(end, m.offset_data)
+    seen_bytes = 0
+    try:
+        with gzip.open(src, "rb") as raw:
+            while True:
+                chunk = raw.read(1 << 20)
+                if not chunk:
+                    break
+                start = seen_bytes
+                seen_bytes += len(chunk)
+                if seen_bytes <= end:
+                    continue
+                tail = chunk[max(0, end - start):]
+                if tail.strip(b"\x00"):
+                    refuse("'%s' carries unsupported trailing content after the end of the archive" % src)
+    except Exception as e:
+        refuse("'%s' is not a complete, valid gzip stream (%s)" % (src, type(e).__name__))
+    if seen_bytes < end + 1024:
+        refuse("'%s' is truncated: the archive is not terminated by two zero blocks" % src)
 
     if not dest:
         sys.stdout.write("%d members, all regular files or directories\n" % len(keep))
@@ -516,14 +558,49 @@ path_is_protected() {
   return 0
 }
 
+# Everything that must hold before the archive is READ as root. Ownership, type,
+# permissions and ancestors first; the digest afterwards. Called twice -- once on
+# the pre-stop inspection and once at the handoff -- because npm ci runs as the
+# application user in between, so "it was protected earlier" is a different
+# statement from "it is protected now".
+archive_preconditions() {
+  local f="$DIST_TARBALL" owner mode
+  [ ! -L "$f" ] || { echo "ARCHIVE REFUSED: '$f' is a symlink" >&2; return 1; }
+  [ -f "$f" ] || { echo "ARCHIVE REFUSED: '$f' is not a regular file" >&2; return 1; }
+  path_is_protected "$(dirname "$f")" || return 1
+  owner="$(stat -c '%u' "$f" 2>/dev/null || true)"
+  [ "$owner" = "$EUID" ] \
+    || { echo "ARCHIVE REFUSED: '$f' is not owned by the privileged installer user (uid ${owner:-unknown})" >&2; return 1; }
+  resolve_app_identity || return 1
+  [ "$owner" != "$APP_UID_N" ] \
+    || { echo "ARCHIVE REFUSED: '$f' is owned by the application user" >&2; return 1; }
+  mode="$(stat -c '%a' "$f" 2>/dev/null || true)"
+  case "$mode" in
+    600|400) ;;
+    *) echo "ARCHIVE REFUSED: '$f' is mode ${mode:-unknown}; the delivered archive must be 600 or 400" >&2; return 1 ;;
+  esac
+  # Only now is it read.
+  echo "$DIST_SHA256  $f" | sha256sum -c --quiet - \
+    || { echo "ARCHIVE REFUSED: '$f' does not match the digest the workflow computed" >&2; return 1; }
+}
+
 # Early refusal. The orchestrator calls this BEFORE it stops the application, so
 # an archive that can never be installed never costs an outage. One validator,
-# called twice -- not two copies that can drift apart.
+# called twice -- not two copies that can drift apart. The identity, protection,
+# digest and inspection checks all still apply here; only the application's own
+# configuration does not, and nothing on this path installs, migrates, stops or
+# starts anything.
 if [ -n "${ARCHIVE_CHECK_ONLY:-}" ]; then
+  archive_preconditions || exit 1
   SUMMARY="$(archive_check "$DIST_TARBALL")" || exit 1
   echo "== archive inspected before the application was stopped: ${SUMMARY}"
   exit 0
 fi
+
+# The normal install path keeps the configuration prerequisites it always had.
+for f in "$CONF/app.env" "$CONF/local-db.env"; do
+  [ -s "$f" ] || { echo "missing $f" >&2; exit 1; }
+done
 
 step "memory guard (RAM + swap >= ${MIN_MEM_MIB} MiB)"
 MEM_MIB=$(awk '/^MemTotal:/{m=$2} /^SwapTotal:/{s=$2} END{print int((m+s)/1024)}' /proc/meminfo)
@@ -746,13 +823,15 @@ arch_refuse() {
 # unreachable by the application user, and its digest is checked again here, at
 # the last moment before it is read -- npm ci ran as the application user in
 # between, so "it matched at the top of the script" is not the same statement.
-echo "$DIST_SHA256  $DIST_TARBALL" | sha256sum -c --quiet - \
-  || arch_refuse "the frontend archive no longer matches the digest the workflow computed; it changed after it was verified."
-[ ! -L "$DIST_TARBALL" ] || arch_refuse "'${DIST_TARBALL}' is a symlink."
-path_is_protected "$(dirname "$DIST_TARBALL")" || arch_refuse "the frontend archive is not in a protected location."
+archive_preconditions || arch_refuse "the frontend archive is not safe to read here."
 
+# The extraction location is established as protected BEFORE anything is removed
+# or created there: a destructive cleanup through an unprotected parent is itself
+# a privileged write to a path someone else may control.
+[ ! -L "$ARCHIVE_UNPACK" ] || arch_refuse "'${ARCHIVE_UNPACK}' is a symlink."
+path_is_protected "$(dirname "$ARCHIVE_UNPACK")" || arch_refuse "the extraction location's parent is not protected."
 rm -rf "$ARCHIVE_UNPACK"
-install -d -m 755 "$ARCHIVE_UNPACK" || arch_refuse "the protected extraction directory could not be created."
+install -d -m 700 "$ARCHIVE_UNPACK" || arch_refuse "the protected extraction directory could not be created."
 path_is_protected "$ARCHIVE_UNPACK" || arch_refuse "the extraction destination is not protected."
 UNPACKED="$(archive_check "$DIST_TARBALL" "$ARCHIVE_UNPACK")" || arch_refuse "the frontend archive did not pass inspection."
 echo "   extracted under root into ${ARCHIVE_UNPACK}: ${UNPACKED}"
@@ -763,13 +842,62 @@ echo "   extracted under root into ${ARCHIVE_UNPACK}: ${UNPACKED}"
 # The handoff. The application user copies the validated content into its own
 # tree; root writes nothing there. The destination is remade first so a previous
 # attempt cannot leave anything behind.
-rm -rf "$STAGE/frontend/dist"; install -d -o "$APP_USER" -g "$APP_USER" "$STAGE/frontend/dist"
-chmod -R a+rX "$ARCHIVE_UNPACK"
-as_app "cp -a '$ARCHIVE_UNPACK/.' '$STAGE/frontend/dist/'" \
-  || arch_refuse "the validated frontend content could not be copied into the staged tree."
-[ -s "$STAGE/frontend/dist/index.html" ] || arch_refuse "index.html is missing from the staged tree after the copy."
+# THE EXPECTED CONTENT, established by root from the validated extraction before
+# anything crosses the boundary. This is the authority the transfer is checked
+# against; the receiving side's own listing is never the authority.
+content_manifest() {
+  ( cd "$1" 2>/dev/null || exit 1
+    find . -mindepth 1 -printf '%y %p\n' | LC_ALL=C sort
+    find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum ) | sha256sum | cut -d' ' -f1
+}
+EXPECT_MANIFEST="$(content_manifest "$ARCHIVE_UNPACK")" \
+  || arch_refuse "the validated content could not be summarized before the handoff."
+
+# THE HANDOFF. Every operation inside the staged tree runs under the application
+# identity -- removal, creation, reception, file creation and verification -- so
+# no privileged write passes through a path the application user controls. Root
+# only produces a stream from content it has already validated in protected
+# storage; it never opens, removes or creates anything beneath $STAGE.
+#
+# The application user cannot reach the protected extraction directory and does
+# not need to: it reads the content from its standard input. The directory is
+# mode 700 inside a 700 delivery directory, so the archive, the delivered
+# scripts and the eligibility evidence all stay unreachable to it.
+as_app "set -euo pipefail
+  d='${STAGE}/frontend'
+  [ ! -L \"\$d\" ] || { echo 'the staged frontend directory is a symlink' >&2; exit 1; }
+  mkdir -p \"\$d\"
+  [ ! -L \"\$d/dist\" ] || { echo 'the staged frontend/dist path is a symlink' >&2; exit 1; }
+  rm -rf \"\$d/dist\"
+  mkdir -p \"\$d/dist\"" \
+  || arch_refuse "the staged frontend destination could not be prepared by the application user."
+
+# A trusted-content stream, not an untrusted archive: these bytes were produced
+# by root from the tree the structured parser just wrote, so nothing here parses
+# attacker-supplied input. The untrusted archive is still read only by the
+# parser, and only in protected storage.
+tar -C "$ARCHIVE_UNPACK" -cf - . \
+  | as_app "set -euo pipefail; tar -C '${STAGE}/frontend/dist' -xf - --no-same-owner --no-same-permissions" \
+  || arch_refuse "the validated frontend content could not be transferred to the staged tree."
+
+# Completeness, against root's manifest. The application user reports what it
+# received; root compares that report with its own expectation and never reads
+# the staged tree itself.
+GOT_MANIFEST="$(as_app "set -euo pipefail
+  cd '${STAGE}/frontend/dist'
+  { find . -mindepth 1 -printf '%y %p\n' | LC_ALL=C sort
+    find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum; } | sha256sum | cut -d' ' -f1")" \
+  || arch_refuse "the transferred frontend content could not be verified by the application user."
+[ "$GOT_MANIFEST" = "$EXPECT_MANIFEST" ] \
+  || arch_refuse "the transferred frontend content does not match the validated archive content."
+echo "   transferred to ${STAGE}/frontend/dist under ${APP_USER} and verified against the validated content"
+
+# Measured on root's own validated copy, not on the staged tree: a privileged
+# read through an application-controlled path is still a privileged access, and
+# the two are byte-identical by the manifest comparison above.
+DIST_SIZE="$(du -sh "$ARCHIVE_UNPACK" | cut -f1)"
 rm -rf "$ARCHIVE_UNPACK"
-echo "dist $(du -sh "$STAGE/frontend/dist" | cut -f1); disk: $(free)"
+echo "dist ${DIST_SIZE}; disk: $(free)"
 
 step "dev.env (local database; loopback; values not printed)"
 umask 077

@@ -159,7 +159,10 @@ const fsRows = (tmpDir, store, over = {}) => {
     // without tripping the unrelated eligibility walk first. Named one by one
     // like the rest: an unlisted path inside the root still refuses.
     [path.join(tmpDir, 'delivery')]: [UID, 'root', '700'],
-    [path.join(tmpDir, 'delivery', 'dist-unpack')]: [UID, 'root', '755'],
+    [path.join(tmpDir, 'delivery', 'dist-unpack')]: [UID, 'root', '700'],
+    // The archive file itself: archive_preconditions reads its owner and mode
+    // before the digest, so it is modelled by name like everything else.
+    [path.join(tmpDir, 'delivery', 'dist.tar.gz')]: [UID, 'root', '600'],
     // Named one by one, including delivered.new -- the file the orchestrator
     // assigns and reads back. Any path NOT in this list is still refused: no
     // wildcard, no default privileged metadata, no blanket double.
@@ -1069,10 +1072,25 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     bin(binDir, 'pm2', 'echo "[]"');
     bin(binDir, 'node', 'echo v20.0.0');
     bin(binDir, 'npm', 'echo 10.0.0');
+    // The sudo double still runs the command as this same user -- faking
+    // privileged execution is not something a test may do -- but it no longer
+    // CONCEALS the one boundary that matters here. With SUDO_DENY_PREFIX set it
+    // refuses any command naming a path inside the protected mode-700 delivery
+    // directory, which is what the real application user would hit. Narrow and
+    // explicit: it models one refusal, emulates nothing else, and never reports
+    // a filesystem operation as having succeeded.
     bin(binDir, 'sudo', `
+      [ "$1" = "-u" ] || { echo "sudo double: expected -u, got: $*" >&2; exit 64; }
       while [ "$1" != "bash" ] && [ "$#" -gt 0 ]; do shift; done
       shift
       if [ "$1" = "-lc" ] || [ "$1" = "-c" ]; then shift; fi
+      if [ -n "\${SUDO_DENY_PREFIX:-}" ]; then
+        case "$1" in
+          *"\${SUDO_DENY_PREFIX}"*)
+            echo "sudo: the application user cannot traverse \${SUDO_DENY_PREFIX} (mode 700, root-owned)" >&2
+            exit 13 ;;
+        esac
+      fi
       exec bash -c "$1"`);
   });
 
@@ -1172,67 +1190,16 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
   const recordPath = (name) => path.join(tmp, 'eligibility-store', name);
 
   /**
-   * Installs the handoff adapter. NOT installed by default: without it the
-   * installer aborts at the ownership handoff exactly as it always has, so
-   * every case that was passing keeps the same execution path.
-   */
-  function installHandoffAdapter() {
-    // A NARROWLY BOUNDED adapter for the one invocation this harness cannot
-    // execute: `install -d -o tester -g tester <stage>/frontend/dist`. The
-    // fixture's application user does not exist on the runner -- CI reported
-    // `id: 'tester': no such user` -- and changing a directory's owner to
-    // another account needs CAP_CHOWN besides, so the ownership CHANGE cannot
-    // be performed here. The only real identity available is the runner's own,
-    // and using it as the application user would make the application identity
-    // equal the privileged identity: exactly the condition the installer's
-    // ownership exclusions refuse, so it would hide the control rather than
-    // exercise it.
-    //
-    // So the identity handling alone is simulated, and everything else is real.
-    // The adapter asserts the operands, performs the genuine directory
-    // creation, propagates a genuine failure, and refuses any invocation it was
-    // not written for. It is NOT a blanket install/chown/filesystem success
-    // double: an invocation it does not recognize exits 70, and `install` with
-    // no ownership operands is handed to the real binary untouched -- which is
-    // how the protected extraction directory is created.
-    //
-    // It establishes that the validated content reaches the staged destination.
-    // It establishes NOTHING about ownership enforcement on a deployment host;
-    // that is a production property, and no synthetic identity can prove it.
-    bin(binDir, 'install', `
-      args=("$@"); owner=""; group=""; dashd=""; target=""
-      i=0
-      while [ "$i" -lt "\${#args[@]}" ]; do
-        case "\${args[$i]}" in
-          -d) dashd=1 ;;
-          -o) i=$((i + 1)); owner="\${args[$i]}" ;;
-          -g) i=$((i + 1)); group="\${args[$i]}" ;;
-          -m) i=$((i + 1)) ;;
-          -*) ;;
-          *) target="\${args[$i]}" ;;
-        esac
-        i=$((i + 1))
-      done
-      if [ -z "$owner" ] && [ -z "$group" ]; then exec /usr/bin/install "$@"; fi
-      if [ "$target" != "${path.join(home, 'episode-metadata.next/frontend/dist')}" ] \
-         || [ "$owner" != "tester" ] || [ "$group" != "tester" ] || [ -z "$dashd" ]; then
-        echo "install adapter: unexpected invocation: $*" >&2; exit 70
-      fi
-      echo "install -d -o $owner -g $group $target" >> "${path.join(tmp, 'install-calls')}"
-      exec /usr/bin/install -d -m 755 "$target"`);
-  }
-
-  /**
    * `dist`: raw bytes for the frontend archive; `distSha`: a digest to declare
    * instead of the file's own, for the substitution case. The archive is
    * written beside the default so the delivery directory keeps the protected
    * metadata the fixture models for it.
    */
-  function runInstaller({ ref, floor, rounds = '10', step = '50', evidence, eligDir, evidencePath, meta, checkpointDir, ids = {}, dist, distSha, handoff = false }) {
-    if (handoff) installHandoffAdapter();
-    let dp = tarball; let ds = tarSha;
+  function runInstaller({ ref, floor, rounds = '10', step = '50', evidence, eligDir, evidencePath, meta, checkpointDir, ids = {}, dist, distSha, denyPrefix }) {
+    const dp = tarball; let ds = tarSha;
     if (dist !== undefined) {
-      dp = path.join(tmp, 'delivery', `dist-${crypto.randomBytes(4).toString('hex')}.tar.gz`);
+      // Overwrites the default archive at its one modelled path. Each case gets
+      // a fresh tmp, so no case sees another's bytes.
       fs.writeFileSync(dp, dist);
       ds = crypto.createHash('sha256').update(fs.readFileSync(dp)).digest('hex');
     }
@@ -1260,6 +1227,9 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
         DEPLOY_ATTEMPT_ID: 'attempt-1',
         EXECUTION_ID: 'exec-1',
         ...(checkpointDir === undefined ? {} : { CHECKPOINT_DIR: checkpointDir }),
+        // The application user is barred from the protected delivery directory
+        // in EVERY case, so a design that needs it to reach in there fails here.
+        SUDO_DENY_PREFIX: denyPrefix === undefined ? path.join(tmp, 'delivery', 'dist-unpack') : denyPrefix,
         ...ids,   // ID_NO_APP_UID, ID_APP_GROUPS, ID_PRIV_GID, ... see idDouble
       },
     });
@@ -1923,15 +1893,99 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
       // asserts the archive label -- and the valid case below establishes that
       // the step is reachable at all with these fixtures.
       const archive = (members, over = {}) => runInstaller({ ref: f3, floor: f1, dist: tarGz(members), ...over });
-      const archiveWithHandoff = (members) => runInstaller({ ref: f3, floor: f1, dist: tarGz(members), handoff: true });
+
+      // ── the handoff, and the boundary it must respect ────────────────
+      test('the staged tree receives the content under the application identity, with protected storage barred', () => {
+        // SUDO_DENY_PREFIX is active here, as in every case: the application
+        // user cannot name the mode-700 extraction directory. The transfer must
+        // still succeed, because the content arrives on standard input.
+        const dist = path.join(home, 'episode-metadata.next/frontend/dist');
+        const r = archive(VALID_DIST);
+        expect(r.out).not.toContain('ARCHIVE REFUSED');
+        expect(r.out).not.toContain('cannot traverse');
+        expect(r.out).toContain('and verified against the validated content');
+        // REAL: the bytes are on disk, in the staged destination.
+        expect(fs.readFileSync(path.join(dist, 'index.html'), 'utf8')).toBe('<!doctype html><title>lala</title>');
+        expect(fs.readFileSync(path.join(dist, 'assets/app.js'), 'utf8')).toBe('console.log(1)');
+        expect(fs.readdirSync(dist).sort()).toEqual(['assets', 'index.html']);
+      });
+
+      test('the permission model is not a no-op: a barred path really does refuse', () => {
+        // Proves the double fires rather than silently permitting everything.
+        // Bar a path the handoff DOES name, and the handoff must fail.
+        const r = runInstaller({
+          ref: f3, floor: f1, dist: tarGz(VALID_DIST),
+          denyPrefix: path.join(home, 'episode-metadata.next/frontend'),
+        });
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain('cannot traverse');
+        expect(r.out).toContain('ARCHIVE REFUSED');
+        expect(fs.existsSync(path.join(home, 'episode-metadata.next/frontend/dist/index.html'))).toBe(false);
+      });
+
+      test('no privileged operation touches the staged tree on the handoff path', () => {
+        // The operations this correction exists to remove, asserted absent.
+        const code = fs.readFileSync(INSTALLER, 'utf8').split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+        const handoff = code.slice(code.indexOf('step "frontend/dist from the off-box build"'), code.indexOf('step "dev.env'));
+        expect(handoff).not.toMatch(/^\s*rm -rf "\$STAGE/m);
+        expect(handoff).not.toMatch(/install -d [^\n]*-o /);
+        expect(handoff).not.toMatch(/install -d [^\n]*-g /);
+        expect(handoff).not.toMatch(/chmod -R/);
+        expect(handoff).not.toMatch(/^\s*cp -a/m);
+        expect(handoff).not.toMatch(/chown/);
+        // Root reads nothing in the staged tree to compare the destination.
+        expect(handoff).not.toMatch(/du -sh "\$STAGE/);
+        // Removal, creation and reception all happen inside as_app payloads.
+        expect(handoff).toMatch(/as_app "set -euo pipefail[\s\S]*?rm -rf \\"\\\$d\/dist\\"/);
+        expect(handoff).toContain('| as_app "set -euo pipefail; tar -C');
+      });
+
+      test('producer failure stops the handoff', () => {
+        // An empty extraction cannot happen (index.html is checked first), so
+        // producer failure is established where it can be: the manifest of a
+        // destroyed source cannot be taken, and the run refuses rather than
+        // transferring nothing.
+        const code = fs.readFileSync(INSTALLER, 'utf8');
+        expect(code).toContain('|| arch_refuse "the validated content could not be summarized before the handoff."');
+        // pipefail on the producing side, so `tar -c` failing fails the pipe.
+        expect(code).toMatch(/^set -euo pipefail$/m);
+      });
+
+      test('receiver failure stops the handoff, and the receiver sets pipefail itself', () => {
+        // sudo runs `bash -lc`, which does NOT inherit the caller's pipefail:
+        // without it an inner pipeline failure would be masked.
+        const code = fs.readFileSync(INSTALLER, 'utf8');
+        expect(code).toContain("as_app \"set -euo pipefail; tar -C '${STAGE}/frontend/dist' -xf -");
+        expect(code).toContain('|| arch_refuse "the validated frontend content could not be transferred to the staged tree."');
+        expect(code).toContain('|| arch_refuse "the transferred frontend content could not be verified by the application user."');
+      });
+
+      test('a mismatched destination refuses before anything is activated', () => {
+        const code = fs.readFileSync(INSTALLER, 'utf8');
+        // The authority is root's manifest of its own validated extraction.
+        expect(code).toContain('EXPECT_MANIFEST="$(content_manifest "$ARCHIVE_UNPACK")"');
+        expect(code).toContain('[ "$GOT_MANIFEST" = "$EXPECT_MANIFEST" ]');
+        expect(code).toContain('|| arch_refuse "the transferred frontend content does not match the validated archive content."');
+        // And the comparison happens before the migration step.
+        expect(code.indexOf('GOT_MANIFEST')).toBeLessThan(code.indexOf('step "pending migrations'));
+      });
+
+      test('an unsafe staged destination refuses, under the application identity', () => {
+        const code = fs.readFileSync(INSTALLER, 'utf8');
+        expect(code).toContain("the staged frontend directory is a symlink");
+        expect(code).toContain("the staged frontend/dist path is a symlink");
+        // Both checks are inside the unprivileged payload, not root's own shell.
+        const payload = code.slice(code.indexOf('as_app "set -euo pipefail\n  d='), code.indexOf('|| arch_refuse "the staged frontend destination'));
+        expect(payload).toContain('the staged frontend directory is a symlink');
+        expect(payload).toContain('mkdir -p');
+      });
 
       test('a valid frontend archive, root entry and all, is accepted, extracted and handed to the staged tree', () => {
         const dist = path.join(home, 'episode-metadata.next/frontend/dist');
-        const r = archiveWithHandoff(VALID_DIST);
+        const r = archive(VALID_DIST);
         expect(r.out).toContain('extracted under root into');
         expect(r.out).toContain('2 files, 1 directories');
         expect(r.out).not.toContain('ARCHIVE REFUSED');
-        expect(r.out).not.toContain('install adapter: unexpected invocation');
 
         // REAL: the archive was parsed, extracted and copied. These files exist
         // on disk because the installer put them there.
@@ -1957,7 +2011,7 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
         // tarfile is told nothing about the stored metadata: files are created
         // 644 and directories 755 by the extractor, whatever the archive says.
         const dist = path.join(home, 'episode-metadata.next/frontend/dist');
-        const r = archiveWithHandoff([
+        const r = archive([
           { name: './', type: '5', mode: 0o777 },
           { name: './index.html', body: '<!doctype html>', mode: 0o777 },
         ]);
@@ -1979,6 +2033,126 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
         expect(r.out).toContain('contains no members');
       });
 
+      // ── §F the archive-only inspection path ──────────────────────────
+      test('archive-only inspection does not require the application configuration', () => {
+        // The config check used to run in the prologue, so the pre-stop check
+        // refused for a reason that had nothing to do with the archive.
+        const code = fs.readFileSync(INSTALLER, 'utf8');
+        const only = code.indexOf('if [ -n "${ARCHIVE_CHECK_ONLY:-}" ]; then');
+        const conf = code.indexOf('for f in "$CONF/app.env" "$CONF/local-db.env"; do');
+        expect(only).toBeGreaterThan(-1);
+        expect(conf).toBeGreaterThan(only);
+        // ...and the prologue no longer names the config files at all.
+        expect(code.slice(0, only)).not.toContain('$CONF/app.env');
+      });
+
+      test('archive-only inspection keeps every security prerequisite and starts nothing', () => {
+        const code = fs.readFileSync(INSTALLER, 'utf8');
+        const block = code.slice(code.indexOf('if [ -n "${ARCHIVE_CHECK_ONLY:-}" ]; then'),
+          code.indexOf('# The normal install path keeps the configuration prerequisites'));
+        // Identity, protection, digest and inspection all still apply.
+        expect(block).toContain('archive_preconditions || exit 1');
+        expect(block).toContain('archive_check "$DIST_TARBALL"');
+        // The root assertion precedes it and is not skipped.
+        expect(code.indexOf('[ "$(id -u)" -eq 0 ]')).toBeLessThan(code.indexOf('if [ -n "${ARCHIVE_CHECK_ONLY:-}" ]; then'));
+        // Inspection only: nothing on this path installs, migrates or restarts.
+        expect(block).not.toMatch(/pm2|npm ci|git (init|fetch)|clean_stage|migrat/i);
+        expect(block).toContain('exit 0');
+      });
+
+      test('the normal install path still refuses when the application configuration is missing', () => {
+        const confFile = path.join(home, '.config/episode-dev/app.env');
+        fs.rmSync(confFile, { force: true });
+        const r = runInstaller({ ref: f3, floor: f1 });
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain(`missing ${confFile}`);
+      });
+
+      // ── §E.1 protection before access ────────────────────────────────
+      test.each([
+        ['owned by the application user', [APP_UID, 'root', '600'], 'is not owned by the privileged installer user'],
+        ['group- or world-readable', [UID, 'root', '644'], 'the delivered archive must be 600 or 400'],
+        ['world-writable', [UID, 'root', '606'], 'the delivered archive must be 600 or 400'],
+      ])('an archive %s refuses BEFORE its digest is read', (_label, row, expected) => {
+        const r = runInstaller({
+          ref: f3, floor: f1,
+          meta: fsMeta({ [path.join(tmp, 'delivery', 'dist.tar.gz')]: row }),
+        });
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain(expected);
+        // The digest refusal must NOT be what fired: protection comes first.
+        expect(r.out).not.toContain('does not match the digest the workflow computed');
+      });
+
+      test('the extraction location is established protected before anything is removed there', () => {
+        const code = fs.readFileSync(INSTALLER, 'utf8');
+        const rm = code.indexOf('rm -rf "$ARCHIVE_UNPACK"\ninstall -d -m 700');
+        expect(rm).toBeGreaterThan(-1);
+        expect(code.indexOf('path_is_protected "$(dirname "$ARCHIVE_UNPACK")"')).toBeLessThan(rm);
+        expect(code.indexOf('[ ! -L "$ARCHIVE_UNPACK" ] || arch_refuse')).toBeLessThan(rm);
+        // And the extraction directory is not readable by the application user.
+        expect(code).toContain('install -d -m 700 "$ARCHIVE_UNPACK"');
+      });
+
+      test('the type, ownership and protection checks precede the digest in the source order', () => {
+        const fn = fs.readFileSync(INSTALLER, 'utf8');
+        const body = fn.slice(fn.indexOf('archive_preconditions() {'), fn.indexOf('\n}', fn.indexOf('archive_preconditions() {')));
+        const at = (n) => body.indexOf(n);
+        expect(at('[ ! -L "$f" ]')).toBeGreaterThan(-1);
+        expect(at('[ ! -L "$f" ]')).toBeLessThan(at('[ -f "$f" ]'));
+        expect(at('[ -f "$f" ]')).toBeLessThan(at('path_is_protected'));
+        expect(at('path_is_protected')).toBeLessThan(at("stat -c '%a'"));
+        expect(at("stat -c '%a'")).toBeLessThan(at('sha256sum -c --quiet -'));
+      });
+
+      // ── §E.2 / §E.3 archive root and full-stream integrity ───────────
+      test('a regular-file archive root entry refuses rather than being discarded', () => {
+        const r = archive([
+          { name: './', type: '0', body: 'not a directory at all' },
+          { name: './index.html', body: '<!doctype html>' },
+        ]);
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain('is not an ordinary directory entry');
+      });
+
+      test('an archive terminated by only one zero block refuses', () => {
+        // Half the required terminator: tarfile reads the members happily.
+        const whole = tarBytes(VALID_DIST);
+        const short = whole.subarray(0, whole.length - 512);
+        const r = runInstaller({ ref: f3, floor: f1, dist: zlib.gzipSync(short) });
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain('is not terminated by two zero blocks');
+      });
+
+      test('non-zero content appended after the end of the archive refuses', () => {
+        // The digest matches its own file, so only format validation can see
+        // this -- which is exactly why a digest is not archive validation.
+        const padded = Buffer.concat([tarBytes(VALID_DIST), Buffer.alloc(512), Buffer.from('APPENDED'.padEnd(512, 'x'))]);
+        const r = runInstaller({ ref: f3, floor: f1, dist: zlib.gzipSync(padded) });
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain('unsupported trailing content after the end of the archive');
+      });
+
+      test('a corrupt gzip trailer refuses even though every member reads cleanly', () => {
+        // The members and the end marker are intact; only the CRC/ISIZE at the
+        // very end is wrong. getmembers() never reaches it.
+        const gz = Buffer.from(zlib.gzipSync(tarBytes(VALID_DIST)));
+        gz[gz.length - 5] = gz[gz.length - 5] ^ 0xff;
+        const r = runInstaller({ ref: f3, floor: f1, dist: gz });
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain('is not a complete, valid gzip stream');
+      });
+
+      test('a matching digest does not stand in for archive validation', () => {
+        // Byte-identical to what was delivered, and still refused on format.
+        const gz = Buffer.from(zlib.gzipSync(tarBytes(VALID_DIST)));
+        gz[gz.length - 1] = gz[gz.length - 1] ^ 0xff;
+        const r = runInstaller({ ref: f3, floor: f1, dist: gz });
+        expect(r.status).not.toBe(0);
+        expect(r.out).not.toContain('does not match the digest');
+        expect(r.out).toContain('ARCHIVE REFUSED');
+      });
+
       test('a corrupt archive refuses', () => {
         const r = runInstaller({ ref: f3, floor: f1, dist: Buffer.from('not a gzip stream at all') });
         expect(r.status).not.toBe(0);
@@ -1990,7 +2164,7 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
         const r = runInstaller({ ref: f3, floor: f1, dist: whole.subarray(0, Math.floor(whole.length * 0.6)) });
         expect(r.status).not.toBe(0);
         expect(r.out).toContain('ARCHIVE REFUSED');
-        expect(r.out).toMatch(/could not be (read as a gzip archive|inspected to its end)/);
+        expect(r.out).toMatch(/could not be (read as a gzip archive|inspected to its end)|is not a complete, valid gzip stream/);
       });
 
       test.each([
@@ -2058,7 +2232,7 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
         // The digest is declared from the valid archive; the bytes are not it.
         const r = runInstaller({ ref: f3, floor: f1, dist: tarGz(VALID_DIST.slice(0, 2)), distSha: tarSha });
         expect(r.status).not.toBe(0);
-        expect(r.out).toContain('DIST_TARBALL sha256 mismatch');
+        expect(r.out).toContain('does not match the digest the workflow computed');
       });
 
     test.each([
