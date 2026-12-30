@@ -47,12 +47,20 @@
 
 const express = require('express');
 const { requireAuth, authorize } = require('../middleware/auth');
+const { noStoreProtectedReads } = require('../middleware/noStoreProtected');
 const models = require('../models');
 const edit = require('../services/episodeEditService');
 const { NO_BUCKET_MESSAGE } = require('../services/assetBucket');
 
 const router = express.Router({ mergeParams: true });
 const admin = [requireAuth, authorize(['ADMIN'])];
+
+// Protected production reads are never written down by a cache. First in
+// this router, so the header is on the feature gate's 404, an
+// authentication or authorization refusal, a validation failure and a
+// handler error as much as on a success. This router is mounted on its own
+// exact prefix, so nothing else passes through here.
+router.use(noStoreProtectedReads);
 
 const enabled = () => String(process.env.EPISODE_EDIT || '').toLowerCase() === 'on';
 router.use((req, res, next) => {

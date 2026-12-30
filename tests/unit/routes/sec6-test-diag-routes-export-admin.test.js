@@ -8,7 +8,7 @@
  *   - The /api/v1/debug routes mount only when ENABLE_DEBUG_ROUTES=true outside
  *     production (P0 #3705; was: NODE_ENV development or test), ADMIN only.
  */
-jest.mock('../../../src/queues/videoQueue', () => ({ addExportJob: jest.fn(async () => ({ id: 'job-1' })), getExportJob: jest.fn(async () => null) }));
+jest.mock('../../../src/queues/videoQueue', () => ({ isQueueEnabled: jest.fn(() => true), addExportJob: jest.fn(async () => ({ id: 'job-1' })), getExportJob: jest.fn(async () => null) }));
 jest.mock('../../../src/models', () => ({ sequelize: { query: jest.fn(async () => [[]]) } }));
 jest.mock('../../../src/config/database', () => ({}));
 jest.mock('../../../src/services/S3Service', () => ({}));

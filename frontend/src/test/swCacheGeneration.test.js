@@ -74,18 +74,32 @@ const STORY_CACHE = 'lalaverse-stories-v1';
 const makeCaches = (initial = {}) => {
   const store = new Map(Object.entries(initial).map(([n, e]) => [n, new Map(Object.entries(e))]));
   const keyOf = (req) => (typeof req === 'string' ? req : req.url);
-  const open = async (name) => {
+  // Every write and removal, so a fire-and-forget branch can be awaited for
+  // completion rather than timed.
+  const pending = [];
+  const track = (promise) => { pending.push(promise); return promise; };
+  // The open is tracked as well: a branch that does open().then(put) queues
+  // its put only once the open has resolved, so draining must start with it.
+  const open = (name) => track((async () => {
     if (!store.has(name)) store.set(name, new Map());
     const entries = store.get(name);
     return {
       keys: async () => [...entries.keys()].map((url) => ({ url })),
       match: async (req) => entries.get(keyOf(req)),
-      put: async (req, res) => { entries.set(keyOf(req), res); },
-      delete: async (req) => entries.delete(keyOf(req)),
+      put: (req, res) => track((async () => { entries.set(keyOf(req), res); })()),
+      delete: (req) => track((async () => entries.delete(keyOf(req)))()),
     };
-  };
+  })());
   return {
     store,
+    /** Drain every queued cache operation, including ones queued by an
+     *  earlier one resolving. Deterministic: it waits on the operations
+     *  themselves, never on a timer. */
+    async settleOps() {
+      for (let pass = 0; pending.length && pass < 20; pass += 1) {
+        await Promise.allSettled(pending.splice(0));
+      }
+    },
     api: {
       keys: async () => [...store.keys()],
       open,
@@ -112,11 +126,20 @@ const loadWorker = (source, { caches: cachesApi, fetch: fetchImpl }) => {
   vm.createContext(sandbox);
   vm.runInContext(source, sandbox);
   const fire = (type, event) => Promise.all((listeners[type] || []).map((fn) => fn(event)));
+  /** Promises the worker asked the browser to keep it alive for. */
+  const extended = [];
   return {
     self,
+    extended,
+    /** Wait for everything the worker extended an event's life for. */
+    async settle() { await Promise.all(extended.splice(0)); },
     async handleFetch(request) {
       let answered = null;
-      await fire('fetch', { request, respondWith: (p) => { answered = p; } });
+      await fire('fetch', {
+        request,
+        respondWith: (p) => { answered = p; },
+        waitUntil: (p) => extended.push(p),
+      });
       return answered ? await answered : null;
     },
     async install() { await fire('install', {}); },
@@ -187,9 +210,54 @@ describe('the historical fixture is the December 5 worker, byte for byte', () =>
 
 describe('the two generations are actually different', () => {
   test('the tree names a later generation than the deployed worker', () => {
+    // The fixture is the worker production last had (v5). The tree has moved
+    // on twice since: to v6 with the asset protections, and to v7 with the
+    // protected production families (P1/P2). The historical evidence below is
+    // unchanged -- v5 is still what this fixture is, and still shows what
+    // generation isolation does NOT fix.
     expect(PREVIOUS_CACHE).toBe('lalaverse-v5');
-    expect(CURRENT_CACHE).toBe('lalaverse-v6');
+    expect(CURRENT_CACHE).toBe('lalaverse-v7');
     expect(CURRENT_CACHE).not.toBe(PREVIOUS_CACHE);
+  });
+
+  test('v6 is a PREVIOUS generation now, and is cleaned up like any other', async () => {
+    // F2, corrected: activation DELETES. It does not create its own generation
+    // merely by running -- v7 appears only when something is first stored in
+    // it. The earlier expectation assumed otherwise and was wrong about the
+    // implementation, not the other way round.
+    expect(CURRENT_CACHE).not.toBe('lalaverse-v6');
+
+    const { api, store, settleOps } = makeCaches({
+      'lalaverse-v6': { [PROTECTED]: okJson({ leaked: 'catalog list' }), [SHELL]: okJson() },
+      [STORY_CACHE]: { '/offline-stories/story-1': okJson({ id: 'story-1' }) },
+    });
+    const sw = loadWorker(CURRENT_SOURCE, { caches: api, fetch: vi.fn(async () => okJson()) });
+
+    await sw.activate();
+
+    // The whole v6 generation is gone: nothing an older worker kept under it
+    // can be read by this one, protected or not. The story cache is all that
+    // is left, and its content is untouched.
+    expect([...store.keys()]).toEqual([STORY_CACHE]);
+    expect(store.has('lalaverse-v6')).toBe(false);
+    expect(store.has(CURRENT_CACHE)).toBe(false);
+    expect([...store.get(STORY_CACHE).keys()]).toEqual(['/offline-stories/story-1']);
+
+    // And the current generation is created by the first eligible operation.
+    // UNDER OPTION C THAT IS NO LONGER AN API READ: an API request writes
+    // nothing at all, so a navigation is what brings the generation into
+    // being. Awaited for completion rather than timed.
+    await sw.handleFetch(req('/api/v1/shows'));
+    await sw.settle();
+    expect(store.has(CURRENT_CACHE)).toBe(false);          // the API wrote nothing
+
+    await sw.handleFetch(req('/world-admin', { mode: 'navigate' }));
+    await sw.settle();
+    await settleOps();
+
+    expect(store.has(CURRENT_CACHE)).toBe(true);
+    expect([...store.get(CURRENT_CACHE).keys()]).toEqual([`${ORIGIN}/world-admin`]);
+    expect([...store.get(STORY_CACHE).keys()]).toEqual(['/offline-stories/story-1']);
   });
 
   test('the earlier worker has no protected-path concept at all', () => {
@@ -215,13 +283,67 @@ describe('T1 — forward activation, earlier generation to current', () => {
     expect(sw.self.clients.claim).toHaveBeenCalled();
   });
 
-  test('the new generation appears only once something is cached into it', async () => {
-    const { api, store } = makeCaches();
+  // F2, corrected. This test used to drive an API read and expect the
+  // generation to appear. Under Option C an API read writes nothing at all, so
+  // the old assertion named a mechanism that no longer exists. The negative
+  // half is KEPT and made explicit rather than dropped: it is now the point.
+  test('an API request creates NO generation, and still answers from the network', async () => {
+    const { api, store, settleOps } = makeCaches();
     const sw = loadWorker(CURRENT_SOURCE, { caches: api, fetch: fetchImpl });
-    await sw.handleFetch(req('/api/v1/episodes'));
-    await new Promise((r) => { setTimeout(r, 0); });
+
+    const res = await sw.handleFetch(req('/api/v1/episodes'));
+    await sw.settle();
+    await settleOps();
+
+    // The answer is the server's, intact…
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ status: 'SUCCESS', data: [] });   // the fetch mock's own body
+    // …and nothing was created to hold it. Not the current generation, not
+    // any other: Cache Storage is still completely empty.
+    expect(store.has(CURRENT_CACHE)).toBe(false);
+    expect([...store.keys()]).toEqual([]);
+  });
+
+  test('a NAVIGATION is what brings the current generation into being', async () => {
+    const { api, store, settleOps } = makeCaches();
+    const sw = loadWorker(CURRENT_SOURCE, { caches: api, fetch: fetchImpl });
+
+    const res = await sw.handleFetch(req('/world-admin', { mode: 'navigate' }));
+    await sw.settle();
+    await settleOps();
+
+    expect(res.status).toBe(200);
     expect(store.has(CURRENT_CACHE)).toBe(true);
-    expect([...store.get(CURRENT_CACHE).keys()]).toContain(`${ORIGIN}/api/v1/episodes`);
+    expect([...store.get(CURRENT_CACHE).keys()]).toEqual([`${ORIGIN}/world-admin`]);
+  });
+
+  test('both at once: activation clears, an API read adds nothing, a navigation fills', async () => {
+    const { api, store, settleOps } = afterPreviousGeneration();
+    const sw = loadWorker(CURRENT_SOURCE, { caches: api, fetch: fetchImpl });
+
+    // 1. Activation removes the previous generation and keeps the stories.
+    await sw.activate();
+    expect(store.has(PREVIOUS_CACHE)).toBe(false);
+    expect(store.has(CURRENT_CACHE)).toBe(false);
+    expect([...store.get(STORY_CACHE).keys()].length).toBeGreaterThan(0);
+    const storiesAfterActivation = [...store.get(STORY_CACHE).keys()];
+
+    // 2 and 3. An API read answers from the network and creates nothing.
+    const apiRes = await sw.handleFetch(req('/api/v1/episodes'));
+    await sw.settle();
+    await settleOps();
+    expect(apiRes.status).toBe(200);
+    expect(store.has(CURRENT_CACHE)).toBe(false);
+
+    // 4 and 5. A navigation creates the generation and is stored in it.
+    const navRes = await sw.handleFetch(req('/world-admin', { mode: 'navigate' }));
+    await sw.settle();
+    await settleOps();
+    expect(navRes.status).toBe(200);
+    expect([...store.get(CURRENT_CACHE).keys()]).toEqual([`${ORIGIN}/world-admin`]);
+
+    // And the stories were never touched by any of it.
+    expect([...store.get(STORY_CACHE).keys()]).toEqual(storiesAfterActivation);
   });
 });
 

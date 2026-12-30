@@ -47,18 +47,45 @@ const NO_BUCKET_MESSAGE = 'No S3 bucket is set on the server (S3_PRIMARY_BUCKET)
  * Buckets this server used for assets before the current one, comma
  * separated, e.g. "older-bucket,older-still". Empty by default, so a server
  * that sets nothing approves only its configured bucket.
+ *
+ * Factored into a pure function over an environment object (Evoni, 2026-12-27,
+ * Route A) so the diagnostics can apply THIS policy to an environment they
+ * collected instead of keeping a second copy of it. The parsing is unchanged:
+ * comma split, trim, lower-case, drop the falsy. Nothing is trimmed or
+ * normalized that was not trimmed or normalized before.
  */
-const LEGACY_ASSET_BUCKETS = Object.freeze(
-  String(process.env.S3_LEGACY_ASSET_BUCKETS || '')
-    .split(',')
-    .map((name) => name.trim().toLowerCase())
-    .filter(Boolean),
-);
+const LEGACY_VARIABLE = 'S3_LEGACY_ASSET_BUCKETS';
+
+function legacyBucketsFrom(env) {
+  const source = env && typeof env === 'object' ? env : {};
+  return Object.freeze(
+    String(source[LEGACY_VARIABLE] || '')
+      .split(',')
+      .map((name) => name.trim().toLowerCase())
+      .filter(Boolean),
+  );
+}
+
+/**
+ * Every bucket a server with this environment may sign for: the configured one,
+ * then the older ones. Pure, and the same calculation the signer's approval
+ * check rests on -- APPROVED_BUCKETS below is this function applied to the
+ * ambient environment at initialization, so the two cannot diverge.
+ *
+ * It does NOT widen the approved set: same selection, same legacy list, same
+ * de-duplication, same lower-casing.
+ */
+function approvedBucketsFrom(env) {
+  const selected = selectAssetBucket(env).value;
+  return Object.freeze([
+    ...new Set([selected, ...legacyBucketsFrom(env)].filter(Boolean).map((name) => String(name).toLowerCase())),
+  ]);
+}
+
+const LEGACY_ASSET_BUCKETS = legacyBucketsFrom(process.env);
 
 /** Every bucket this server may sign for: the configured one, then the older ones. */
-const APPROVED_BUCKETS = Object.freeze([
-  ...new Set([ASSET_BUCKET, ...LEGACY_ASSET_BUCKETS].filter(Boolean).map((name) => String(name).toLowerCase())),
-]);
+const APPROVED_BUCKETS = approvedBucketsFrom(process.env);
 
 /**
  * Whether this server may sign for `name`. Bucket names are lower case, so
@@ -105,4 +132,7 @@ module.exports = {
   ASSET_BUCKET, NO_BUCKET_MESSAGE, requireAssetBucket,
   LEGACY_ASSET_BUCKETS, APPROVED_BUCKETS, isApprovedBucket, UNAPPROVED_BUCKET_MESSAGE,
   assetBucketSelectionProvenance, legacyBucketSupportCategory,
+  // The pure policy, for callers that must apply it to an environment other
+  // than this process's own. Added 2026-12-27; every export above is unchanged.
+  ASSET_BUCKET_CANDIDATES, LEGACY_VARIABLE, selectAssetBucket, legacyBucketsFrom, approvedBucketsFrom,
 };

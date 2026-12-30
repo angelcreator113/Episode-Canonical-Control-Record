@@ -34,7 +34,9 @@ const { readCredentialFile, CredentialFileError, DEFAULT_CREDENTIALS_FILE } = re
 
 // EX_CONFIG (sysexits.h). The production ecosystem lists it in
 // stop_exit_codes, so pm2 does not restart a worker refused for its settings.
-const EXIT_CONFIG = 78;
+// Shared with the API's pre-start check so there is one definition of the
+// refusal code, which ecosystem.dev.config.js lists in stop_exit_codes.
+const { EXIT_CONFIG, checkStartup } = require('../config/deploymentIdentity');
 
 // Environment keys that must not carry a database login in production.
 const FORBIDDEN_ENV_SECRETS = ['WORKER_DB_PASSWORD', 'DB_PASSWORD', 'DATABASE_URL', 'PGPASSWORD'];
@@ -65,6 +67,13 @@ function decideStartup(env = process.env, opts = {}) {
 
   if (!required) {
     // Development: the worker keeps using DB_* as before.
+  // Managed development only: the effective configuration must match what the
+  // deployment declares, checked here because the role is now resolved and
+  // start.js has not yet loaded a database-dependent module. A disabled worker
+  // returned above and is unaffected; outside the managed development startup
+  // path this is allow, so production and ordinary development are unchanged.
+    const shared = checkStartup({ env, argv: opts.argv, fs: opts.fs, processRole: 'worker', role: env.DB_USER });
+    if (shared.action === 'refuse') return { action: 'refuse', message: shared.message };
     return { action: 'run', identity: 'shared', credentials: null };
   }
 
@@ -83,6 +92,14 @@ function decideStartup(env = process.env, opts = {}) {
     }
     return { action: 'refuse', message: `Refusing to start: ${err.message}.` };
   }
+
+  // Managed development only: the effective configuration must match what the
+  // deployment declares, checked here because the role is now resolved and
+  // start.js has not yet loaded a database-dependent module. A disabled worker
+  // returned above and is unaffected; outside the managed development startup
+  // path this is allow, so production and ordinary development are unchanged.
+  const held = checkStartup({ env, argv: opts.argv, fs: opts.fs, processRole: 'worker', role: credentials.user });
+  if (held.action === 'refuse') return { action: 'refuse', message: held.message };
 
   return { action: 'run', identity: 'worker', credentials };
 }

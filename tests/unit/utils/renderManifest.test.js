@@ -14,6 +14,22 @@ const { computeCoverage } = require('../../../src/utils/productionCoverage');
 const rm = require('../../../src/utils/renderManifest');
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
+
+/**
+ * AC 16 asks that no frontend application PAGE or production runtime MODULE
+ * integrate or call the backend-only render manifest route. A test-only
+ * security fixture that names the route in order to prove it is protected is
+ * not such an integration (Evoni, 2026-12-28), so AC 16's scan skips test
+ * files -- and only test files.
+ *
+ * "Test file" is the repository's existing convention, not a judgement about
+ * where a file lives or what it is called: frontend/vitest.config.js declares
+ * no `include`, so Vitest's default discovery applies, and that is exactly the
+ * shape matched here. A production module is NOT exempted by sitting in a test
+ * directory or by having "test" in its name -- frontend/src/test/requestLedger.js
+ * and a hypothetical src/services/manifestTest.js are both still scanned.
+ */
+const isTestOnlyByConvention = (file) => /\.(test|spec)\.[cm]?[jt]sx?$/.test(file);
 const still = (id, beat, ms, position = 0) => ({ id, beat_number: beat, position, source_kind: 'angle_still', source_id: `angle-${id}`, source_in_ms: null, source_out_ms: null, source_duration_ms: null, duration_ms: ms });
 const video = (id, beat, { kind = 'angle_video', source = `angle-${id}`, from = 0, to, ms, position = 0 }) => ({ id, beat_number: beat, position, source_kind: kind, source_id: source, source_in_ms: from, source_out_ms: to, source_duration_ms: to, duration_ms: ms });
 const segment = (over = {}) => ({
@@ -595,6 +611,8 @@ describe('ranges and readiness (AC 11, 12)', () => {
 describe('what the manifest does not touch (AC 16)', () => {
   const ROOT = path.join(__dirname, '../../..');
   const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8');
+  // One walk, shared by AC 16 and its exclusion coverage: one scanner, not two.
+  const walk = (dir) => fs.readdirSync(path.join(ROOT, dir), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? (e.name === 'node_modules' ? [] : walk(`${dir}/${e.name}`)) : [`${dir}/${e.name}`]));
 
   test('AC 16 no schema of its own: no migration names the manifest, and its code holds no DDL and no write', () => {
     const migrations = fs.readdirSync(path.join(ROOT, 'src/migrations'));
@@ -620,8 +638,47 @@ describe('what the manifest does not touch (AC 16)', () => {
     expect(preview).toMatch(/export const snapToFrame = \(ms\) => Math\.round\(\(Math\.round\(\(Number\(ms\) \|\| 0\) \* FPS \/ 1000\) \* 1000\) \/ FPS\);/);
     expect(preview).toMatch(/import \{ layoutAt, layersAt, DEFAULT_LAYOUT \} from '\.\/editTimeline';/);
     expect(preview).not.toMatch(/manifest|mediaChoice|audioOverlaps|frameOf|frameTime/i);
-    const walk = (dir) => fs.readdirSync(path.join(ROOT, dir), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? (e.name === 'node_modules' ? [] : walk(`${dir}/${e.name}`)) : [`${dir}/${e.name}`]));
-    const callers = walk('frontend/src').filter((f) => /\.(jsx?|tsx?)$/.test(f) && /versions\/[^'"`]*\/manifest|renderManifest/.test(read(f)));
+    const scanned = walk('frontend/src').filter((f) => /\.(jsx?|tsx?)$/.test(f) && !isTestOnlyByConvention(f));
+    const callers = scanned.filter((f) => /versions\/[^'"`]*\/manifest|renderManifest/.test(read(f)));
     expect(callers).toEqual([]);
+    // The scan still has real reach: the exclusion must not have emptied it.
+    expect(scanned.length).toBeGreaterThan(400);
+  });
+
+  test("AC 16's exclusion accepts a test-only fixture and still catches a page or module", () => {
+    // The route pattern AC 16 scans for, applied exactly as above.
+    const names = (text) => /versions\/[^'"`]*\/manifest|renderManifest/.test(text);
+    const URL = "`/api/v1/episodes/${EP}/edit/versions/33333333-3333-4333-8333-333333333333/manifest?purpose=final`";
+
+    // 1. Accepted: the real service-worker fixture. It names the route only to
+    //    prove the service worker does not cache it, and it is test-only in
+    //    substance, not just by name -- nothing outside the tests imports it.
+    const FIXTURE = 'frontend/src/test/swAssetProtection.test.js';
+    expect(isTestOnlyByConvention(FIXTURE)).toBe(true);
+    expect(names(read(FIXTURE))).toBe(true);
+    const importers = walk('frontend/src')
+      .filter((f) => /\.(jsx?|tsx?)$/.test(f) && !isTestOnlyByConvention(f))
+      .filter((f) => /swAssetProtection/.test(read(f)));
+    expect(importers).toEqual([]);
+
+    // 2. Still caught: a page, a runtime module, a module merely NAMED like a
+    //    test, and a helper merely LIVING in a test directory. None of these is
+    //    exempt, so each is scanned and each would be reported.
+    for (const file of [
+      'frontend/src/pages/EpisodeEditor.jsx',
+      'frontend/src/services/renderManifestClient.js',
+      'frontend/src/services/manifestTest.js',
+      'frontend/src/test/requestLedger.js',
+    ]) {
+      expect(isTestOnlyByConvention(file)).toBe(false);
+      expect(names(`const u = ${URL};`)).toBe(true);
+    }
+
+    // And the two real helpers in that directory are in fact still scanned.
+    const helpers = walk('frontend/src/test').filter((f) => !isTestOnlyByConvention(f));
+    expect(helpers).toEqual(expect.arrayContaining([
+      'frontend/src/test/fakeTakeUploads.js',
+      'frontend/src/test/requestLedger.js',
+    ]));
   });
 });

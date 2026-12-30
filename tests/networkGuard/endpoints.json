@@ -33,7 +33,10 @@
       "files": [
         "tests/unit/services/rawClipSource.test.js",
         "tests/unit/guards/networkGuard.test.js",
-        "tests/networkGuard/fixtures/stage3a.fixture.test.js"
+        "tests/networkGuard/fixtures/stage3a.fixture.test.js",
+        "tests/integration/socketRealTransport.integration.test.js",
+        "frontend/src/services/exportService.transport.test.js",
+        "tests/unit/routes/exportLogSanitization.test.js"
       ],
       "reason": "Loopback servers these test files open themselves and register explicitly with trustTestServer()."
     },

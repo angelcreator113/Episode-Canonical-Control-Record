@@ -557,6 +557,69 @@ const authenticate = authenticateToken;
 const authorizeRole = authorize;
 
 /**
+ * F-AUTH-X1 shared identity extraction (D8-3G).
+ *
+ * The identity work requireAuth performs around verifyToken — payload
+ * verification, identity construction, group extraction and failure
+ * classification — expressed once, so a future mounted-socket consumer can
+ * reuse this module's established authority instead of calling verifyToken
+ * directly. Calling verifyToken alone would lose group extraction, the
+ * identity shape and the configuration/infrastructure split, i.e. it would be
+ * a weaker identity contract than the HTTP boundary already has.
+ *
+ * Transport stays with the caller: requireAuth parses the Authorization header
+ * and writes HTTP responses; a socket handshake reads its own credential field
+ * and writes its own refusal. Only the token-to-identity work is shared.
+ *
+ * The result is NOT a response object. `cause` is internal — it exists only so
+ * an HTTP caller can keep its existing diagnostics — and a future socket
+ * consumer MUST map `kind` to its own safe rejection contract. Never serialize
+ * `cause`, a raw verifier error or any provider detail to a client.
+ *
+ * Classification precedence is the established one: configuration, then
+ * infrastructure, then invalid, reusing this module's existing cause walkers
+ * rather than introducing another classification.
+ *
+ * @param {string} token - the bearer token, already separated from its
+ *   transport by the caller.
+ * @returns {Promise<{ok: true, user: object, source: string, alg: string}|
+ *   {ok: false, kind: 'invalid'|'infra'|'config', cause: Error}>}
+ */
+const authenticateBearerToken = async (token) => {
+  let decoded;
+  let source;
+  let alg;
+
+  try {
+    ({ payload: decoded, source, alg } = await verifyToken(token));
+  } catch (error) {
+    if (findAuthConfigCause(error)) return { ok: false, kind: 'config', cause: error };
+    if (findCognitoInfraCause(error)) return { ok: false, kind: 'infra', cause: error };
+    return { ok: false, kind: 'invalid', cause: error };
+  }
+
+  // Deliberately outside the catch above: identity construction has always
+  // been able to throw (a verifier resolving without a payload), and that
+  // throw has always been classified by the caller, not here.
+  return {
+    ok: true,
+    user: {
+      id: decoded.sub,
+      email: decoded.email,
+      name: decoded.name,
+      groups: decoded['cognito:groups'] || decoded.groups || [],
+      tokenUse: decoded.token_use,
+      issuedAt: decoded.iat,
+      expiresAt: decoded.exp,
+      source, // F-AUTH-X1: 'cognito' | 'local-hs256' — observability only
+      raw: decoded,
+    },
+    source,
+    alg,
+  };
+};
+
+/**
  * requireAuth — F-Auth-4 Path 1 (post Track 1.6 split).
  *
  * Emits distinct error codes so the frontend interceptor can branch:
@@ -597,19 +660,15 @@ const requireAuth = async (req, res, next) => {
     });
   }
   try {
-    const { payload: decoded, source, alg } = await verifyToken(parts[1]);
-    req.user = {
-      id: decoded.sub,
-      email: decoded.email,
-      name: decoded.name,
-      groups: decoded['cognito:groups'] || decoded.groups || [],
-      tokenUse: decoded.token_use,
-      issuedAt: decoded.iat,
-      expiresAt: decoded.exp,
-      source, // F-AUTH-X1: 'cognito' | 'local-hs256' — observability only
-      raw: decoded,
-    };
-    maybeAuthDebug(req, source, alg, decoded && decoded.sub);
+    const result = await authenticateBearerToken(parts[1]);
+    // D8-3G: a failed result carries the verifier's own error object, rethrown
+    // unchanged so the classification below — and every structured log it
+    // emits — stays byte-identical to the pre-extraction behaviour. The catch
+    // boundary is deliberately unchanged: it still covers verification,
+    // identity construction, the debug hook and next().
+    if (!result.ok) throw result.cause;
+    req.user = result.user;
+    maybeAuthDebug(req, result.source, result.alg, result.user && result.user.id);
     return next();
   } catch (error) {
     const configResponse = respondToAuthConfigError(error, req, res, 'requireAuth');
@@ -651,6 +710,7 @@ const requireAuth = async (req, res, next) => {
 
 module.exports = {
   authenticate,
+  authenticateBearerToken,
   authenticateToken,
   authorize,
   authorizeRole,

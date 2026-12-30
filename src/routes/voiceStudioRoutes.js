@@ -41,6 +41,7 @@ const path = require('path');
 const fs = require('fs');
 const { v4: uuidv4 } = require('uuid');
 const { requireAuth, authorize } = require('../middleware/auth');
+const { noStoreProtectedReads } = require('../middleware/noStoreProtected');
 const models = require('../models');
 const studio = require('../services/voiceStudioService');
 const { NO_BUCKET_MESSAGE } = require('../services/assetBucket');
@@ -49,6 +50,13 @@ const router = express.Router();
 const MAX_MB = Number(process.env.VOICE_SOURCE_MAX_MB) || 50;
 const TMP_DIR = path.join(require('os').tmpdir(), 'voice-studio');
 const admin = [requireAuth, authorize(['ADMIN'])];
+
+// Protected production reads are never written down by a cache. First in
+// this router, so the header is on the feature gate's 404, an
+// authentication or authorization refusal, a validation failure and a
+// handler error as much as on a success. This router is mounted on its own
+// exact prefix, so nothing else passes through here.
+router.use(noStoreProtectedReads);
 
 const enabled = () => String(process.env.VOICE_STUDIO || '').toLowerCase() === 'on';
 router.use((req, res, next) => {

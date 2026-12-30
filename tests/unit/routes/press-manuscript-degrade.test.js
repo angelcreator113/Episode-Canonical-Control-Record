@@ -56,7 +56,8 @@ describe('Step 3 CP1 — F-AUTH-3 Tier 3 handler disposition', () => {
   describe('manuscript-export.js (3 GETs) require sign-in', () => {
     test.each(['meta', 'docx', 'pdf'])('GET /book/:bookId/%s uses requireAuth', (kind) => {
       const manuscriptSource = fs.readFileSync(MANUSCRIPT_PATH, 'utf8');
-      expect(manuscriptSource).toMatch(new RegExp(`router\\.get\\(['"]/book/:bookId/${kind}['"],\\s*requireAuth,`));
+      // As above: the no-store middleware precedes requireAuth, which remains.
+      expect(manuscriptSource).toMatch(new RegExp(`router\\.get\\(['"]/book/:bookId/${kind}['"],\\s*noStoreProtected,\\s*requireAuth,`));
     });
   });
 

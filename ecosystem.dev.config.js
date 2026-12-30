@@ -53,8 +53,16 @@ module.exports = {
       cwd: '/home/ubuntu/episode-metadata',
       interpreter: 'node',
       interpreter_args: '',
+      // This file is the managed development startup selector. The argument is
+      // what src/config/deploymentIdentity.js looks for: only processes started
+      // from here carry it, and loading .env can neither add nor remove it, so
+      // production processes and a plain `node src/server.js` are unaffected.
+      args: '--managed-development',
       instances: 1,
       autorestart: true,
+      // An API refused for its settings (exit 78) is not restarted in a loop,
+      // matching the worker below. autorestart alone would cycle it forever.
+      stop_exit_codes: [78],
       watch: false,
       max_memory_restart: '1G',
       error_file: '/home/ubuntu/episode-metadata/logs/dev-error.log',
@@ -94,6 +102,8 @@ module.exports = {
       cwd: '/home/ubuntu/episode-metadata',
       interpreter: 'node',
       interpreter_args: '',
+      // The same managed development selector as the API above.
+      args: '--managed-development',
       instances: 1,
       exec_mode: 'fork',
       autorestart: true,

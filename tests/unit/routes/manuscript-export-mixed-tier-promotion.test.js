@@ -20,7 +20,10 @@ describe('manuscript-export.js: sign-in required', () => {
   });
 
   test.each(['meta', 'docx', 'pdf'])('GET /book/:bookId/%s requires sign-in', (kind) => {
-    expect(SRC).toMatch(new RegExp(`router\\.get\\('/book/:bookId/${kind}',\\s*requireAuth,\\s*async`));
+    // noStoreProtected runs before requireAuth so a protected manuscript answer
+    // is never written down (D8-2Q/D8-2R). requireAuth is still required here,
+    // ahead of the handler: no missing or substituted guard satisfies this.
+    expect(SRC).toMatch(new RegExp(`router\\.get\\('/book/:bookId/${kind}',\\s*noStoreProtected,\\s*requireAuth,\\s*async`));
   });
 
   test('no PUBLIC route is left', () => {

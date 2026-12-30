@@ -37,6 +37,9 @@ const { authorize } = require('../middleware/auth');
 // suggestions); the reads and crossing-preview, which writes nothing and calls
 // no AI, stay requireAuth (Evoni, 2026-10-19, the profile follow-up).
 const { aiRateLimiter } = require('../middleware/aiRateLimiter');
+// These two reads answer the same URL differently for an ADMIN and for everyone
+// else, so neither answer may be written down (D8-2Q/D8-2R, Evoni, 2026-12-24).
+const { noStoreProtectedReads, PROTECTED_CACHE_CONTROL } = require('../middleware/noStoreProtected');
 
 const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
@@ -1199,7 +1202,7 @@ async function autoLinkRelationships(db, profile, knownAssociates) {
 // PUBLIC: the profile list. Anyone who is not an ADMIN gets the public columns only
 // (services/publicSocialProfile; character privacy, Evoni, 2026-11-15): the row also holds
 // the private reality, secret connections and other production material.
-router.get('/', optionalAuth, async (req, res) => {
+router.get('/', noStoreProtectedReads, optionalAuth, async (req, res) => {
   const db = req.app.locals.db || require('../models');
   if (!require('../services/publicSocialProfile').readsAsAdmin(req)) {
     try {
@@ -3348,7 +3351,14 @@ router.post('/:id/lala-reactions', requireAuth, authorize(['ADMIN']), aiRateLimi
 // A profile id is a number. Anything else (/underground, /feed: routers mounted
 // after this one on the same path) passes on instead of 500ing here (show side
 // check, 2026-10-20, F7).
-router.get('/:id', optionalAuth, async (req, res, next) => {
+router.get('/:id', (req, res, next) => {
+  // Preserve non-numeric fall-through and existing authentication behavior.
+  // Numeric profile responses require no-store before optionalAuth can answer.
+  if (/^\d+$/.test(String(req.params.id))) {
+    res.set('Cache-Control', PROTECTED_CACHE_CONTROL);
+  }
+  return next();
+}, optionalAuth, async (req, res, next) => {
   if (!/^\d+$/.test(String(req.params.id))) return next();
   const db = req.app.locals.db || require('../models');
   // PUBLIC: one profile. Not an ADMIN: its public columns only, no followers, no registry link

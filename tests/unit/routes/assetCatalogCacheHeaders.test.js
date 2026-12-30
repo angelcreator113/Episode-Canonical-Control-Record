@@ -29,6 +29,15 @@ const jwt = require('jsonwebtoken');
 const mockSign = jest.fn(async () => 'https://example.invalid/signed?X-Amz-Signature=deadbeef');
 const mockQuery = jest.fn(async () => [[]]);
 
+// This suite loads the real assets router, which requires imageCostService,
+// which requires aiCostTracker at module scope (inside a top-level try). That
+// module auto-runs applyPatch(): it patches the Anthropic client, logs a
+// banner and schedules a spend refresh that then calls AIUsageLog.sum on the
+// mocked model layer. None of that belongs in an asset-authorization test.
+// Same form as tests/unit/services/eventFillMissingService.test.js:10.
+// TEST-ONLY: production AI cost tracking is untouched.
+jest.mock('../../../src/services/aiCostTracker', () => ({}));
+
 jest.mock('@aws-sdk/s3-request-presigner', () => ({
   getSignedUrl: (...a) => mockSign(...a),
 }));

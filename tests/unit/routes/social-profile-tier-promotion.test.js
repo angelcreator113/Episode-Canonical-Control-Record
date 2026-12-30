@@ -13,6 +13,21 @@ const path = require('path');
 
 const SRC = fs.readFileSync(path.join(__dirname, '..', '..', '..', 'src', 'routes', 'socialProfileRoutes.js'), 'utf8');
 
+// The two open catalogue reads answer the same URL differently for an ADMIN and
+// for everyone else, so a cache-control middleware now runs BEFORE optionalAuth
+// (D8-2Q/D8-2R, Evoni, 2026-12-24). These shapes pin that ordering and still
+// require optionalAuth ahead of the handler: neither can be satisfied by a
+// missing, substituted or bypassed authentication middleware.
+const OPEN_READ_SHAPES = [
+  // GET '/' — the profile list: the shared no-store middleware, then optionalAuth.
+  ["GET '/'", /router\.get\('\/',\s*noStoreProtectedReads,\s*optionalAuth,\s*async/],
+  // GET '/:id' — an inline gate sets no-store for numeric ids only, so a
+  // non-numeric path still falls through to the routers mounted after this one;
+  // optionalAuth then answers, exactly as it did before.
+  ["GET '/:id'", /router\.get\('\/:id',\s*\(req, res, next\) => \{[\s\S]*?PROTECTED_CACHE_CONTROL[\s\S]*?\},\s*optionalAuth,\s*async/],
+];
+
+
 describe('Step 3 CP8 — socialProfileRoutes.js anchor mixed Tier 1+4', () => {
   test('imports optionalAuth + requireAuth + aiRateLimiter (mixed-tier import shape)', () => {
     expect(SRC).toMatch(/const\s*\{\s*optionalAuth,\s*requireAuth\s*\}\s*=\s*require\(['"]\.\.\/middleware\/auth['"]\)/);
@@ -37,12 +52,8 @@ describe('Step 3 CP8 — socialProfileRoutes.js anchor mixed Tier 1+4', () => {
   });
 
   describe('Tier 4 PUBLIC GETs (2 catalog reads — D2 lock)', () => {
-    [
-      ['get', '/'],
-      ['get', '/:id'],
-    ].forEach(([verb, route]) => {
-      test(`${verb.toUpperCase()} ${route} uses optionalAuth (Tier 4)`, () => {
-        const re = new RegExp(`router\\.${verb}\\('${route.replace(/\//g, '\\/')}',\\s*optionalAuth,\\s*async`);
+    OPEN_READ_SHAPES.forEach(([label, re]) => {
+      test(`${label} uses optionalAuth behind the protected-read cache control (Tier 4)`, () => {
         expect(SRC).toMatch(re);
       });
     });
@@ -114,7 +125,10 @@ describe('Step 3 CP8 — socialProfileRoutes.js anchor mixed Tier 1+4', () => {
       .forEach((l) => expect(l).toMatch(/requireAuth,\s*authorize\(\['ADMIN'\]\)/));
     expect(writes.find((l) => /'\/:id\/crossing-preview'/.test(l))).not.toMatch(/authorize\(/);
     const reads = handlers.filter((l) => /^router\.get\(/.test(l));
-    const open = reads.filter((l) => /^router\.get\('(\/|\/:id)', optionalAuth,/.test(l));
+    // Classification is by line, so the full registration shape -- including
+    // optionalAuth -- is asserted against the whole source, not inferred here.
+    OPEN_READ_SHAPES.forEach(([, re]) => expect(SRC).toMatch(re));
+    const open = reads.filter((l) => /^router\.get\('(\/|\/:id)',/.test(l));
     const pulse = reads.filter((l) => /^router\.get\('\/lala(\/sidebar)?', requireAuth, async/.test(l));
     expect([open.length, pulse.length]).toEqual([2, 2]);
     reads.filter((l) => !open.includes(l) && !pulse.includes(l))

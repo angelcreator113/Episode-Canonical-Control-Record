@@ -10,16 +10,19 @@
  *   - Story content saved explicitly via postMessage from the app
  */
 
-const CACHE_NAME = 'lalaverse-v6';
+const CACHE_NAME = 'lalaverse-v7';
 const STORY_CACHE = 'lalaverse-stories-v1';
 
-// ── The private asset catalog (Evoni, 2026-12-19) ──────────────────────
+// ── Protected production answers ─────────────────────────────────────────
 //
-// Those reads are ADMIN-only now, and they answer with someone's private
-// catalog, the stored storage addresses in it, or a signed download address.
-// None of it may be written into Cache Storage or the browser's own cache,
-// and none of it may be replayed to a later visitor of this browser — a
-// different account, or the same person after their groups changed.
+// These reads answer with production material: someone's private asset
+// catalog and the stored storage addresses in it, a signed download address,
+// an episode's footage and voice takes, an edit's mix and manifest, a job's
+// own record, an export, a manuscript. Most are ADMIN-only; the manuscript
+// reads are the book owner's. None of it may be written into Cache Storage or
+// the browser's own cache, and none of it may be replayed to a later visitor
+// of this browser — a different account, or the same person after their
+// groups changed.
 //
 // This check runs FIRST, before the navigation branch below, because a
 // navigation carries request.mode === 'navigate': typing /api/v1/assets into
@@ -27,15 +30,47 @@ const STORY_CACHE = 'lalaverse-stories-v1';
 // and — when the network was away — be answered with the application shell
 // (index.html) in place of the API. A page pretending to be an API answer is
 // its own fault, on top of the caching.
+const PROTECTED_API_PREFIXES = Object.freeze([
+  '/api/v1/assets',
+  '/api/v1/episode-clips',
+  '/api/v1/voice-studio',
+  '/api/v1/voice-footage',
+  '/api/v1/script-voice-clips',
+  // routes/export.js is mounted at /api/v1, so its own paths are /export/...
+  // and /exports — siblings, not parent and child. Both are listed, because
+  // the boundary rule below deliberately refuses /api/v1/exports for the
+  // /api/v1/export entry, exactly as it refuses /api/v1/exported-anything.
+  '/api/v1/export',
+  '/api/v1/exports',
+]);
+
+// The episode edit carries an id in the middle of the path, so it is matched by
+// shape rather than by prefix: /api/v1/episodes itself is an ordinary read and
+// must NOT be protected wholesale.
+const PROTECTED_EPISODE_EDIT = /^\/api\/v1\/episodes\/[^/]+\/edit(\/.*)?$/;
+
+// Normalisation follows the server's two real relaxations and no more: Express
+// is configured with neither `case sensitive routing` nor `strict routing`, so
+// /API/V1/Assets and /api/v1/assets/ reach the same handler and are protected
+// here as well. The query string is not part of the path and so never changes
+// the verdict.
 //
-// Matching follows what the server itself accepts: Express routes are neither
-// case-sensitive nor strict about a trailing slash, so /API/V1/Assets and
-// /api/v1/assets/ reach the same handler and are protected here as well. The
-// query string is not part of the path and so never changes the verdict.
-const PROTECTED_API_PREFIX = '/api/v1/assets';
+// The path is NOT percent-decoded. `new URL(...).pathname` keeps percent
+// sequences as they were written (/%61ssets stays /%61ssets), and Express
+// matches routes against that same encoded path, so an encoded letter does not
+// reach a handler either. Decoding here would protect paths the server answers
+// with 404 and could be made to disagree with its routing. An intermediary
+// (nginx, a load balancer) may normalise a path before the server sees it; that
+// behaviour is NOT established, so an encoded or doubled-separator path that an
+// intermediary rewrites into a protected one would be classified by its
+// pre-rewrite form. The directive handling in the generic branch is a second
+// line for that case, not a substitute for classifying the path correctly.
 const isProtectedPath = (pathname) => {
   const path = String(pathname || '').toLowerCase().replace(/\/+$/, '');
-  return path === PROTECTED_API_PREFIX || path.startsWith(`${PROTECTED_API_PREFIX}/`);
+  if (PROTECTED_EPISODE_EDIT.test(path)) return true;
+  return PROTECTED_API_PREFIXES.some(
+    (prefix) => path === prefix || path.startsWith(`${prefix}/`),
+  );
 };
 const isProtectedUrl = (href) => {
   try {
@@ -78,6 +113,30 @@ const protectedOfflineResponse = () => new Response(
   },
 );
 
+/** The offline answer for any other API path. Byte for byte the one before. */
+const genericOfflineResponse = () => new Response(
+  JSON.stringify({ error: 'offline' }),
+  { status: 503, headers: { 'Content-Type': 'application/json' } },
+);
+
+/**
+ * Is this one of the application's own API paths?
+ *
+ * Lowercased, because Express runs with `caseSensitive: false`, so /API/V1/…
+ * reaches the same handler; trailing slashes are stripped for the same reason.
+ * The bare /api is included: it matches no route, but its 404 is not worth
+ * writing down either.
+ *
+ * NOT percent-decoded. `new URL().pathname` keeps %XX exactly as written, and
+ * Express matches the still-encoded path too, so the two agree on their own.
+ * Whether an intermediary normalises an encoded path BEFORE Express sees it is
+ * NOT established here; no decoding or rewriting is invented to cover it.
+ */
+const isApiPath = (pathname) => {
+  const path = String(pathname || '').toLowerCase().replace(/\/+$/, '');
+  return path === '/api' || path.startsWith('/api/');
+};
+
 // ── Install: skip waiting to activate immediately ──────────────────────
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -106,14 +165,34 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
   if (url.origin !== self.location.origin) return;
 
-  // The private catalog: network only, bypassing the browser's own cache.
-  // Nothing is put in a cache, nothing is read from one, and an unreachable
-  // network answers as an API would — never with the application shell.
-  // Checked before the navigation branch on purpose (see the note above).
-  if (isProtectedPath(url.pathname)) {
-    event.respondWith(
-      fetch(request, { cache: 'no-store' }).catch(() => protectedOfflineResponse())
-    );
+  // EVERY API path: network only. Nothing is cloned, buffered, written or read.
+  //
+  // HOISTED ABOVE THE NAVIGATION BRANCH ON PURPOSE. A navigation to an API URL
+  // -- typing /api/v1/social-profiles into the address bar, or following a
+  // link to it -- carries request.mode === 'navigate'. Below the navigation
+  // branch, such a request would be cached there and, when the network is
+  // away, read back through a GLOBAL caches.match spanning every generation.
+  // Above it, there is no such path.
+  //
+  // It also REPLACES the former generic API branch rather than deleting it:
+  // deleting that branch on its own would drop /api/ requests through to the
+  // catch-all below, which caches and reads globally too. Network-only has to
+  // be a gate, not an omission.
+  //
+  // An unreachable network answers as an API would -- never with the shell --
+  // and a protected path keeps its own offline contract.
+  //
+  // WHAT THIS DOES NOT DO: it does not remove an API answer an older worker
+  // already wrote, and it does not depend on removing one. It declines to
+  // read, whatever happens to be there.
+  if (isApiPath(url.pathname)) {
+    const offlineAnswer = isProtectedPath(url.pathname)
+      ? protectedOfflineResponse
+      : genericOfflineResponse;
+    // `cache: 'no-store'` keeps the BROWSER's own HTTP cache out of it as
+    // well. That is the client side only: an answer that must not be kept by
+    // an intermediary needs the server to say so in its own headers.
+    event.respondWith(fetch(request, { cache: 'no-store' }).catch(offlineAnswer));
     return;
   }
 
@@ -133,29 +212,6 @@ self.addEventListener('fetch', (event) => {
             .catch(() => undefined)
             .then((r) => r || caches.match('/index.html').catch(() => undefined))
             .then((r) => r || new Response('Offline', { status: 503, statusText: 'Service Unavailable' }))
-        )
-    );
-    return;
-  }
-
-  // API calls: network-first
-  if (url.pathname.startsWith('/api/')) {
-    event.respondWith(
-      fetch(request)
-        .then((res) => {
-          if (res.ok) {
-            const clone = res.clone();
-            caches.open(CACHE_NAME).then((c) => c.put(request, clone)).catch(() => {});
-          }
-          return res;
-        })
-        .catch(() =>
-          caches.match(request)
-            .catch(() => undefined)
-            .then((r) => r || new Response('{"error":"offline"}', {
-              status: 503,
-              headers: { 'Content-Type': 'application/json' },
-            }))
         )
     );
     return;

@@ -43,12 +43,121 @@ jest.mock('../src/queues/videoQueue', () => {
   };
   return {
     videoQueue: mockQueue,
+    // The real module's default: QUEUE_ENABLED = VIDEO_QUEUE_ENABLED !== 'false'
+    // (src/queues/videoQueue.js:54), i.e. true. The double stands in for an
+    // ENABLED queue backed by mockQueue, so callers reach the same branch they
+    // would in production. src/routes/queue-monitor.js:12 destructures this and
+    // calls it at module scope: without it the load threw "isQueueEnabled is
+    // not a function". That route does not load under these doubles either way
+    // -- its Bull Board adapter rejects a non-Bull queue, as it did on main --
+    // so this entry restores the interface, not the route.
+    isQueueEnabled: jest.fn(() => true),
     addExportJob: jest.fn().mockResolvedValue({ id: 'mock-job-1' }),
     getQueueStats: jest.fn().mockResolvedValue({ waiting: 0, active: 0, completed: 0, failed: 0, delayed: 0 }),
     getExportJob: jest.fn().mockResolvedValue(null),
     cancelExportJob: jest.fn().mockResolvedValue(),
     cleanOldJobs: jest.fn().mockResolvedValue(),
     closeQueue: jest.fn().mockResolvedValue(),
+  };
+});
+
+// Mock Bull / sceneRefinementQueue for the same reason as videoQueue above: the
+// real module builds its Bull clients at load (src/queues/sceneRefinementQueue.js:102)
+// whenever SCENE_REFINEMENT_QUEUE_ENABLED is not 'false', which it is not in CI,
+// so every test file that reaches src/routes/sceneSetRoutes.js opened Redis
+// sockets. The double stands in for an ENABLED queue, matching the real
+// default, so callers take the same branch they would in production.
+//
+// Tests that need the real module opt out the established way -- jest.requireActual,
+// inside jest.isolateModules where the once-at-load flag must be re-read -- exactly
+// as tests/unit/queues/exportJobCreation.test.js and videoQueueStartupControl.test.js
+// already do for videoQueue. The suites that do so keep covering the disabled
+// behaviour this double does not represent: sceneRefinementQueueStartupControl,
+// sceneRefinementQueueClaims and p2bSceneSetAdmin. redisStartupProbe reads the
+// source as text and is unaffected by a module double.
+jest.mock('../src/queues/sceneRefinementQueue', () => {
+  // Exactly the Bull surface the real module touches, and no more.
+  const mockRefinementQueue = {
+    on: jest.fn(),
+    process: jest.fn(),
+    add: jest.fn().mockResolvedValue({ id: 'mock-refinement-1' }),
+    close: jest.fn().mockResolvedValue(),
+    getWaitingCount: jest.fn().mockResolvedValue(0),
+    getActiveCount: jest.fn().mockResolvedValue(0),
+    getCompletedCount: jest.fn().mockResolvedValue(0),
+    getFailedCount: jest.fn().mockResolvedValue(0),
+    getDelayedCount: jest.fn().mockResolvedValue(0),
+    getJob: jest.fn().mockResolvedValue(null),
+  };
+  return {
+    refinementQueue: mockRefinementQueue,
+    // The real default: QUEUE_ENABLED = SCENE_REFINEMENT_QUEUE_ENABLED !== 'false'
+    // (sceneRefinementQueue.js:54), i.e. true.
+    isQueueEnabled: jest.fn(() => true),
+    // Enabled returns true; false is the real module's DISABLED answer (:159-161)
+    // and must not be what an enabled double reports.
+    registerWorker: jest.fn(() => true),
+    // A fresh enqueue: the route reads job.id, and job.duplicate only when set
+    // (src/routes/sceneSetRoutes.js:2283-2294).
+    addRefinementJob: jest.fn().mockResolvedValue({ id: 'mock-refinement-1' }),
+    // null is the real "nothing was needed" answer for an ENABLED queue (:336-337).
+    // Disabled it throws instead, which is why that path stays with the real module.
+    autoRefineIfNeeded: jest.fn().mockResolvedValue(null),
+    // The real shape of an enabled, empty queue (:364-371). Disabled, the real
+    // module throws rather than reporting zeros -- "unavailable, not zeros".
+    getQueueStats: jest.fn().mockResolvedValue({ waiting: 0, active: 0, completed: 0, failed: 0, delayed: 0 }),
+    getRefinementJob: jest.fn().mockResolvedValue(null),
+    closeQueue: jest.fn().mockResolvedValue(),
+    MAX_REFINEMENT_PASSES: 3,
+    QUALITY_THRESHOLD: 70,
+  };
+});
+
+// PARTIAL double of the Redis configuration. The real module is kept for
+// everything that decides or describes -- redisConfig and its retryStrategy,
+// and redisConsumersEnabled, which is the live reading of the three controls --
+// and only the three operations that can build a client, open a connection or
+// schedule a real reconnect are replaced. Requiring the real module is safe:
+// it creates nothing at load (src/config/redis.js:65, redisClient = null; a
+// client exists only once getRedisClient() is called).
+//
+// This is TEST ISOLATION, not a fix for the production client lifecycle:
+// getRedisClient() is still ungated in production and still arms a reconnect
+// strategy there.
+//
+// testRedisConnection resolves FALSE by default, because unavailable is what
+// CI actually is -- no Redis service is started for the Tests job. It is a
+// jest.fn, so a suite that needs the connected case sets it explicitly:
+//   require('../src/config/redis').testRedisConnection.mockResolvedValue(true)
+// and the disabled case is unchanged, since redisConsumersEnabled is real.
+// Nothing here reports a successful connection that did not happen.
+//
+// Six suites declare their own factory for this module (startupBanner,
+// videoQueueStartupControl, sceneRefinementQueueStartupControl,
+// sceneRefinementQueueClaims, exportJobCreation, exportBindingLifecycle); a
+// file-level jest.mock takes precedence over this one, so they are untouched.
+// tests/unit/config/redisStartupProbe.test.js exercises the real implementation
+// explicitly through jest.requireActual, with the redis transport already
+// mocked above its own first load.
+jest.mock('../src/config/redis', () => {
+  const actual = jest.requireActual('../src/config/redis');
+  // Exactly the client surface the consumers touch, all inert.
+  const mockRedisClient = {
+    isOpen: false,
+    connect: jest.fn().mockResolvedValue(undefined),
+    quit: jest.fn().mockResolvedValue(undefined),
+    ping: jest.fn().mockResolvedValue('PONG'),
+    on: jest.fn(),
+    once: jest.fn(),
+    removeListener: jest.fn(),
+    get: jest.fn().mockResolvedValue(null),   // a cache miss, the degraded path
+    setEx: jest.fn().mockResolvedValue('OK'),
+  };
+  return {
+    ...actual,
+    getRedisClient: jest.fn(() => mockRedisClient),
+    testRedisConnection: jest.fn().mockResolvedValue(false),
+    closeRedis: jest.fn().mockResolvedValue(undefined),
   };
 });
 

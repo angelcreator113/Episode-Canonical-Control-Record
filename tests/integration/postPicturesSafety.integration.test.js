@@ -147,9 +147,29 @@ const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
       expect(await jobOf(pending)).toMatchObject({ state: 'waiting_auto_off' });
     });
 
-    test('the release timer itself still starts in app.js, outside tests, with no switch', () => {
+    test('the release timer still starts in app.js outside tests, so the test above is not vacuous', () => {
+      // What this case is for: the safety proven just above comes from
+      // POST_PICTURES_AUTO_ENABLED being off, NOT from the release timer being
+      // switched off. So the timer must still be armed outside tests.
+      //
+      // It no longer starts unconditionally. The approved startup-control
+      // tranche (b317916b1) put it behind POST_RELEASE_SCHEDULER_ENABLED in the
+      // repository's opt-out form, so it is on unless the value is exactly
+      // 'false'; unset -- which is the case here and in production -- keeps the
+      // previous behaviour exactly. The flag's own contract (opt-out shape, one
+      // read site, no duplicate scheduler, independence from the other three
+      // controls) is covered by tests/unit/app/schedulerStartupControls.test.js
+      // and is deliberately not duplicated here.
       const src = require('fs').readFileSync(require('path').join(__dirname, '../../src/app.js'), 'utf8');
-      expect(src).toMatch(/if \(process\.env\.NODE_ENV !== 'test'\) require\('\.\/services\/postRelease'\)\.startScheduler\(db\);/);
+      expect(src).toMatch(/if \(process\.env\.NODE_ENV !== 'test' && process\.env\.POST_RELEASE_SCHEDULER_ENABLED !== 'false'\) require\('\.\/services\/postRelease'\)\.startScheduler\(db\);/);
+      // Opt-out, not opt-in: nothing requires the flag to be set for the timer
+      // to run, so the default outside tests is unchanged.
+      expect(src).not.toMatch(/POST_RELEASE_SCHEDULER_ENABLED === 'true'/);
+      // Still exactly one scheduler start: the gate replaced a call, it did not
+      // add one.
+      expect(src.match(/postRelease'\)\.startScheduler/g)).toHaveLength(1);
+      // And this suite runs with NODE_ENV=test, so the timer did not start here.
+      expect(process.env.NODE_ENV).toBe('test');
     });
   });
 

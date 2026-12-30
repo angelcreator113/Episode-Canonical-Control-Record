@@ -96,6 +96,7 @@ const multer = require('multer');
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const { requireAuth, authorize } = require('../middleware/auth');
+const { noStoreProtectedReads } = require('../middleware/noStoreProtected');
 const models = require('../models');
 const clips = require('../services/rawClipsService');
 const media = require('../services/rawClipMedia');
@@ -104,6 +105,14 @@ const parts = require('../services/rawClipMultipart');
 const { friendlyError, NO_ROOM, KeyNoRoomError } = require('../services/rawClipErrors');
 
 const router = express.Router();
+// Protected production reads are never written down by a cache. First in
+// this router, so the header is on an authentication or authorization
+// refusal, a validation failure and a handler error as much as on a success:
+// sendRow sets it on the answer that carries the rows, but sendError and the
+// guards set nothing, so those answers went out bare. This router is mounted
+// on its own exact prefix, so nothing else passes through here.
+router.use(noStoreProtectedReads);
+
 // Footage is production material (Evoni, 2026-11-16): every route here is an ADMIN's.
 const admin = [requireAuth, authorize(['ADMIN'])];
 

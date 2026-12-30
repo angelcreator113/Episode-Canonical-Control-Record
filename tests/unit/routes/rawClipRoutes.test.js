@@ -531,3 +531,39 @@ describe('#4034 PR 2a: signed media, no keys, no caching, on every answer', () =
     expect(writes).toEqual([]);
   });
 });
+
+// ============================================================================
+// P1/P2: footage answers are never written down by a cache.
+//
+// The success answer already declared this inside sendRow. What it did NOT
+// declare it on was a refusal or a handler error -- sendRow is a helper on the
+// success path, and neither sendError nor the auth middleware sets a header --
+// so an answer naming an episode could be stored while the answer carrying the
+// rows could not. The shared middleware is first in the router, ahead of the
+// guards, so every answer from this router declares it.
+// ============================================================================
+describe('Cache-Control on every answer', () => {
+  test('a list of clips declares it, as it always did', async () => {
+    mockQuery.mockImplementation(async () => [[]]);
+
+    const res = await request(app).get('/api/v1/episode-clips/ep-1');
+
+    expect(res.status).toBe(200);
+    expect(res.headers['cache-control']).toBe('private, no-store');
+  });
+
+  test('a handler error declares it too -- sendError sets no header of its own', async () => {
+    mockQuery.mockImplementation(async () => { throw new Error('database is away'); });
+
+    const res = await request(app).get('/api/v1/episode-clips/ep-1');
+
+    expect(res.status).toBeGreaterThanOrEqual(500);
+    expect(res.headers['cache-control']).toBe('private, no-store');
+  });
+
+  test('a route that is not there declares it as well', async () => {
+    const res = await request(app).get('/api/v1/episode-clips/ep-1/not-a-route');
+
+    expect(res.headers['cache-control']).toBe('private, no-store');
+  });
+});

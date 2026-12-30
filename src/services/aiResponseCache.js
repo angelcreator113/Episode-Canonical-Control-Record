@@ -80,8 +80,27 @@ let redisAvailable = false;
 
 async function getRedis() {
   if (redisClient) return redisAvailable ? redisClient : null;
+  // Both gates are read BEFORE a client exists, because getRedisClient() arms a
+  // reconnect strategy as soon as it is called -- previously it was called
+  // first and the gates only afterwards, through testRedisConnection().
+  //
+  // The cache's own control comes first and is not interchangeable with the
+  // aggregate: AI_CACHE_ENABLED=false means this cache is off even where
+  // another consumer still needs Redis. (Today applyPatch() already returns
+  // early in that case, so this is the same answer by a shorter path, not a
+  // change of behaviour.) The aggregate is then consulted so that a process
+  // where nothing needs Redis builds no client at all. No new probe and no new
+  // reconnect mechanism: both controls already exist.
+  if (!CACHE_ENABLED) {
+    redisAvailable = false;
+    return null;
+  }
   try {
-    const { getRedisClient, testRedisConnection } = require('../config/redis');
+    const { getRedisClient, testRedisConnection, redisConsumersEnabled } = require('../config/redis');
+    if (!redisConsumersEnabled()) {
+      redisAvailable = false;
+      return null;
+    }
     redisClient = getRedisClient();
     redisAvailable = await testRedisConnection();
     if (redisAvailable) {

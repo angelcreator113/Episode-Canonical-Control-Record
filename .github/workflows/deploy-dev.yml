@@ -114,6 +114,15 @@ jobs:
     outputs:
       sha: ${{ steps.select.outputs.sha }}
       explicit: ${{ steps.select.outputs.explicit }}
+      # Evidence of the CI verification THIS job performed, carried forward so
+      # the box can be shown it rather than asked to take the installer's word.
+      isolation_floor: ${{ steps.select.outputs.isolation_floor }}
+      validation_workflow: ${{ steps.select.outputs.validation_workflow }}
+      validation_event: ${{ steps.select.outputs.validation_event }}
+      validation_branch: ${{ steps.select.outputs.validation_branch }}
+      validation_run_id: ${{ steps.select.outputs.validation_run_id }}
+      validated_head: ${{ steps.select.outputs.validated_head }}
+      required_checks: ${{ steps.select.outputs.required_checks }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -127,6 +136,10 @@ jobs:
           COMMIT: ${{ inputs.commit }}
           HEAD_SHA: ${{ github.sha }}
           REF_NAME: ${{ github.ref }}
+          # The owner-configured isolation revision floor. A repository or
+          # environment variable with no default here: unset, the selector
+          # refuses before anything is built or stopped.
+          ISOLATION_FLOOR_SHA: ${{ vars.DEV_ISOLATION_FLOOR_SHA }}
         run: |
           git fetch --no-tags --quiet origin main:refs/remotes/origin/main
           bash scripts/dev-db/select-deploy-commit.sh | tee -a "$GITHUB_STEP_SUMMARY"
@@ -252,23 +265,13 @@ jobs:
     # selection, stops the deploy.
     if: ${{ !cancelled() && needs.select.result == 'success' && (needs.test.result == 'success' || (needs.test.result == 'skipped' && needs.ci-tests.outputs.passed == 'true')) }}
     runs-on: ubuntu-latest
-    outputs:
-      dist_sha256: ${{ steps.pack.outputs.dist_sha256 }}
-
     steps:
-      # The application: the selected commit.
+      # The application: the selected commit. This job runs that revision's
+      # own build scripts, so nothing it produces is trusted control code.
+      # Trusted deployment code is checked out in the deploy job instead.
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.select.outputs.sha }}
-          token: ${{ github.token }}
-
-      # The on-box scripts: always this workflow's own commit, so an older
-      # commit is installed by today's installer, preflight and verification.
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: tooling
-          sparse-checkout: scripts/dev-db
           token: ${{ github.token }}
 
       - name: Setup Node.js
@@ -286,24 +289,22 @@ jobs:
           npm run build
           ls -lh dist/assets/ | tail -5
 
-      - name: Pack frontend/dist and the on-box scripts
-        id: pack
+      # The build job produces the selected revision's frontend artifact and
+      # NOTHING else. It runs that revision's own npm scripts, so anything it
+      # writes is application content: the on-box scripts, the eligibility
+      # evidence and their digests are assembled in the deploy job instead,
+      # from sources this job never sees.
+      - name: Pack the frontend artifact
         run: |
           mkdir -p out
           tar -C frontend/dist -czf out/dist.tar.gz .
-          cp tooling/scripts/dev-db/install-dev-app.sh tooling/scripts/dev-db/deploy-dev-box.sh tooling/scripts/dev-db/preflight-dev-deploy.sh out/
-          # The selected commit's migration files, for the on-box schema check.
-          ( cd src/migrations && ls -1 *.js | LC_ALL=C sort ) > out/migrations.txt
-          echo "migrations in this commit: $(wc -l < out/migrations.txt)"
-          ( cd out && sha256sum dist.tar.gz install-dev-app.sh deploy-dev-box.sh preflight-dev-deploy.sh migrations.txt | tee SHA256SUMS )
-          echo "dist_sha256=$(sha256sum out/dist.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "dist.tar.gz: $(du -h out/dist.tar.gz | cut -f1)"
 
       - name: Upload build
         uses: actions/upload-artifact@v4
         with:
           name: episode-metadata-dev-${{ needs.select.outputs.sha }}
-          path: out/
+          path: out/dist.tar.gz
           retention-days: 3
 
   deploy:
@@ -316,14 +317,83 @@ jobs:
       name: development
 
     steps:
+      # Trusted deployment control code, from the DISPATCHED main revision --
+      # independently of the build job and of the revision being deployed.
+      # Checkouts run before the artifact is downloaded: actions/checkout
+      # cleans the path it targets, and the artifact must not be in its way.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: tooling
+          sparse-checkout: scripts/dev-db
+
+      # The selected revision, for its migration filenames only. Nothing here
+      # is executed: no Node is set up in this job, no dependency is installed
+      # and no application script is run. Treated as application content.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.select.outputs.sha }}
+          path: app
+          sparse-checkout: src/migrations
+
       - name: Download build
         uses: actions/download-artifact@v4
         with:
           name: episode-metadata-dev-${{ needs.select.outputs.sha }}
-          path: out
+          path: artifact
 
-      - name: Verify the build's checksums
-        run: cd out && sha256sum -c SHA256SUMS
+      # The artifact lands in its own directory and exactly one file is taken
+      # out of it, by name. It is never extracted here, and it can never
+      # overwrite a trusted script or the evidence, because nothing copies
+      # from it except the line below.
+      - name: Assemble the trusted delivery set
+        id: assemble
+        env:
+          SEL_SHA: ${{ needs.select.outputs.sha }}
+          SEL_FLOOR: ${{ needs.select.outputs.isolation_floor }}
+          SEL_WORKFLOW: ${{ needs.select.outputs.validation_workflow }}
+          SEL_EVENT: ${{ needs.select.outputs.validation_event }}
+          SEL_BRANCH: ${{ needs.select.outputs.validation_branch }}
+          SEL_RUN_ID: ${{ needs.select.outputs.validation_run_id }}
+          SEL_VALIDATED_HEAD: ${{ needs.select.outputs.validated_head }}
+          SEL_CHECKS: ${{ needs.select.outputs.required_checks }}
+        run: |
+          set -euo pipefail
+          rm -rf out && mkdir -p out
+          # Refuse an artifact carrying anything but the frontend tarball. A
+          # file named like a trusted one is the attempt this guards against.
+          unexpected="$(cd artifact && find . -mindepth 1 ! -name dist.tar.gz -printf '%P\n' | LC_ALL=C sort | tr '\n' ' ')"
+          if [ -n "$unexpected" ]; then
+            echo "ARTIFACT REFUSED: the build artifact carries unexpected entries: ${unexpected}" >&2
+            exit 1
+          fi
+          [ -f artifact/dist.tar.gz ] || { echo "ARTIFACT REFUSED: no dist.tar.gz in the build artifact" >&2; exit 1; }
+          cp artifact/dist.tar.gz out/dist.tar.gz
+          # Trusted scripts, from the dispatched revision's checkout only.
+          # restore-local-db.sh is NOT copied.
+          cp tooling/scripts/dev-db/install-dev-app.sh tooling/scripts/dev-db/deploy-dev-box.sh tooling/scripts/dev-db/preflight-dev-deploy.sh tooling/scripts/dev-db/checkpoint-local-db.sh out/
+          # The selected revision's migration filenames, listed here rather
+          # than in the job that ran its build.
+          ( cd app/src/migrations && ls -1 *.js | LC_ALL=C sort ) > out/migrations.txt
+          echo "migrations in this commit: $(wc -l < out/migrations.txt)"
+          # The eligibility evidence, constructed from the SELECT job's
+          # outputs. The build job cannot reach these values, and nothing
+          # here re-derives them.
+          {
+            printf 'selected_revision=%s\n'     "${SEL_SHA}"
+            printf 'isolation_floor=%s\n'       "${SEL_FLOOR}"
+            printf 'validation_workflow=%s\n'   "${SEL_WORKFLOW}"
+            printf 'validation_event=%s\n'      "${SEL_EVENT}"
+            printf 'validation_branch=%s\n'     "${SEL_BRANCH}"
+            printf 'validation_run_id=%s\n'     "${SEL_RUN_ID}"
+            printf 'validated_head=%s\n'        "${SEL_VALIDATED_HEAD}"
+            printf 'required_checks=%s\n'       "${SEL_CHECKS}"
+            printf 'deploy_attempt_id=%s\n'     "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            printf 'evidence_complete=1\n'
+          } > out/eligibility.txt
+          # Every digest the box will check is computed here, in this job.
+          ( cd out && sha256sum dist.tar.gz install-dev-app.sh deploy-dev-box.sh preflight-dev-deploy.sh checkpoint-local-db.sh migrations.txt eligibility.txt | tee SHA256SUMS )
+          echo "dist_sha=$(sha256sum out/dist.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
@@ -352,11 +422,14 @@ jobs:
           SHA: ${{ needs.select.outputs.sha }}
         run: |
           BASE="${DEPLOY_PREFIX}/${SHA}"
-          for f in dist.tar.gz install-dev-app.sh deploy-dev-box.sh preflight-dev-deploy.sh migrations.txt; do
+          for f in dist.tar.gz install-dev-app.sh deploy-dev-box.sh preflight-dev-deploy.sh checkpoint-local-db.sh migrations.txt eligibility.txt; do
             aws s3 cp "out/$f" "s3://${DEPLOY_BUCKET}/${BASE}/$f" --only-show-errors
           done
           # Presigned URLs are capability tokens (30 min TTL): masked.
-          for k in dist:dist.tar.gz inst:install-dev-app.sh dep:deploy-dev-box.sh pre:preflight-dev-deploy.sh mig:migrations.txt; do
+          # restore-local-db.sh is NOT delivered here. Restoration stays an
+          # operator-controlled capability under separate authorization: the
+          # deployment path must not be able to restore anything.
+          for k in dist:dist.tar.gz inst:install-dev-app.sh dep:deploy-dev-box.sh pre:preflight-dev-deploy.sh ckpt:checkpoint-local-db.sh mig:migrations.txt elig:eligibility.txt; do
             URL=$(aws s3 presign "s3://${DEPLOY_BUCKET}/${BASE}/${k#*:}" --expires-in 1800)
             echo "::add-mask::$URL"
             echo "${k%%:*}_url=$URL" >> "$GITHUB_OUTPUT"
@@ -365,14 +438,16 @@ jobs:
           echo "inst_sha=$(sha256sum install-dev-app.sh | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "dep_sha=$(sha256sum deploy-dev-box.sh | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "pre_sha=$(sha256sum preflight-dev-deploy.sh | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "ckpt_sha=$(sha256sum checkpoint-local-db.sh | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "mig_sha=$(sha256sum migrations.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "elig_sha=$(sha256sum eligibility.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Deploy via SSM RunCommand
         env:
           DIST_URL: ${{ steps.s3.outputs.dist_url }}
           INST_URL: ${{ steps.s3.outputs.inst_url }}
           DEP_URL: ${{ steps.s3.outputs.dep_url }}
-          DIST_SHA: ${{ needs.build.outputs.dist_sha256 }}
+          DIST_SHA: ${{ steps.assemble.outputs.dist_sha }}
           INST_SHA: ${{ steps.s3.outputs.inst_sha }}
           DEP_SHA: ${{ steps.s3.outputs.dep_sha }}
           INSTANCE_ID: ${{ steps.preflight.outputs.instance_id }}
@@ -380,7 +455,38 @@ jobs:
           PRE_URL: ${{ steps.s3.outputs.pre_url }}
           MIG_URL: ${{ steps.s3.outputs.mig_url }}
           PRE_SHA: ${{ steps.s3.outputs.pre_sha }}
+          CKPT_URL: ${{ steps.s3.outputs.ckpt_url }}
+          CKPT_SHA: ${{ steps.s3.outputs.ckpt_sha }}
           MIG_SHA: ${{ steps.s3.outputs.mig_sha }}
+          ELIG_URL: ${{ steps.s3.outputs.elig_url }}
+          ELIG_SHA: ${{ steps.s3.outputs.elig_sha }}
+          # The owner-provisioned directory the eligibility record is kept in:
+          # root-owned, outside the application user's home, and validated by
+          # the installer before anything is written to it. No default here.
+          ELIGIBILITY_DIR: ${{ vars.DEV_ELIGIBILITY_DIR }}
+          # Recovery configuration. Every value is an explicit repository or
+          # environment variable with no default here: an unset one refuses the
+          # deploy in the preflight rather than being guessed. None is a secret.
+          CHECKPOINT_DIR: ${{ vars.DEV_CHECKPOINT_DIR }}
+          CHECKPOINT_OWNER: ${{ vars.DEV_CHECKPOINT_OWNER }}
+          CHECKPOINT_MIN_FREE_MIB: ${{ vars.DEV_CHECKPOINT_MIN_FREE_MIB }}
+          CHECKPOINT_SIZE_FACTOR_PCT: ${{ vars.DEV_CHECKPOINT_SIZE_FACTOR_PCT }}
+          PG_MAJOR: ${{ vars.DEV_PG_MAJOR }}
+          EXPECT_DATABASE: ${{ vars.DEV_DB_NAME }}
+          EXPECT_DATABASE_OID: ${{ vars.DEV_DB_OID }}
+          EXPECT_DB_OWNER: ${{ vars.DEV_DB_OWNER }}
+          EXPECT_DB_PORT: ${{ vars.DEV_DB_PORT }}
+          EXPECT_DB_HOST: ${{ vars.DEV_DB_HOST }}
+          VERIFIED_CHECKPOINT_DIR: ${{ vars.DEV_VERIFIED_CHECKPOINT_DIR }}
+          VERIFIED_CHECKPOINT_AUTHORIZATION: ${{ vars.DEV_VERIFIED_CHECKPOINT_AUTHORIZATION }}
+          # The deployment-attempt identity. The deploy directory is named after the
+          # revision, so without this a re-run of the same revision would find the
+          # previous attempt's migration-state record exactly where its own goes.
+          DEPLOY_ATTEMPT_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          # Re-checked on the box: the installer establishes descent in the
+          # staged tree's own repository rather than trusting the selector,
+          # and the rollback predicate re-checks the previous tree against it.
+          ISOLATION_FLOOR_SHA: ${{ vars.DEV_ISOLATION_FLOOR_SHA }}
         run: |
           # The selected sha was checked by the select job; checked again here
           # because it is written into a shell command for the box.
@@ -389,18 +495,55 @@ jobs:
           # deploy-dev-box.sh as root. No credentials cross. deploy-dev-box.sh
           # runs the read-only preflight (disk, memory, schema) before it
           # stops the app: a refusal leaves the installed app as it was.
-          D="/home/ubuntu/dev-db/deploy-${SHA}"
+          # The delivery directory is NOT in the application user's home. It was,
+          # and that put the root-executed scripts and the verified archive under
+          # a path the application user owns -- verified, then handed over, then
+          # run as root. A per-attempt subdirectory of the already-protected
+          # eligibility directory is used instead: that location is a repository
+          # variable the owner already provisions root-owned, so no new storage,
+          # variable or configuration is introduced. Its reserved record names
+          # (delivered, current, previous, staged and their .new forms) are not
+          # touched, and nothing here can overwrite a record or a checkpoint.
+          D="${ELIGIBILITY_DIR%/}/delivery-${DEPLOY_ATTEMPT_ID}"
           ONBOX="set -e
-          install -d -m 700 '$D'
+          # THE TRUSTED BOOTSTRAP. This block is not delivered: it is carried in
+          # the SSM document and runs as root, so it is the only place that can
+          # establish the trust boundary the delivered scripts are then read and
+          # executed under. A verified script cannot establish its own.
+          #
+          # Every ancestor of the delivery location must already be root-owned
+          # and not group- or world-writable, and none may be a symlink. A mode
+          # on the files alone would not do: whoever controls an ancestor can
+          # replace what sits beneath it between verification and execution.
+          cur='$D'
+          while : ; do
+            if [ -L \"\$cur\" ]; then echo \"DELIVERY REFUSED: '\$cur' is a symlink\" >&2; exit 1; fi
+            if [ -e \"\$cur\" ]; then
+              o=\"\$(stat -c '%u' \"\$cur\")\"; m=\"\$(stat -c '%a' \"\$cur\")\"
+              if [ \"\$o\" != 0 ]; then echo \"DELIVERY REFUSED: '\$cur' is not root-owned (uid \$o)\" >&2; exit 1; fi
+              case \"\$m\" in *[2367]|*[2367]?) echo \"DELIVERY REFUSED: '\$cur' is group- or world-writable (mode \$m)\" >&2; exit 1 ;; esac
+            fi
+            [ \"\$cur\" != / ] || break
+            cur=\"\$(dirname \"\$cur\")\"
+          done
+          if [ -e '$D' ]; then echo \"DELIVERY REFUSED: '$D' already exists; this attempt id has been used\" >&2; exit 1; fi
+          install -d -m 700 -o root -g root '$D'
           curl -fsSL '$DIST_URL' -o '$D/dist.tar.gz'
           curl -fsSL '$INST_URL' -o '$D/install-dev-app.sh'
           curl -fsSL '$DEP_URL' -o '$D/deploy-dev-box.sh'
           curl -fsSL '$PRE_URL' -o '$D/preflight-dev-deploy.sh'
+          curl -fsSL '$CKPT_URL' -o '$D/checkpoint-local-db.sh'
           curl -fsSL '$MIG_URL' -o '$D/migrations.txt'
-          printf '%s  %s\n' '$DIST_SHA' '$D/dist.tar.gz' '$INST_SHA' '$D/install-dev-app.sh' '$DEP_SHA' '$D/deploy-dev-box.sh' '$PRE_SHA' '$D/preflight-dev-deploy.sh' '$MIG_SHA' '$D/migrations.txt' | sha256sum -c -
-          chown -R ubuntu:ubuntu '$D'
+          curl -fsSL '$ELIG_URL' -o '$D/eligibility.txt'
+          printf '%s  %s\n' '$DIST_SHA' '$D/dist.tar.gz' '$INST_SHA' '$D/install-dev-app.sh' '$DEP_SHA' '$D/deploy-dev-box.sh' '$PRE_SHA' '$D/preflight-dev-deploy.sh' '$CKPT_SHA' '$D/checkpoint-local-db.sh' '$MIG_SHA' '$D/migrations.txt' '$ELIG_SHA' '$D/eligibility.txt' | sha256sum -c -
+          # No recursive chown, and no read access for the application user
+          # either. The chown existed so that an unprivileged extraction could
+          # READ the archive; extraction is now privileged and contained, so the
+          # application user needs nothing here. All seven stay root-owned and
+          # mode 600 inside a 700 directory, from verification through execution.
+          chmod 600 '$D'/*
           set +e
-          REF='$SHA' DIST_TARBALL='$D/dist.tar.gz' DIST_SHA256='$DIST_SHA' MIGRATIONS_FILE='$D/migrations.txt' INSTALLER='$D/install-dev-app.sh' PREFLIGHT='$D/preflight-dev-deploy.sh' bash '$D/deploy-dev-box.sh'
+          REF='$SHA' DIST_TARBALL='$D/dist.tar.gz' DIST_SHA256='$DIST_SHA' MIGRATIONS_FILE='$D/migrations.txt' INSTALLER='$D/install-dev-app.sh' PREFLIGHT='$D/preflight-dev-deploy.sh' CHECKPOINT_SCRIPT='$D/checkpoint-local-db.sh' CHECKPOINT_SCRIPT_SHA256='$CKPT_SHA' PREFLIGHT_RESULT_FILE='$D/preflight-result.txt' RECOVERY_STATE_FILE='$D/migration-state-$DEPLOY_ATTEMPT_ID.txt' ISOLATION_FLOOR_SHA='$ISOLATION_FLOOR_SHA' ELIGIBILITY_EVIDENCE='$D/eligibility.txt' ELIGIBILITY_DIR='$ELIGIBILITY_DIR' ELIGIBILITY_SHA256='$ELIG_SHA' CHECKPOINT_DIR='$CHECKPOINT_DIR' CHECKPOINT_OWNER='$CHECKPOINT_OWNER' CHECKPOINT_MIN_FREE_MIB='$CHECKPOINT_MIN_FREE_MIB' CHECKPOINT_SIZE_FACTOR_PCT='$CHECKPOINT_SIZE_FACTOR_PCT' PG_MAJOR='$PG_MAJOR' EXPECT_DATABASE='$EXPECT_DATABASE' EXPECT_DATABASE_OID='$EXPECT_DATABASE_OID' EXPECT_DB_OWNER='$EXPECT_DB_OWNER' EXPECT_DB_PORT='$EXPECT_DB_PORT' EXPECT_DB_HOST='$EXPECT_DB_HOST' VERIFIED_CHECKPOINT_DIR='$VERIFIED_CHECKPOINT_DIR' VERIFIED_CHECKPOINT_AUTHORIZATION='$VERIFIED_CHECKPOINT_AUTHORIZATION' DEPLOY_ATTEMPT_ID='$DEPLOY_ATTEMPT_ID' bash '$D/deploy-dev-box.sh'
           rc=\$?
           rm -rf '$D'
           exit \$rc"

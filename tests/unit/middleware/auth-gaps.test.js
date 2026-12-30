@@ -15,7 +15,12 @@ jest.mock('../../../src/services/tokenService', () => ({
   generateTestToken: jest.fn(),
 }));
 
-const { authenticateToken, optionalAuth, requireAuth } = require('../../../src/middleware/auth');
+const {
+  authenticateBearerToken,
+  authenticateToken,
+  optionalAuth,
+  requireAuth,
+} = require('../../../src/middleware/auth');
 const tokenService = require('../../../src/services/tokenService');
 
 const makeConfigError = (missingVariables = ['COGNITO_USER_POOL_ID']) => {
@@ -549,5 +554,285 @@ describe('F-AUTH-2 — module-load safety (CP1 lazy-init)', () => {
     if (original.client !== undefined) process.env.COGNITO_CLIENT_ID = original.client;
     process.env.NODE_ENV = original.env;
     jest.resetModules();
+  });
+});
+
+/**
+ * D8-3G — shared authentication extraction.
+ *
+ * requireAuth now obtains its identity from authenticateBearerToken, the
+ * module's shared token-to-identity helper, so a future mounted-socket
+ * consumer can reuse the same authority. These cases pin the behaviour the
+ * extraction must preserve, using the real middleware with the tokenService
+ * dependency mocked (the pattern established above) — never a mocked
+ * requireAuth and never a mocked helper.
+ *
+ * verifyToken routes an unparseable `alg` to the HS256 path under
+ * NODE_ENV=test, and verifyViaHs256 wraps a thrown verifier error as
+ * `Token verification failed: <message>` with the original on `.cause`.
+ * The expectations below are written against that established behaviour.
+ */
+describe('D8-3G — shared identity extraction through requireAuth', () => {
+  let req;
+  let res;
+  let next;
+  let consoleLogSpy;
+  let consoleErrorSpy;
+
+  const payloadWith = (overrides) => ({
+    sub: 'user-123',
+    email: 'creator@example.com',
+    name: 'Creator',
+    token_use: 'access',
+    iat: 1000,
+    exp: 9999,
+    ...overrides,
+  });
+
+  beforeEach(() => {
+    req = { headers: {}, path: '/protected', method: 'POST' };
+    res = {
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn().mockReturnThis(),
+    };
+    next = jest.fn();
+    tokenService.verifyToken.mockReset();
+    consoleLogSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
+    consoleErrorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    consoleLogSpy.mockRestore();
+    consoleErrorSpy.mockRestore();
+  });
+
+  test('identity shape is constructed exactly as before the extraction', async () => {
+    req.headers.authorization = 'Bearer valid.token';
+    const payload = payloadWith({ 'cognito:groups': ['ADMIN'] });
+    tokenService.verifyToken.mockReturnValue(payload);
+
+    await requireAuth(req, res, next);
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(res.status).not.toHaveBeenCalled();
+    expect(req.user).toEqual({
+      id: 'user-123',
+      email: 'creator@example.com',
+      name: 'Creator',
+      groups: ['ADMIN'],
+      tokenUse: 'access',
+      issuedAt: 1000,
+      expiresAt: 9999,
+      source: 'local-hs256',
+      raw: payload,
+    });
+    // The raw payload is retained by reference, as the HTTP contract has always
+    // retained it. The socket projection that keeps less than this is a future
+    // package and is deliberately not implemented here.
+    expect(req.user.raw).toBe(payload);
+  });
+
+  test('cognito:groups takes precedence over a groups claim', async () => {
+    req.headers.authorization = 'Bearer valid.token';
+    tokenService.verifyToken.mockReturnValue(
+      payloadWith({ 'cognito:groups': ['ADMIN'], groups: ['EDITOR'] })
+    );
+
+    await requireAuth(req, res, next);
+
+    expect(req.user.groups).toEqual(['ADMIN']);
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  test('a groups claim is the established fallback when cognito:groups is absent', async () => {
+    req.headers.authorization = 'Bearer valid.token';
+    tokenService.verifyToken.mockReturnValue(payloadWith({ groups: ['EDITOR'] }));
+
+    await requireAuth(req, res, next);
+
+    expect(req.user.groups).toEqual(['EDITOR']);
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  test('groups defaults to an empty array when neither claim is present', async () => {
+    req.headers.authorization = 'Bearer valid.token';
+    tokenService.verifyToken.mockReturnValue(payloadWith({}));
+
+    await requireAuth(req, res, next);
+
+    expect(req.user.groups).toEqual([]);
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  test('source and algorithm metadata survive the extraction', async () => {
+    req.headers.authorization = 'Bearer valid.token';
+    tokenService.verifyToken.mockReturnValue(payloadWith({}));
+
+    await requireAuth(req, res, next);
+
+    expect(req.user.source).toBe('local-hs256');
+  });
+
+  // CHARACTERIZATION ONLY — current middleware behaviour with a mocked
+  // verifier result. A mocked payload without `sub` does not establish that a
+  // real token lacking `sub` passes the complete verification chain, and this
+  // case asserts nothing about whether the behaviour should stay. The absence
+  // of an independent sub check is recorded as a separate finding; correcting
+  // it is not authorized in this package.
+  test('characterization — a mocked payload without sub still authenticates, with id undefined', async () => {
+    req.headers.authorization = 'Bearer valid.token';
+    const payload = payloadWith({});
+    delete payload.sub;
+    tokenService.verifyToken.mockReturnValue(payload);
+
+    await requireAuth(req, res, next);
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(req.user).toBeDefined();
+    expect(req.user.id).toBeUndefined();
+  });
+
+  // CHARACTERIZATION ONLY — as above, for the expiration claim. A mocked
+  // payload without `exp` does not establish that the real tokenService and
+  // Cognito verification paths accept a token lacking `exp`, nor that any
+  // deployed token is issued without one. Future socket authentication must
+  // fail closed when a finite, valid expiration cannot be established; that
+  // requirement does not authorize changing HTTP authentication here.
+  test('characterization — a mocked payload without exp still authenticates, with expiresAt undefined', async () => {
+    req.headers.authorization = 'Bearer valid.token';
+    const payload = payloadWith({});
+    delete payload.exp;
+    tokenService.verifyToken.mockReturnValue(payload);
+
+    await requireAuth(req, res, next);
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(req.user.expiresAt).toBeUndefined();
+  });
+
+  // The reported divergence, pinned so the extraction cannot quietly remove
+  // it: optionalAuth builds groups WITHOUT the decoded.groups fallback, so the
+  // same identity carries no groups on a public endpoint. D8-3G forbids
+  // changing optionalAuth; this case exists to fail if it changes.
+  test('optionalAuth group divergence is preserved (no decoded.groups fallback)', async () => {
+    tokenService.verifyToken.mockReturnValue(payloadWith({ groups: ['EDITOR'] }));
+
+    const publicReq = {
+      headers: { authorization: 'Bearer valid.token' },
+      path: '/public',
+      method: 'GET',
+    };
+    const publicRes = { status: jest.fn().mockReturnThis(), json: jest.fn().mockReturnThis() };
+    const publicNext = jest.fn();
+    await optionalAuth(publicReq, publicRes, publicNext);
+
+    expect(publicNext).toHaveBeenCalledTimes(1);
+    expect(publicReq.user.groups).toEqual([]);
+
+    req.headers.authorization = 'Bearer valid.token';
+    await requireAuth(req, res, next);
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(req.user.groups).toEqual(['EDITOR']);
+  });
+});
+
+/**
+ * D8-3G — the shared helper's own result contract.
+ *
+ * These establish the classified-result contract a future socket consumer will
+ * map to its own refusal. They are not a response contract: `cause` is
+ * internal, and no case asserts that it may be sent to a client.
+ */
+describe('D8-3G — authenticateBearerToken result contract', () => {
+  beforeEach(() => {
+    tokenService.verifyToken.mockReset();
+  });
+
+  test('a verified token returns ok with the established identity and metadata', async () => {
+    const payload = {
+      sub: 'user-9',
+      email: 'ops@example.com',
+      name: 'Ops',
+      'cognito:groups': ['ADMIN'],
+      token_use: 'access',
+      iat: 10,
+      exp: 20,
+    };
+    tokenService.verifyToken.mockReturnValue(payload);
+
+    const result = await authenticateBearerToken('valid.token');
+
+    expect(result.ok).toBe(true);
+    expect(result.source).toBe('local-hs256');
+    expect(result.alg).toBe('HS256');
+    expect(result.user).toEqual({
+      id: 'user-9',
+      email: 'ops@example.com',
+      name: 'Ops',
+      groups: ['ADMIN'],
+      tokenUse: 'access',
+      issuedAt: 10,
+      expiresAt: 20,
+      source: 'local-hs256',
+      raw: payload,
+    });
+    expect(result.kind).toBeUndefined();
+  });
+
+  test('a rejected token is classified invalid, with the verifier error retained internally', async () => {
+    const rejected = new Error('Token has expired');
+    tokenService.verifyToken.mockImplementation(() => {
+      throw rejected;
+    });
+
+    const result = await authenticateBearerToken('expired.token');
+
+    expect(result.ok).toBe(false);
+    expect(result.kind).toBe('invalid');
+    // verifyViaHs256 wraps the original; the cause chain reaches it. The cause
+    // is retained only so the HTTP caller keeps its existing diagnostics.
+    expect(result.cause.cause).toBe(rejected);
+    expect(result.user).toBeUndefined();
+  });
+
+  test('a Cognito or network infrastructure failure is classified infra', async () => {
+    const infra = new Error('connect ECONNREFUSED 169.254.169.254:443');
+    infra.name = 'FetchError';
+    infra.code = 'ECONNREFUSED';
+    tokenService.verifyToken.mockImplementation(() => {
+      throw infra;
+    });
+
+    const result = await authenticateBearerToken('some.token');
+
+    expect(result.ok).toBe(false);
+    expect(result.kind).toBe('infra');
+    expect(result.cause.cause).toBe(infra);
+  });
+
+  test('a missing-configuration failure is classified config', async () => {
+    tokenService.verifyToken.mockImplementation(() => {
+      throw makeConfigError(['COGNITO_CLIENT_ID']);
+    });
+
+    const result = await authenticateBearerToken('some.token');
+
+    expect(result.ok).toBe(false);
+    expect(result.kind).toBe('config');
+  });
+
+  test('configuration classification precedes infrastructure when a cause matches both', async () => {
+    const both = new Error('Cognito configuration missing while unreachable');
+    both.name = 'FetchError';
+    both.code = 'AUTH_CONFIG_MISSING';
+    tokenService.verifyToken.mockImplementation(() => {
+      throw both;
+    });
+
+    const result = await authenticateBearerToken('some.token');
+
+    expect(result.ok).toBe(false);
+    expect(result.kind).toBe('config');
   });
 });

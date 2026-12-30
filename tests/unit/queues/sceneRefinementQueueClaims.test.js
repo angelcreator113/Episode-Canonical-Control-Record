@@ -32,6 +32,17 @@ const mockModels = {
 };
 jest.mock('../../../src/models', () => mockModels);
 
+// tests/setup.js doubles this queue for the suites that only need it not to
+// touch Redis. This suite is the real-module regression for it, so it opts out
+// the way the repository already opts out of that file's other shared mocks
+// (jest.unmock('uuid') and the rest). Nothing real can reach a transport here:
+// `bull` is the double above, so the `new Bull('scene-refinement', ...)` at
+// src/queues/sceneRefinementQueue.js:102 returns it, and config/redis is
+// replaced wholesale with { redisConfig: {} }, so getRedisClient and its
+// reconnect strategy are never loaded. jest.unmock applies only to this path:
+// the dependencies above stay mocked.
+jest.unmock('../../../src/queues/sceneRefinementQueue');
+
 const queue = require('../../../src/queues/sceneRefinementQueue');
 
 describe('the refinement queue', () => {

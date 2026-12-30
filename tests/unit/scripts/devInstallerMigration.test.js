@@ -152,10 +152,28 @@ describe('install-dev-app.sh: a failed migration activates nothing', () => {
   const installer = fs.readFileSync(INSTALLER, 'utf8');
   const from = installer.indexOf('step "pending migrations against the LOCAL database"');
   const steps = installer.slice(from);
+  // The sliced tail calls recovery_state (and, through it, allowed_transition,
+  // recorded_field and recorded_state), which the installer defines ABOVE the
+  // slice boundary. Lifting the real definitions -- rather than stubbing them --
+  // exercises the contract the installer actually has: with RECOVERY_STATE_FILE
+  // unset every call returns 0 at its first line, which is the installer's own
+  // behaviour when no recovery record is configured, and when the file IS set
+  // the real transition refusals fire (see the describe at the end of this file).
+  // This block is definitions only: it ends where the pre-migration recovery
+  // stage begins, so nothing in it runs on its own.
+  const helpersFrom = installer.indexOf('allowed_transition() {');
+  const helpersTo = installer.indexOf('# --- Pre-migration recovery stage');
+  const recoveryHelpers = installer.slice(helpersFrom, helpersTo);
 
   /** The installer's own text from the migration step to its end, run on scratch directories. */
-  function runInstallerTail({ pending, migrate }) {
+  function runInstallerTail({ pending, migrate, stagedRecord = 'staged-record\n', currentRecord = 'previous-live-record\n' }) {
     const home = path.join(tmp, 'home');
+    // A privileged-side store, outside the application tree.
+    const evStore = path.join(tmp, 'eligibility-store');
+    fs.rmSync(evStore, { recursive: true, force: true });
+    fs.mkdirSync(evStore, { recursive: true, mode: 0o700 });
+    if (stagedRecord !== null) fs.writeFileSync(path.join(evStore, 'staged'), stagedRecord, { mode: 0o600 });
+    if (currentRecord !== null) fs.writeFileSync(path.join(evStore, 'current'), currentRecord, { mode: 0o600 });
     const stage = makeTree(path.join(home, 'episode-metadata.next'), { pending, migrate });
     for (const [name, marker] of [['episode-metadata', 'LIVE'], ['episode-metadata.prev', 'ROLLBACK']]) {
       fs.mkdirSync(path.join(home, name), { recursive: true });
@@ -166,9 +184,15 @@ describe('install-dev-app.sh: a failed migration activates nothing', () => {
       'set -euo pipefail',
       `APP_USER=tester; HOME_DIR='${home}'; APP_DIR="$HOME_DIR/episode-metadata"; STAGE="$HOME_DIR/episode-metadata.next"; PREV="$HOME_DIR/episode-metadata.prev"`,
       `DEV_ENV="$STAGE/dev.env"; REF=${'a'.repeat(40)}`,
+      // The eligibility record store the swap rotates. A real directory with
+      // a real staged record, so the rotation is exercised rather than
+      // stubbed: the installer refuses outright if EV_DIR is unset, which is
+      // what it should do, and is why these fixtures needed updating.
+      `EV_DIR='${evStore}'; ELIGIBILITY_DIR="$EV_DIR"`,
       'step() { echo "== $*"; }',
       'as_app() { bash -c "$1"; }',
       'free() { echo "n/a"; }',
+      recoveryHelpers,
       steps,
     ].join('\n'));
     const r = spawnSync('bash', [harness], { env: envFor(stage), encoding: 'utf8' });
@@ -176,6 +200,7 @@ describe('install-dev-app.sh: a failed migration activates nothing', () => {
     return {
       status: r.status, out: r.stdout, err: r.stderr,
       live: marker('episode-metadata'), prev: marker('episode-metadata.prev'),
+      record: (name) => (fs.existsSync(path.join(evStore, name)) ? fs.readFileSync(path.join(evStore, name), 'utf8') : null),
       liveIsStage: fs.existsSync(path.join(home, 'episode-metadata', 'scripts/dev-db/migrate-local-db.sh')),
       stageKept: fs.existsSync(stage),
     };
@@ -203,6 +228,20 @@ describe('install-dev-app.sh: a failed migration activates nothing', () => {
     expect(r.out).toContain('== MIGRATION FAILED: aaaaaaaaaaaa is NOT installed.');
     expect(r.err).toContain('MIGRATION FAILED: aaaaaaaaaaaa is not installed; the live tree was not changed');
     expect(r.out).not.toContain('== swap trees');
+    // The record does not move either: what describes the live tree still does.
+    expect(r.record('current')).toBe('previous-live-record\n');
+    expect(r.record('staged')).toBe('staged-record\n');
+    expect(r.record('previous')).toBeNull();
+  });
+
+  test('the swap refuses outright when no record store is configured', () => {
+    // The strengthened installer will not swap trees without somewhere to put
+    // the eligibility record. This is the prerequisite these fixtures had to
+    // satisfy, asserted rather than assumed.
+    const text = fs.readFileSync(INSTALLER, 'utf8');
+    expect(text).toContain('ELIGIBILITY_DIR="${ELIGIBILITY_DIR:?');
+    expect(steps).toContain('mv -f "${EV_DIR}/current" "${EV_DIR}/previous"');
+    expect(steps).toContain('mv -f "${EV_DIR}/staged" "${EV_DIR}/current"');
   });
 
   test('migrations left pending: exit 1, nothing swapped', () => {
@@ -229,12 +268,19 @@ describe('install-dev-app.sh: a failed migration activates nothing', () => {
     expect(r.liveIsStage).toBe(true);
     expect(r.prev).toBe('LIVE');
     expect(r.stageKept).toBe(false);
+    expect(r.record('current')).toBe('staged-record\n');
+    expect(r.record('previous')).toBe('previous-live-record\n');
   });
 
   test('nothing pending: exit 0 and the swap happens', () => {
     const r = runInstallerTail({ pending: 0, migrate: 'ok' });
     expect(r.status).toBe(0);
     expect(r.liveIsStage).toBe(true);
+    // The record follows its tree: the staged record becomes current, and the
+    // record that described the outgoing live tree becomes previous.
+    expect(r.record('current')).toBe('staged-record\n');
+    expect(r.record('previous')).toBe('previous-live-record\n');
+    expect(r.record('staged')).toBeNull();
   });
 
   test('a commit without migrate-local-db.sh is not installed', () => {
@@ -247,7 +293,13 @@ describe('what acts on the installer\'s failure (unchanged scripts, pinned)', ()
     const box = fs.readFileSync(DEPLOY_BOX, 'utf8');
     const failure = box.slice(box.indexOf('if ! REF="$REF"'), box.indexOf('step "start ${REF:0:12}"'));
     expect(failure).toContain('bash "$INSTALLER"; then');
-    expect(failure).toContain('if [ -d "$APP_DIR" ]; then echo "   restarting the existing tree"; start_apps; verify || true; fi');
+    // The restart is no longer unconditional: a failed install now has to show
+    // that the previous tree is still safe to start, and fails closed when the
+    // database state is uncertain. The restart itself, and its `|| true` on
+    // verify, are unchanged; only the message gained its reason.
+    expect(failure).toContain('if ! previous_tree_is_safe; then');
+    expect(failure).toMatch(/fail_closed "the install failed and the database state is not certain/);
+    expect(failure).toContain('if [ -d "$APP_DIR" ]; then echo "   restarting the existing tree (migration never began)"; start_apps; verify || true; fi');
     expect(failure).toMatch(/\n {2}exit 1\nfi/);
     expect(box).toMatch(/^set -euo pipefail$/m);
   });
@@ -258,5 +310,94 @@ describe('what acts on the installer\'s failure (unchanged scripts, pinned)', ()
     expect(yml).toMatch(/rc=\\\$\?\s+rm -rf '\$D'\s+exit \\\$rc/);
     expect(yml).toMatch(/if \[ "\$STATUS" != "Success" \]; then[\s\S]*?StandardErrorContent[\s\S]*?exit 1\s+fi/);
     expect(yml).toContain('--query "StandardOutputContent" --output text');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The recovery-state contract the harness above lifts. install-dev-app.sh gained
+// recovery_state (defined at the top, called from the migration tail), so the
+// tail no longer runs on its own: bash exited 127, "recovery_state: command not
+// found", on every case. These tests pin both slice boundaries and prove the
+// lifted implementation still refuses what it is meant to refuse -- a stub that
+// let every transition through would pass the harness and fail here.
+// ---------------------------------------------------------------------------
+describe('install-dev-app.sh: the recovery-state contract the harness lifts', () => {
+  const installer = fs.readFileSync(INSTALLER, 'utf8');
+  const helpersFrom = installer.indexOf('allowed_transition() {');
+  const helpersTo = installer.indexOf('# --- Pre-migration recovery stage');
+  const helpers = installer.slice(helpersFrom, helpersTo);
+
+  test('both slice boundaries exist, and the lifted block is definitions only', () => {
+    expect(helpersFrom).toBeGreaterThan(0);
+    expect(helpersTo).toBeGreaterThan(helpersFrom);
+    for (const fn of ['allowed_transition()', 'recorded_field()', 'recorded_state()', 'recovery_state()']) {
+      expect(helpers).toContain(fn);
+    }
+    // Every call site in the tail is covered by a definition in the lifted block.
+    const tail = installer.slice(installer.indexOf('step "pending migrations against the LOCAL database"'));
+    expect(tail).toMatch(/recovery_state /);
+    expect(tail).not.toContain('recovery_state() {');
+  });
+
+  /** Runs the lifted helpers plus `script`, with a real state file. */
+  function drive(script, { seed } = {}) {
+    const dir = fs.mkdtempSync(path.join(tmp, 'recovery-'));
+    const file = path.join(dir, 'state');
+    if (seed) fs.writeFileSync(file, seed);
+    const sh = path.join(dir, 'drive.sh');
+    fs.writeFileSync(sh, [
+      'set -uo pipefail',
+      `RECOVERY_STATE_FILE='${file}'`,
+      `REF=${'a'.repeat(40)}`,
+      'DEPLOY_ATTEMPT_ID=attempt-1; EXECUTION_ID=exec-1',
+      helpers,
+      script,
+    ].join('\n'));
+    const r = spawnSync('bash', [sh], { encoding: 'utf8' });
+    return {
+      status: r.status,
+      out: `${r.stdout}${r.stderr}`,
+      state: fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null,
+    };
+  }
+
+  const record = (state) => [
+    `deploy_ref=${'a'.repeat(40)}`, 'attempt_id=attempt-1', 'execution_id=exec-1',
+    'checkpoint_id=none', `migration_state=${state}`, 'recorded_at=2026-12-28T00:00:00Z',
+    'record_complete=1', '',
+  ].join('\n');
+
+  test('a permitted sequence is recorded', () => {
+    const r = drive('recovery_state NOT_BEGUN; recovery_state BEGUN; recovery_state COMPLETED');
+    expect(r.status).toBe(0);
+    expect(r.state).toContain('migration_state=COMPLETED');
+    expect(r.state).toContain('record_complete=1');
+  });
+
+  test('a transition outside the table is refused, and nothing is recorded over', () => {
+    const r = drive('recovery_state COMPLETED; echo REACHED', { seed: record('NOT_BEGUN') });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain('is not a permitted transition');
+    expect(r.out).not.toContain('REACHED');
+    expect(r.state).toContain('migration_state=NOT_BEGUN');
+  });
+
+  test("another execution's terminal record is not written over", () => {
+    const seed = record('BEGUN').replace('execution_id=exec-1', 'execution_id=exec-OTHER');
+    const r = drive('recovery_state NOT_BEGUN; echo REACHED', { seed });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain('another execution');
+    expect(r.out).not.toContain('REACHED');
+    expect(r.state).toContain('migration_state=BEGUN');
+  });
+
+  test('with no state file configured every call is a no-op that still returns 0', () => {
+    const dir = fs.mkdtempSync(path.join(tmp, 'recovery-none-'));
+    const sh = path.join(dir, 'drive.sh');
+    fs.writeFileSync(sh, ['set -uo pipefail', `REF=${'a'.repeat(40)}`, 'EXECUTION_ID=exec-1',
+      helpers, 'recovery_state COMPLETED; recovery_state NOT_BEGUN; echo REACHED'].join('\n'));
+    const r = spawnSync('bash', [sh], { encoding: 'utf8' });
+    expect(r.status).toBe(0);
+    expect(`${r.stdout}${r.stderr}`).toContain('REACHED');
   });
 });
