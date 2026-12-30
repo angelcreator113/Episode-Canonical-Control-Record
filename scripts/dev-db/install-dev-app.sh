@@ -346,6 +346,185 @@ free() { df -h / | awk 'NR==2{print $4" free ("$5" used)"}'; }
 for f in "$CONF/app.env" "$CONF/local-db.env" "$DIST_TARBALL"; do [ -s "$f" ] || { echo "missing $f" >&2; exit 1; }; done
 echo "$DIST_SHA256  $DIST_TARBALL" | sha256sum -c --quiet - || { echo "DIST_TARBALL sha256 mismatch" >&2; exit 1; }
 
+# ── The frontend archive ──────────────────────────────────────────────────
+# Inspection is SEPARATE from member filtering, and a failed inspection is not
+# an empty member list. The old form could not tell the two apart:
+#
+#   BAD="$(tar -tzf "$f" | grep -E '^/|(^|/)\.\.(/|$)' | head -5 || true)"
+#
+# With `set -o pipefail`, a corrupt or truncated archive makes tar fail, the
+# `|| true` swallows it, BAD is empty and the gate REPORTS SUCCESS. It also saw
+# only member NAMES: a symlink, a hard link or a device node whose name looked
+# ordinary passed and was then created inside the tree nginx serves.
+#
+# Inspection and extraction are now the same mechanism -- python3's tarfile,
+# already a prerequisite of these scripts -- so there is no second parser whose
+# idea of a member name might differ from the extractor's. Nothing is piped and
+# nothing is parsed line by line: member names are objects, so a name holding a
+# newline or a quote is a name, not two lines.
+#
+# The archive is application content. Only what the frontend build actually
+# produces is permitted: regular files and directories. Links and special files
+# are refused outright rather than resolved.
+archive_check() {
+  local src="$1" dest="${2:-}"
+  command -v python3 >/dev/null 2>&1 || { echo "ARCHIVE REFUSED: python3 is required to inspect '${src}' and is not available" >&2; return 1; }
+  ARCHIVE_SRC="$src" ARCHIVE_DEST="$dest" python3 - <<'PYEOF'
+import os, sys, tarfile, posixpath
+src = os.environ["ARCHIVE_SRC"]
+dest = os.environ.get("ARCHIVE_DEST") or ""
+
+def refuse(msg):
+    sys.stderr.write("ARCHIVE REFUSED: %s\n" % msg)
+    raise SystemExit(1)
+
+# Inspection. A corrupt, truncated, empty or non-gzip archive raises here, and
+# raising is a refusal -- never an empty listing.
+try:
+    tf = tarfile.open(src, "r:gz")
+except Exception as e:
+    refuse("'%s' could not be read as a gzip archive (%s)" % (src, type(e).__name__))
+try:
+    try:
+        members = tf.getmembers()
+    except Exception as e:
+        refuse("'%s' could not be inspected to its end (%s)" % (src, type(e).__name__))
+    if not members:
+        refuse("'%s' contains no members" % src)
+
+    seen = {}
+    keep = []
+    for m in members:
+        name = m.name
+        # Ambiguous or unsupported names. Python surrogate-escapes bytes that are
+        # not valid UTF-8; those cannot be represented safely, so they refuse.
+        if not name or "\x00" in name:
+            refuse("a member name is empty or contains a NUL byte")
+        try:
+            name.encode("utf-8")
+        except UnicodeEncodeError:
+            refuse("a member name is not valid UTF-8 and cannot be represented safely")
+        if any(ord(c) < 32 or ord(c) == 127 for c in name):
+            refuse("a member name contains a control character")
+        # Absolute paths and traversal, on the normalized path.
+        if name.startswith("/") or (len(name) > 1 and name[1] == ":"):
+            refuse("'%s' is an absolute member path" % name)
+        parts = [q for q in name.replace(os.sep, "/").split("/") if q not in ("", ".")]
+        if ".." in parts:
+            refuse("'%s' traverses out of the archive root" % name)
+        # The build's own archive root entry. `tar -C frontend/dist -czf ... .`
+        # emits "./" first; it is expected, carries nothing, and is not a member
+        # to extract.
+        norm = posixpath.join(*parts) if parts else ""
+        if norm == "":
+            if not (m.isdir() or m.isreg()):
+                refuse("the archive root entry is not a plain directory entry")
+            continue
+        # Types. Only what a frontend build produces.
+        if m.issym():
+            refuse("'%s' is a symbolic link; the frontend artifact needs none" % name)
+        if m.islnk():
+            refuse("'%s' is a hard link; the frontend artifact needs none" % name)
+        if m.ischr() or m.isblk() or m.isfifo() or m.isdev():
+            refuse("'%s' is a special file" % name)
+        if not (m.isreg() or m.isdir()):
+            refuse("'%s' is not a regular file or a directory" % name)
+        kind = "d" if m.isdir() else "f"
+        if norm in seen:
+            if seen[norm] == kind:
+                refuse("'%s' appears more than once under the same normalized path" % norm)
+            refuse("'%s' is declared as both a file and a directory" % norm)
+        seen[norm] = kind
+        keep.append((m, norm, kind))
+    # File/directory conflicts across the whole member set, in both directions:
+    # no member may be written THROUGH a path the archive also declares a file.
+    for _m, norm, _kind in keep:
+        anc = posixpath.dirname(norm)
+        while anc:
+            if seen.get(anc) == "f":
+                refuse("'%s' would be written through '%s', which the archive declares a file" % (norm, anc))
+            anc = posixpath.dirname(anc)
+
+    if not dest:
+        sys.stdout.write("%d members, all regular files or directories\n" % len(keep))
+        raise SystemExit(0)
+
+    # Extraction. Members are written one at a time, by us: no stored owner,
+    # group, mode or time is ever applied, and nothing is resolved through a
+    # link, because no link survived inspection. The destination is absolute and
+    # every write is joined to it, so no member can escape it.
+    root = os.path.realpath(dest)
+    if not os.path.isdir(root):
+        refuse("the extraction destination '%s' is not a directory" % dest)
+    nf = nd = 0
+    for m, norm, kind in keep:
+        target = os.path.join(root, *norm.split("/"))
+        if not (target == root or target.startswith(root + os.sep)):
+            refuse("'%s' would be written outside the extraction destination" % norm)
+        if kind == "d":
+            os.makedirs(target, mode=0o755, exist_ok=True)
+            nd += 1
+            continue
+        parent = os.path.dirname(target)
+        os.makedirs(parent, mode=0o755, exist_ok=True)
+        rf = tf.extractfile(m)
+        if rf is None:
+            refuse("'%s' has no readable content" % norm)
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "wb") as out:
+            while True:
+                chunk = rf.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+        nf += 1
+    sys.stdout.write("%d files, %d directories\n" % (nf, nd))
+finally:
+    tf.close()
+PYEOF
+}
+
+# A protected extraction boundary: every ancestor root-owned, none a symlink,
+# none group- or world-writable, none in an application group. The application
+# user cannot redirect a path it cannot write, so this holds FOR the extraction
+# rather than being rechecked after it.
+path_is_protected() {
+  local d="$1" cur owner gidnum mode
+  resolve_app_identity || return 1
+  case "$d" in /*) ;; *) echo "ARCHIVE REFUSED: '$d' is not an absolute path" >&2; return 1 ;; esac
+  cur="$d"
+  while : ; do
+    [ ! -L "$cur" ] || { echo "ARCHIVE REFUSED: '$cur' on the extraction path is a symlink" >&2; return 1; }
+    if [ -e "$cur" ]; then
+      owner="$(stat -c '%u' "$cur" 2>/dev/null || true)"
+      gidnum="$(stat -c '%g' "$cur" 2>/dev/null || true)"
+      mode="$(stat -c '%a' "$cur" 2>/dev/null || true)"
+      [ "$owner" = "$EUID" ] || { echo "ARCHIVE REFUSED: '$cur' is not owned by the privileged installer user (uid ${owner:-unknown})" >&2; return 1; }
+      case "$mode" in
+        *[2367]|*[2367]?) echo "ARCHIVE REFUSED: '$cur' is group- or world-writable (mode ${mode})" >&2; return 1 ;;
+      esac
+      case "$gidnum" in
+        ''|*[!0-9]*) echo "ARCHIVE REFUSED: '$cur' has no readable numeric group (got '${gidnum:-}')" >&2; return 1 ;;
+      esac
+      ! is_app_group "$gidnum" \
+        || { echo "ARCHIVE REFUSED: '$cur' is group-owned by an application group (gid ${gidnum})" >&2; return 1; }
+      [ "$owner" != "$APP_UID_N" ] || { echo "ARCHIVE REFUSED: '$cur' is owned by the application user" >&2; return 1; }
+    fi
+    [ "$cur" != "/" ] || break
+    cur="$(dirname "$cur")"
+  done
+  return 0
+}
+
+# Early refusal. The orchestrator calls this BEFORE it stops the application, so
+# an archive that can never be installed never costs an outage. One validator,
+# called twice -- not two copies that can drift apart.
+if [ -n "${ARCHIVE_CHECK_ONLY:-}" ]; then
+  SUMMARY="$(archive_check "$DIST_TARBALL")" || exit 1
+  echo "== archive inspected before the application was stopped: ${SUMMARY}"
+  exit 0
+fi
+
 step "memory guard (RAM + swap >= ${MIN_MEM_MIB} MiB)"
 MEM_MIB=$(awk '/^MemTotal:/{m=$2} /^SwapTotal:/{s=$2} END{print int((m+s)/1024)}' /proc/meminfo)
 echo "RAM+swap: ${MEM_MIB} MiB"
@@ -537,16 +716,59 @@ as_app "cd '$STAGE' && npm ci --no-audit --no-fund --loglevel=error"
 echo "done in $(( $(date +%s) - T0 ))s; node_modules $(du -sh "$STAGE/node_modules" | cut -f1); disk: $(free)"
 
 step "frontend/dist from the off-box build"
+# Extraction does not happen in the staged tree. $STAGE/frontend is written by
+# the application user, so a destination created there can be replaced with a
+# link between the moment it is made and the moment it is written -- and a check
+# immediately before extraction only narrows that window, it does not close it.
+#
+# So the archive is extracted, as root, into a fresh directory beside it inside
+# the already-protected delivery location, whose ancestors the trusted bootstrap
+# established before any delivered script ran. The application user cannot write
+# any part of that path, so containment holds DURING extraction and not merely
+# at a checkpoint before it. The validated content is then handed to the
+# application user, by the application user, into its own tree: no privileged
+# write ever passes through an application-controlled path.
+ARCHIVE_UNPACK="$(dirname "$DIST_TARBALL")/dist-unpack"
+arch_refuse() {
+  echo "== ARCHIVE REFUSED: $*" >&2
+  echo "   ${REF:0:12} is NOT installed. The application was already stopped by the orchestrator; no migration began, the live and rollback trees are unchanged, and current/previous evidence was not touched." >&2
+  rm -rf "$ARCHIVE_UNPACK" 2>/dev/null || true
+  clean_stage
+  if [ -e "$STAGE" ]; then
+    echo "   The staged tree at ${STAGE} was NOT removed -- cleanup refused it. Owner-authorized recovery is needed to start the application again." >&2
+  else
+    echo "   The staged tree was removed. Owner-authorized recovery is needed to start the application again." >&2
+  fi
+  exit 1
+}
+
+# The bytes inspected must be the bytes extracted. The archive is root-owned and
+# unreachable by the application user, and its digest is checked again here, at
+# the last moment before it is read -- npm ci ran as the application user in
+# between, so "it matched at the top of the script" is not the same statement.
+echo "$DIST_SHA256  $DIST_TARBALL" | sha256sum -c --quiet - \
+  || arch_refuse "the frontend archive no longer matches the digest the workflow computed; it changed after it was verified."
+[ ! -L "$DIST_TARBALL" ] || arch_refuse "'${DIST_TARBALL}' is a symlink."
+path_is_protected "$(dirname "$DIST_TARBALL")" || arch_refuse "the frontend archive is not in a protected location."
+
+rm -rf "$ARCHIVE_UNPACK"
+install -d -m 755 "$ARCHIVE_UNPACK" || arch_refuse "the protected extraction directory could not be created."
+path_is_protected "$ARCHIVE_UNPACK" || arch_refuse "the extraction destination is not protected."
+UNPACKED="$(archive_check "$DIST_TARBALL" "$ARCHIVE_UNPACK")" || arch_refuse "the frontend archive did not pass inspection."
+echo "   extracted under root into ${ARCHIVE_UNPACK}: ${UNPACKED}"
+
+# Nothing is activated until the content is known complete.
+[ -s "$ARCHIVE_UNPACK/index.html" ] || arch_refuse "index.html is missing from the extracted frontend content."
+
+# The handoff. The application user copies the validated content into its own
+# tree; root writes nothing there. The destination is remade first so a previous
+# attempt cannot leave anything behind.
 rm -rf "$STAGE/frontend/dist"; install -d -o "$APP_USER" -g "$APP_USER" "$STAGE/frontend/dist"
-# The archive is application content: its sha256 proves it is the one the
-# build produced, not that its member names are safe. Absolute paths and any
-# .. segment are refused BEFORE extraction, so a crafted archive cannot reach
-# the trusted scripts, the configuration or the evidence. --no-same-owner and
-# --no-same-permissions keep its stored metadata from being applied.
-BAD_MEMBERS="$(tar -tzf "$DIST_TARBALL" | grep -E '^/|(^|/)\.\.(/|$)' | head -5 || true)"
-[ -z "$BAD_MEMBERS" ] || { echo "DIST_TARBALL refused: it contains absolute or traversing member names" >&2; exit 1; }
-as_app "tar -C '$STAGE/frontend/dist' --no-same-owner --no-same-permissions -xzf '$DIST_TARBALL'"
-[ -s "$STAGE/frontend/dist/index.html" ] || { echo "frontend/dist/index.html missing after unpack" >&2; exit 1; }
+chmod -R a+rX "$ARCHIVE_UNPACK"
+as_app "cp -a '$ARCHIVE_UNPACK/.' '$STAGE/frontend/dist/'" \
+  || arch_refuse "the validated frontend content could not be copied into the staged tree."
+[ -s "$STAGE/frontend/dist/index.html" ] || arch_refuse "index.html is missing from the staged tree after the copy."
+rm -rf "$ARCHIVE_UNPACK"
 echo "dist $(du -sh "$STAGE/frontend/dist" | cut -f1); disk: $(free)"
 
 step "dev.env (local database; loopback; values not printed)"

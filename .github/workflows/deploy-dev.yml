@@ -495,9 +495,39 @@ jobs:
           # deploy-dev-box.sh as root. No credentials cross. deploy-dev-box.sh
           # runs the read-only preflight (disk, memory, schema) before it
           # stops the app: a refusal leaves the installed app as it was.
-          D="/home/ubuntu/dev-db/deploy-${SHA}"
+          # The delivery directory is NOT in the application user's home. It was,
+          # and that put the root-executed scripts and the verified archive under
+          # a path the application user owns -- verified, then handed over, then
+          # run as root. A per-attempt subdirectory of the already-protected
+          # eligibility directory is used instead: that location is a repository
+          # variable the owner already provisions root-owned, so no new storage,
+          # variable or configuration is introduced. Its reserved record names
+          # (delivered, current, previous, staged and their .new forms) are not
+          # touched, and nothing here can overwrite a record or a checkpoint.
+          D="${ELIGIBILITY_DIR%/}/delivery-${DEPLOY_ATTEMPT_ID}"
           ONBOX="set -e
-          install -d -m 700 '$D'
+          # THE TRUSTED BOOTSTRAP. This block is not delivered: it is carried in
+          # the SSM document and runs as root, so it is the only place that can
+          # establish the trust boundary the delivered scripts are then read and
+          # executed under. A verified script cannot establish its own.
+          #
+          # Every ancestor of the delivery location must already be root-owned
+          # and not group- or world-writable, and none may be a symlink. A mode
+          # on the files alone would not do: whoever controls an ancestor can
+          # replace what sits beneath it between verification and execution.
+          cur='$D'
+          while : ; do
+            if [ -L \"\$cur\" ]; then echo \"DELIVERY REFUSED: '\$cur' is a symlink\" >&2; exit 1; fi
+            if [ -e \"\$cur\" ]; then
+              o=\"\$(stat -c '%u' \"\$cur\")\"; m=\"\$(stat -c '%a' \"\$cur\")\"
+              if [ \"\$o\" != 0 ]; then echo \"DELIVERY REFUSED: '\$cur' is not root-owned (uid \$o)\" >&2; exit 1; fi
+              case \"\$m\" in *[2367]|*[2367]?) echo \"DELIVERY REFUSED: '\$cur' is group- or world-writable (mode \$m)\" >&2; exit 1 ;; esac
+            fi
+            [ \"\$cur\" != / ] || break
+            cur=\"\$(dirname \"\$cur\")\"
+          done
+          if [ -e '$D' ]; then echo \"DELIVERY REFUSED: '$D' already exists; this attempt id has been used\" >&2; exit 1; fi
+          install -d -m 700 -o root -g root '$D'
           curl -fsSL '$DIST_URL' -o '$D/dist.tar.gz'
           curl -fsSL '$INST_URL' -o '$D/install-dev-app.sh'
           curl -fsSL '$DEP_URL' -o '$D/deploy-dev-box.sh'
@@ -506,7 +536,12 @@ jobs:
           curl -fsSL '$MIG_URL' -o '$D/migrations.txt'
           curl -fsSL '$ELIG_URL' -o '$D/eligibility.txt'
           printf '%s  %s\n' '$DIST_SHA' '$D/dist.tar.gz' '$INST_SHA' '$D/install-dev-app.sh' '$DEP_SHA' '$D/deploy-dev-box.sh' '$PRE_SHA' '$D/preflight-dev-deploy.sh' '$CKPT_SHA' '$D/checkpoint-local-db.sh' '$MIG_SHA' '$D/migrations.txt' '$ELIG_SHA' '$D/eligibility.txt' | sha256sum -c -
-          chown -R ubuntu:ubuntu '$D'
+          # No recursive chown, and no read access for the application user
+          # either. The chown existed so that an unprivileged extraction could
+          # READ the archive; extraction is now privileged and contained, so the
+          # application user needs nothing here. All seven stay root-owned and
+          # mode 600 inside a 700 directory, from verification through execution.
+          chmod 600 '$D'/*
           set +e
           REF='$SHA' DIST_TARBALL='$D/dist.tar.gz' DIST_SHA256='$DIST_SHA' MIGRATIONS_FILE='$D/migrations.txt' INSTALLER='$D/install-dev-app.sh' PREFLIGHT='$D/preflight-dev-deploy.sh' CHECKPOINT_SCRIPT='$D/checkpoint-local-db.sh' CHECKPOINT_SCRIPT_SHA256='$CKPT_SHA' PREFLIGHT_RESULT_FILE='$D/preflight-result.txt' RECOVERY_STATE_FILE='$D/migration-state-$DEPLOY_ATTEMPT_ID.txt' ISOLATION_FLOOR_SHA='$ISOLATION_FLOOR_SHA' ELIGIBILITY_EVIDENCE='$D/eligibility.txt' ELIGIBILITY_DIR='$ELIGIBILITY_DIR' ELIGIBILITY_SHA256='$ELIG_SHA' CHECKPOINT_DIR='$CHECKPOINT_DIR' CHECKPOINT_OWNER='$CHECKPOINT_OWNER' CHECKPOINT_MIN_FREE_MIB='$CHECKPOINT_MIN_FREE_MIB' CHECKPOINT_SIZE_FACTOR_PCT='$CHECKPOINT_SIZE_FACTOR_PCT' PG_MAJOR='$PG_MAJOR' EXPECT_DATABASE='$EXPECT_DATABASE' EXPECT_DATABASE_OID='$EXPECT_DATABASE_OID' EXPECT_DB_OWNER='$EXPECT_DB_OWNER' EXPECT_DB_PORT='$EXPECT_DB_PORT' EXPECT_DB_HOST='$EXPECT_DB_HOST' VERIFIED_CHECKPOINT_DIR='$VERIFIED_CHECKPOINT_DIR' VERIFIED_CHECKPOINT_AUTHORIZATION='$VERIFIED_CHECKPOINT_AUTHORIZATION' DEPLOY_ATTEMPT_ID='$DEPLOY_ATTEMPT_ID' bash '$D/deploy-dev-box.sh'
           rc=\$?

@@ -392,6 +392,15 @@ ev_box() {
   [ "$n" = "1" ] || return 1
   printf '%s' "$vals"
 }
+# The same truthful state line, under the label that actually applies. An
+# archive refusal is not an evidence refusal, and saying so would misdescribe
+# what was checked.
+arch_stop() {
+  echo "== ARCHIVE REFUSED: $*"
+  echo "   The dev app was NOT stopped. The live and rollback trees, the database and every checkpoint are as they were."
+  echo "   Nothing was installed; no recovery is needed."
+  exit 1
+}
 ev_stop() {
   echo "== EVIDENCE REFUSED: $*"
   echo "   The dev app was NOT stopped. The live and rollback trees, the database and every checkpoint are as they were."
@@ -439,6 +448,22 @@ for want in "${REQUIRED_CHECKS[@]}"; do
 done
 echo "   $(ev_box validation_workflow) run $(ev_box validation_run_id) ($(ev_box validation_event) on $(ev_box validation_branch)) validated ${REF:0:12}: ${EV_BOX_CHECKS}"
 echo "   not yet established here: the staged tree's own revision and its descent from the floor (the installer, after the stop)"
+
+# ── The frontend archive, inspected BEFORE the application is stopped ──────
+# An archive that can never be installed should not cost an outage. The
+# installer owns the validator -- one implementation, so the check that runs
+# here and the check that runs before extraction cannot drift apart -- and in
+# this mode it inspects and exits without touching anything.
+step "frontend archive inspection (read-only; the dev app keeps running)"
+[ ! -L "$DIST_TARBALL" ] || arch_stop "the frontend archive is a symlink."
+echo "$DIST_SHA256  $DIST_TARBALL" | sha256sum -c --quiet - \
+  || arch_stop "the frontend archive does not match the digest the workflow computed."
+if ! ARCHIVE_CHECK_ONLY=1 REF="$REF" DIST_TARBALL="$DIST_TARBALL" DIST_SHA256="$DIST_SHA256" \
+     ISOLATION_FLOOR_SHA="$ISOLATION_FLOOR_SHA" ELIGIBILITY_DIR="$ELIGIBILITY_DIR" \
+     ELIGIBILITY_EVIDENCE="$ELIGIBILITY_EVIDENCE" DEPLOY_ATTEMPT_ID="$DEPLOY_ATTEMPT_ID" \
+     bash "$INSTALLER"; then
+  arch_stop "the frontend archive did not pass inspection."
+fi
 
 # Nothing above this line changes the box, and neither does the preflight.
 step "preflight (read-only; the dev app keeps running)"

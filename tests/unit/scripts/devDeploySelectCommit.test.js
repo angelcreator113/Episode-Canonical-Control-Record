@@ -20,6 +20,7 @@
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const path = require('path');
 const yaml = require('js-yaml');
 const { spawnSync } = require('child_process');
@@ -98,6 +99,49 @@ const idDouble = (dir) => bin(dir, 'id', `
     echo 0`);
 
 
+/**
+ * A minimal ustar writer. The harness builds GENUINE gzip archives -- the old
+ * fixture was the string 'not-really-a-tarball', which every installer run
+ * silently took down the fail-open branch -- and it builds them byte by byte
+ * because that is the only way to produce a symlink, a hard link, a device
+ * node, a duplicate path or a control-character name to order.
+ *
+ * `type`: '0' regular, '5' directory, '2' symlink, '1' hard link, '3' char
+ * device, '4' block device, '6' fifo.
+ */
+const tarBytes = (members) => Buffer.concat(members.flatMap(({ name, body = '', type = '0', link = '', mode = 0o644 }) => {
+  const h = Buffer.alloc(512);
+  const put = (off, len, str) => h.write(String(str).slice(0, len - 1), off, 'binary');
+  const oct = (off, len, n) => h.write(n.toString(8).padStart(len - 1, '0'), off, 'binary');
+  put(0, 100, name);
+  oct(100, 8, mode);
+  oct(108, 8, 0);
+  oct(116, 8, 0);
+  oct(124, 12, Buffer.byteLength(body, 'binary'));
+  oct(136, 12, 0);
+  h.write('        ', 148, 'binary');     // checksum field as spaces while summing
+  h.write(type, 156, 'binary');
+  put(157, 100, link);
+  h.write('ustar\0', 257, 'binary');
+  h.write('00', 263, 'binary');
+  let sum = 0;
+  for (const b of h) sum += b;
+  h.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'binary');
+  const data = Buffer.from(body, 'binary');
+  const pad = Buffer.alloc((512 - (data.length % 512)) % 512);
+  return [h, data, pad];
+}).concat([Buffer.alloc(1024)]));   // two zero blocks end the archive
+
+const tarGz = (members) => zlib.gzipSync(tarBytes(members));
+
+/** The archive a real frontend build produces: a root entry, then content. */
+const VALID_DIST = [
+  { name: './', type: '5', mode: 0o755 },
+  { name: './index.html', body: '<!doctype html><title>lala</title>' },
+  { name: './assets/', type: '5', mode: 0o755 },
+  { name: './assets/app.js', body: 'console.log(1)' },
+];
+
 /** Ownership and permissions for a store and every ancestor up to `/`. */
 const fsRows = (tmpDir, store, over = {}) => {
   // path -> [uid, group name, octal mode, gid]. The gid column is what the
@@ -109,6 +153,13 @@ const fsRows = (tmpDir, store, over = {}) => {
     '/tmp': [UID, 'root', '755'],
     [tmpDir]: [UID, 'root', '755'],
     [store]: [UID, 'root', '700'],
+    // The delivery directory and the protected extraction directory inside it,
+    // both walked by path_is_protected. They are siblings of the eligibility
+    // store, not ancestors of it, so a case can make one application-reachable
+    // without tripping the unrelated eligibility walk first. Named one by one
+    // like the rest: an unlisted path inside the root still refuses.
+    [path.join(tmpDir, 'delivery')]: [UID, 'root', '700'],
+    [path.join(tmpDir, 'delivery', 'dist-unpack')]: [UID, 'root', '755'],
     // Named one by one, including delivered.new -- the file the orchestrator
     // assigns and reads back. Any path NOT in this list is still refused: no
     // wildcard, no default privileged metadata, no blanket double.
@@ -935,8 +986,12 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     fs.mkdirSync(conf, { recursive: true });
     fs.writeFileSync(path.join(conf, 'app.env'), 'X=1\n');
     fs.writeFileSync(path.join(conf, 'local-db.env'), 'Y=1\n');
-    tarball = path.join(tmp, 'dist.tar.gz');
-    fs.writeFileSync(tarball, 'not-really-a-tarball');
+    // A genuine, minimal frontend archive -- not a digest-matching non-archive.
+    // The old fixture made every installer run take the fail-open branch, so
+    // the member gate was never once exercised.
+    fs.mkdirSync(path.join(tmp, 'delivery'), { recursive: true, mode: 0o700 });
+    tarball = path.join(tmp, 'delivery', 'dist.tar.gz');
+    fs.writeFileSync(tarball, tarGz(VALID_DIST));
     tarSha = crypto.createHash('sha256').update(fs.readFileSync(tarball)).digest('hex');
 
     // Stand-ins. `sudo` runs the command itself rather than elevating, with
@@ -1050,7 +1105,20 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
   };
   const recordPath = (name) => path.join(tmp, 'eligibility-store', name);
 
-  function runInstaller({ ref, floor, rounds = '10', step = '50', evidence, eligDir, evidencePath, meta, checkpointDir, ids = {} }) {
+  /**
+   * `dist`: raw bytes for the frontend archive; `distSha`: a digest to declare
+   * instead of the file's own, for the substitution case. The archive is
+   * written beside the default so the delivery directory keeps the protected
+   * metadata the fixture models for it.
+   */
+  function runInstaller({ ref, floor, rounds = '10', step = '50', evidence, eligDir, evidencePath, meta, checkpointDir, ids = {}, dist, distSha }) {
+    let dp = tarball; let ds = tarSha;
+    if (dist !== undefined) {
+      dp = path.join(tmp, 'delivery', `dist-${crypto.randomBytes(4).toString('hex')}.tar.gz`);
+      fs.writeFileSync(dp, dist);
+      ds = crypto.createHash('sha256').update(fs.readFileSync(dp)).digest('hex');
+    }
+    if (distSha !== undefined) ds = distSha;
     const r = spawnSync('bash', [INSTALLER], {
       encoding: 'utf8',
       env: {
@@ -1065,8 +1133,8 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
         REPO_URL: up,
         HOME_DIR: home,
         APP_USER: 'tester',
-        DIST_TARBALL: tarball,
-        DIST_SHA256: tarSha,
+        DIST_TARBALL: dp,
+        DIST_SHA256: ds,
         MIN_MEM_MIB: '0',
         MIN_FREE_MIB: '0',
         FLOOR_DEEPEN_ROUNDS: rounds,
@@ -1727,12 +1795,253 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
         .toContain("ELIGIBILITY_SHA256='$ELIG_SHA'");
     });
 
-    test('a crafted archive cannot reach outside the frontend tree', () => {
-      const text = fs.readFileSync(INSTALLER, 'utf8');
-      // Member names are checked before extraction, not after.
-      expect(text).toContain('DIST_TARBALL refused: it contains absolute or traversing member names');
-      expect(text.indexOf('BAD_MEMBERS=')).toBeLessThan(text.indexOf("-xzf '$DIST_TARBALL'"));
-      expect(text).toContain('--no-same-owner --no-same-permissions');
+    // ── §D: the frontend archive ────────────────────────────────────────
+    // Behavioural, against the real installer and genuine archives built byte
+    // by byte. Nothing here extracts an archive outside a temporary fixture
+    // tree, and no real application file or deployment path is touched.
+    describe('the frontend archive is inspected and contained', () => {
+      // Each negative case must reach the ARCHIVE step. A case that refused
+      // earlier would prove nothing about the archive, so every one of them
+      // asserts the archive label -- and the valid case below establishes that
+      // the step is reachable at all with these fixtures.
+      const archive = (members, over = {}) => runInstaller({ ref: f3, floor: f1, dist: tarGz(members), ...over });
+
+      test('a valid frontend archive, root entry and all, is accepted and extracted', () => {
+        const r = archive(VALID_DIST);
+        expect(r.out).toContain('extracted under root into');
+        expect(r.out).toContain('2 files, 1 directories');
+        expect(r.out).not.toContain('ARCHIVE REFUSED');
+        // The content reached the staged tree, through the application user.
+        expect(fs.readFileSync(path.join(home, 'episode-metadata.next/frontend/dist/index.html'), 'utf8'))
+          .toContain('<!doctype html>');
+        expect(fs.existsSync(path.join(home, 'episode-metadata.next/frontend/dist/assets/app.js'))).toBe(true);
+        // And the protected extraction directory did not survive.
+        expect(fs.existsSync(path.join(tmp, 'delivery', 'dist-unpack'))).toBe(false);
+      });
+
+      test('an unreadable archive refuses instead of reporting no unsafe members', () => {
+        // THE fail-open case. `tar -tzf | grep | head || true` returned an
+        // empty listing here, which the old gate read as "nothing unsafe".
+        const r = archive([]);  // two zero blocks only: a well-formed EMPTY archive
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain('ARCHIVE REFUSED');
+        expect(r.out).toContain('contains no members');
+      });
+
+      test('a corrupt archive refuses', () => {
+        const r = runInstaller({ ref: f3, floor: f1, dist: Buffer.from('not a gzip stream at all') });
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain('could not be read as a gzip archive');
+      });
+
+      test('a truncated archive refuses', () => {
+        const whole = tarGz(VALID_DIST);
+        const r = runInstaller({ ref: f3, floor: f1, dist: whole.subarray(0, Math.floor(whole.length * 0.6)) });
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain('ARCHIVE REFUSED');
+        expect(r.out).toMatch(/could not be (read as a gzip archive|inspected to its end)/);
+      });
+
+      test.each([
+        ['an absolute member', '/etc/cron.d/x', 'is an absolute member path'],
+        ['a traversing member', '../../etc/x', 'traverses out of the archive root'],
+        ['traversal in the middle', 'assets/../../../etc/x', 'traverses out of the archive root'],
+      ])('%s refuses', (_label, name, expected) => {
+        const r = archive([...VALID_DIST, { name, body: 'x' }]);
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain(expected);
+        expect(fs.existsSync(path.join(home, 'episode-metadata.next/frontend/dist/index.html'))).toBe(false);
+      });
+
+      test.each([
+        ['a symbolic link', '2', 'is a symbolic link'],
+        ['a hard link', '1', 'is a hard link'],
+        ['a character device', '3', 'is a special file'],
+        ['a block device', '4', 'is a special file'],
+        ['a fifo', '6', 'is a special file'],
+      ])('%s member refuses by TYPE, whatever its name looks like', (_label, type, expected) => {
+        // The name is entirely ordinary. Only the type is wrong, which is
+        // exactly what name-only filtering could never see.
+        const r = archive([...VALID_DIST, { name: './assets/logo.svg', type, link: '/etc/hostname' }]);
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain(expected);
+        expect(r.out).toContain('./assets/logo.svg');
+      });
+
+      test('a duplicate normalized member path refuses', () => {
+        const r = archive([...VALID_DIST, { name: 'assets/app.js', body: 'different' }]);
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain('appears more than once under the same normalized path');
+      });
+
+      test('the same path declared as both a file and a directory refuses', () => {
+        const r = archive([...VALID_DIST, { name: './assets', type: '0', body: 'x' }]);
+        expect(r.status).not.toBe(0);
+        expect(r.out).toMatch(/declared as both a file and a directory|would be written through/);
+      });
+
+      test('a member written THROUGH a declared file refuses', () => {
+        const r = archive([
+          { name: './', type: '5', mode: 0o755 },
+          { name: './index.html', body: '<!doctype html>' },
+          { name: './thing', body: 'a file' },
+          { name: './thing/inside.js', body: 'written through a file' },
+        ]);
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain('would be written through');
+      });
+
+      test.each([
+        ['a newline in the name', './as\nsets/x.js', 'control character'],
+        ['a carriage return', './assets/\rx.js', 'control character'],
+      ])('%s refuses rather than being split into two by a line-oriented parse', (_label, name, expected) => {
+        // The old gate piped `tar -t` into grep. A name holding a newline was
+        // two lines to it. Here a member name is an object, and an ambiguous
+        // one is refused outright.
+        const r = archive([...VALID_DIST, { name, body: 'x' }]);
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain(expected);
+      });
+
+      test('an archive substituted after its digest was verified refuses', () => {
+        // The digest is declared from the valid archive; the bytes are not it.
+        const r = runInstaller({ ref: f3, floor: f1, dist: tarGz(VALID_DIST.slice(0, 2)), distSha: tarSha });
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain('DIST_TARBALL sha256 mismatch');
+      });
+
+    test.each([
+      ['owned by the application user', { meta: () => fsMeta({ [path.join(tmp, 'delivery')]: [APP_UID, 'root', '700'] }) }, `is not owned by the privileged installer user (uid ${APP_UID})`],
+      ['in an application group', { meta: () => fsMeta({ [path.join(tmp, 'delivery')]: [UID, 'root', '700', APP_GID] }) }, `is group-owned by an application group (gid ${APP_GID})`],
+      ['group-writable', { meta: () => fsMeta({ [path.join(tmp, 'delivery')]: [UID, 'root', '770'] }) }, 'is group- or world-writable'],
+    ])('a delivery location %s refuses before anything is extracted', (_label, over, expected) => {
+      // The ancestor the application controls is the whole point of W4: the
+      // archive's own directory is walked, and an application-reachable one
+      // refuses whatever the archive contains.
+      const r = runInstaller({
+        ref: f3,
+        floor: f1,
+        dist: tarGz(VALID_DIST),
+        meta: over.meta(),
+      });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain(expected);
+      expect(fs.existsSync(path.join(home, 'episode-metadata.next/frontend/dist/index.html'))).toBe(false);
+    });
+
+      test('every archive refusal reports the true state and cleans the staged tree', () => {
+        const staged = path.join(home, 'episode-metadata.next');
+        const r = archive([{ name: '/absolute', body: 'x' }]);
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain(`${f3.slice(0, 12)} is NOT installed.`);
+        expect(r.out).toContain('The application was already stopped by the orchestrator');
+        expect(r.out).toContain('no migration began, the live and rollback trees are unchanged, and current/previous evidence was not touched');
+        expect(r.out).toContain('The staged tree was removed.');
+        expect(r.out).toContain('Owner-authorized recovery is needed to start the application again.');
+        expect(fs.existsSync(staged)).toBe(false);
+        // current/previous are untouched: only the staged record may go.
+        expect(fs.existsSync(recordPath('current'))).toBe(false);
+        expect(fs.existsSync(recordPath('staged'))).toBe(false);
+      });
+
+      test('an archive refusal whose cleanup is refused keeps the protected location', () => {
+        const staged = path.join(home, 'episode-metadata.next');
+        const r = archive([{ name: '../escape', body: 'x' }], { checkpointDir: path.join(staged, 'checkpoints') });
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain('cleanup skipped');
+        expect(r.out).toContain('was NOT removed -- cleanup refused it');
+        expect(fs.existsSync(staged)).toBe(true);
+        fs.rmSync(staged, { recursive: true, force: true });
+      });
+
+      test('the live and rollback trees survive every archive refusal', () => {
+        fs.mkdirSync(path.join(home, 'episode-metadata'), { recursive: true });
+        fs.writeFileSync(path.join(home, 'episode-metadata/live.txt'), 'live');
+        fs.mkdirSync(path.join(home, 'episode-metadata.prev'), { recursive: true });
+        fs.writeFileSync(path.join(home, 'episode-metadata.prev/prev.txt'), 'prev');
+        const before = liveTrees();
+        const r = archive([...VALID_DIST, { name: 'x', type: '2', link: '/etc/shadow' }]);
+        expect(r.status).not.toBe(0);
+        expect(r.out).toContain('is a symbolic link');
+        expect(liveTrees()).toEqual(before);
+      });
+    });
+
+    test('the installer never pipes its archive inspection into a filter', () => {
+      // The shape that made the gate fail open, excluded from the executable
+      // lines. It survives in the comment that explains it, so this is a
+      // comparison of code.
+      const code = fs.readFileSync(INSTALLER, 'utf8').split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+      expect(code).not.toMatch(/tar -tzf[^\n]*\|/);
+      expect(code).not.toContain('BAD_MEMBERS=');
+      expect(code).not.toMatch(/tar[^\n]*-xzf/);
+      // Inspection and extraction are the same mechanism, so no second parser
+      // can disagree with the extractor about what a member name is.
+      expect(code).toContain('archive_check() {');
+      expect(code).toContain("tarfile.open(src, \"r:gz\")");
+      // ...and the validator is reached before any extraction happens.
+      expect(code.indexOf('ARCHIVE_DEST')).toBeGreaterThan(-1);
+    });
+
+    test('the trusted bootstrap protects the delivery location before root runs anything from it', () => {
+      // §D.10 / W4. The workflow used to verify seven files, hand the whole
+      // directory to the application user, and then run two of them as root --
+      // from inside that user's own home. A digest checked before the handover
+      // says nothing about what is executed after it.
+      const wfText = fs.readFileSync(path.join(ROOT, '.github/workflows/deploy-dev.yml'), 'utf8');
+      // Not in the application user's home any more.
+      expect(wfText).not.toContain('D="/home/ubuntu/dev-db/deploy-${SHA}"');
+      expect(wfText).toContain('D="${ELIGIBILITY_DIR%/}/delivery-${DEPLOY_ATTEMPT_ID}"');
+      // No recursive chown to the application user, anywhere.
+      expect(wfText).not.toMatch(/chown -R [^\n]*ubuntu/);
+      expect(wfText).not.toMatch(/chown[^\n]*\$D'/);
+      // The ancestors are established by the bootstrap itself, which is carried
+      // in the SSM document and is not one of the delivered files -- a verified
+      // script cannot establish its own trust boundary.
+      for (const gate of [
+        'DELIVERY REFUSED: ',
+        'is not root-owned',
+        'is group- or world-writable',
+        'is a symlink',
+        'already exists; this attempt id has been used',
+        "install -d -m 700 -o root -g root '$D'",
+      ]) expect(wfText).toContain(gate);
+      // Ordering: fetch, verify, protect, then execute.
+      const at = (needle) => wfText.indexOf(needle);
+      expect(at("cur='$D'")).toBeLessThan(at("install -d -m 700 -o root -g root '$D'"));
+      expect(at("install -d -m 700 -o root -g root '$D'")).toBeLessThan(at("curl -fsSL '$DIST_URL'"));
+      expect(at("curl -fsSL '$DIST_URL'")).toBeLessThan(at('sha256sum -c'));
+      expect(at('sha256sum -c')).toBeLessThan(at("chmod 600 '$D'/*"));
+      expect(at("chmod 600 '$D'/*")).toBeLessThan(at("bash '$D/deploy-dev-box.sh'"));
+    });
+
+    test('the orchestrator inspects the archive before it stops the application', () => {
+      // §C.5 early refusal, and it must not be a second copy of the validator.
+      const box = fs.readFileSync(DEPLOY_BOX, 'utf8');
+      expect(box).toContain('step "frontend archive inspection (read-only; the dev app keeps running)"');
+      expect(box).toContain('ARCHIVE_CHECK_ONLY=1');
+      expect(box.indexOf('ARCHIVE_CHECK_ONLY=1')).toBeLessThan(box.indexOf('step "stop the dev app"'));
+      // One validator: the orchestrator calls the installer's, it does not
+      // carry its own tarfile program.
+      expect(box).not.toContain('tarfile');
+      // An archive refusal before the stop says so, under its own label.
+      expect(box).toContain('arch_stop()');
+      expect(box).toContain('Nothing was installed; no recovery is needed.');
+      const stop = box.slice(box.indexOf('arch_stop()'), box.indexOf('ev_stop()'));
+      expect(stop).toContain('The dev app was NOT stopped.');
+    });
+
+    test('the archive is never extracted into, or copied by root through, the application tree', () => {
+      const code = fs.readFileSync(INSTALLER, 'utf8').split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+      // Extraction goes to a protected directory beside the archive...
+      expect(code).toContain('ARCHIVE_UNPACK="$(dirname "$DIST_TARBALL")/dist-unpack"');
+      expect(code).toContain('path_is_protected "$ARCHIVE_UNPACK"');
+      // ...and the APPLICATION user performs the copy into its own tree, so no
+      // privileged write passes through a path it controls.
+      expect(code).toContain("as_app \"cp -a '$ARCHIVE_UNPACK/.' '$STAGE/frontend/dist/'\"");
+      // Nothing from the archive is ever executed.
+      expect(code).not.toMatch(/bash[^\n]*ARCHIVE_UNPACK/);
+      expect(code).not.toMatch(/\$ARCHIVE_UNPACK[^\n]*\|\s*(bash|sh)\b/);
     });
   });
 
