@@ -1084,6 +1084,7 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
       while [ "$1" != "bash" ] && [ "$#" -gt 0 ]; do shift; done
       shift
       if [ "$1" = "-lc" ] || [ "$1" = "-c" ]; then shift; fi
+      if [ -n "\${SUDO_CALLS:-}" ]; then printf '%s\\0' "$1" >> "\${SUDO_CALLS}"; fi
       if [ -n "\${SUDO_DENY_PREFIX:-}" ]; then
         case "$1" in
           *"\${SUDO_DENY_PREFIX}"*)
@@ -1229,6 +1230,7 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
         ...(checkpointDir === undefined ? {} : { CHECKPOINT_DIR: checkpointDir }),
         // The application user is barred from the protected delivery directory
         // in EVERY case, so a design that needs it to reach in there fails here.
+        SUDO_CALLS: path.join(tmp, 'sudo-calls'),
         SUDO_DENY_PREFIX: denyPrefix === undefined ? path.join(tmp, 'delivery', 'dist-unpack') : denyPrefix,
         ...ids,   // ID_NO_APP_UID, ID_APP_GROUPS, ID_PRIV_GID, ... see idDouble
       },
@@ -1999,12 +2001,29 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
         // The protected extraction directory did not survive the handoff.
         expect(fs.existsSync(path.join(tmp, 'delivery', 'dist-unpack'))).toBe(false);
 
-        // SIMULATED: the ownership change alone. The adapter records the
-        // operands the installer asked for, and this asserts they are the
-        // application user's -- not root's, and not the runner's. It does not
-        // assert, and cannot assert, that a deployment host would apply them.
-        expect(fs.readFileSync(path.join(tmp, 'install-calls'), 'utf8').trim())
-          .toBe(`install -d -o tester -g tester ${dist}`);
+        // SIMULATED: the identity alone. The harness records what was actually
+        // routed through `sudo -u`, so the three handoff operations can be shown
+        // to have run under the application identity rather than root's shell.
+        // It does not assert, and cannot assert, that a deployment host would
+        // enforce that identity -- the double runs as the same user.
+        // NUL-separated: two of the three payloads are multi-line, so a newline
+        // separator would split one invocation into several records.
+        const calls = fs.readFileSync(path.join(tmp, 'sudo-calls'), 'utf8')
+          .split('\0').filter(Boolean);
+        const handoffCalls = calls.filter((c) => c.includes('frontend'));
+        expect(handoffCalls).toHaveLength(3);
+        // Prepare, receive, verify -- each under the application identity.
+        expect(handoffCalls[0]).toContain('rm -rf "$d/dist"');
+        expect(handoffCalls[0]).toContain('mkdir -p "$d/dist"');
+        expect(handoffCalls[1]).toContain('tar -C');
+        expect(handoffCalls[1]).toContain('--no-same-owner --no-same-permissions');
+        expect(handoffCalls[2]).toContain('sha256sum');
+        // And NO ownership-changing operation was asked for, by anyone: not in
+        // the unprivileged payloads, and not in root's own shell either.
+        for (const c of calls) {
+          expect(c).not.toMatch(/chown|install -d [^\n]*-[og] |chmod -R/);
+        }
+        expect(r.out).not.toMatch(/install -d [^\n]*-o /);
       });
 
       test('the extracted content carries none of the archive\'s stored modes', () => {
@@ -2361,9 +2380,36 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
       // Extraction goes to a protected directory beside the archive...
       expect(code).toContain('ARCHIVE_UNPACK="$(dirname "$DIST_TARBALL")/dist-unpack"');
       expect(code).toContain('path_is_protected "$ARCHIVE_UNPACK"');
-      // ...and the APPLICATION user performs the copy into its own tree, so no
-      // privileged write passes through a path it controls.
-      expect(code).toContain("as_app \"cp -a '$ARCHIVE_UNPACK/.' '$STAGE/frontend/dist/'\"");
+      // ...which root is the only identity that can read. The application user
+      // never names it: it receives the content on standard input instead, so
+      // no privileged write passes through a path it controls and it never
+      // traverses the protected delivery storage.
+      expect(code).toContain('tar -C "$ARCHIVE_UNPACK" -cf - .');
+      expect(code).toContain('| as_app "set -euo pipefail; tar -C \'${STAGE}/frontend/dist\' -xf -');
+      // Every as_app payload, by anchor rather than by a brittle quote-matching
+      // regex: the two multi-line ones and every single-line call site.
+      const payloadAt = (anchor, end) => code.slice(code.indexOf(anchor), code.indexOf(end, code.indexOf(anchor)));
+      const prepare = payloadAt('as_app "set -euo pipefail\n  d=', '|| arch_refuse "the staged frontend destination');
+      const verify = payloadAt('GOT_MANIFEST="$(as_app', '|| arch_refuse "the transferred frontend content could not be verified');
+      expect(prepare).toContain('rm -rf');
+      expect(verify).toContain('sha256sum');
+      for (const payload of [prepare, verify]) {
+        expect(payload).not.toContain('ARCHIVE_UNPACK');
+        expect(payload).not.toContain('dist-unpack');
+      }
+      // No single-line as_app call site names the protected storage either.
+      expect(code.match(/as_app[^\n]*(ARCHIVE_UNPACK|dist-unpack|delivery)/g)).toBeNull();
+      // Root produces the stream and never opens, removes or creates anything
+      // beneath the staged tree; the unprivileged payload does all of that.
+      const handoffRegion = code.slice(code.indexOf('step "frontend/dist from the off-box build"'), code.indexOf('step "dev.env'));
+      expect(handoffRegion).not.toMatch(/^\s*(rm -rf|install -d|cp -a|chown|chmod -R)[^\n]*\$STAGE/m);
+      expect(handoffRegion).toMatch(/as_app "set -euo pipefail[\s\S]*?rm -rf \\"\\\$d\/dist\\"/);
+      // Both sides of the transfer propagate failure, and completeness is
+      // checked against root's own manifest before migration or activation.
+      expect(code).toContain('|| arch_refuse "the validated frontend content could not be transferred to the staged tree."');
+      expect(code).toContain('EXPECT_MANIFEST="$(content_manifest "$ARCHIVE_UNPACK")"');
+      expect(code).toContain('[ "$GOT_MANIFEST" = "$EXPECT_MANIFEST" ]');
+      expect(code.indexOf('GOT_MANIFEST')).toBeLessThan(code.indexOf('step "pending migrations'));
       // Nothing from the archive is ever executed.
       expect(code).not.toMatch(/bash[^\n]*ARCHIVE_UNPACK/);
       expect(code).not.toMatch(/\$ARCHIVE_UNPACK[^\n]*\|\s*(bash|sh)\b/);
@@ -2612,7 +2658,19 @@ describe('install-dev-app.sh: the staged tree must descend from the isolation fl
     const removals = (outside.match(/^\s*rm -rf [^\n]*$/gm) || [])
       .map((l) => l.trim())
       .filter((l) => l.includes('$STAGE') || l.includes('episode-metadata.next'));
-    expect(removals).toEqual(['rm -rf "$STAGE"', 'rm -rf "$STAGE/frontend/dist"; install -d -o "$APP_USER" -g "$APP_USER" "$STAGE/frontend/dist"']);
+    // One entry, not two: the privileged `rm -rf "$STAGE/frontend/dist"` and
+    // its `install -d -o/-g` were removed from the handoff, which now does that
+    // work under the application identity instead. The enumeration stays exact
+    // -- a count or a loose pattern here would silently accept a new
+    // destructive site, which is the whole point of the assertion.
+    expect(removals).toEqual(['rm -rf "$STAGE"']);
+    // The handoff's own removal is unprivileged, inside the as_app payload, and
+    // so is deliberately not in the list above.
+    expect(text).toMatch(/as_app "set -euo pipefail[\s\S]*?rm -rf \\"\\\$d\/dist\\"/);
+    // The one remaining privileged removal is the clone's, and it is an OPEN
+    // FINDING, not an accepted safety property: it still resolves through an
+    // application-owned ancestor. It is enumerated here so that it cannot grow
+    // a second sibling unnoticed.
     expect(text).toMatch(/step "clone \$\{REF:0:12\} into \$\{STAGE\}"\nrm -rf "\$STAGE"/);
     // The refusal paths that must clean up all do, by name.
     for (const site of [
